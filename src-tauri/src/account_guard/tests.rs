@@ -1741,7 +1741,7 @@ fn live_relay_guidance_promotes_runtime_backup_and_avoids_quarantined_primary_in
         pinned_single_relay: true,
         active_relay_name: Some(compiled_names["r-sh"].clone()),
         hard_unhealthy_relay_names: hard_unhealthy.clone(),
-        soft_degraded_relay_names: HashSet::new(),
+        ..Default::default()
     };
     let (ordered, strategy) = apply_live_relay_guidance_to_probe_relays(
         relays.clone(),
@@ -1768,7 +1768,7 @@ fn live_relay_guidance_promotes_runtime_backup_and_avoids_quarantined_primary_in
         pinned_single_relay: false,
         active_relay_name: Some(compiled_names["r-sh"].clone()),
         hard_unhealthy_relay_names: hard_unhealthy.clone(),
-        soft_degraded_relay_names: HashSet::new(),
+        ..Default::default()
     };
     let (fb_ordered, fb_strategy) = apply_live_relay_guidance_to_probe_relays(
         relays.clone(),
@@ -1792,6 +1792,7 @@ fn live_relay_guidance_promotes_runtime_backup_and_avoids_quarantined_primary_in
         active_relay_name: None,
         hard_unhealthy_relay_names: hard_unhealthy.clone(),
         soft_degraded_relay_names: soft_degraded,
+        ..Default::default()
     };
     let (lb_ordered, lb_strategy) = apply_live_relay_guidance_to_probe_relays(
         relays.clone(),
@@ -1811,7 +1812,7 @@ fn live_relay_guidance_promotes_runtime_backup_and_avoids_quarantined_primary_in
         pinned_single_relay: false,
         active_relay_name: None,
         hard_unhealthy_relay_names: hard_unhealthy,
-        soft_degraded_relay_names: HashSet::new(),
+        ..Default::default()
     };
     let (direct_relays, _) = apply_live_relay_guidance_to_probe_relays(
         relays,

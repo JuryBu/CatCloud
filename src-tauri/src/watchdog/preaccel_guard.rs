@@ -22,7 +22,8 @@ use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
     format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
-    is_preaccel_dialer_target, is_relay_throughput_degraded, validate_domestic_probe_url,
+    is_preaccel_dialer_target, is_relay_throughput_collapsed, is_relay_throughput_degraded,
+    validate_domestic_probe_url,
 };
 use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
 
@@ -54,6 +55,14 @@ pub(crate) const PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS: u64 = 60;
 
 /// Consecutive high-latency rounds (`>= 120ms`) required before switching away from the active relay.
 pub(crate) const PREACCEL_GUARD_HIGH_LATENCY_ROUNDS: u32 = 2;
+
+/// Extreme single-tick domestic RTT (ms) that immediately breaks through a 5-minute
+/// soft-failover grace window even on the first observation.
+pub(crate) const PREACCEL_SOFT_GRACE_EXTREME_LATENCY_MS: u64 = 500;
+
+/// Consecutive ticks with domestic RTT `>= 120ms` required for a mildly degraded relay under a
+/// 5-minute soft-failover grace window to escalate into hard zombie teardown.
+pub(crate) const PREACCEL_SOFT_GRACE_SUSTAINED_HIGH_LAT_ROUNDS: u32 = 2;
 
 /// Consecutive healthy rounds on `PREACCEL_FALLBACK_GROUP` required before restoring auto-fallback
 /// from a temporary backup pin (after cooldown has elapsed).
@@ -120,7 +129,11 @@ pub(crate) struct RelayLiveSample {
     pub live_delay_ms: Option<u64>,
     /// True when persisted throughput metrics classify this relay as throughput-degraded.
     pub throughput_degraded: bool,
-    /// True when this relay is currently held under first-round moderate download-only debounce
+    /// True when persisted throughput metrics classify this relay as severely collapsed
+    /// (`< 1.0 Mbps` or `0.0` failed speed sentinel), requiring immediate connection teardown
+    /// rather than graceful draining.
+    pub throughput_collapsed: bool,
+    /// True when this relay is currently held under first-round moderate one-way debounce
     /// (`relay_low_down_streaks > 0`): protects it when already active, yet forbids promoting it
     /// as a "healthy backup" or recovery head using its stale pre-dip DB baseline.
     pub low_down_debouncing: bool,
@@ -187,12 +200,30 @@ pub(crate) struct PreAccelGuardState {
     pub consecutive_high_latency_rounds: u32,
     pub tracked_active_relay: Option<String>,
     pub degraded_to_direct_by_guard: bool,
+    /// True when outer `PREACCEL_SELECT_GROUP` returned to `PREACCEL_FALLBACK_GROUP` from a
+    /// guard-owned DIRECT degradation, yet inner fallback had not yet left `DIRECT` (or its
+    /// degraded-DIRECT tunnel teardown failed/was deferred) so the teardown remains owed.
+    pub pending_degraded_direct_teardown: bool,
     pub pinned_backup_by_guard: Option<String>,
     pub consecutive_recovery_rounds: u32,
     /// Last observed concrete domestic relay carrying traffic (`effective_relay_name`), used to
     /// detect Mihomo-internal `fallback` transitions (`A -> B` or `A -> DIRECT`) even when
     /// `PREACCEL_SELECT_GROUP` stays pointed at `PREACCEL_FALLBACK_GROUP`.
     pub last_observed_actual_relay: Option<String>,
+    /// Last observed complete set of actual active domestic relay carriers (single concrete relay
+    /// OR complete active LB member set), so `Hold` computes true set-difference departures
+    /// (`prev_active_carriers - curr_active_carriers`) and never treats an LB worst-member change
+    /// among still-active members as a global carrier departure.
+    pub last_observed_active_carriers: HashSet<String>,
+    /// Bounded round-robin cursor for domestic 204 sampling across large relay pools
+    /// (`> MAX_RELAYS_PROBED_PER_TICK`) while recovering from guard-degraded `DIRECT`. Advances on
+    /// every completed truncated domestic recovery pass that remains on `DIRECT` (both `Hold` with
+    /// no candidate nominated and failed E2E switches), guaranteeing full-pool coverage.
+    pub direct_recovery_domestic_cursor: usize,
+    /// Independent bounded round-robin cursor for E2E candidate bucket rotation inside
+    /// `cross_cloud::select_bounded_destination_candidates_with_rescue`, advanced strictly when E2E
+    /// probing ran and returned `None` while still recovering from `DIRECT`.
+    pub direct_recovery_e2e_cursor: usize,
     /// Degraded/dead relays whose lingering zombie connections have already been drained while
     /// traffic remains away from them; cleared automatically once a relay probes healthy again.
     pub drained_degraded_relays: HashSet<String>,
@@ -213,6 +244,22 @@ pub(crate) struct PreAccelGuardState {
     /// reachable relay pool transitions into all-degraded state (reset once any reachable relay
     /// recovers), preventing 45s level-triggered pings from defeating exponential backoff.
     all_degraded_recovery_signaled: bool,
+    /// Monotonic ownership sequence stamped whenever the guard commits automatic DIRECT/pin
+    /// ownership or accepts a newer user/CLI clear-pin request, preventing a delayed clear signal
+    /// from an earlier operation from wiping newer automatic recovery ownership.
+    pub ownership_seq: u64,
+    /// Authoritative `core_session_id` paired with `ownership_seq`.
+    pub ownership_session_id: u64,
+    /// Monotonic ordinary-tick sequence counter incremented upon entering every routine guard
+    /// observation pass (including ticks that later abort on incomplete group views), ensuring
+    /// soft-grace consecutive high-latency streaks ONLY accumulate across truly adjacent completed
+    /// observations.
+    pub guard_tick_seq: u64,
+    /// Per-`grace.id` consecutive high-latency (`>= 120ms`) streaks `(last_tick_seq, streak)`
+    /// tracked exclusively for 5-minute soft-degraded failover grace windows so sustained high
+    /// latency (`>= 2` adjacent completed ticks) breaks through while skipped/aborted ticks or
+    /// recycled grace generations break continuity.
+    pub grace_high_latency_streaks: HashMap<u64, (u64, u32)>,
 }
 
 impl PreAccelGuardState {
@@ -227,9 +274,13 @@ impl PreAccelGuardState {
         self.consecutive_high_latency_rounds = 0;
         self.tracked_active_relay = None;
         self.degraded_to_direct_by_guard = false;
+        self.pending_degraded_direct_teardown = false;
         self.pinned_backup_by_guard = None;
         self.consecutive_recovery_rounds = 0;
         self.last_observed_actual_relay = None;
+        self.last_observed_active_carriers.clear();
+        self.direct_recovery_domestic_cursor = 0;
+        self.direct_recovery_e2e_cursor = 0;
         self.drained_degraded_relays.clear();
         self.last_e2e_verify_at = None;
         self.e2e_blackholed_relays.clear();
@@ -237,6 +288,13 @@ impl PreAccelGuardState {
         self.last_cross_cloud_start = None;
         self.cross_cloud_retry_pending = false;
         self.all_degraded_recovery_signaled = false;
+        self.guard_tick_seq = 0;
+        // NEVER reset `ownership_seq` (or `ownership_session_id`) back to 0!
+        // `AppState::preaccel_guard_last_manual_clear_seq` is process-monotonic; zeroing
+        // `ownership_seq` on transient controller loss / direct mode / toggle would make
+        // `has_pending_preaccel_guard_clear_pin_after(0)` return `true` forever after any prior
+        // consumed manual selection, permanently starving automatic failover/recovery!
+        self.grace_high_latency_streaks.clear();
     }
 
     pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
@@ -405,6 +463,7 @@ impl PreAccelGuardState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn evaluate_with_full_context(
         &mut self,
         snapshot: &PreAccelGuardSnapshot,
@@ -413,6 +472,38 @@ impl PreAccelGuardState {
         fallback_is_lb: bool,
         lb_members: &[String],
         fallback_lb_unexpanded: bool,
+        now: Instant,
+        verified_backup: Option<&str>,
+        require_verified_backup: bool,
+        suppress_subcase_3c_blind_switch: bool,
+        inhibited_return_relay_names: &HashSet<String>,
+    ) -> PreAccelGuardDecision {
+        self.evaluate_with_full_context_and_inner_direct(
+            snapshot,
+            fallback_order,
+            backup_priority_order,
+            fallback_is_lb,
+            lb_members,
+            fallback_lb_unexpanded,
+            false,
+            now,
+            verified_backup,
+            require_verified_backup,
+            suppress_subcase_3c_blind_switch,
+            inhibited_return_relay_names,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_full_context_and_inner_direct(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_order: &[String],
+        backup_priority_order: &[String],
+        fallback_is_lb: bool,
+        lb_members: &[String],
+        fallback_lb_unexpanded: bool,
+        fallback_inner_is_direct: bool,
         now: Instant,
         verified_backup: Option<&str>,
         require_verified_backup: bool,
@@ -585,6 +676,42 @@ impl PreAccelGuardState {
                 }
             }
 
+            // When Mihomo's internal `PREACCEL_FALLBACK_GROUP` is STILL parked on `DIRECT`
+            // (`fallback_inner_is_direct`), do NOT hand outer selection back to `fallback` (which
+            // would trap traffic on `PREACCEL_FALLBACK_GROUP -> DIRECT`!). Pin the recovered clean
+            // relay directly first, and let Subcase 3d restore `fallback` smoothly once Mihomo's
+            // internal probe catches up and leaves `DIRECT`.
+            if fallback_inner_is_direct {
+                let picked = backup_priority_order
+                    .iter()
+                    .filter_map(|name| snapshot.samples.iter().find(|s| &s.proxy_name == name))
+                    .chain(snapshot.samples.iter())
+                    .find(|s| {
+                        !inhibited_return_relay_names.contains(&s.proxy_name)
+                            && !is_live_sample_faulty(s)
+                            && !s.low_down_debouncing
+                            && !self.is_relay_e2e_blackholed(&s.proxy_name, now)
+                            && s.live_delay_ms
+                                .is_some_and(|ms| ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS)
+                    })
+                    .unwrap_or(recovered);
+                let to_ms = picked.live_delay_ms.unwrap_or(1);
+                let to_name = picked.proxy_name.clone();
+                self.degraded_to_direct_by_guard = false;
+                self.pinned_backup_by_guard = Some(to_name.clone());
+                self.last_switch_at = Some(now);
+                self.last_departed_relay = None;
+                self.last_switch_was_restore = false;
+                self.consecutive_recovery_rounds = 0;
+                return PreAccelGuardDecision::SwitchToBackup {
+                    from_target: "DIRECT".to_string(),
+                    to_relay: to_name,
+                    to_relay_delay_ms: to_ms,
+                    reason: "国内中转已恢复可达（自动双活池内层仍停留在 DIRECT，先直切健康中转避免滞留直连）"
+                        .to_string(),
+                };
+            }
+
             // When the auto fallback/LB pool contains any relay currently under per-exit return
             // inhibition, prefer pinning a clean uninhibited backup directly instead of releasing
             // the whole pool (if every healthy relay is inhibited, fall through so DIRECT never
@@ -655,6 +782,50 @@ impl PreAccelGuardState {
 
         // Case 3: Active relay inspection (at least one enabled relay is reachable).
         let Some(active_name) = snapshot.effective_relay_name.as_deref() else {
+            // Escape `PREACCEL_FALLBACK_GROUP -> DIRECT` inner-fallback deadlock: when outer
+            // selector is on `PREACCEL_FALLBACK_GROUP`, inner fallback is STILL confirmed `DIRECT`,
+            // yet at least one domestic relay already probes reachable, pin a healthy relay
+            // directly instead of stalling forever in `Hold`!
+            if snapshot.select_target == PREACCEL_FALLBACK_GROUP
+                && !fallback_is_lb
+                && fallback_inner_is_direct
+                && (cooldown_elapsed
+                    || self.pending_degraded_direct_teardown
+                    || self.last_switch_was_restore)
+            {
+                let picked = backup_priority_order
+                    .iter()
+                    .filter_map(|name| snapshot.samples.iter().find(|s| &s.proxy_name == name))
+                    .chain(snapshot.samples.iter())
+                    .find(|s| {
+                        !inhibited_return_relay_names.contains(&s.proxy_name)
+                            && !is_live_sample_faulty(s)
+                            && !s.low_down_debouncing
+                            && !self.is_relay_e2e_blackholed(&s.proxy_name, now)
+                            && s.live_delay_ms
+                                .is_some_and(|ms| ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS)
+                    })
+                    .or_else(|| pick_fastest_backup(&snapshot.samples, None, None, true))
+                    .or_else(|| pick_fastest_backup(&snapshot.samples, None, None, false));
+                if let Some(target) = picked {
+                    let to_ms = target.live_delay_ms.unwrap_or(1);
+                    let to_name = target.proxy_name.clone();
+                    self.degraded_to_direct_by_guard = false;
+                    self.pinned_backup_by_guard = Some(to_name.clone());
+                    self.last_switch_at = Some(now);
+                    self.last_departed_relay = None;
+                    self.last_switch_was_restore = false;
+                    self.consecutive_recovery_rounds = 0;
+                    self.consecutive_high_latency_rounds = 0;
+                    return PreAccelGuardDecision::SwitchToBackup {
+                        from_target: "DIRECT".to_string(),
+                        to_relay: to_name,
+                        to_relay_delay_ms: to_ms,
+                        reason: "检测到「自动双活」内层仍停留在 DIRECT 但国内中转已恢复可达，立即直切健康中转脱离直连滞留"
+                            .to_string(),
+                    };
+                }
+            }
             return PreAccelGuardDecision::Hold;
         };
 
@@ -1738,6 +1909,96 @@ pub(crate) fn select_guard_zombie_connection_ids(
     ids
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DrainGuardOutcome {
+    closed: usize,
+    /// Number of closed connections attributable to concrete faulty relays (excluding
+    /// `PREACCEL_DEGRADED_DIRECT_TOKEN`-only tunnels).
+    closed_concrete: usize,
+    /// Number of closed global-chain connections (`cross_cloud::global_drain_chain`) belonging
+    /// specifically to the current/immediately-departed global faulty relays (`global_scope_relays`),
+    /// preventing side-relay or affinity-only cleanups from falsely upgrading to global
+    /// `MitigatedFaultyRelay`.
+    closed_global_concrete: usize,
+    /// True ONLY when at least one concrete faulty relay passed the live routing-version & grace
+    /// fence and was inspected/attempted without controller failure.
+    authorized_concrete_attempt: bool,
+    /// True when any concrete faulty relay experienced controller list/close error or shutdown
+    /// interruption and was re-armed for retry.
+    had_concrete_error: bool,
+    /// True when a `PREACCEL_DEGRADED_DIRECT_TOKEN` teardown experienced controller list/close
+    /// error or shutdown interruption (so `pending_degraded_direct_teardown` remains armed).
+    had_direct_error: bool,
+    /// True when draining was aborted because `expected_ver` became stale or shutdown began
+    /// (distinct from legitimate smooth-return grace skips so callers can distinguish version
+    /// aborts from clean empty/grace outcomes and re-queue still-current session debt!).
+    aborted_by_version_or_shutdown: bool,
+    /// True ONLY when `PREACCEL_DEGRADED_DIRECT_TOKEN` positively passed the live controller &
+    /// version fence and completed without errors or skips (never false-clearing on version shift).
+    settled_degraded_direct: bool,
+    /// Concrete faulty relays that passed the fence and settled cleanly without errors/skips
+    /// (allowing callers to retire their obsolete departed grace windows).
+    settled_concrete_relays: Vec<String>,
+}
+
+/// Determine whether a delayed user/CLI pin-clear signal `(req_seq, req_session_id)` is strictly
+/// newer than the guard's currently held local automatic ownership `(guard_seq, guard_session)`.
+///
+/// - Rejects any delayed clear whose monotonic sequence is `<= guard_seq` (same-session or earlier
+///   signal arriving after a newer automatic DIRECT/pin commitment);
+/// - Rejects any non-zero `req_session_id` strictly older than `guard_session` (cross-session
+///   delayed clear after a core restart);
+/// - Accepts every genuine newer manual selection (`req_seq > guard_seq` and current/newer session)
+///   so user choices immediately take precedence and are never overridden.
+fn should_clear_guard_local_ownership(
+    req_seq: u64,
+    req_session_id: u64,
+    guard_ownership_seq: u64,
+    guard_ownership_session_id: u64,
+) -> bool {
+    req_seq > guard_ownership_seq
+        && (req_session_id == 0 || req_session_id >= guard_ownership_session_id)
+}
+
+/// Select the bounded domestic 204 probe window across large relay pools
+/// (`> MAX_RELAYS_PROBED_PER_TICK`) during automatic `DIRECT` recovery, rotating strictly by
+/// `domestic_cursor` so every tail candidate beyond slot 8 is guaranteed coverage across ticks.
+fn select_direct_recovery_domestic_window(
+    all_concrete_relays: &[String],
+    in_direct_recovery_sampling: bool,
+    domestic_cursor: usize,
+) -> Vec<String> {
+    if in_direct_recovery_sampling && all_concrete_relays.len() > MAX_RELAYS_PROBED_PER_TICK {
+        let n = all_concrete_relays.len();
+        let start = domestic_cursor
+            .saturating_mul(MAX_RELAYS_PROBED_PER_TICK)
+            % n;
+        (0..MAX_RELAYS_PROBED_PER_TICK)
+            .map(|i| all_concrete_relays[(start + i) % n].clone())
+            .collect()
+    } else {
+        all_concrete_relays
+            .iter()
+            .take(MAX_RELAYS_PROBED_PER_TICK)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Structured single-pass zombie drain outcome carrying a sticky `version_aborted` flag so an
+/// in-flight `begin_routing_transition()` that later completes as `RoutingUpdate::Unchanged` (ABA
+/// without version increment) can NEVER masquerade as a clean settled drain and drop hard debt.
+struct CloseZombiePassOutcome {
+    closed: usize,
+    closed_concrete: usize,
+    closed_global_concrete: usize,
+    grace_or_version_skipped: HashSet<String>,
+    close_error_unsettled: HashSet<String>,
+    authorized_concrete: bool,
+    version_aborted: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn close_guard_zombie_connections_once(
     st: &AppState,
     effective_faulty: &[String],
@@ -1745,31 +2006,63 @@ async fn close_guard_zombie_connections_once(
     healthy_affinity_relays: &HashSet<String>,
     already_closed: &mut HashSet<String>,
     global_only: bool,
-    hold_grace_guard: Option<(crate::commands::TopologyVersion, &HashSet<String>)>,
-) -> (usize, HashSet<String>) {
-    let mut skipped_due_to_grace: HashSet<String> = HashSet::new();
+    hold_grace_guard: Option<(
+        crate::commands::TopologyVersion,
+        u64,
+        &HashMap<String, Option<Instant>>,
+    )>,
+    global_scope_relays: Option<&HashSet<String>>,
+) -> CloseZombiePassOutcome {
+    let mut grace_or_version_skipped: HashSet<String> = HashSet::new();
+    let mut close_error_unsettled: HashSet<String> = HashSet::new();
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), st.adapter.list_connections())
         .await
     {
         Ok(Ok(snap)) => snap,
         Ok(Err(err)) => {
             tracing::debug!("failed to list Mihomo connections for preaccel guard drain: {err}");
-            return (0, skipped_due_to_grace);
+            for r in effective_faulty {
+                close_error_unsettled.insert(r.clone());
+            }
+            return CloseZombiePassOutcome {
+                closed: 0,
+                closed_concrete: 0,
+                closed_global_concrete: 0,
+                grace_or_version_skipped,
+                close_error_unsettled,
+                authorized_concrete: false,
+                version_aborted: false,
+            };
         }
         Err(_) => {
             tracing::debug!("timed out listing Mihomo connections for preaccel guard drain");
-            return (0, skipped_due_to_grace);
+            for r in effective_faulty {
+                close_error_unsettled.insert(r.clone());
+            }
+            return CloseZombiePassOutcome {
+                closed: 0,
+                closed_concrete: 0,
+                closed_global_concrete: 0,
+                grace_or_version_skipped,
+                close_error_unsettled,
+                authorized_concrete: false,
+                version_aborted: false,
+            };
         }
     };
 
     // Re-check routing version & active smooth-return grace records AFTER `list_connections().await`
     // and again before EVERY delete chunk so a smooth return committed while listing connections
     // can NEVER have its healthy draining streams severed.
+    // - `Some(None)`: live in-tick definitive hard fault (bypasses grace);
+    // - `Some(Some(evidence_at))`: deferred hard-drain evidence (blocked by ANY unconfirmed
+    //   reservation or confirmed grace created at/after `evidence_at`!);
+    // - `None`: soft/ordinary candidate (blocked by ANY active grace).
     let filter_chunk_faulty = |base: &[String], skipped: &mut HashSet<String>| -> Option<Vec<String>> {
-        let Some((expected_ver, hard_dead_names)) = hold_grace_guard else {
+        let Some((expected_ver, expected_tseq, hard_override_cutoffs)) = hold_grace_guard else {
             return Some(base.to_vec());
         };
-        if !st.is_routing_version(expected_ver) {
+        if !st.is_routing_version_with_transition_seq(expected_ver, expected_tseq) {
             for r in base {
                 skipped.insert(r.clone());
             }
@@ -1778,13 +2071,25 @@ async fn close_guard_zombie_connections_once(
         let now = Instant::now();
         let mut allowed = Vec::with_capacity(base.len());
         for name in base {
-            if !hard_dead_names.contains(name.as_str())
-                && st.is_relay_protected_by_smooth_return_grace(
-                    expected_ver.core_session_id,
-                    name,
-                    now,
-                )
-            {
+            let blocked_by_grace = if name.as_str() == PREACCEL_DEGRADED_DIRECT_TOKEN {
+                false
+            } else {
+                match hard_override_cutoffs.get(name.as_str()) {
+                    Some(None) => false,
+                    Some(Some(evidence_at)) => st.has_concurrent_or_unconfirmed_grace_for_relay(
+                        expected_ver.core_session_id,
+                        name,
+                        *evidence_at,
+                        now,
+                    ),
+                    None => st.is_relay_protected_by_smooth_return_grace(
+                        expected_ver.core_session_id,
+                        name,
+                        now,
+                    ),
+                }
+            };
+            if blocked_by_grace {
                 skipped.insert(name.clone());
             } else {
                 allowed.push(name.clone());
@@ -1793,12 +2098,76 @@ async fn close_guard_zombie_connections_once(
         Some(allowed)
     };
 
-    let Some(live_faulty) = filter_chunk_faulty(effective_faulty, &mut skipped_due_to_grace) else {
-        return (0, skipped_due_to_grace);
+    let Some(live_faulty) = filter_chunk_faulty(effective_faulty, &mut grace_or_version_skipped)
+    else {
+        return CloseZombiePassOutcome {
+            closed: 0,
+            closed_concrete: 0,
+            closed_global_concrete: 0,
+            grace_or_version_skipped,
+            close_error_unsettled,
+            authorized_concrete: false,
+            version_aborted: true,
+        };
     };
     if live_faulty.is_empty() {
-        return (0, skipped_due_to_grace);
+        return CloseZombiePassOutcome {
+            closed: 0,
+            closed_concrete: 0,
+            closed_global_concrete: 0,
+            grace_or_version_skipped,
+            close_error_unsettled,
+            authorized_concrete: false,
+            version_aborted: false,
+        };
     }
+
+    let concrete_live_only: Vec<String> = live_faulty
+        .iter()
+        .filter(|name| name.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+        .cloned()
+        .collect();
+    let concrete_target_ids: HashSet<String> = if concrete_live_only.is_empty() {
+        HashSet::new()
+    } else {
+        select_guard_zombie_connection_ids(
+            &snapshot.connections,
+            &concrete_live_only,
+            keep,
+            healthy_affinity_relays,
+        )
+        .into_iter()
+        .collect()
+    };
+    let global_scope_concrete_target_ids: HashSet<String> = match global_scope_relays {
+        Some(scope_set) if !scope_set.is_empty() => {
+            let scoped_live: Vec<String> = concrete_live_only
+                .iter()
+                .filter(|name| scope_set.contains(name.as_str()))
+                .cloned()
+                .collect();
+            if scoped_live.is_empty() {
+                HashSet::new()
+            } else {
+                let global_conns: HashSet<&str> = snapshot
+                    .connections
+                    .iter()
+                    .filter(|conn| cross_cloud::global_drain_chain(&conn.chains))
+                    .map(|conn| conn.id.trim())
+                    .collect();
+                select_guard_zombie_connection_ids(
+                    &snapshot.connections,
+                    &scoped_live,
+                    keep,
+                    healthy_affinity_relays,
+                )
+                .into_iter()
+                .filter(|id| global_conns.contains(id.as_str()))
+                .collect()
+            }
+        }
+        _ => HashSet::new(),
+    };
 
     let mut target_ids: Vec<String> = select_guard_zombie_connection_ids(
         &snapshot.connections,
@@ -1816,32 +2185,54 @@ async fn close_guard_zombie_connections_once(
             .collect();
         target_ids.retain(|id| scoped_ids.contains(id.as_str()));
     }
+    let initial_has_concrete = !concrete_live_only.is_empty();
     if target_ids.is_empty() {
-        return (0, skipped_due_to_grace);
+        return CloseZombiePassOutcome {
+            closed: 0,
+            closed_concrete: 0,
+            closed_global_concrete: 0,
+            grace_or_version_skipped,
+            close_error_unsettled,
+            authorized_concrete: initial_has_concrete,
+            version_aborted: false,
+        };
     }
 
     st.suppress_planned_closes();
     let mut closed = 0usize;
+    let mut closed_concrete = 0usize;
+    let mut closed_global_concrete = 0usize;
+    let mut authorized_concrete = false;
+    let mut had_close_error = false;
     let mut remaining_faulty = live_faulty;
     let mut narrowed_allowed_ids: Option<HashSet<String>> = None;
+    let mut version_aborted = false;
     for chunk in target_ids.chunks(8) {
+        if st.shutting_down.load(Ordering::SeqCst) {
+            version_aborted = true;
+            for r in &remaining_faulty {
+                close_error_unsettled.insert(r.clone());
+            }
+            break;
+        }
         // Hold a short read guard on `preaccel_hold_drain_barrier` ONLY across filtering + this
-        // single <=8 loopback DELETE chunk when `hold_grace_guard` is active. Smooth return
-        // publishes its grace record first and briefly drains the write side of this barrier
-        // before dispatching L2 reload, creating a strict happens-before boundary with zero
-        // late DELETEs arriving after smooth return activates.
+        // single <=8 loopback DELETE chunk when `hold_grace_guard` is active.
         let _hold_barrier_guard = if hold_grace_guard.is_some() {
             Some(st.preaccel_hold_drain_barrier.read().await)
         } else {
             None
         };
-        // Re-verify routing version and smooth-return grace right before dispatching each DELETE
-        // batch, monotonically shrinking BOTH `remaining_faulty` AND `narrowed_allowed_ids` so an
-        // excluded relay can NEVER re-enter a later chunk (even when no further shrink occurs on
-        // chunk k+1).
+        if st.shutting_down.load(Ordering::SeqCst) {
+            version_aborted = true;
+            for r in &remaining_faulty {
+                close_error_unsettled.insert(r.clone());
+            }
+            break;
+        }
         let Some(chunk_faulty) =
-            filter_chunk_faulty(&remaining_faulty, &mut skipped_due_to_grace)
+            filter_chunk_faulty(&remaining_faulty, &mut grace_or_version_skipped)
         else {
+            version_aborted = true;
             break;
         };
         if hold_grace_guard.is_some() && chunk_faulty != remaining_faulty {
@@ -1872,6 +2263,9 @@ async fn close_guard_zombie_connections_once(
         if chunk_ids.is_empty() {
             continue;
         }
+        if chunk_ids.iter().any(|id| concrete_target_ids.contains(id)) {
+            authorized_concrete = true;
+        }
         let mut join_set = tokio::task::JoinSet::new();
         for id in &chunk_ids {
             let adapter_owned = st.adapter.clone();
@@ -1886,26 +2280,58 @@ async fn close_guard_zombie_connections_once(
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((conn_id, Ok(()))) => {
+                    let is_concrete_conn = concrete_target_ids.contains(&conn_id);
+                    let is_global_scope_conn = global_scope_concrete_target_ids.contains(&conn_id);
                     if already_closed.insert(conn_id) {
                         closed += 1;
+                        if is_concrete_conn {
+                            closed_concrete += 1;
+                        }
+                        if is_global_scope_conn {
+                            closed_global_concrete += 1;
+                        }
                     }
                 }
                 Ok((conn_id, Err(CatError::NotFound(_)))) => {
                     already_closed.insert(conn_id);
                 }
                 Ok((conn_id, Err(err))) => {
+                    had_close_error = true;
                     tracing::debug!(
                         "failed to close zombie preaccel guard connection `{conn_id}`: {err}"
                     );
                 }
                 Err(join_err) => {
+                    had_close_error = true;
                     tracing::debug!("zombie preaccel guard connection close task failed: {join_err}");
                 }
             }
         }
         drop(_hold_barrier_guard);
     }
-    (closed, skipped_due_to_grace)
+    if had_close_error {
+        for r in &remaining_faulty {
+            close_error_unsettled.insert(r.clone());
+        }
+    } else if !version_aborted
+        && !st.shutting_down.load(Ordering::SeqCst)
+        && remaining_faulty
+            .iter()
+            .any(|r| r.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+    {
+        // Mixed batches (e.g. degraded-DIRECT connections + a 0-connection concrete relay) still
+        // legally verified the concrete relay's clean empty sweep when no error/shutdown occurred.
+        authorized_concrete = true;
+    }
+    CloseZombiePassOutcome {
+        closed,
+        closed_concrete,
+        closed_global_concrete,
+        grace_or_version_skipped,
+        close_error_unsettled,
+        authorized_concrete,
+        version_aborted,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1916,41 +2342,94 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     healthy_affinity_relays: &HashSet<String>,
     context_label: &str,
     always_second_pass: bool,
+    global_only: bool,
     departed_global_egresses: &[&str],
-    hold_grace_guard: Option<(crate::commands::TopologyVersion, &HashSet<String>)>,
-    drained_degraded_relays: Option<&mut HashSet<String>>,
-) -> usize {
-    if !st.adapter.has_live_controller().await {
-        return 0;
-    }
-    let filter_live_targets = |base: &[String], skipped_out: &mut HashSet<String>| -> Option<Vec<String>> {
-        if let Some((expected_ver, hard_dead_names)) = hold_grace_guard {
-            if !st.is_routing_version(expected_ver) {
-                for r in base {
-                    skipped_out.insert(r.clone());
-                }
-                return None;
-            }
-            let now = Instant::now();
-            let mut filtered = Vec::with_capacity(base.len());
-            for name in base {
-                if !hard_dead_names.contains(name.as_str())
-                    && st.is_relay_protected_by_smooth_return_grace(
-                        expected_ver.core_session_id,
-                        name,
-                        now,
-                    )
-                {
-                    skipped_out.insert(name.clone());
-                } else {
-                    filtered.push(name.clone());
-                }
-            }
-            Some(filtered)
-        } else {
-            Some(base.to_vec())
-        }
+    hold_grace_guard: Option<(
+        crate::commands::TopologyVersion,
+        &HashMap<String, Option<Instant>>,
+    )>,
+    mut drained_degraded_relays: Option<&mut HashSet<String>>,
+    global_scope_relays: Option<&HashSet<String>>,
+) -> DrainGuardOutcome {
+    let start_transition_seq = if let Some((expected_ver, _)) = hold_grace_guard {
+        let Some(seq) = st.routing_transition_seq_if_current(expected_ver) else {
+            return DrainGuardOutcome {
+                aborted_by_version_or_shutdown: true,
+                ..DrainGuardOutcome::default()
+            };
+        };
+        seq
+    } else {
+        0
     };
+    if !st.adapter.has_live_controller().await {
+        if let Some(drained_set) = drained_degraded_relays.as_deref_mut() {
+            for r in faulty_relay_names {
+                drained_set.remove(r.trim());
+            }
+        }
+        let had_concrete = faulty_relay_names
+            .iter()
+            .any(|r| r.trim() != PREACCEL_DEGRADED_DIRECT_TOKEN && !r.trim().is_empty());
+        let had_direct = faulty_relay_names
+            .iter()
+            .any(|r| r.trim() == PREACCEL_DEGRADED_DIRECT_TOKEN);
+        return DrainGuardOutcome {
+            had_concrete_error: had_concrete,
+            had_direct_error: had_direct,
+            ..DrainGuardOutcome::default()
+        };
+    }
+    enum LiveTargetFilter {
+        Ready(Vec<String>),
+        VersionInvalid,
+    }
+    let hold_grace_guard_with_tseq =
+        hold_grace_guard.map(|(ver, cutoffs)| (ver, start_transition_seq, cutoffs));
+    let filter_live_targets =
+        |base: &[String], skipped_out: &mut HashSet<String>| -> LiveTargetFilter {
+            if let Some((expected_ver, expected_tseq, hard_override_cutoffs)) =
+                hold_grace_guard_with_tseq
+            {
+                if !st.is_routing_version_with_transition_seq(expected_ver, expected_tseq) {
+                    for r in base {
+                        skipped_out.insert(r.clone());
+                    }
+                    return LiveTargetFilter::VersionInvalid;
+                }
+                let now = Instant::now();
+                let mut filtered = Vec::with_capacity(base.len());
+                for name in base {
+                    let blocked_by_grace = if name.as_str() == PREACCEL_DEGRADED_DIRECT_TOKEN {
+                        false
+                    } else {
+                        match hard_override_cutoffs.get(name.as_str()) {
+                            Some(None) => false,
+                            Some(Some(evidence_at)) => st
+                                .has_concurrent_or_unconfirmed_grace_for_relay(
+                                    expected_ver.core_session_id,
+                                    name,
+                                    *evidence_at,
+                                    now,
+                                ),
+                            None => st.is_relay_protected_by_smooth_return_grace(
+                                expected_ver.core_session_id,
+                                name,
+                                now,
+                            ),
+                        }
+                    };
+                    if blocked_by_grace {
+                        skipped_out.insert(name.clone());
+                    } else {
+                        filtered.push(name.clone());
+                    }
+                }
+                LiveTargetFilter::Ready(filtered)
+            } else {
+                LiveTargetFilter::Ready(base.to_vec())
+            }
+        };
     let keep = keep_relay_name
         .map(str::trim)
         .filter(|s| !is_control_proxy_entry(s));
@@ -1962,82 +2441,162 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
         .filter(|s| seen_names.insert((*s).to_string()))
         .map(ToString::to_string)
         .collect();
-    let mut skipped_all: HashSet<String> = HashSet::new();
-    let Some(effective_faulty) = filter_live_targets(&base_faulty, &mut skipped_all) else {
-        if let Some(drained_set) = drained_degraded_relays {
-            for r in &skipped_all {
-                drained_set.remove(r);
+    let mut grace_skipped_all: HashSet<String> = HashSet::new();
+    let effective_faulty = match filter_live_targets(&base_faulty, &mut grace_skipped_all) {
+        LiveTargetFilter::VersionInvalid => {
+            if let Some(drained_set) = drained_degraded_relays.as_deref_mut() {
+                for r in &grace_skipped_all {
+                    drained_set.remove(r);
+                }
             }
+            return DrainGuardOutcome {
+                aborted_by_version_or_shutdown: true,
+                ..DrainGuardOutcome::default()
+            };
         }
-        return 0;
+        LiveTargetFilter::Ready(list) => list,
     };
     if effective_faulty.is_empty() {
-        if let Some(drained_set) = drained_degraded_relays {
-            for r in &skipped_all {
+        if let Some(drained_set) = drained_degraded_relays.as_deref_mut() {
+            for r in &grace_skipped_all {
                 drained_set.remove(r);
             }
         }
-        return 0;
+        return DrainGuardOutcome::default();
     }
 
     let affected: HashSet<String> = effective_faulty.iter().cloned().collect();
     st.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
     st.suppress_planned_closes();
     let mut already_closed: HashSet<String> = HashSet::new();
-    let (first_pass, skipped_first) = close_guard_zombie_connections_once(
+    let first_outcome = close_guard_zombie_connections_once(
         st,
         &effective_faulty,
         keep,
         healthy_affinity_relays,
         &mut already_closed,
-        false,
-        hold_grace_guard,
+        global_only,
+        hold_grace_guard_with_tseq,
+        global_scope_relays,
     )
     .await;
-    skipped_all.extend(skipped_first);
-    let second_pass = if (first_pass > 0 || always_second_pass)
-        && !st.shutting_down.load(Ordering::SeqCst)
-    {
-        tokio::time::sleep(PREACCEL_GUARD_DRAIN_SECOND_PASS_DELAY).await;
+    let first_pass = first_outcome.closed;
+    let first_concrete = first_outcome.closed_concrete;
+    let first_global_concrete = first_outcome.closed_global_concrete;
+    grace_skipped_all.extend(first_outcome.grace_or_version_skipped);
+    let mut final_error_unsettled = first_outcome.close_error_unsettled;
+    let mut authorized_concrete_attempt = first_outcome.authorized_concrete;
+    let mut sticky_version_or_shutdown_abort = first_outcome.version_aborted;
+    let mut second_concrete = 0usize;
+    let mut second_global_concrete = 0usize;
+    let should_run_second_pass = !sticky_version_or_shutdown_abort
+        && (first_pass > 0 || always_second_pass || !final_error_unsettled.is_empty());
+    let second_pass = if should_run_second_pass {
         if st.shutting_down.load(Ordering::SeqCst) {
+            sticky_version_or_shutdown_abort = true;
+            for r in &effective_faulty {
+                final_error_unsettled.insert(r.clone());
+            }
             0
         } else {
-            // Strictly monotonic across passes: exclude every relay skipped in pass 1 before
-            // re-filtering for pass 2 so an already-protected relay never re-enters if its grace
-            // expires between passes.
-            let pass2_base: Vec<String> = effective_faulty
-                .iter()
-                .filter(|name| !skipped_all.contains(name.as_str()))
-                .cloned()
-                .collect();
-            if let Some(second_faulty) = filter_live_targets(&pass2_base, &mut skipped_all)
-                .filter(|list| !list.is_empty())
-            {
-                let (closed_second, skipped_second) = close_guard_zombie_connections_once(
-                    st,
-                    &second_faulty,
-                    keep,
-                    healthy_affinity_relays,
-                    &mut already_closed,
-                    false,
-                    hold_grace_guard,
-                )
-                .await;
-                skipped_all.extend(skipped_second);
-                closed_second
-            } else {
+            tokio::time::sleep(PREACCEL_GUARD_DRAIN_SECOND_PASS_DELAY).await;
+            if st.shutting_down.load(Ordering::SeqCst) {
+                sticky_version_or_shutdown_abort = true;
+                for r in &effective_faulty {
+                    final_error_unsettled.insert(r.clone());
+                }
                 0
+            } else {
+                // Strictly monotonic for grace/version skips (never re-entering a protected relay
+                // if its grace expires between passes), while permitting pass-1 close errors to
+                // retry cleanly in pass 2!
+                let pass2_base: Vec<String> = effective_faulty
+                    .iter()
+                    .filter(|name| !grace_skipped_all.contains(name.as_str()))
+                    .cloned()
+                    .collect();
+                match filter_live_targets(&pass2_base, &mut grace_skipped_all) {
+                    LiveTargetFilter::VersionInvalid => {
+                        sticky_version_or_shutdown_abort = true;
+                        0
+                    }
+                    LiveTargetFilter::Ready(second_faulty) if !second_faulty.is_empty() => {
+                        let second_outcome = close_guard_zombie_connections_once(
+                            st,
+                            &second_faulty,
+                            keep,
+                            healthy_affinity_relays,
+                            &mut already_closed,
+                            global_only,
+                            hold_grace_guard_with_tseq,
+                            global_scope_relays,
+                        )
+                        .await;
+                        sticky_version_or_shutdown_abort |= second_outcome.version_aborted;
+                        grace_skipped_all.extend(second_outcome.grace_or_version_skipped);
+                        // Only relays still failing in pass 2 (or not retried) remain unsettled.
+                        for retried in &second_faulty {
+                            if !second_outcome.close_error_unsettled.contains(retried)
+                                && !grace_skipped_all.contains(retried)
+                            {
+                                final_error_unsettled.remove(retried);
+                            }
+                        }
+                        final_error_unsettled.extend(second_outcome.close_error_unsettled);
+                        authorized_concrete_attempt |= second_outcome.authorized_concrete;
+                        second_concrete = second_outcome.closed_concrete;
+                        second_global_concrete = second_outcome.closed_global_concrete;
+                        second_outcome.closed
+                    }
+                    LiveTargetFilter::Ready(_) => 0,
+                }
             }
         }
     } else {
         0
     };
-    if let Some(drained_set) = drained_degraded_relays {
-        for r in &skipped_all {
+    // End-of-drain sticky version + atomic transition-sequence fence: if shutdown started,
+    // routing became invalid at ANY chunk/pass point, OR ANY `begin_routing_transition()`
+    // occurred between start and end (even a complete `RoutingUpdate::Unchanged` cycle), NEVER
+    // report any target as settled!
+    let end_version_invalid = sticky_version_or_shutdown_abort
+        || st.shutting_down.load(Ordering::SeqCst)
+        || hold_grace_guard.is_some_and(|(expected_ver, _)| {
+            !st.is_routing_version_with_transition_seq(expected_ver, start_transition_seq)
+        });
+    if end_version_invalid {
+        for r in &effective_faulty {
+            final_error_unsettled.insert(r.clone());
+        }
+    }
+    if let Some(drained_set) = drained_degraded_relays.as_deref_mut() {
+        for r in grace_skipped_all.iter().chain(final_error_unsettled.iter()) {
             drained_set.remove(r);
         }
     }
     let closed = first_pass + second_pass;
+    let closed_concrete = first_concrete + second_concrete;
+    let closed_global_concrete = first_global_concrete + second_global_concrete;
+    let had_concrete_error = final_error_unsettled
+        .iter()
+        .any(|r| r != PREACCEL_DEGRADED_DIRECT_TOKEN);
+    let had_direct_error = final_error_unsettled
+        .iter()
+        .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN);
+    let settled_degraded_direct = effective_faulty
+        .iter()
+        .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN)
+        && !grace_skipped_all.contains(PREACCEL_DEGRADED_DIRECT_TOKEN)
+        && !final_error_unsettled.contains(PREACCEL_DEGRADED_DIRECT_TOKEN);
+    let settled_concrete_relays: Vec<String> = effective_faulty
+        .iter()
+        .filter(|r| {
+            r.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN
+                && !grace_skipped_all.contains(r.as_str())
+                && !final_error_unsettled.contains(r.as_str())
+        })
+        .cloned()
+        .collect();
 
     if closed > 0 {
         st.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
@@ -2068,7 +2627,17 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
             );
         }
     }
-    closed
+    DrainGuardOutcome {
+        closed,
+        closed_concrete,
+        closed_global_concrete,
+        authorized_concrete_attempt,
+        had_concrete_error,
+        had_direct_error,
+        aborted_by_version_or_shutdown: end_version_invalid,
+        settled_degraded_direct,
+        settled_concrete_relays,
+    }
 }
 
 /// Return `true` when a relay's live probe sample indicates outage (timeout/0ms), confirmed
@@ -2256,6 +2825,63 @@ pub(crate) fn is_live_sample_faulty(sample: &RelayLiveSample) -> bool {
             .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
 }
 
+/// Return `true` when `sample` is ONLY mildly throughput-degraded (live domestic 204 RTT is
+/// healthy `< 120ms`, NOT an E2E blackhole, and NOT throughput-collapsed `< 1.0 Mbps`).
+/// Departing from such a relay routes new dials onto the healthier backup while allowing live
+/// healthy streams to drain gracefully under a smooth-return grace window.
+pub(crate) fn is_live_sample_soft_throughput_only(sample: &RelayLiveSample) -> bool {
+    sample.throughput_degraded
+        && !sample.throughput_collapsed
+        && !sample.e2e_blackhole
+        && sample
+            .live_delay_ms
+            .is_some_and(|ms| ms < PREACCEL_GUARD_HIGH_LATENCY_MS)
+}
+
+/// Partition `SwitchToBackup` drain candidates into `(hard_drain_relays, soft_grace_relays)` using
+/// the same positive hard-evidence gate as `ctrl.rs`:
+/// - Only `PREACCEL_DEGRADED_DIRECT_TOKEN`, explicit `confirmed_failed`, or a live sample with
+///   positive hard-fault evidence (`e2e_blackhole`, `throughput_collapsed`, high latency `>= 120ms`,
+///   or a non-`Unknown` timeout) enters `hard_drain_relays`;
+/// - Mild, non-collapsed `throughput_degraded` relays — INCLUDING those whose domestic 204 probe
+///   returned `Unknown` this tick — enter `soft_grace_relays` (5-minute bounded graceful drain
+///   where any subsequent confirmed outage/collapse immediately breaks through).
+pub(crate) fn partition_guard_switch_drain_targets(
+    faulty_relays: Vec<String>,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    drained_degraded_relays: &mut HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut hard_drain = Vec::with_capacity(faulty_relays.len());
+    let mut soft_grace = Vec::new();
+    for name in faulty_relays {
+        if name == PREACCEL_DEGRADED_DIRECT_TOKEN || confirmed_failed.contains(&name) {
+            hard_drain.push(name);
+            continue;
+        }
+        let sample_opt = samples.iter().find(|s| s.proxy_name == name);
+        let has_positive_hard_evidence = sample_opt.is_some_and(|s| {
+            s.e2e_blackhole
+                || s.throughput_collapsed
+                || s.live_delay_ms
+                    .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+                || (s.live_delay_ms.is_none() && !unknown_relays.contains(&name))
+        });
+        let is_soft_or_unknown_mild = !has_positive_hard_evidence
+            && (sample_opt.is_some_and(is_live_sample_soft_throughput_only)
+                || (unknown_relays.contains(&name)
+                    && sample_opt.is_none_or(|s| !s.throughput_collapsed && !s.e2e_blackhole)));
+        if is_soft_or_unknown_mild {
+            drained_degraded_relays.remove(&name);
+            soft_grace.push(name);
+        } else {
+            hard_drain.push(name);
+        }
+    }
+    (hard_drain, soft_grace)
+}
+
 /// Pure edge-trigger latch deciding whether `run_preaccel_guard_tick` should signal an expedited
 /// background domestic relay recovery check (`(emit_now, next_signaled_latch)`):
 /// - Never signals while `select_target == "DIRECT"` or guard degraded to `DIRECT` (clears latch).
@@ -2412,16 +3038,98 @@ pub(crate) fn classify_relay_e2e_ab_probe(active_e2e_ok: bool, backup_e2e_ok: bo
     !active_e2e_ok && backup_e2e_ok
 }
 
-/// Filter `Hold`-path drain targets against an active smooth-return grace window (`P2 -> P1`):
-/// while existing streams are naturally draining on the smoothly departed relay, NEVER sever them
-/// over a transient latency spike (`>= 120ms`) or mild throughput dip; only permit draining that
-/// departed relay if it is definitively unreachable (`live_delay_ms == None`) or confirmed as an
-/// E2E blackhole (`e2e_blackhole`). Any skipped relay is removed from `drained_degraded_relays`.
-pub(crate) fn filter_hold_drain_targets_for_smooth_return_grace(
+/// Update consecutive high-latency streaks keyed by `(grace.id -> (last_tick_seq, streak))` for
+/// relays currently under a 5-minute soft-degraded failover grace window (`is_soft_degraded_failover
+/// == true`), returning the set of soft-grace departed relays whose live domestic RTT deteriorated
+/// into either an extreme single spike (`>= 500ms`) or sustained high latency (`>= 120ms` across
+/// `>= 2` strictly adjacent `current_tick_seq` ticks).
+/// Skipped/aborted intermediate ticks (which advance `guard_tick_seq`), missing/Unknown samples, or
+/// recycled grace IDs automatically break consecutive adjacency.
+pub(crate) fn update_grace_high_latency_streaks(
+    streaks: &mut HashMap<u64, (u64, u32)>,
+    current_tick_seq: u64,
+    samples: &[RelayLiveSample],
+    smooth_graces: &[crate::commands::PreAccelSmoothReturnGrace],
+) -> HashSet<String> {
+    let active_soft_ids: HashSet<u64> = smooth_graces
+        .iter()
+        .filter(|g| g.is_soft_degraded_failover)
+        .map(|g| g.id)
+        .collect();
+    streaks.retain(|gid, _| active_soft_ids.contains(gid));
+
+    let mut overridden = HashSet::new();
+    for grace in smooth_graces.iter().filter(|g| g.is_soft_degraded_failover) {
+        let relay_name = grace.departed_relay_name.as_str();
+        let Some(sample) = samples.iter().find(|s| s.proxy_name == relay_name) else {
+            // Missing sample breaks consecutive adjacency.
+            streaks.remove(&grace.id);
+            continue;
+        };
+        let Some(ms) = sample.live_delay_ms else {
+            // Unknown/timeout breaks ordinary high-latency streak (confirmed timeout is handled
+            // independently by `confirmed_failed`).
+            streaks.remove(&grace.id);
+            continue;
+        };
+        if ms >= PREACCEL_GUARD_HIGH_LATENCY_MS {
+            let next_streak = match streaks.get(&grace.id).copied() {
+                Some((prev_seq, prev_cnt)) if prev_seq.wrapping_add(1) == current_tick_seq => {
+                    prev_cnt.saturating_add(1)
+                }
+                _ => 1,
+            };
+            streaks.insert(grace.id, (current_tick_seq, next_streak));
+            if ms >= PREACCEL_SOFT_GRACE_EXTREME_LATENCY_MS
+                || next_streak >= PREACCEL_SOFT_GRACE_SUSTAINED_HIGH_LAT_ROUNDS
+            {
+                overridden.insert(relay_name.to_string());
+            }
+        } else {
+            streaks.remove(&grace.id);
+        }
+    }
+    overridden
+}
+
+/// Single authoritative hard-override predicate shared across smooth/soft-failover grace,
+/// 120s anti-ping-pong cooldown, Hold candidate admission, and per-chunk barrier whitelisting:
+/// - `PREACCEL_DEGRADED_DIRECT_TOKEN` always overrides;
+/// - Explicit `confirmed_failed` domestic outage overrides even if unsampled;
+/// - Soft-failover grace sustained/extreme high latency (`soft_grace_high_lat_override`) overrides;
+/// - Otherwise requires positive sampled hard evidence: `e2e_blackhole`, `throughput_collapsed`,
+///   or a non-`Unknown` timeout (`live_delay_ms.is_none() && !unknown_relays.contains(target)`).
+pub(crate) fn is_relay_definitively_broken_for_override(
+    target: &str,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    soft_grace_high_lat_override: &HashSet<String>,
+) -> bool {
+    if target == PREACCEL_DEGRADED_DIRECT_TOKEN {
+        return true;
+    }
+    if confirmed_failed.contains(target) || soft_grace_high_lat_override.contains(target) {
+        return true;
+    }
+    samples.iter().find(|s| s.proxy_name == target).is_some_and(|s| {
+        s.e2e_blackhole
+            || s.throughput_collapsed
+            || (s.live_delay_ms.is_none() && !unknown_relays.contains(target))
+    })
+}
+
+/// Filter `Hold`-path drain targets against active smooth-return / soft-failover grace windows
+/// using the unified [`is_relay_definitively_broken_for_override`] predicate. Any skipped relay is
+/// removed from `drained_degraded_relays` so future deterioration breaks through immediately.
+pub(crate) fn filter_hold_drain_targets_for_smooth_return_grace_with_context(
     targets: Vec<String>,
     samples: &[RelayLiveSample],
     drained_degraded_relays: &mut HashSet<String>,
     smooth_graces: &[crate::commands::PreAccelSmoothReturnGrace],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    soft_grace_high_lat_override: &HashSet<String>,
 ) -> Vec<String> {
     if smooth_graces.is_empty() {
         return targets;
@@ -2429,10 +3137,13 @@ pub(crate) fn filter_hold_drain_targets_for_smooth_return_grace(
     let mut kept = Vec::with_capacity(targets.len());
     for target in targets {
         if smooth_graces.iter().any(|g| g.departed_relay_name == target) {
-            let definitively_broken = samples
-                .iter()
-                .find(|s| s.proxy_name == target)
-                .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole);
+            let definitively_broken = is_relay_definitively_broken_for_override(
+                &target,
+                samples,
+                confirmed_failed,
+                unknown_relays,
+                soft_grace_high_lat_override,
+            );
             if !definitively_broken {
                 drained_degraded_relays.remove(&target);
                 continue;
@@ -2443,22 +3154,49 @@ pub(crate) fn filter_hold_drain_targets_for_smooth_return_grace(
     kept
 }
 
-/// Anti-ping-pong filter for `Hold`-path Mihomo internal fallback zombie drains: within
-/// `PREACCEL_GUARD_SWITCH_COOLDOWN` (120s) after a prior drain, only strictly dead or E2E-blackhole
-/// relays may be drained immediately; any suppressed relay is immediately removed from
-/// `drained_degraded_relays` so it is never permanently skipped once cooldown expires or it dies.
-pub(crate) fn apply_hold_anti_pingpong_filter_and_reconcile_drained(
+/// Backward-compatible wrapper around
+/// [`filter_hold_drain_targets_for_smooth_return_grace_with_context`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn filter_hold_drain_targets_for_smooth_return_grace(
+    targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    drained_degraded_relays: &mut HashSet<String>,
+    smooth_graces: &[crate::commands::PreAccelSmoothReturnGrace],
+) -> Vec<String> {
+    let empty = HashSet::new();
+    filter_hold_drain_targets_for_smooth_return_grace_with_context(
+        targets,
+        samples,
+        drained_degraded_relays,
+        smooth_graces,
+        &empty,
+        &empty,
+        &empty,
+    )
+}
+
+/// Anti-ping-pong filter for `Hold`-path Mihomo internal fallback zombie drains using the same
+/// positive hard-override predicate (`confirmed_failed`, `e2e_blackhole`, `throughput_collapsed`,
+/// or `soft_grace_high_lat_override`); any suppressed relay is removed from
+/// `drained_degraded_relays` so it is never permanently skipped once cooldown expires or it fails.
+pub(crate) fn apply_hold_anti_pingpong_filter_with_hard_context(
     raw_targets: Vec<String>,
     samples: &[RelayLiveSample],
     drained_degraded_relays: &mut HashSet<String>,
     last_hold_drain_at: Option<Instant>,
     now: Instant,
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    soft_grace_high_lat_override: &HashSet<String>,
 ) -> Vec<String> {
-    let kept = filter_hold_drain_targets_for_anti_pingpong(
+    let kept = filter_hold_drain_targets_for_anti_pingpong_with_hard_context(
         raw_targets.clone(),
         samples,
         last_hold_drain_at,
         now,
+        confirmed_failed,
+        unknown_relays,
+        soft_grace_high_lat_override,
     );
     let kept_set: HashSet<&str> = kept.iter().map(String::as_str).collect();
     for raw in &raw_targets {
@@ -2469,12 +3207,16 @@ pub(crate) fn apply_hold_anti_pingpong_filter_and_reconcile_drained(
     kept
 }
 
-/// Filter candidate `Hold`-path drain targets during the 120s anti-ping-pong window.
-pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
+/// Filter candidate `Hold`-path drain targets during the 120s anti-ping-pong window with full
+/// hard-override context.
+pub(crate) fn filter_hold_drain_targets_for_anti_pingpong_with_hard_context(
     targets: Vec<String>,
     samples: &[RelayLiveSample],
     last_hold_drain_at: Option<Instant>,
     now: Instant,
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    soft_grace_high_lat_override: &HashSet<String>,
 ) -> Vec<String> {
     let in_cooldown = last_hold_drain_at
         .is_some_and(|prev| now.saturating_duration_since(prev) < PREACCEL_GUARD_SWITCH_COOLDOWN);
@@ -2484,13 +3226,59 @@ pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
     targets
         .into_iter()
         .filter(|name| {
-            name == PREACCEL_DEGRADED_DIRECT_TOKEN
-                || samples
-                    .iter()
-                    .find(|s| s.proxy_name == *name)
-                    .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole)
+            is_relay_definitively_broken_for_override(
+                name,
+                samples,
+                confirmed_failed,
+                unknown_relays,
+                soft_grace_high_lat_override,
+            )
         })
         .collect()
+}
+
+/// Backward-compatible anti-ping-pong filter delegating to
+/// [`apply_hold_anti_pingpong_filter_with_hard_context`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_hold_anti_pingpong_filter_and_reconcile_drained(
+    raw_targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    drained_degraded_relays: &mut HashSet<String>,
+    last_hold_drain_at: Option<Instant>,
+    now: Instant,
+) -> Vec<String> {
+    let empty = HashSet::new();
+    apply_hold_anti_pingpong_filter_with_hard_context(
+        raw_targets,
+        samples,
+        drained_degraded_relays,
+        last_hold_drain_at,
+        now,
+        &empty,
+        &empty,
+        &empty,
+    )
+}
+
+/// Backward-compatible filter candidate `Hold`-path drain targets during the 120s anti-ping-pong
+/// window (includes `throughput_collapsed` alongside dead/E2E-blackhole targets).
+#[allow(dead_code)]
+pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
+    targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    last_hold_drain_at: Option<Instant>,
+    now: Instant,
+) -> Vec<String> {
+    let empty = HashSet::new();
+    filter_hold_drain_targets_for_anti_pingpong_with_hard_context(
+        targets,
+        samples,
+        last_hold_drain_at,
+        now,
+        &empty,
+        &empty,
+        &empty,
+    )
 }
 
 /// Determine which departed faulty/degraded concrete domestic relay names require zombie
@@ -2677,11 +3465,13 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             let keep = curr_actual.map(ToString::to_string);
 
             // 1. Detect Mihomo-internal fallback switch away from `prev_observed_actual_relay`:
-            //    if the departed relay is currently dead/degraded, immediately drain its zombies.
+            //    if the departed relay is currently dead/degraded (and NOT still an active member
+            //    of `lb_members`), immediately drain its zombies.
             if let Some(prev) = prev_observed_actual_relay
                 .map(str::trim)
                 .filter(|n| !is_control_proxy_entry(n))
                 && curr_actual != Some(prev)
+                && !lb_members.iter().any(|m| m == prev)
                 && snapshot
                     .samples
                     .iter()
@@ -2736,11 +3526,14 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             } else {
                 for sample in &snapshot.samples {
                     let name = sample.proxy_name.as_str();
+                    let hard_non_active = sample.live_delay_ms.is_none()
+                        || sample.e2e_blackhole
+                        || sample.throughput_collapsed;
                     if is_control_proxy_entry(name)
                         || curr_actual == Some(name)
                         || lb_members.iter().any(|m| m == name)
                         || protected_affinity_relays.contains(name)
-                        || sample.live_delay_ms.is_some()
+                        || !hard_non_active
                         || drained_degraded_relays.contains(name)
                     {
                         continue;
@@ -2910,9 +3703,50 @@ async fn select_guard_target_confirmed(
     st: &AppState,
     controller: cross_cloud::Controller<'_>,
     target: &str,
+    origin_ownership_seq: u64,
 ) -> Result<(), CatError> {
-    let _ = select_guard_target_confirmed_with_inhibit(st, controller, target, None).await?;
+    let _ = select_guard_target_confirmed_with_inhibit(
+        st,
+        controller,
+        target,
+        None,
+        origin_ownership_seq,
+    )
+    .await?;
     Ok(())
+}
+
+async fn select_guard_target_confirmed_for_restore(
+    st: &AppState,
+    controller: cross_cloud::Controller<'_>,
+    target: &str,
+    prior_direct: super::chain_runtime::RestorePriorDirectKind,
+    owed_direct_teardown: bool,
+    origin_ownership_seq: u64,
+) -> Result<crate::commands::TopologyVersion, CatError> {
+    let (_, confirmed_version) = select_guard_target_confirmed_with_plan(
+        st,
+        controller,
+        target,
+        super::chain_runtime::PendingSelectorPlan {
+            attempt_id: 0,
+            origin: super::chain_runtime::PendingSelectorOrigin::GuardRestore,
+            origin_ownership_seq,
+            inhibitions: Vec::new(),
+            owned_graces: Vec::new(),
+            hard_drain_entries: Vec::new(),
+            restore_prior_direct: prior_direct,
+            owed_direct_teardown: owed_direct_teardown
+                || matches!(
+                    prior_direct,
+                    super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+                ),
+            drain_retry_count: 0,
+            created_at: Some(Instant::now()),
+        },
+    )
+    .await?;
+    Ok(confirmed_version)
 }
 
 async fn select_guard_target_confirmed_with_inhibit(
@@ -2920,91 +3754,982 @@ async fn select_guard_target_confirmed_with_inhibit(
     controller: cross_cloud::Controller<'_>,
     target: &str,
     pending_inhibit: Option<super::chain_runtime::PendingSelectorInhibit>,
+    origin_ownership_seq: u64,
 ) -> Result<Option<super::chain_runtime::PendingSelectorInhibit>, CatError> {
+    let (plan, _) = select_guard_target_confirmed_with_plan(
+        st,
+        controller,
+        target,
+        super::chain_runtime::PendingSelectorPlan {
+            attempt_id: 0,
+            origin: super::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+            origin_ownership_seq,
+            inhibitions: pending_inhibit.into_iter().collect(),
+            owned_graces: Vec::new(),
+            hard_drain_entries: Vec::new(),
+            restore_prior_direct: super::chain_runtime::RestorePriorDirectKind::None,
+            owed_direct_teardown: false,
+            drain_retry_count: 0,
+            created_at: Some(Instant::now()),
+        },
+    )
+    .await?;
+    Ok(plan.and_then(|p| {
+        p.inhibitions
+            .into_iter()
+            .find(|inh| inh.expected_target == target)
+    }))
+}
+
+async fn select_guard_target_confirmed_with_plan(
+    st: &AppState,
+    controller: cross_cloud::Controller<'_>,
+    target: &str,
+    plan: super::chain_runtime::PendingSelectorPlan,
+) -> Result<(Option<super::chain_runtime::PendingSelectorPlan>, crate::commands::TopologyVersion), CatError> {
     let session = st.routing_snapshot().0.core_session_id;
     if st.chain_runtime.pending_selector(session).is_some() {
+        // Definitive pre-PUT rejection: immediately revoke owned provisional grace IDs.
+        for g in &plan.owned_graces {
+            st.remove_preaccel_smooth_return_grace(g.grace_id);
+        }
         return Err(CatError::Process("国内提速入口上次切换仍待核对".into()));
     }
-    st.chain_runtime
-        .mark_selector_write_with_inhibit(session, target, pending_inhibit);
+    let (attempt_id, superseded_graces) = st
+        .chain_runtime
+        .mark_selector_write_with_plan(session, target, plan);
+    for stale_gid in superseded_graces {
+        st.remove_preaccel_smooth_return_grace(stale_gid);
+    }
     st.bump_route_selection();
     let version = st.routing_snapshot().0;
+    // Note: if PUT or readback fails ambiguously, `plan` (including `owned_graces`,
+    // `hard_drain_entries`, `inhibitions`, and `owed_direct_teardown`) stays attached to
+    // `pending_selector` so `reconcile_selector` settles them against the real observed route.
     st.adapter.select_group_proxy(PREACCEL_SELECT_GROUP, target).await?;
     if !controller.confirms_selection(target).await || !st.is_routing_version(version) {
         return Err(CatError::Process("国内提速入口切换尚未确认".into()));
     }
-    Ok(st.chain_runtime.resolve_selector(session, target))
+    Ok((
+        st.chain_runtime
+            .resolve_selector_attempt(session, target, attempt_id),
+        version,
+    ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostRestoreInnerState {
+    SingleRelay(String),
+    LoadBalance(Vec<String>),
+    ConfirmedDirect,
+    Unreadable,
+}
+
+async fn read_post_restore_inner_state(
+    controller: cross_cloud::Controller<'_>,
+    timeout_budget: Duration,
+) -> PostRestoreInnerState {
+    tokio::time::timeout(timeout_budget, async {
+        let fb = controller.get(PREACCEL_FALLBACK_GROUP).await?;
+        if !group_members_semantically_consistent(&fb) {
+            return None;
+        }
+        let now_name = fb.now?;
+        if now_name == PREACCEL_LB_GROUP {
+            let lb = controller.get(PREACCEL_LB_GROUP).await?;
+            if !group_members_semantically_consistent(&lb) {
+                return None;
+            }
+            let members: Vec<String> = lb
+                .all
+                .into_iter()
+                .filter(|m| !is_control_proxy_entry(m))
+                .collect();
+            if members.is_empty() {
+                return None;
+            }
+            Some(PostRestoreInnerState::LoadBalance(members))
+        } else if now_name.eq_ignore_ascii_case("DIRECT") {
+            Some(PostRestoreInnerState::ConfirmedDirect)
+        } else if !is_control_proxy_entry(&now_name) {
+            Some(PostRestoreInnerState::SingleRelay(now_name))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(PostRestoreInnerState::Unreadable)
+}
+
+/// Apply any pending explicit user/CLI `clear_pin` signal to this single-threaded guard state
+/// (clearing local pin/DIRECT/blackhole ownership and bounded older shared DIRECT debt, and
+/// advancing `guard_state.ownership_seq` monotonically).
+///
+/// Called both at the top of each guard tick AND inside `config_transition_lock.try_lock()`
+/// immediately before evaluating async external handoffs (`emergency_pinned_backup` /
+/// `PendingSelectorPlan`), strictly separating:
+/// - "this guard thread had not yet drained an earlier manual clear M" (resolved cleanly in-lock
+///   without discarding valid post-M handoffs!)
+/// vs
+/// - "the handoff/plan itself was created BEFORE manual clear M" (`last_manual_clear_pin_seq() >
+///   origin_ownership_seq`, which MUST discard/revoke the stale handoff/plan!).
+fn apply_pending_clear_pin_to_guard(st: &AppState, guard_state: &mut PreAccelGuardState) {
+    if let Some((clear_pin_seq, clear_pin_session_id)) = st.take_preaccel_guard_clear_pin()
+        && should_clear_guard_local_ownership(
+            clear_pin_seq,
+            clear_pin_session_id,
+            guard_state.ownership_seq,
+            guard_state.ownership_session_id,
+        )
+    {
+        st.chain_runtime
+            .clear_owed_degraded_direct_teardown_up_to_seq(clear_pin_session_id, clear_pin_seq);
+        guard_state.pinned_backup_by_guard = None;
+        guard_state.e2e_blackholed_relays.clear();
+        guard_state.last_departed_relay = None;
+        guard_state.last_switch_at = None;
+        guard_state.degraded_to_direct_by_guard = false;
+        guard_state.pending_degraded_direct_teardown = false;
+        guard_state.last_observed_active_carriers.clear();
+        guard_state.direct_recovery_domestic_cursor = 0;
+        guard_state.direct_recovery_e2e_cursor = 0;
+        guard_state.consecutive_recovery_rounds = 0;
+        guard_state.consecutive_high_latency_rounds = 0;
+        guard_state.ownership_seq = clear_pin_seq;
+        guard_state.ownership_session_id =
+            guard_state.ownership_session_id.max(clear_pin_session_id);
+    }
+}
+
+/// Narrow degraded-DIRECT teardown helper shared by immediate `RestoreAutoFallback`,
+/// `reconcile_selector` (for ANY origin leaving DIRECT), and bounded post-recovery retries.
+/// Clears `guard_state.pending_degraded_direct_teardown` ONLY when `settled_degraded_direct` is
+/// true, and retires shared DIRECT teardown debt ONLY up to the exact `owed_direct_seq_before`
+/// captured before draining so a concurrent newer control-plane DIRECT debt is NEVER wiped!
+async fn settle_owed_degraded_direct_teardown(
+    st: &AppState,
+    version: crate::commands::TopologyVersion,
+    guard_state: &mut PreAccelGuardState,
+    keep_relay: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    context_label: &str,
+) {
+    let owed_direct_seq_before = st
+        .chain_runtime
+        .peek_owed_degraded_direct_teardown_seq(version.core_session_id);
+    let direct_targets = vec![PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()];
+    guard_state
+        .drained_degraded_relays
+        .insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+    let pre_affected: HashSet<String> = direct_targets.iter().cloned().collect();
+    st.reset_relay_path_storms_with_departed_list(&pre_affected, &["DIRECT"]);
+    let empty_overrides: HashMap<String, Option<Instant>> = HashMap::new();
+    let drain_res = drain_guard_zombie_connections_for_faulty_relays(
+        st,
+        &direct_targets,
+        keep_relay,
+        healthy_affinity_relays,
+        context_label,
+        true,
+        true,
+        &["DIRECT"],
+        Some((version, &empty_overrides)),
+        Some(&mut guard_state.drained_degraded_relays),
+        None,
+    )
+    .await;
+    if drain_res.settled_degraded_direct && st.is_routing_version(version) {
+        guard_state.pending_degraded_direct_teardown = false;
+        if let Some(settled_seq) = owed_direct_seq_before {
+            st.chain_runtime
+                .clear_owed_degraded_direct_teardown_if_at_most(
+                    version.core_session_id,
+                    settled_seq,
+                );
+        }
+    } else {
+        guard_state.pending_degraded_direct_teardown = true;
+        st.chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(
+                version.core_session_id,
+                st.next_preaccel_guard_ownership_seq(),
+            );
+    }
+}
+
+/// Shared four-state inner-carrier settlement used by BOTH immediate `RestoreAutoFallback` AND
+/// delayed `reconcile_selector` so outer handoff, inner departure from DIRECT, degraded-DIRECT
+/// teardown completion, and restoration timestamps/flags stay 100% equivalent across both paths!
+#[allow(clippy::too_many_arguments)]
+async fn settle_restore_fallback_inner_state(
+    st: &AppState,
+    version: crate::commands::TopologyVersion,
+    guard_state: &mut PreAccelGuardState,
+    inner_state: PostRestoreInnerState,
+    prior_direct: super::chain_runtime::RestorePriorDirectKind,
+    plan_owed_direct_teardown: bool,
+    prev_last_switch_at: Option<Instant>,
+    prev_last_switch_was_restore: bool,
+    healthy_affinity_relays: &HashSet<String>,
+    observed_at: Instant,
+    retry_count: u8,
+    origin_ownership_seq: u64,
+) -> PreAccelGuardTickOutcome {
+    let owed_direct_teardown = plan_owed_direct_teardown
+        || matches!(
+            prior_direct,
+            super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+        )
+        || guard_state.pending_degraded_direct_teardown
+        || st
+            .chain_runtime
+            .has_owed_degraded_direct_teardown(version.core_session_id);
+    guard_state.degraded_to_direct_by_guard = false;
+    guard_state.pinned_backup_by_guard = None;
+    match inner_state {
+        PostRestoreInnerState::SingleRelay(actual_head) => {
+            guard_state.last_observed_actual_relay = Some(actual_head.clone());
+            guard_state.last_observed_active_carriers =
+                [actual_head.clone()].into_iter().collect();
+            guard_state.direct_recovery_domestic_cursor = 0;
+            guard_state.direct_recovery_e2e_cursor = 0;
+            guard_state.last_switch_at = Some(Instant::now());
+            guard_state.last_switch_was_restore = true;
+            guard_state.consecutive_recovery_rounds = 0;
+            guard_state.consecutive_high_latency_rounds = 0;
+            st.chain_runtime
+                .sync_active_relay_selection_only(actual_head.clone(), false);
+            if owed_direct_teardown {
+                settle_owed_degraded_direct_teardown(
+                    st,
+                    version,
+                    guard_state,
+                    Some(&actual_head),
+                    healthy_affinity_relays,
+                    &format!(
+                        "国内提速中转已恢复（{actual_head}）并切回「{PREACCEL_FALLBACK_GROUP}」"
+                    ),
+                )
+                .await;
+            }
+            st.record_preaccel_auto_switch_at();
+            st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                version.core_session_id,
+                &[actual_head],
+                observed_at,
+            );
+            PreAccelGuardTickOutcome::SmoothRestored
+        }
+        PostRestoreInnerState::LoadBalance(live_lb_members) => {
+            guard_state.last_observed_actual_relay = None;
+            guard_state.last_observed_active_carriers =
+                live_lb_members.iter().cloned().collect();
+            guard_state.direct_recovery_domestic_cursor = 0;
+            guard_state.direct_recovery_e2e_cursor = 0;
+            guard_state.last_switch_at = Some(Instant::now());
+            guard_state.last_switch_was_restore = true;
+            guard_state.consecutive_recovery_rounds = 0;
+            guard_state.consecutive_high_latency_rounds = 0;
+            st.chain_runtime.sync_non_relay_selection(false);
+            if owed_direct_teardown {
+                settle_owed_degraded_direct_teardown(
+                    st,
+                    version,
+                    guard_state,
+                    None,
+                    healthy_affinity_relays,
+                    &format!("国内提速多云均衡池已恢复并切回「{PREACCEL_FALLBACK_GROUP}」"),
+                )
+                .await;
+            }
+            st.record_preaccel_auto_switch_at();
+            st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                version.core_session_id,
+                &live_lb_members,
+                observed_at,
+            );
+            PreAccelGuardTickOutcome::SmoothRestored
+        }
+        PostRestoreInnerState::ConfirmedDirect => {
+            // Outer selector returned to `PREACCEL_FALLBACK_GROUP`, yet inner fallback is STILL
+            // on `DIRECT`: roll back premature restore timestamp/flag, keep degraded_direct=true,
+            // remember owed DIRECT teardown, and NEVER kill active DIRECT tunnels!
+            guard_state.last_observed_actual_relay = None;
+            guard_state.last_observed_active_carriers.clear();
+            guard_state.last_switch_at = prev_last_switch_at;
+            guard_state.last_switch_was_restore = prev_last_switch_was_restore;
+            if owed_direct_teardown {
+                guard_state.pending_degraded_direct_teardown = true;
+                st.chain_runtime
+                    .mark_owed_degraded_direct_teardown_with_seq(
+                        version.core_session_id,
+                        st.next_preaccel_guard_ownership_seq(),
+                    );
+            }
+            st.chain_runtime.sync_non_relay_selection(true);
+            PreAccelGuardTickOutcome::Noop
+        }
+        PostRestoreInnerState::Unreadable => {
+            // Inner carrier unreadable/inconsistent: do NOT commit restore timestamp/flag, do NOT
+            // drain DIRECT tunnels, and re-queue bounded pending verification for `reconcile_selector`!
+            guard_state.last_observed_actual_relay = None;
+            guard_state.last_observed_active_carriers.clear();
+            guard_state.last_switch_at = prev_last_switch_at;
+            guard_state.last_switch_was_restore = prev_last_switch_was_restore;
+            if owed_direct_teardown {
+                guard_state.pending_degraded_direct_teardown = true;
+                st.chain_runtime
+                    .mark_owed_degraded_direct_teardown_with_seq(
+                        version.core_session_id,
+                        st.next_preaccel_guard_ownership_seq(),
+                    );
+                st.chain_runtime.sync_non_relay_selection(true);
+            }
+            if retry_count < 3 {
+                let _ = st.chain_runtime.requeue_selector_plan_if_empty(
+                    version.core_session_id,
+                    PREACCEL_FALLBACK_GROUP,
+                    super::chain_runtime::PendingSelectorPlan {
+                        attempt_id: 0,
+                        origin: super::chain_runtime::PendingSelectorOrigin::GuardRestore,
+                        origin_ownership_seq,
+                        inhibitions: Vec::new(),
+                        owned_graces: Vec::new(),
+                        hard_drain_entries: Vec::new(),
+                        restore_prior_direct: prior_direct,
+                        owed_direct_teardown,
+                        drain_retry_count: retry_count.saturating_add(1),
+                        created_at: Some(Instant::now()),
+                    },
+                );
+            }
+            PreAccelGuardTickOutcome::Noop
+        }
+    }
+}
+
+/// Shared deferred hard-drain settlement used by BOTH `reconcile_selector` AND the independent
+/// non-blocking debt slot:
+/// - Fail-CLOSED when either `list_preaccel_relays(true)` or `list_host_relay_affinities()` fails
+///   (never collapses an affinity DB error into an empty protection set);
+/// - Conservatively protects ALL configured per-host affinity relays AND drains `global_only = true`
+///   so global entry departure cleanup NEVER severs healthy per-host affinity streams;
+/// - Uses per-entry `Some(entry.observed_at)` grace override cutoffs so newer reservations or newer
+///   confirmed graces strictly block stale deferred hard candidates;
+/// - Retires confirmed graces strictly AFTER `drain_res` settles (per-entry `entry.observed_at`),
+///   and moves unsettled failures into the independent `deferred_hard_drain_debt` slot instead of
+///   re-occupying `unconfirmed_selection`!
+async fn drain_deferred_hard_entries_debt(
+    st: &AppState,
+    version: crate::commands::TopologyVersion,
+    guard: &mut PreAccelGuardState,
+    entries: &[super::chain_runtime::PendingHardDrainEntry],
+    retry_count: u8,
+    active_carrier_set: &HashSet<&str>,
+    keep_single: Option<&str>,
+) -> (bool, HashSet<String>) {
+    if entries.is_empty() {
+        return (false, HashSet::new());
+    }
+    let live_db_snap = st.storage.lock().ok().and_then(|db| {
+        let mut relays = db.list_preaccel_relays(true).ok()?;
+        let affinities = db.list_host_relay_affinities().ok()?;
+        relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let aff_ids: HashSet<String> = affinities
+            .into_values()
+            .flat_map(|aff| aff.relay_ids.into_iter())
+            .collect();
+        Some((relays, aff_ids))
+    });
+    let Some((db_relays_list, aff_ids)) = live_db_snap else {
+        // Strict fail-closed: DB or affinity knowledge incomplete — defer to independent debt slot!
+        let retry: Vec<_> = entries
+            .iter()
+            .filter(|e| {
+                !is_control_proxy_entry(&e.relay_name)
+                    && !active_carrier_set.contains(e.relay_name.as_str())
+                    && e.observed_at.elapsed() <= Duration::from_secs(180)
+            })
+            .cloned()
+            .collect();
+        st.chain_runtime.enqueue_deferred_hard_drain_debt(
+            version.core_session_id,
+            retry,
+            retry_count.saturating_add(1),
+        );
+        return (false, HashSet::new());
+    };
+    let live_guidance = st
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(600));
+    let id_to_name = commands::build_compiled_preaccel_relay_id_to_name(&db_relays_list);
+    // Conservatively protect ALL configured affinity relays (matching `collect_healthy_affinity_relay_names`
+    // for unsampled affinity relays); combined with `global_only = true`, deferred global departure
+    // cleanup never touches per-host affinity streams.
+    let mut conservative_affinity_relays: HashSet<String> = HashSet::new();
+    let mut relay_by_compiled_name: HashMap<String, PreAccelRelay> = HashMap::new();
+    for r in &db_relays_list {
+        let cname = id_to_name
+            .get(&r.id)
+            .cloned()
+            .unwrap_or_else(|| r.name.trim().to_string());
+        if aff_ids.contains(&r.id) {
+            conservative_affinity_relays.insert(cname.clone());
+        }
+        relay_by_compiled_name.insert(cname, r.clone());
+    }
+    let mut authorized_entries: Vec<&super::chain_runtime::PendingHardDrainEntry> = Vec::new();
+    for entry in entries {
+        if is_control_proxy_entry(&entry.relay_name)
+            || active_carrier_set.contains(entry.relay_name.as_str())
+            || entry.observed_at.elapsed() > Duration::from_secs(180)
+        {
+            continue;
+        }
+        let Some(live_relay) = relay_by_compiled_name.get(&entry.relay_name) else {
+            continue;
+        };
+        if let Some(ref expected_fp) = entry.dial_fingerprint
+            && commands::preaccel_relay_endpoint_fingerprint(live_relay) != *expected_fp
+        {
+            // Relay endpoint was edited to a new generation: never kill streams on new fp.
+            continue;
+        }
+        let still_hard_faulty = live_guidance.as_ref().is_some_and(|g| {
+            g.hard_unhealthy_relay_names.contains(&entry.relay_name)
+                || g.high_latency_relay_names.contains(&entry.relay_name)
+        }) || catcloud_core::preaccel::generator::is_relay_hard_degraded_in_pool(
+            live_relay,
+            &db_relays_list,
+        ) || is_relay_throughput_collapsed(live_relay);
+        if still_hard_faulty {
+            authorized_entries.push(entry);
+        }
+    }
+    if authorized_entries.is_empty() {
+        return (false, conservative_affinity_relays);
+    }
+    let authorized_names: Vec<String> = authorized_entries
+        .iter()
+        .map(|e| e.relay_name.clone())
+        .collect();
+    let hard_override_cutoffs: HashMap<String, Option<Instant>> = authorized_entries
+        .iter()
+        .map(|e| (e.relay_name.clone(), Some(e.observed_at)))
+        .collect();
+    let departed_global_owned: Vec<String> = authorized_entries
+        .iter()
+        .filter(|e| e.was_active_before)
+        .map(|e| e.relay_name.clone())
+        .collect();
+    let dep_refs: Vec<&str> = departed_global_owned.iter().map(String::as_str).collect();
+    let dep_scope_set: HashSet<String> = departed_global_owned.iter().cloned().collect();
+    // Do NOT delete confirmed graces BEFORE `drain_res` settles! Any concurrent reservation or
+    // newer confirmed grace (`started_at >= entry.observed_at`) blocks the stale deferred drain
+    // inside `hold_grace_guard`, and settled relays retire strictly older graces AFTER completion.
+    let drain_res = drain_guard_zombie_connections_for_faulty_relays(
+        st,
+        &authorized_names,
+        keep_single,
+        &conservative_affinity_relays,
+        "看门狗延迟对账确认旧硬故障中转已离场",
+        false,
+        true,
+        &dep_refs,
+        Some((version, &hard_override_cutoffs)),
+        Some(&mut guard.drained_degraded_relays),
+        Some(&dep_scope_set),
+    )
+    .await;
+    let settled_set: HashSet<&str> = drain_res
+        .settled_concrete_relays
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if st.is_routing_version(version) && !settled_set.is_empty() {
+        for entry in &authorized_entries {
+            if settled_set.contains(entry.relay_name.as_str()) {
+                st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                    version.core_session_id,
+                    &[entry.relay_name.clone()],
+                    entry.observed_at,
+                );
+            }
+        }
+    }
+    // Re-queue unsettled entries whenever controller/close errored OR an intra-session routing
+    // change aborted drain before closing (NEVER dropping debt when the session is still alive,
+    // and NEVER overwriting a newer core session's slot if the session itself rotated!).
+    if (drain_res.had_concrete_error || drain_res.aborted_by_version_or_shutdown)
+        && st.last_known_core_session_id() == version.core_session_id
+    {
+        let retry_entries: Vec<_> = authorized_entries
+            .into_iter()
+            .filter(|e| !settled_set.contains(e.relay_name.as_str()))
+            .cloned()
+            .collect();
+        st.chain_runtime.enqueue_deferred_hard_drain_debt(
+            version.core_session_id,
+            retry_entries,
+            retry_count.saturating_add(1),
+        );
+    }
+    (
+        !drain_res.settled_concrete_relays.is_empty(),
+        conservative_affinity_relays,
+    )
+}
+
+/// Unified release policy for BOTH unreadable outer-selector AND unreadable inner-fallback
+/// expiration paths inside `reconcile_selector`:
+/// - First drains any pending `clear_pin` onto `guard` so local guard state catches up cleanly
+///   without mistaking an unapplied manual clear for superseding a POST-manual plan;
+/// - Checks STRICTLY whether the plan itself predates the latest manual clear
+///   (`last_manual_clear_pin_seq() > expired_plan.origin_ownership_seq`);
+/// - When superseded, revokes ONLY the plan's owned grace reservations and NEVER resurrects
+///   DIRECT teardown debt, `sync_non_relay_selection(true)`, or deferred hard-drain debt!
+fn release_expired_unreadable_pending_plan(
+    st: &AppState,
+    core_session_id: u64,
+    guard: &mut PreAccelGuardState,
+    expired_plan: super::chain_runtime::PendingSelectorPlan,
+    sync_non_relay_direct_if_owed: bool,
+) {
+    apply_pending_clear_pin_to_guard(st, guard);
+    let expired_superseded = st.last_manual_clear_pin_seq() > expired_plan.origin_ownership_seq;
+    if expired_superseded {
+        for g in &expired_plan.owned_graces {
+            st.remove_preaccel_smooth_return_grace(g.grace_id);
+        }
+        return;
+    }
+    for g in &expired_plan.owned_graces {
+        let _ = st.confirm_preaccel_smooth_return_grace(g.grace_id, None);
+    }
+    if expired_plan.owed_direct_teardown
+        || matches!(
+            expired_plan.restore_prior_direct,
+            super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+        )
+    {
+        guard.pending_degraded_direct_teardown = true;
+        st.chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(
+                core_session_id,
+                st.next_preaccel_guard_ownership_seq(),
+            );
+        if sync_non_relay_direct_if_owed {
+            st.chain_runtime.sync_non_relay_selection(true);
+        }
+    }
+    st.chain_runtime.enqueue_deferred_hard_drain_debt(
+        core_session_id,
+        expired_plan.hard_drain_entries,
+        0,
+    );
+}
+
+/// Reconcile a pending selector write in `unconfirmed_selection`.
+/// Returns `true` when the pending selector slot is now clear (settled OR released after hitting
+/// bounded unreadable retry/TTL limits), allowing normal health checks / DIRECT escape to proceed.
 async fn reconcile_selector(
     st: &AppState,
     controller: cross_cloud::Controller<'_>,
     guard: &mut PreAccelGuardState,
     expected: &str,
-) {
-    let Ok(_lock) = st.config_transition_lock.try_lock() else { return };
+) -> bool {
+    let Ok(_lock) = st.config_transition_lock.try_lock() else {
+        return false;
+    };
+    apply_pending_clear_pin_to_guard(st, guard);
     let version = st.routing_snapshot().0;
-    if st.chain_runtime.pending_selector(version.core_session_id).as_deref() != Some(expected) {
-        return;
+    if st
+        .chain_runtime
+        .pending_selector(version.core_session_id)
+        .as_deref()
+        != Some(expected)
+    {
+        return true;
     }
-    let observed = tokio::time::timeout(Duration::from_millis(750), async {
+    let prev_last_switch_at = guard.last_switch_at;
+    let prev_last_switch_was_restore = guard.last_switch_was_restore;
+    let reconcile_observed_at = Instant::now();
+    let outer_name = tokio::time::timeout(Duration::from_millis(500), async {
         let selected = controller.get(PREACCEL_SELECT_GROUP).await?;
-        let name = selected.now?;
-        if !selected.all.contains(&name) { return None; }
-        let fallback = if name == PREACCEL_FALLBACK_GROUP {
-            Some(controller.get(PREACCEL_FALLBACK_GROUP).await?.now?)
-        } else {
-            None
-        };
-        Some((name, fallback))
-    }).await.ok().flatten();
-    let Some((name, fallback)) = observed else { return };
-    if !st.is_routing_version(version) { return; }
-    let active = fallback.as_ref().unwrap_or(&name);
-    let actual = (!is_control_proxy_entry(active)).then(|| active.clone());
-    let effective_direct = active.eq_ignore_ascii_case("DIRECT");
+        if !group_members_semantically_consistent(&selected) {
+            return None;
+        }
+        selected.now
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(name) = outer_name else {
+        if let Some(expired_plan) = st.chain_runtime.advance_unreadable_pending_selector_attempt(
+            version.core_session_id,
+            expected,
+            3,
+            Duration::from_secs(180),
+        ) {
+            release_expired_unreadable_pending_plan(
+                st,
+                version.core_session_id,
+                guard,
+                expired_plan,
+                false,
+            );
+            return true;
+        }
+        return false;
+    };
+    if !st.is_routing_version(version) {
+        return false;
+    }
+    let inner_state_if_fallback = if name == PREACCEL_FALLBACK_GROUP {
+        Some(read_post_restore_inner_state(controller, Duration::from_millis(600)).await)
+    } else {
+        None
+    };
+    if !st.is_routing_version(version) {
+        return false;
+    }
+
+    // Bounded unreadable inner fallback handling across BOTH pure `GuardRestore` AND mixed plans
+    // (`CtrlReload` / `GuardSwitch`): uses the exact same manual-supersede-guarded expiration
+    // helper as unreadable outer readbacks!
+    if matches!(
+        inner_state_if_fallback,
+        Some(PostRestoreInnerState::Unreadable)
+    ) {
+        if let Some(expired_plan) = st.chain_runtime.advance_unreadable_pending_selector_attempt(
+            version.core_session_id,
+            expected,
+            3,
+            Duration::from_secs(180),
+        ) {
+            release_expired_unreadable_pending_plan(
+                st,
+                version.core_session_id,
+                guard,
+                expired_plan,
+                true,
+            );
+            return true;
+        }
+        return false;
+    }
+
+    let (actual, lb_active_members, effective_direct) = match &inner_state_if_fallback {
+        Some(PostRestoreInnerState::SingleRelay(head)) => (Some(head.clone()), Vec::new(), false),
+        Some(PostRestoreInnerState::LoadBalance(members)) => (None, members.clone(), false),
+        Some(PostRestoreInnerState::ConfirmedDirect) => (None, Vec::new(), true),
+        Some(PostRestoreInnerState::Unreadable) => return false,
+        None => {
+            let eff_dir = name.eq_ignore_ascii_case("DIRECT");
+            let single = (!is_control_proxy_entry(&name)).then(|| name.clone());
+            (single, Vec::new(), eff_dir)
+        }
+    };
+    let outer_is_guard_direct = name.eq_ignore_ascii_case("DIRECT");
     let pinned_single = !is_control_proxy_entry(&name);
-    let resolved_inhibit = st.chain_runtime.resolve_selector(version.core_session_id, expected);
-    if name == expected {
-        guard.degraded_to_direct_by_guard = name.eq_ignore_ascii_case("DIRECT");
-        guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
-        guard.last_switch_at = Some(Instant::now());
-        guard.last_switch_was_restore = name == PREACCEL_FALLBACK_GROUP;
-        guard.consecutive_recovery_rounds = 0;
-        guard.consecutive_high_latency_rounds = 0;
-        st.record_preaccel_auto_switch_at();
-        st.clear_preaccel_smooth_return_grace();
-        // Late readback confirmation of an earlier confirmed-A/B switch: record the deferred
-        // per-exit return inhibition idempotently once if still within the 120s freshness window.
-        if let Some(inhibit) = resolved_inhibit
-            && inhibit.recorded_at.elapsed() <= Duration::from_secs(120)
-        {
-            for dk in &inhibit.relay_dial_keys {
-                let _ = st.record_preaccel_exit_relay_inhibit(
-                    &inhibit.entry_key,
-                    dk,
-                    inhibit.recorded_at,
-                );
+    let mut active_carriers: Vec<String> = Vec::new();
+    if let Some(ref single) = actual {
+        active_carriers.push(single.clone());
+    }
+    for m in &lb_active_members {
+        if !active_carriers.contains(m) {
+            active_carriers.push(m.clone());
+        }
+    }
+    let active_carrier_set: HashSet<&str> = active_carriers.iter().map(String::as_str).collect();
+    let landing_label = if let Some(ref single) = actual {
+        single.as_str()
+    } else if !lb_active_members.is_empty() {
+        PREACCEL_LB_GROUP
+    } else if effective_direct {
+        "DIRECT"
+    } else {
+        name.as_str()
+    };
+    let resolved_plan = st
+        .chain_runtime
+        .resolve_selector_with_plan(version.core_session_id, expected);
+
+    // Sync any newly arrived `clear_pin` onto local guard state first, then judge STRICTLY whether
+    // THIS plan itself was superseded by a newer explicit user/CLI selection
+    // (`last_manual_clear_pin_seq() > plan_origin_seq`). A valid post-manual plan created at
+    // `origin_ownership_seq >= last_manual_clear_pin_seq()` MUST NEVER be discarded merely because
+    // this watchdog thread had not yet drained the earlier manual clear at tick entry!
+    apply_pending_clear_pin_to_guard(st, guard);
+    let plan_origin_seq = resolved_plan
+        .as_ref()
+        .map(|p| p.origin_ownership_seq)
+        .unwrap_or(0);
+    let manual_superseded = st.last_manual_clear_pin_seq() > plan_origin_seq;
+    if manual_superseded {
+        if let Some(ref plan) = resolved_plan {
+            for g in &plan.owned_graces {
+                st.remove_preaccel_smooth_return_grace(g.grace_id);
             }
         }
-    } else {
-        // Reconcile local guard ownership strictly to observed controller reality even when a
-        // different legal carrier is active, without claiming a fresh switch timestamp.
-        guard.degraded_to_direct_by_guard = name.eq_ignore_ascii_case("DIRECT");
-        guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
+        guard.last_observed_actual_relay = actual.clone();
+        guard.last_observed_active_carriers = if let Some(ref relay_name) = actual {
+            [relay_name.clone()].into_iter().collect()
+        } else if !lb_active_members.is_empty() {
+            lb_active_members.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        if !effective_direct && !guard.last_observed_active_carriers.is_empty() {
+            guard.direct_recovery_domestic_cursor = 0;
+            guard.direct_recovery_e2e_cursor = 0;
+        }
+        if let Some(ref relay_name) = actual {
+            st.chain_runtime
+                .sync_active_relay_selection_only(relay_name.clone(), pinned_single);
+        } else {
+            st.chain_runtime.sync_non_relay_selection(effective_direct);
+        }
+        return true;
     }
-    guard.last_observed_actual_relay = actual.clone();
-    // Use pure selection sync (`sync_active_relay_selection_only` / `sync_non_relay_selection`)
-    // instead of `update_relay_selection` so pointer reconciliation NEVER fabricates `Some(1)`
-    // delay or wipes existing hard-fault evidence.
-    if let Some(relay_name) = actual {
-        st.chain_runtime
-            .sync_active_relay_selection_only(relay_name, pinned_single);
-    } else {
-        st.chain_runtime
-            .sync_non_relay_selection(effective_direct);
+
+    // Unified grace settlement across BOTH `name == expected` AND alternative legal landings
+    // (`name != expected`) ONLY when not superseded by a newer manual selection.
+    let mut confirmed_any_departure = false;
+    if let Some(ref plan) = resolved_plan {
+        for g in &plan.owned_graces {
+            if !active_carrier_set.contains(g.departed_relay_name.as_str()) {
+                let protected = st
+                    .confirm_preaccel_smooth_return_grace(g.grace_id, Some(landing_label))
+                    || if g.is_soft_degraded_failover {
+                        st.record_preaccel_soft_failover_grace(
+                            version.core_session_id,
+                            g.departed_relay_name.clone(),
+                            landing_label.to_string(),
+                        )
+                        .is_some()
+                    } else {
+                        st.record_preaccel_smooth_return_grace(
+                            version.core_session_id,
+                            g.departed_relay_name.clone(),
+                            landing_label.to_string(),
+                        )
+                        .is_some()
+                    };
+                if protected {
+                    confirmed_any_departure = true;
+                }
+            } else {
+                st.remove_preaccel_smooth_return_grace(g.grace_id);
+            }
+        }
     }
+
+    let plan_origin = resolved_plan
+        .as_ref()
+        .map(|p| p.origin)
+        .unwrap_or(super::chain_runtime::PendingSelectorOrigin::GuardSwitch);
+
+    // ONLY full-pool outer guard degradation (`GuardSwitch` with `name == "DIRECT" == expected`)
+    // clears all graces; an inner `PREACCEL_FALLBACK_GROUP -> DIRECT` landing, any control-plane
+    // reload/unowned settlement, OR an unexpected external DIRECT landing MUST NOT wipe unrelated
+    // confirmed graces!
+    if outer_is_guard_direct
+        && name == expected
+        && plan_origin == super::chain_runtime::PendingSelectorOrigin::GuardSwitch
+    {
+        st.clear_preaccel_smooth_return_grace();
+    } else if !active_carriers.is_empty() {
+        st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+            version.core_session_id,
+            &active_carriers,
+            reconcile_observed_at,
+        );
+    }
+
+    // Re-authorize and settle deferred hard-drain entries via the shared fail-closed debt helper
+    // (unsettled errors move into the independent `deferred_hard_drain_debt` slot, NEVER back into
+    // `unconfirmed_selection`!).
+    let mut healthy_affinity_relays: HashSet<String> = HashSet::new();
+    if let Some(ref plan) = resolved_plan
+        && !plan.hard_drain_entries.is_empty()
+    {
+        let (settled_any, aff_set) = drain_deferred_hard_entries_debt(
+            st,
+            version,
+            guard,
+            &plan.hard_drain_entries,
+            0,
+            &active_carrier_set,
+            actual.as_deref(),
+        )
+        .await;
+        if settled_any {
+            confirmed_any_departure = true;
+        }
+        healthy_affinity_relays = aff_set;
+    }
+
+    let plan_prior_direct = resolved_plan
+        .as_ref()
+        .map(|p| p.restore_prior_direct)
+        .unwrap_or(super::chain_runtime::RestorePriorDirectKind::None);
+    let plan_owed_direct = resolved_plan.as_ref().is_some_and(|p| {
+        p.owed_direct_teardown
+            || matches!(
+                p.restore_prior_direct,
+                super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+            )
+    });
+    let plan_retry_count = resolved_plan.as_ref().map(|p| p.drain_retry_count).unwrap_or(0);
+
+    // Record ONLY inhibitions whose ORIGINAL `expected_target` matches observed `name` AND whose
+    // `departed_relay_name` is genuinely absent from `active_carrier_set`!
+    if let Some(ref plan) = resolved_plan {
+        for inh in &plan.inhibitions {
+            if inh.expected_target == name
+                && inh.recorded_at.elapsed() <= Duration::from_secs(120)
+                && (inh.departed_relay_name.trim().is_empty()
+                    || !active_carrier_set.contains(inh.departed_relay_name.as_str()))
+            {
+                for dk in &inh.relay_dial_keys {
+                    let _ = st.record_preaccel_exit_relay_inhibit(
+                        &inh.entry_key,
+                        dk,
+                        inh.recorded_at,
+                    );
+                }
+            }
+        }
+    }
+
+    // Unified four-state GuardRestore reconciliation (shares exact inner-state commit + DIRECT
+    // teardown semantics with immediate `RestoreAutoFallback`!).
+    if plan_origin == super::chain_runtime::PendingSelectorOrigin::GuardRestore
+        && let Some(inner_state) = inner_state_if_fallback
+    {
+        let _ = settle_restore_fallback_inner_state(
+            st,
+            version,
+            guard,
+            inner_state,
+            plan_prior_direct,
+            plan_owed_direct,
+            prev_last_switch_at,
+            prev_last_switch_was_restore,
+            &healthy_affinity_relays,
+            reconcile_observed_at,
+            plan_retry_count,
+            plan_origin_seq,
+        )
+        .await;
+    } else {
+        if name == expected {
+            match plan_origin {
+                super::chain_runtime::PendingSelectorOrigin::GuardSwitch => {
+                    guard.degraded_to_direct_by_guard = outer_is_guard_direct;
+                    guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
+                    guard.last_switch_at = Some(Instant::now());
+                    guard.last_switch_was_restore = false;
+                    guard.consecutive_recovery_rounds = 0;
+                    guard.consecutive_high_latency_rounds = 0;
+                    st.record_preaccel_auto_switch_at();
+                    if outer_is_guard_direct || pinned_single {
+                        guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
+                        guard.ownership_session_id = version.core_session_id;
+                    }
+                }
+                super::chain_runtime::PendingSelectorOrigin::CtrlReload => {
+                    // Control plane NEVER actively degrades the outer selector to `DIRECT`; it may
+                    // ONLY claim `pinned_backup_by_guard` when an emergency PUT genuinely landed
+                    // on its expected concrete backup relay (`pinned_single`)!
+                    guard.degraded_to_direct_by_guard = false;
+                    guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
+                    if confirmed_any_departure {
+                        st.record_preaccel_auto_switch_at();
+                    }
+                    if pinned_single {
+                        guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
+                        guard.ownership_session_id = version.core_session_id;
+                    }
+                }
+                super::chain_runtime::PendingSelectorOrigin::GuardRestore => {
+                    guard.degraded_to_direct_by_guard = false;
+                    guard.pinned_backup_by_guard = None;
+                    guard.last_switch_at = prev_last_switch_at;
+                    guard.last_switch_was_restore = prev_last_switch_was_restore;
+                }
+                super::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement => {
+                    // Unowned external landing settlement (`LandedOther`): NEVER claim automatic
+                    // DIRECT or pin ownership and NEVER mint a higher `ownership_seq`!
+                    guard.degraded_to_direct_by_guard = false;
+                    guard.pinned_backup_by_guard = None;
+                }
+            }
+        } else {
+            // Actual live selector diverged from the deferred plan's `expected` target (e.g.
+            // external/manual `DIRECT` or a different relay): NEVER claim automatic DIRECT or pin
+            // ownership or mint a higher `ownership_seq` for a landing this plan did not own!
+            guard.degraded_to_direct_by_guard = false;
+            guard.pinned_backup_by_guard = None;
+        }
+        guard.last_observed_actual_relay = actual.clone();
+        guard.last_observed_active_carriers = if let Some(ref relay_name) = actual {
+            [relay_name.clone()].into_iter().collect()
+        } else if !lb_active_members.is_empty() {
+            lb_active_members.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        if !effective_direct && !guard.last_observed_active_carriers.is_empty() {
+            guard.direct_recovery_domestic_cursor = 0;
+            guard.direct_recovery_e2e_cursor = 0;
+        }
+        if let Some(ref relay_name) = actual {
+            st.chain_runtime
+                .sync_active_relay_selection_only(relay_name.clone(), pinned_single);
+        } else {
+            st.chain_runtime
+                .sync_non_relay_selection(effective_direct);
+        }
+        // Uniform degraded-DIRECT teardown settlement across ALL origins (`GuardSwitch`,
+        // `CtrlReload`, merged `GuardRestore -> CtrlReload`, pinned direct escape, etc.):
+        // - Still on DIRECT (or no active non-DIRECT carrier): preserve debt without draining;
+        // - Confirmed departed onto live concrete relay or LB: execute narrow global DIRECT
+        //   teardown and clear `pending_degraded_direct_teardown` ONLY if positively settled!
+        if plan_owed_direct
+            || guard.pending_degraded_direct_teardown
+            || st
+                .chain_runtime
+                .has_owed_degraded_direct_teardown(version.core_session_id)
+        {
+            if effective_direct || active_carriers.is_empty() {
+                guard.pending_degraded_direct_teardown = true;
+                st.chain_runtime
+                    .mark_owed_degraded_direct_teardown_with_seq(
+                        version.core_session_id,
+                        st.next_preaccel_guard_ownership_seq(),
+                    );
+            } else {
+                settle_owed_degraded_direct_teardown(
+                    st,
+                    version,
+                    guard,
+                    actual.as_deref(),
+                    &healthy_affinity_relays,
+                    &format!("看门狗延迟对账确认已离场降级直连至「{landing_label}」"),
+                )
+                .await;
+            }
+        }
+    }
+
     st.bump_route_selection();
+    st.chain_runtime
+        .pending_selector(version.core_session_id)
+        .is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3256,15 +4981,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
 ) -> PreAccelGuardTickOutcome {
     let has_health_recheck_request = health_recheck_epoch.is_some();
     guard_state.cross_cloud_retry_pending = false;
-    if st.take_preaccel_guard_clear_pin() {
-        guard_state.pinned_backup_by_guard = None;
-        guard_state.e2e_blackholed_relays.clear();
-        guard_state.last_departed_relay = None;
-        guard_state.last_switch_at = None;
-        guard_state.degraded_to_direct_by_guard = false;
-        guard_state.consecutive_recovery_rounds = 0;
-        guard_state.consecutive_high_latency_rounds = 0;
-    }
+    apply_pending_clear_pin_to_guard(st, guard_state);
     if !cfg.preaccel.enabled || !cfg.preaccel.auto_failover {
         guard_state.reset();
         return PreAccelGuardTickOutcome::Noop;
@@ -3274,38 +4991,64 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let has_relay_dial_alerts = !relay_dial_alerts.is_empty();
 
     let now = Instant::now();
-    let current_session_id = st.routing_snapshot().0.core_session_id;
-    if let Some((backup_proxy, departed_proxy)) = st
-        .chain_runtime
-        .peek_emergency_pinned_backup(current_session_id)
-    {
-        match st
-            .adapter
-            .get_group_selected_proxy(PREACCEL_SELECT_GROUP)
-            .await
+    // Acquire non-blocking `config_transition_lock.try_lock()` BEFORE inspecting the emergency
+    // backup-pin handoff slot, sync any unapplied `clear_pin` onto local `guard_state` first,
+    // judge supersession STRICTLY by `last_manual_clear_pin_seq() > em_origin_seq` (so a valid
+    // post-manual emergency handoff with `em_origin_seq >= M` is NEVER falsely deleted just
+    // because tick entry saw an empty clear slot!), and clear strictly by unique `handoff_id`!
+    if let Ok(_cfg_guard_em) = st.config_transition_lock.try_lock() {
+        apply_pending_clear_pin_to_guard(st, guard_state);
+        let em_session_id = st.routing_snapshot().0.core_session_id;
+        if let Some((handoff_id, em_origin_seq, backup_proxy, departed_proxy)) = st
+            .chain_runtime
+            .peek_emergency_pinned_backup_with_seq(em_session_id)
         {
-            Ok(Some(selected)) if selected == backup_proxy => {
-                guard_state.pinned_backup_by_guard = Some(backup_proxy.clone());
-                guard_state.last_departed_relay = Some(departed_proxy);
-                guard_state.last_switch_at = Some(now);
-                guard_state.last_switch_was_restore = false;
-                guard_state.degraded_to_direct_by_guard = false;
-                guard_state.consecutive_recovery_rounds = 0;
-                guard_state.consecutive_high_latency_rounds = 0;
+            let superseded_by_manual = st.last_manual_clear_pin_seq() > em_origin_seq;
+            if superseded_by_manual {
                 st.chain_runtime
-                    .clear_emergency_pinned_backup(current_session_id, &backup_proxy);
-            }
-            Ok(Some(_)) => {
-                // Controller definitively points elsewhere now; retire the handoff cleanly.
-                st.chain_runtime
-                    .clear_emergency_pinned_backup(current_session_id, &backup_proxy);
-            }
-            Ok(None) | Err(_) => {
-                // Transient controller timeout/unconfirmed readback: retain the handoff slot
-                // so the next tick can still take ownership and restore auto-recovery.
+                    .clear_emergency_pinned_backup_by_id(em_session_id, handoff_id);
+            } else {
+                match st
+                    .adapter
+                    .get_group_selected_proxy(PREACCEL_SELECT_GROUP)
+                    .await
+                {
+                    Ok(Some(selected)) if selected == backup_proxy => {
+                        apply_pending_clear_pin_to_guard(st, guard_state);
+                        if st.last_manual_clear_pin_seq() <= em_origin_seq {
+                            guard_state.pinned_backup_by_guard = Some(backup_proxy.clone());
+                            guard_state.last_observed_actual_relay = Some(backup_proxy.clone());
+                            guard_state.last_observed_active_carriers =
+                                [backup_proxy.clone()].into_iter().collect();
+                            guard_state.direct_recovery_domestic_cursor = 0;
+                            guard_state.direct_recovery_e2e_cursor = 0;
+                            guard_state.last_departed_relay =
+                                (!departed_proxy.trim().is_empty()).then_some(departed_proxy);
+                            guard_state.last_switch_at = Some(now);
+                            guard_state.last_switch_was_restore = false;
+                            guard_state.degraded_to_direct_by_guard = false;
+                            guard_state.consecutive_recovery_rounds = 0;
+                            guard_state.consecutive_high_latency_rounds = 0;
+                            guard_state.ownership_seq = st.next_preaccel_guard_ownership_seq();
+                            guard_state.ownership_session_id = em_session_id;
+                        }
+                        st.chain_runtime
+                            .clear_emergency_pinned_backup_by_id(em_session_id, handoff_id);
+                    }
+                    Ok(Some(_)) => {
+                        // Controller definitively points elsewhere now; retire this exact handoff.
+                        st.chain_runtime
+                            .clear_emergency_pinned_backup_by_id(em_session_id, handoff_id);
+                    }
+                    Ok(None) | Err(_) => {
+                        // Transient controller timeout/unconfirmed readback: retain the handoff slot
+                        // so the next tick can still take ownership and restore auto-recovery.
+                    }
+                }
             }
         }
     }
+    let current_session_id = st.routing_snapshot().0.core_session_id;
     let has_due_wave_ticket = due_wave_ticket.is_some();
     let wave_ticket_due = has_due_wave_ticket && !high_throughput;
     let suspect_e2e_due = has_suspect_e2e_request
@@ -3322,7 +5065,12 @@ async fn maybe_run_preaccel_guard_tick_inner(
             has_suspect_e2e_request,
             has_health_recheck_request,
             high_throughput,
-            guard_state.degraded_to_direct_by_guard,
+            guard_state.degraded_to_direct_by_guard
+                || guard_state.pending_degraded_direct_teardown
+                || st
+                    .chain_runtime
+                    .has_owed_degraded_direct_teardown(current_session_id)
+                || st.chain_runtime.last_known_degraded_direct(),
             guard_state.last_check_at,
             guard_state.last_storm_check_at,
             guard_state.last_relay_dial_check_at,
@@ -3347,11 +5095,87 @@ async fn maybe_run_preaccel_guard_tick_inner(
             );
         }
     };
-    if let Some(target) = st.chain_runtime.pending_selector(st.routing_snapshot().0.core_session_id) {
-        reconcile_selector(st, controller, guard_state, &target).await;
-        guard_state.cross_cloud_retry_pending = fast_review;
-        requeue_transient_signals();
-        return PreAccelGuardTickOutcome::Noop;
+    let cur_session_for_reconcile = st.routing_snapshot().0.core_session_id;
+    if let Some(target) = st.chain_runtime.pending_selector(cur_session_for_reconcile) {
+        let slot_released = reconcile_selector(st, controller, guard_state, &target).await;
+        if !slot_released || !ordinary_due {
+            guard_state.cross_cloud_retry_pending = fast_review;
+            requeue_transient_signals();
+            return PreAccelGuardTickOutcome::Noop;
+        }
+    }
+    // Non-blocking drain pass for independent bounded deferred hard-drain retry debt (never blocks
+    // normal health checks or DIRECT recovery, and never occupies `unconfirmed_selection`!).
+    // Capture `debt_version` once and skip transitional `core_session_id == 0` snapshots so an
+    // active session's debt is NEVER dropped during core restart/rebind transitions.
+    let debt_version = st.routing_snapshot().0;
+    if debt_version.core_session_id != 0
+        && let Some((debt_entries, debt_retry)) = st
+            .chain_runtime
+            .take_deferred_hard_drain_debt(debt_version.core_session_id)
+    {
+        let outer_now = tokio::time::timeout(Duration::from_millis(500), async {
+            let selected = controller.get(PREACCEL_SELECT_GROUP).await?;
+            if !group_members_semantically_consistent(&selected) {
+                return None;
+            }
+            selected.now
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(outer_name) = outer_now
+            && st.is_routing_version(debt_version)
+        {
+            let mut active_vec: Vec<String> = Vec::new();
+            let mut keep_single: Option<String> = None;
+            let carriers_readable = if outer_name == PREACCEL_FALLBACK_GROUP {
+                match read_post_restore_inner_state(controller, Duration::from_millis(500)).await {
+                    PostRestoreInnerState::SingleRelay(head) => {
+                        keep_single = Some(head.clone());
+                        active_vec.push(head);
+                        true
+                    }
+                    PostRestoreInnerState::LoadBalance(members) => {
+                        active_vec = members;
+                        true
+                    }
+                    PostRestoreInnerState::ConfirmedDirect => true,
+                    PostRestoreInnerState::Unreadable => false,
+                }
+            } else {
+                if !is_control_proxy_entry(&outer_name) {
+                    keep_single = Some(outer_name.clone());
+                    active_vec.push(outer_name);
+                }
+                true
+            };
+            if carriers_readable && st.is_routing_version(debt_version) {
+                let active_set: HashSet<&str> = active_vec.iter().map(String::as_str).collect();
+                let _ = drain_deferred_hard_entries_debt(
+                    st,
+                    debt_version,
+                    guard_state,
+                    &debt_entries,
+                    debt_retry,
+                    &active_set,
+                    keep_single.as_deref(),
+                )
+                .await;
+            } else {
+                st.chain_runtime.enqueue_deferred_hard_drain_debt(
+                    debt_version.core_session_id,
+                    debt_entries,
+                    debt_retry.saturating_add(1),
+                );
+            }
+        } else {
+            st.chain_runtime.enqueue_deferred_hard_drain_debt(
+                debt_version.core_session_id,
+                debt_entries,
+                debt_retry.saturating_add(1),
+            );
+        }
     }
     if !cross_cloud::should_enter(fast_review, ordinary_due) {
         if let Some(ref pending) = suspect_e2e_entry {
@@ -3403,27 +5227,49 @@ async fn maybe_run_preaccel_guard_tick_inner(
         st.requeue_preaccel_suspect_e2e_entry_silent(pending.clone());
     }
     let version = st.routing_snapshot().0;
+    // Advance the ordinary-tick counter up front so any early abort (incomplete group view,
+    // concurrent probe, etc.) breaks soft-grace consecutive high-latency streak adjacency.
+    guard_state.guard_tick_seq = guard_state.guard_tick_seq.wrapping_add(1).max(1);
 
-    // Strictly snapshot debounce flags & batch soft-hold BEFORE locking SQLite (`R1 -> R2: DB`)
-    // to pair with writers (`W1: DB -> W2: reset`), eliminating phantom healthy interleavings.
-    let debouncing_relay_ids = st.snapshot_active_low_down_debounce_relay_ids();
-    let soft_hold_relay_ids =
-        st.snapshot_relay_batch_soft_hold_ids(crate::commands::RELAY_BATCH_SOFT_HOLD_TTL);
-    let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = st
+    // Linearized DB + debounce + fingerprint-verified soft-hold snapshot inside `storage.lock()`
+    // (matching `pool_maintenance.rs`'s `storage -> streaks / soft_hold` lock order).
+    // Strictly distinguish `Some(empty)` (zero configured affinities) from `None` (SQLite read
+    // failure -> affinity protection domain UNKNOWN, so immediate zombie drains MUST narrow to
+    // proven global chains `global_only = true` and NEVER touch affinity chains!).
+    let (
+        mut enabled_relays,
+        affinity_relay_ids_opt,
+        debouncing_relay_ids,
+        soft_hold_relay_ids,
+    ): (
+        Vec<PreAccelRelay>,
+        Option<HashSet<String>>,
+        HashSet<String>,
+        HashSet<String>,
+    ) = st
         .storage
         .lock()
         .ok()
         .map(|db| {
             let relays = db.list_preaccel_relays(true).unwrap_or_default();
-            let aff_ids: HashSet<String> = db
+            let aff_ids_opt: Option<HashSet<String>> = db
                 .list_host_relay_affinities()
-                .unwrap_or_default()
-                .into_values()
-                .flat_map(|aff| aff.relay_ids.into_iter())
-                .collect();
-            (relays, aff_ids)
+                .ok()
+                .map(|map| {
+                    map.into_values()
+                        .flat_map(|aff| aff.relay_ids.into_iter())
+                        .collect()
+                });
+            let debouncing = st.snapshot_active_low_down_debounce_relay_ids();
+            let soft_hold = st.snapshot_relay_batch_soft_hold_ids_for_relays(
+                &relays,
+                crate::commands::RELAY_BATCH_SOFT_HOLD_TTL,
+            );
+            (relays, aff_ids_opt, debouncing, soft_hold)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| (Vec::new(), None, HashSet::new(), HashSet::new()));
+    let affinity_protection_known = affinity_relay_ids_opt.is_some();
+    let affinity_relay_ids = affinity_relay_ids_opt.unwrap_or_default();
     if enabled_relays.is_empty() {
         st.sync_known_relay_endpoints(HashSet::new());
         return PreAccelGuardTickOutcome::Noop;
@@ -3433,6 +5279,9 @@ async fn maybe_run_preaccel_guard_tick_inner(
         collect_relay_endpoints_with_dns(&enabled_relays).await;
     st.sync_known_relay_endpoints(resolved_endpoints);
 
+    // Timestamp strictly BEFORE reading controller carrier selection so `Hold` only retires
+    // confirmed historical graces strictly predating this observation (`started_at < route_observed_at`).
+    let route_observed_at = Instant::now();
     let Some(select_info) = fetch_controller_proxy_group(
         http_client,
         ctrl_host,
@@ -3542,11 +5391,23 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .into_iter()
         .filter(|name| !is_control_proxy_entry(name))
         .collect();
-    let mut relay_names: Vec<String> = all_concrete_relays
-        .iter()
-        .take(MAX_RELAYS_PROBED_PER_TICK)
-        .cloned()
-        .collect();
+    // Distinguish automatic DIRECT recovery (live outer guard-degraded DIRECT or live inner
+    // Fallback stuck on DIRECT) from BOTH explicit manual DIRECT AND already-recovered live
+    // concrete carriers (e.g. after L2 failover restored `PREACCEL_FALLBACK_GROUP -> R0` before
+    // `evaluate()` cleared stale `degraded_to_direct_by_guard`).
+    let in_direct_recovery_sampling = (select_target.eq_ignore_ascii_case("DIRECT")
+        && guard_state.degraded_to_direct_by_guard)
+        || (select_target == PREACCEL_FALLBACK_GROUP
+            && fallback_now_raw
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("DIRECT")));
+    let direct_recovery_window_truncated =
+        in_direct_recovery_sampling && all_concrete_relays.len() > MAX_RELAYS_PROBED_PER_TICK;
+    let mut relay_names: Vec<String> = select_direct_recovery_domestic_window(
+        &all_concrete_relays,
+        in_direct_recovery_sampling,
+        guard_state.direct_recovery_domestic_cursor,
+    );
     // Always include active/LB/previously-observed concrete relays even when the pool has >8
     // relays so an active relay at position #9+ is never falsely treated as timed out.
     let mut ensure_probed = |candidate: &str| {
@@ -3566,6 +5427,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
     }
     if let Some(prev_actual) = guard_state.last_observed_actual_relay.as_deref() {
         ensure_probed(prev_actual);
+    }
+    // Always include every active grace-departed relay in the domestic probe set (even beyond
+    // `MAX_RELAYS_PROBED_PER_TICK`) so a softly departed relay deteriorating into outage / high
+    // latency / collapse can NEVER become permanently invisible to hard override.
+    let pre_probe_graces =
+        st.snapshot_active_preaccel_smooth_return_graces(version.core_session_id, Instant::now());
+    for grace in &pre_probe_graces {
+        ensure_probed(&grace.departed_relay_name);
     }
     if relay_names.is_empty() {
         return PreAccelGuardTickOutcome::Noop;
@@ -3629,6 +5498,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 proxy_name,
                 live_delay_ms,
                 throughput_degraded: matched.is_some_and(is_relay_throughput_degraded),
+                throughput_collapsed: matched.is_some_and(is_relay_throughput_collapsed),
                 low_down_debouncing: matched
                     .is_some_and(|r| debouncing_relay_ids.contains(&r.id)),
                 e2e_blackhole: false,
@@ -3819,7 +5689,12 @@ async fn maybe_run_preaccel_guard_tick_inner(
             .iter()
             .find(|sample| sample.proxy_name == active_name)
             .is_some_and(|sample| sample.throughput_degraded);
-        let active_soft_held = soft_hold_relay_ids.contains(&active_relay.id);
+        let active_throughput_collapsed = samples
+            .iter()
+            .find(|sample| sample.proxy_name == active_name)
+            .is_some_and(|sample| sample.throughput_collapsed || sample.e2e_blackhole);
+        let active_soft_held =
+            soft_hold_relay_ids.contains(&active_relay.id) && !active_throughput_collapsed;
         let e2e_now = Instant::now();
         let subcase_3c_switch_allowed = !active_soft_held
             && (guard_state.is_cooldown_elapsed(e2e_now) || guard_state.last_switch_was_restore);
@@ -3978,7 +5853,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(active_relay);
                 let sampled_backup_identities: HashMap<
                     String,
-                    (String, catcloud_core::storage::PreAccelRelayDialIdentity),
+                    (String, catcloud_core::storage::PreAccelRelayDialIdentity, bool),
                 > = backups
                     .iter()
                     .map(|cand| {
@@ -3989,6 +5864,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                 catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(
                                     cand.relay,
                                 ),
+                                is_relay_throughput_collapsed(cand.relay),
                             ),
                         )
                     })
@@ -4180,20 +6056,32 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                     if !persisted {
                                         (false, false, HashSet::new())
                                     } else {
+                                        // Publish row-version + streak reset atomically inside
+                                        // `storage.lock()` immediately after committing `0.0/0.0`.
+                                        st.reset_relay_low_down_streak(&active_relay.id);
+                                        st.bump_relay_health_row_version(
+                                            &active_relay.id,
+                                            true,
+                                            active_rtt.is_some(),
+                                        );
                                         let backup_ok = sampled_backup_identities
                                             .get(&verified.name)
-                                            .is_some_and(|(bid, expected)| {
+                                            .is_some_and(|(bid, expected, sampled_was_collapsed)| {
                                                 db.get_preaccel_relay(bid).ok().flatten().is_some_and(
                                                     |cur| {
                                                         cur.enabled
                                                             && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
                                                                 == *expected
+                                                            && (*sampled_was_collapsed
+                                                                || !is_relay_throughput_collapsed(
+                                                                    &cur,
+                                                                ))
                                                     },
                                                 )
                                             });
                                         let mut confirmed_failed: HashSet<String> = HashSet::new();
                                         for failed_name in &verified.also_failed {
-                                            if let Some((fid, expected)) =
+                                            if let Some((fid, expected, _)) =
                                                 sampled_backup_identities.get(failed_name)
                                             {
                                                 if db.get_preaccel_relay(fid).ok().flatten().is_some_and(
@@ -4241,13 +6129,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                         sample.e2e_blackhole = true;
                                         if sample.proxy_name == active_name {
                                             sample.throughput_degraded = true;
+                                            sample.throughput_collapsed = true;
                                         }
                                         let dial_key = if sample.proxy_name == active_name {
                                             Some(PreAccelGuardState::relay_dial_key(active_relay))
                                         } else {
                                             sampled_backup_identities
                                                 .get(&sample.proxy_name)
-                                                .map(|(id, ident)| format!("{id}@{}", ident.fingerprint()))
+                                                .map(|(id, ident, _)| {
+                                                    format!("{id}@{}", ident.fingerprint())
+                                                })
                                         };
                                         guard_state.mark_relay_e2e_blackhole(
                                             sample.proxy_name.clone(),
@@ -4263,9 +6154,11 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                         }
                                     }
                                 }
-                                st.reset_relay_low_down_streak(&active_relay.id);
                                 st.reset_preaccel_high_priority_healthy_streak(&active_relay.id);
-                                st.remove_relay_from_batch_soft_hold(&active_relay.id);
+                                st.remove_relay_from_batch_soft_hold_if_endpoint_matches(
+                                    &active_relay.id,
+                                    &sampled_active_identity.fingerprint(),
+                                );
                                 commands::emit_relays_updated(app_h);
                                 if backup_identity_ok {
                                     if let Some(entry_key) = reference_entry_key
@@ -4381,6 +6274,11 @@ async fn maybe_run_preaccel_guard_tick_inner(
         Some(select_target.clone())
     };
 
+    let fallback_inner_is_direct = fallback_now_raw
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case("DIRECT"));
+    let effective_is_direct = select_target.eq_ignore_ascii_case("DIRECT")
+        || (select_target == PREACCEL_FALLBACK_GROUP && fallback_inner_is_direct);
     let snapshot = PreAccelGuardSnapshot {
         select_target,
         effective_relay_name,
@@ -4388,7 +6286,12 @@ async fn maybe_run_preaccel_guard_tick_inner(
         samples,
     };
     st.chain_runtime
-        .update_relay_health_with_unknown(&snapshot, &unknown_domestic_relays);
+        .update_relay_health_with_unknown_and_direct(
+            &snapshot,
+            &unknown_domestic_relays,
+            effective_is_direct,
+        );
+    st.bump_preaccel_health_publish_epoch();
 
     // Publish live relay health FIRST, then edge-trigger an expedited background real throughput
     // recovery check ONCE when every reachable domestic relay transitions into throughput-degraded
@@ -4428,16 +6331,26 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let suppress_subcase_3c_blind_switch = snapshot
         .effective_relay_name
         .as_deref()
-        .and_then(|name| relay_lookup.get(name))
-        .is_some_and(|r| soft_hold_relay_ids.contains(&r.id));
+        .and_then(|name| {
+            let relay = relay_lookup.get(name)?;
+            let sample = snapshot.samples.iter().find(|s| s.proxy_name == name);
+            Some((relay, sample))
+        })
+        .is_some_and(|(r, sample)| {
+            soft_hold_relay_ids.contains(&r.id)
+                && !is_relay_throughput_collapsed(r)
+                && !sample.is_some_and(|s| s.throughput_collapsed || s.e2e_blackhole)
+        });
     let is_pinned_on_select = guard_state
         .pinned_backup_by_guard
         .as_deref()
         == Some(snapshot.select_target.as_str());
     let is_guard_degraded_direct = snapshot.select_target.eq_ignore_ascii_case("DIRECT")
         && guard_state.degraded_to_direct_by_guard;
+    let is_fallback_inner_direct =
+        snapshot.select_target == PREACCEL_FALLBACK_GROUP && fallback_inner_is_direct;
     let inhibited_return_relay_names: HashSet<String> =
-        if (is_pinned_on_select || is_guard_degraded_direct)
+        if (is_pinned_on_select || is_guard_degraded_direct || is_fallback_inner_direct)
             && st.has_any_active_preaccel_exit_relay_inhibit(eval_now)
         {
             let db_snap = st.storage.try_lock().ok().and_then(|db| {
@@ -4472,13 +6385,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
         } else {
             HashSet::new()
         };
-    let mut decision = guard_state.evaluate_with_full_context(
+    let mut decision = guard_state.evaluate_with_full_context_and_inner_direct(
         &snapshot,
         &fallback_order,
         &backup_priority_order,
         fallback_is_lb,
         &lb_members,
         fallback_lb_unexpanded,
+        fallback_inner_is_direct,
         eval_now,
         e2e_verified_backup.as_deref(),
         true,
@@ -4538,25 +6452,50 @@ async fn maybe_run_preaccel_guard_tick_inner(
             st, cfg, controller, &snapshot, &fallback_order, fallback_now_raw.as_deref(), to_relay,
             &prev_state, &relay_lookup, &inhibited_return_relay_names,
         ).await else {
+            let next_domestic_cursor = prev_state.direct_recovery_domestic_cursor.wrapping_add(1);
+            let next_e2e_cursor = prev_state.direct_recovery_e2e_cursor.wrapping_add(1);
             *guard_state = prev_state;
+            if in_direct_recovery_sampling && effective_is_direct {
+                if direct_recovery_window_truncated {
+                    guard_state.direct_recovery_domestic_cursor = next_domestic_cursor;
+                }
+                guard_state.direct_recovery_e2e_cursor = next_e2e_cursor;
+            }
             defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             return PreAccelGuardTickOutcome::Noop;
         };
         let verified_identity_ok = relay_lookup.get(&verified).is_some_and(|sampled| {
             let expected =
                 catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(sampled);
+            let sampled_was_clean = !is_relay_throughput_degraded(sampled);
+            let sampled_was_collapsed = is_relay_throughput_collapsed(sampled);
             st.storage
                 .lock()
                 .ok()
-                .and_then(|db| db.get_preaccel_relay(&sampled.id).ok().flatten())
-                .is_some_and(|cur| {
+                .and_then(|db| {
+                    let cur = db.get_preaccel_relay(&sampled.id).ok().flatten()?;
+                    let debouncing = st.snapshot_active_low_down_debounce_relay_ids();
+                    Some((cur, debouncing))
+                })
+                .is_some_and(|(cur, debouncing)| {
                     cur.enabled
                         && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
                             == expected
+                        // Reject newly collapsed targets that degraded during the probe window,
+                        // while allowing an already-`0.0/0.0` relay that just passed live isolated
+                        // dual-source E2E verification to rescue traffic out of `DIRECT`/outage!
+                        && (sampled_was_collapsed || !is_relay_throughput_collapsed(&cur))
+                        && (!sampled_was_clean
+                            || (!is_relay_throughput_degraded(&cur)
+                                && !debouncing.contains(&cur.id)))
                 })
         });
         if !verified_identity_ok {
+            let next_domestic_cursor = prev_state.direct_recovery_domestic_cursor.wrapping_add(1);
             *guard_state = prev_state;
+            if direct_recovery_window_truncated && effective_is_direct {
+                guard_state.direct_recovery_domestic_cursor = next_domestic_cursor;
+            }
             defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             return PreAccelGuardTickOutcome::Noop;
         }
@@ -4593,6 +6532,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
 
     if _config_guard.is_some()
         && (!st.is_routing_version(version)
+            || st.has_pending_preaccel_guard_clear_pin_after(prev_state.ownership_seq)
             || !tokio::time::timeout(Duration::from_millis(750),
                 controller.confirms_route(&snapshot.select_target, fallback_now_raw.as_deref()),
             ).await.unwrap_or(false))
@@ -4658,35 +6598,171 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     s.e2e_blackhole || confirmed_failed_domestic_relays.contains(&s.proxy_name)
                 });
             let mut drained_any = false;
+            let mut drained_concrete_clean = false;
+            let mut hold_had_concrete_error = false;
             let mut observed_global_faulty_relay = active_relay_confirmed_dead;
             if fallback_state_known {
-                let smooth_graces = st.snapshot_active_preaccel_smooth_return_graces(
+                let mut smooth_graces = st.snapshot_active_preaccel_smooth_return_graces(
                     version.core_session_id,
                     eval_now,
                 );
+                // If live traffic has already returned onto a relay that previously held a
+                // *confirmed* departed grace record predating THIS tick's carrier observation
+                // (`g.started_at < route_observed_at`) and our routing version is still current,
+                // retire ONLY those older confirmed graces — strictly preserving BOTH unconfirmed
+                // reservations AND any newer confirmed grace created by a concurrent failover!
+                if st.is_routing_version(version)
+                    && let Some(curr_active) = snapshot.effective_relay_name.as_deref()
+                    && smooth_graces.iter().any(|g| {
+                        g.departed_relay_name == curr_active
+                            && g.is_confirmed
+                            && g.started_at < route_observed_at
+                    })
+                {
+                    let active_owned = vec![curr_active.to_string()];
+                    st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                        version.core_session_id,
+                        &active_owned,
+                        route_observed_at,
+                    );
+                    smooth_graces.retain(|g| {
+                        !(g.departed_relay_name == curr_active
+                            && g.is_confirmed
+                            && g.started_at < route_observed_at)
+                    });
+                }
+                // Only exclude LB members from zombie drain when LB is ACTUALLY carrying traffic;
+                // when outer selector is pinned/single-relay, inactive configured LB members MUST
+                // NEVER shield a departed hard-faulted relay from hard override!
+                let active_lb_members: &[String] = if active_is_lb { &lb_members } else { &[] };
+                let soft_grace_high_lat_override = update_grace_high_latency_streaks(
+                    &mut guard_state.grace_high_latency_streaks,
+                    guard_state.guard_tick_seq,
+                    &snapshot.samples,
+                    &smooth_graces,
+                );
+                // Only mask `prev -> curr` as an already-handled graceful departure when `prev` is
+                // NOT definitively broken; if `prev` has since deteriorated into hard outage /
+                // blackhole / collapse / sustained high latency, keep `prev` visible for override!
                 let effective_prev_observed = match (
                     prev_observed_actual_relay.as_deref(),
                     snapshot.effective_relay_name.as_deref(),
                 ) {
                     (Some(prev), Some(curr))
-                        if smooth_graces
-                            .iter()
-                            .any(|g| prev == g.departed_relay_name && curr == g.new_relay_name) =>
+                        if smooth_graces.iter().any(|g| {
+                            prev == g.departed_relay_name
+                                && (curr == g.new_relay_name
+                                    || g.new_relay_name == PREACCEL_LB_GROUP)
+                        }) && !is_relay_definitively_broken_for_override(
+                            prev,
+                            &snapshot.samples,
+                            &confirmed_failed_domestic_relays,
+                            &unknown_domestic_relays,
+                            &soft_grace_high_lat_override,
+                        ) =>
                     {
                         Some(curr)
                     }
                     _ => prev_observed_actual_relay.as_deref(),
                 };
-                let (raw_faulty_relays, keep_relay) =
+                let (mut raw_faulty_relays, keep_relay) =
                     detect_zombie_relays_to_drain_after_tick_with_context(
                         effective_prev_observed,
                         &mut guard_state.drained_degraded_relays,
                         &snapshot,
                         &decision,
-                        &lb_members,
+                        active_lb_members,
                         &healthy_affinity_relays,
                         is_guard_pinned,
                     );
+                // Strictly scope `global_scope_faulty_relays` to REAL carrier-set departures
+                // (`prev_active_carriers - curr_active_carriers`) intersected with confirmed fault
+                // evidence:
+                // - Changing which LB member is currently worst while `{A, B}` remains unchanged
+                //   yields an empty difference (`∅`) and NEVER triggers `MitigatedFaultyRelay`.
+                // - Transitioning single `A` -> LB `{A, B}` also yields `∅` since `A` is still live.
+                // - Incomplete LB member snapshots leave `curr_carriers_complete = false` and NEVER
+                //   sign off global mitigation.
+                let prev_active_carriers =
+                    std::mem::take(&mut guard_state.last_observed_active_carriers);
+                let (curr_active_carriers, curr_carriers_complete): (HashSet<String>, bool) =
+                    if active_is_lb {
+                        if !active_lb_members.is_empty() {
+                            (active_lb_members.iter().cloned().collect(), true)
+                        } else {
+                            (HashSet::new(), false)
+                        }
+                    } else if effective_is_direct {
+                        (HashSet::new(), true)
+                    } else if let Some(single) = snapshot
+                        .effective_relay_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !is_control_proxy_entry(n))
+                    {
+                        ([single.to_string()].into_iter().collect(), true)
+                    } else {
+                        (HashSet::new(), false)
+                    };
+                let mut global_scope_faulty_relays: HashSet<String> = HashSet::new();
+                if curr_carriers_complete && !prev_active_carriers.is_empty() {
+                    for departed in prev_active_carriers.difference(&curr_active_carriers) {
+                        if raw_faulty_relays.iter().any(|r| r == departed)
+                            && is_relay_confirmed_faulty_for_cleanup(
+                                departed,
+                                &snapshot.samples,
+                                &confirmed_failed_domestic_relays,
+                                &unknown_domestic_relays,
+                            )
+                        {
+                            global_scope_faulty_relays.insert(departed.clone());
+                        }
+                    }
+                }
+                // If an earlier restore/switch/ctrl-reload left owed degraded-DIRECT teardown
+                // pending, capture its exact shared debt sequence BEFORE draining so settling D1
+                // can NEVER accidentally wipe a newer shared DIRECT debt D2 recorded concurrently!
+                let shared_owed_direct_seq_before = st
+                    .chain_runtime
+                    .peek_owed_degraded_direct_teardown_seq(version.core_session_id);
+                let owed_direct_now = guard_state.pending_degraded_direct_teardown
+                    || shared_owed_direct_seq_before.is_some();
+                if owed_direct_now
+                    && !effective_is_direct
+                    && (snapshot.effective_relay_name.is_some()
+                        || (active_is_lb && !active_lb_members.is_empty()))
+                    && !raw_faulty_relays
+                        .iter()
+                        .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN)
+                {
+                    raw_faulty_relays.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                }
+                // Independent grace-departed hard-fault scan: even in fixed single-relay mode or
+                // after `last_observed_actual_relay` has moved on, any gracefully departed relay
+                // that has deteriorated into a confirmed hard fault immediately enters the Hold
+                // drain pipeline (still preserving `keep_relay`, active LB members, and healthy
+                // per-connection affinity exclusions in `select_guard_zombie_connection_ids`).
+                for grace in &smooth_graces {
+                    let dep = grace.departed_relay_name.as_str();
+                    if is_control_proxy_entry(dep)
+                        || keep_relay.as_deref() == Some(dep)
+                        || active_lb_members.iter().any(|m| m == dep)
+                        || guard_state.drained_degraded_relays.contains(dep)
+                        || raw_faulty_relays.iter().any(|existing| existing == dep)
+                    {
+                        continue;
+                    }
+                    if is_relay_definitively_broken_for_override(
+                        dep,
+                        &snapshot.samples,
+                        &confirmed_failed_domestic_relays,
+                        &unknown_domestic_relays,
+                        &soft_grace_high_lat_override,
+                    ) {
+                        raw_faulty_relays.push(dep.to_string());
+                        guard_state.drained_degraded_relays.insert(dep.to_string());
+                    }
+                }
                 let confirmed_raw_faulty_relays = filter_unconfirmed_unknown_hold_targets(
                     raw_faulty_relays,
                     &snapshot.samples,
@@ -4694,20 +6770,32 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     &unknown_domestic_relays,
                     &mut guard_state.drained_degraded_relays,
                 );
-                let grace_filtered_relays = filter_hold_drain_targets_for_smooth_return_grace(
-                    confirmed_raw_faulty_relays,
-                    &snapshot.samples,
-                    &mut guard_state.drained_degraded_relays,
-                    &smooth_graces,
-                );
-                let faulty_relays = apply_hold_anti_pingpong_filter_and_reconcile_drained(
+                let grace_filtered_relays =
+                    filter_hold_drain_targets_for_smooth_return_grace_with_context(
+                        confirmed_raw_faulty_relays,
+                        &snapshot.samples,
+                        &mut guard_state.drained_degraded_relays,
+                        &smooth_graces,
+                        &confirmed_failed_domestic_relays,
+                        &unknown_domestic_relays,
+                        &soft_grace_high_lat_override,
+                    );
+                let faulty_relays = apply_hold_anti_pingpong_filter_with_hard_context(
                     grace_filtered_relays,
                     &snapshot.samples,
                     &mut guard_state.drained_degraded_relays,
                     guard_state.last_hold_drain_at,
                     eval_now,
+                    &confirmed_failed_domestic_relays,
+                    &unknown_domestic_relays,
+                    &soft_grace_high_lat_override,
                 );
                 guard_state.last_observed_actual_relay = snapshot.effective_relay_name.clone();
+                guard_state.last_observed_active_carriers = if curr_carriers_complete {
+                    curr_active_carriers
+                } else {
+                    HashSet::new()
+                };
                 if !faulty_relays.is_empty() {
                     let has_concrete_faulty = faulty_relays
                         .iter()
@@ -4716,9 +6804,6 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         && faulty_relays
                             .iter()
                             .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN);
-                    if is_global_relay_scope && has_concrete_faulty {
-                        observed_global_faulty_relay = true;
-                    }
                     let context_label = if only_degraded_direct {
                         match snapshot.effective_relay_name.as_deref() {
                             Some(curr) => format!(
@@ -4743,44 +6828,108 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     {
                         departed_hints.push("DIRECT");
                     }
-                    if let Some(prev) = prev_observed_actual_relay
-                        .as_deref()
-                        .filter(|name| !is_control_proxy_entry(name))
-                        .filter(|name| {
-                            is_relay_confirmed_faulty_for_cleanup(
-                                name,
-                                &snapshot.samples,
-                                &confirmed_failed_domestic_relays,
-                                &unknown_domestic_relays,
-                            )
-                        })
-                    {
-                        departed_hints.push(prev);
+                    for dep in &global_scope_faulty_relays {
+                        if faulty_relays.iter().any(|r| r == dep)
+                            && !departed_hints.contains(&dep.as_str())
+                        {
+                            departed_hints.push(dep.as_str());
+                        }
                     }
-                    let hard_dead_names: HashSet<String> = snapshot
+                    let mut hard_override_cutoffs: HashMap<String, Option<Instant>> = snapshot
                         .samples
                         .iter()
                         .filter(|s| {
-                            s.e2e_blackhole
-                                || confirmed_failed_domestic_relays.contains(&s.proxy_name)
+                            is_relay_definitively_broken_for_override(
+                                &s.proxy_name,
+                                &snapshot.samples,
+                                &confirmed_failed_domestic_relays,
+                                &unknown_domestic_relays,
+                                &soft_grace_high_lat_override,
+                            )
                         })
-                        .map(|s| s.proxy_name.clone())
+                        .map(|s| (s.proxy_name.clone(), None))
                         .collect();
-                    let closed = drain_guard_zombie_connections_for_faulty_relays(
+                    for name in confirmed_failed_domestic_relays
+                        .iter()
+                        .chain(soft_grace_high_lat_override.iter())
+                    {
+                        hard_override_cutoffs.insert(name.clone(), None);
+                    }
+                    let drain_res = drain_guard_zombie_connections_for_faulty_relays(
                         st,
                         &faulty_relays,
                         keep_relay.as_deref(),
                         &healthy_affinity_relays,
                         &context_label,
                         only_degraded_direct,
+                        only_degraded_direct || !affinity_protection_known,
                         &departed_hints,
-                        Some((version, &hard_dead_names)),
-                        Some(&mut guard_state.drained_degraded_relays),
+                        Some((version, &hard_override_cutoffs)),
+                        if affinity_protection_known {
+                            Some(&mut guard_state.drained_degraded_relays)
+                        } else {
+                            None
+                        },
+                        Some(&global_scope_faulty_relays),
                     )
                     .await;
-                    if closed > 0 {
+                    if !affinity_protection_known {
+                        // Affinity protection domain was unknown: do NOT cache concrete relays as
+                        // affinity-drained so the next readable tick can still sweep broken affinity.
+                        for r in &faulty_relays {
+                            if r != PREACCEL_DEGRADED_DIRECT_TOKEN {
+                                guard_state.drained_degraded_relays.remove(r);
+                            }
+                        }
+                    }
+                    if owed_direct_now
+                        && drain_res.settled_degraded_direct
+                        && st.is_routing_version(version)
+                    {
+                        guard_state.pending_degraded_direct_teardown = false;
+                        if let Some(settled_seq) = shared_owed_direct_seq_before {
+                            st.chain_runtime
+                                .clear_owed_degraded_direct_teardown_if_at_most(
+                                    version.core_session_id,
+                                    settled_seq,
+                                );
+                        }
+                    }
+                    // Retire invalidated grace windows for any concrete hard-faulted relays that
+                    // actually settled through the fence — strictly version-checked and timestamped
+                    // `< route_observed_at` so a concurrent newer confirmed grace is NEVER deleted!
+                    if st.is_routing_version(version) && !drain_res.settled_concrete_relays.is_empty()
+                    {
+                        st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                            version.core_session_id,
+                            &drain_res.settled_concrete_relays,
+                            route_observed_at,
+                        );
+                    }
+                    let prev_active_was_faulty_target = !global_scope_faulty_relays.is_empty()
+                        && !drain_res.had_concrete_error
+                        && drain_res.authorized_concrete_attempt
+                        && global_scope_faulty_relays.iter().any(|dep| {
+                            drain_res
+                                .settled_concrete_relays
+                                .iter()
+                                .any(|r| r == dep)
+                        });
+                    hold_had_concrete_error = drain_res.had_concrete_error;
+                    // Attribute a GLOBAL faulty relay mitigation ONLY when global-chain connections
+                    // on a current/just-departed global carrier were actually closed cleanly OR
+                    // that immediately departed global carrier itself settled cleanly without errors!
+                    // Side-relay historical grace drains or DIRECT-only drains stay local (`SmoothRestored`).
+                    if is_global_relay_scope
+                        && !drain_res.had_concrete_error
+                        && (drain_res.closed_global_concrete > 0 || prev_active_was_faulty_target)
+                    {
+                        observed_global_faulty_relay = true;
+                        drained_concrete_clean = true;
+                    }
+                    if drain_res.closed > 0 {
                         drained_any = true;
-                        if has_concrete_faulty {
+                        if drain_res.closed_concrete > 0 {
                             guard_state.last_hold_drain_at = Some(Instant::now());
                         }
                         commands::emit_runtime_snapshot(app_h, st);
@@ -4790,7 +6939,22 @@ async fn maybe_run_preaccel_guard_tick_inner(
             if let Some(msg) = pending_suspect_e2e_hold_log {
                 st.log_app_event("info", "国内提速", &msg);
             }
-            if drained_any && observed_global_faulty_relay && is_global_relay_scope {
+            // Advance ONLY the domestic recovery window cursor when a truncated large-pool DIRECT
+            // recovery sampling pass completed with `Hold` AND found zero reachable non-blackholed
+            // relays in the current window (avoiding spurious rotation during 120s cooldown when
+            // window 0 already has a healthy primary); conversely, clear both cursors immediately
+            // whenever live state has confirmed departure from DIRECT (e.g. L2 failover or Mihomo
+            // internal fallback self-heal).
+            if fallback_state_known && direct_recovery_window_truncated && effective_is_direct {
+                if pick_fastest_backup(&snapshot.samples, None, None, false).is_none() {
+                    guard_state.direct_recovery_domestic_cursor =
+                        guard_state.direct_recovery_domestic_cursor.wrapping_add(1);
+                }
+            } else if fallback_state_known && !effective_is_direct {
+                guard_state.direct_recovery_domestic_cursor = 0;
+                guard_state.direct_recovery_e2e_cursor = 0;
+            }
+            if is_global_relay_scope && !hold_had_concrete_error && drained_concrete_clean {
                 PreAccelGuardTickOutcome::MitigatedFaultyRelay
             } else if drained_any {
                 PreAccelGuardTickOutcome::SmoothRestored
@@ -4814,6 +6978,9 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 if e2e_verified_backup.as_deref() == Some(to_relay.as_str()) {
                     pending_ordinary_inhibit.take().map(|(entry_key, relay_dial_keys, recorded_at)| {
                         super::chain_runtime::PendingSelectorInhibit {
+                            attempt_id: 0,
+                            expected_target: to_relay.clone(),
+                            departed_relay_name: from_target.clone(),
                             entry_key,
                             relay_dial_keys,
                             recorded_at,
@@ -4822,22 +6989,154 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 } else {
                     None
                 };
-            match select_guard_target_confirmed_with_inhibit(
+            // Pre-compute soft-failover grace candidates using the EXACT SAME `active_lb_for_switch`
+            // slice as post-PUT settlement so inactive configured LB members are NEVER pre-reserved
+            // or confirmed as soft graces.
+            let active_lb_for_switch: &[String] = if active_is_lb { &lb_members } else { &[] };
+            let mut preview_drained = guard_state.drained_degraded_relays.clone();
+            let (preview_raw_faulty, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+                prev_observed_actual_relay.as_deref(),
+                &mut preview_drained,
+                &snapshot,
+                &decision,
+                active_lb_for_switch,
+                &healthy_affinity_relays,
+                true,
+            );
+            let preview_faulty = filter_unconfirmed_unknown_hold_targets(
+                preview_raw_faulty,
+                &snapshot.samples,
+                &confirmed_failed_domestic_relays,
+                &unknown_domestic_relays,
+                &mut preview_drained,
+            );
+            let (preview_hard_drain_relays, preview_soft_grace_relays) =
+                partition_guard_switch_drain_targets(
+                    preview_faulty,
+                    &snapshot.samples,
+                    &confirmed_failed_domestic_relays,
+                    &unknown_domestic_relays,
+                    &mut preview_drained,
+                );
+            let mut pre_owned_graces: Vec<super::chain_runtime::OwnedPendingGrace> =
+                Vec::with_capacity(preview_soft_grace_relays.len());
+            if !preview_soft_grace_relays.is_empty() {
+                for soft_name in &preview_soft_grace_relays {
+                    let Some(id) = st.reserve_preaccel_soft_failover_grace(
+                        version.core_session_id,
+                        soft_name.clone(),
+                        to_relay.clone(),
+                    ) else {
+                        for g in pre_owned_graces {
+                            st.remove_preaccel_smooth_return_grace(g.grace_id);
+                        }
+                        *guard_state = prev_state;
+                        tracing::warn!(
+                            from_target = %from_target,
+                            to_relay = %to_relay,
+                            relay = %soft_name,
+                            "failed to reserve guard soft-failover grace (cap/session); deferring PUT"
+                        );
+                        return PreAccelGuardTickOutcome::Noop;
+                    };
+                    pre_owned_graces.push(super::chain_runtime::OwnedPendingGrace {
+                        departed_relay_name: soft_name.clone(),
+                        grace_id: id,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: relay_lookup
+                            .get(soft_name.as_str())
+                            .map(|r| commands::preaccel_relay_endpoint_fingerprint(r)),
+                    });
+                }
+                // Fail CLOSED on write-barrier timeout: revoke reserved soft graces and defer PUT
+                // rather than racing an in-flight Hold chunk without a happens-before guarantee.
+                if tokio::time::timeout(
+                    Duration::from_secs(3),
+                    st.preaccel_hold_drain_barrier.write(),
+                )
+                .await
+                .is_err()
+                {
+                    for g in pre_owned_graces {
+                        st.remove_preaccel_smooth_return_grace(g.grace_id);
+                    }
+                    *guard_state = prev_state;
+                    tracing::warn!(
+                        from_target = %from_target,
+                        to_relay = %to_relay,
+                        "timed out waiting for preaccel_hold_drain_barrier before guard soft failover PUT; deferring"
+                    );
+                    return PreAccelGuardTickOutcome::Noop;
+                }
+            }
+            let pre_active_carriers: HashSet<&str> = [
+                snapshot.effective_relay_name.as_deref(),
+                prev_observed_actual_relay.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(active_lb_for_switch.iter().map(String::as_str))
+            .collect();
+            let switch_observed_at = Instant::now();
+            let switch_shared_owed_direct_seq = st
+                .chain_runtime
+                .peek_owed_degraded_direct_teardown_seq(version.core_session_id);
+            let switch_owed_direct = prev_state.pending_degraded_direct_teardown
+                || switch_shared_owed_direct_seq.is_some()
+                || (from_degraded_direct
+                    && (prev_state.degraded_to_direct_by_guard || fallback_inner_is_direct));
+            let pending_plan = super::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: super::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: prev_state.ownership_seq,
+                inhibitions: ordinary_pending_inhibit.into_iter().collect(),
+                owned_graces: pre_owned_graces,
+                hard_drain_entries: preview_hard_drain_relays
+                    .iter()
+                    .filter(|n| n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                    .map(|n| super::chain_runtime::PendingHardDrainEntry {
+                        relay_name: n.clone(),
+                        was_active_before: pre_active_carriers.contains(n.as_str()),
+                        observed_at: switch_observed_at,
+                        dial_fingerprint: relay_lookup
+                            .get(n.as_str())
+                            .map(|r| commands::preaccel_relay_endpoint_fingerprint(r)),
+                    })
+                    .collect(),
+                restore_prior_direct: if switch_owed_direct {
+                    super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+                } else {
+                    super::chain_runtime::RestorePriorDirectKind::None
+                },
+                owed_direct_teardown: switch_owed_direct,
+                drain_retry_count: 0,
+                created_at: Some(switch_observed_at),
+            };
+            match select_guard_target_confirmed_with_plan(
                 st,
                 controller,
                 to_relay,
-                ordinary_pending_inhibit,
+                pending_plan,
             )
             .await
             {
-                Ok(confirmed_inhibit) => {
+                Ok((confirmed_plan, confirmed_version)) => {
+                    let (confirmed_inhibit, confirmed_graces) = match confirmed_plan {
+                        Some(p) => (
+                            p.inhibitions
+                                .into_iter()
+                                .find(|inh| inh.expected_target == *to_relay),
+                            p.owned_graces,
+                        ),
+                        None => (None, Vec::new()),
+                    };
                     let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
                             &mut guard_state.drained_degraded_relays,
                             &snapshot,
                             &decision,
-                            &lb_members,
+                            active_lb_for_switch,
                             &healthy_affinity_relays,
                             true,
                         );
@@ -4850,9 +7149,32 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         &unknown_domestic_relays,
                         &mut guard_state.drained_degraded_relays,
                     );
+                    let (mut hard_drain_relays, soft_grace_relays) =
+                        partition_guard_switch_drain_targets(
+                            faulty_relays.clone(),
+                            &snapshot.samples,
+                            &confirmed_failed_domestic_relays,
+                            &unknown_domestic_relays,
+                            &mut guard_state.drained_degraded_relays,
+                        );
+                    if switch_owed_direct
+                        && !hard_drain_relays
+                            .iter()
+                            .any(|n| n == PREACCEL_DEGRADED_DIRECT_TOKEN)
+                    {
+                        hard_drain_relays.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                    }
+                    let soft_grace_set: HashSet<&str> =
+                        soft_grace_relays.iter().map(String::as_str).collect();
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
+                    guard_state.last_observed_active_carriers =
+                        [to_relay.clone()].into_iter().collect();
+                    guard_state.direct_recovery_domestic_cursor = 0;
+                    guard_state.direct_recovery_e2e_cursor = 0;
+                    guard_state.ownership_seq = st.next_preaccel_guard_ownership_seq();
+                    guard_state.ownership_session_id = version.core_session_id;
                     let mut departed_hints: Vec<&str> = Vec::new();
-                    if from_degraded_direct {
+                    if from_degraded_direct || switch_owed_direct {
                         departed_hints.push("DIRECT");
                     } else {
                         for cand in [
@@ -4868,19 +7190,22 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         .into_iter()
                         .flatten()
                         {
-                            if is_relay_confirmed_faulty_for_cleanup(
-                                cand,
-                                &snapshot.samples,
-                                &confirmed_failed_domestic_relays,
-                                &unknown_domestic_relays,
-                            ) && !departed_hints.contains(&cand)
+                            if !soft_grace_set.contains(cand)
+                                && is_relay_confirmed_faulty_for_cleanup(
+                                    cand,
+                                    &snapshot.samples,
+                                    &confirmed_failed_domestic_relays,
+                                    &unknown_domestic_relays,
+                                )
+                                && !departed_hints.contains(&cand)
                             {
                                 departed_hints.push(cand);
                             }
                         }
                     }
-                    if !faulty_relays.is_empty() {
-                        let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
+                    if !hard_drain_relays.is_empty() {
+                        let pre_affected: HashSet<String> =
+                            hard_drain_relays.iter().cloned().collect();
                         st.reset_relay_path_storms_with_departed_list(
                             &pre_affected,
                             &departed_hints,
@@ -4893,27 +7218,154 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         &[],
                         Duration::from_secs(180),
                     );
-                    if !faulty_relays.is_empty() {
+                    let mut confirmed_soft_names: HashSet<String> = HashSet::new();
+                    for g in &confirmed_graces {
+                        if soft_grace_set.contains(g.departed_relay_name.as_str()) {
+                            if !st.confirm_preaccel_smooth_return_grace(g.grace_id, Some(to_relay)) {
+                                if g.is_soft_degraded_failover {
+                                    st.record_preaccel_soft_failover_grace(
+                                        confirmed_version.core_session_id,
+                                        g.departed_relay_name.clone(),
+                                        to_relay.clone(),
+                                    );
+                                } else {
+                                    st.record_preaccel_smooth_return_grace(
+                                        confirmed_version.core_session_id,
+                                        g.departed_relay_name.clone(),
+                                        to_relay.clone(),
+                                    );
+                                }
+                            }
+                            confirmed_soft_names.insert(g.departed_relay_name.clone());
+                        } else {
+                            st.remove_preaccel_smooth_return_grace(g.grace_id);
+                        }
+                    }
+                    for soft_name in &soft_grace_relays {
+                        if !confirmed_soft_names.contains(soft_name) {
+                            st.record_preaccel_soft_failover_grace(
+                                confirmed_version.core_session_id,
+                                soft_name.clone(),
+                                to_relay.clone(),
+                            );
+                        }
+                    }
+                    // Only retire stale confirmed grace on the active landing carrier `to_relay`
+                    // up front; departed hard relays retire ONLY after the version-fenced drain
+                    // positively settles!
+                    if st.is_routing_version(confirmed_version) {
+                        st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                            confirmed_version.core_session_id,
+                            std::slice::from_ref(to_relay),
+                            switch_observed_at,
+                        );
+                    }
+                    let mut hard_drain_outcome = DrainGuardOutcome::default();
+                    let switch_global_scope: HashSet<String> = departed_hints
+                        .iter()
+                        .filter(|n| **n != "DIRECT")
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    if !hard_drain_relays.is_empty() {
                         let drain_label = if from_degraded_direct {
                             format!("国内提速已从临时降级 DIRECT 恢复并切至「{to_relay}」")
                         } else {
                             format!("运行时看门狗熔断切备至「{to_relay}」")
                         };
-                        let closed = drain_guard_zombie_connections_for_faulty_relays(
+                        let switch_hard_cutoffs: HashMap<String, Option<Instant>> = hard_drain_relays
+                            .iter()
+                            .filter(|n| n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                            .map(|n| (n.clone(), Some(switch_observed_at)))
+                            .collect();
+                        hard_drain_outcome = drain_guard_zombie_connections_for_faulty_relays(
                             st,
-                            &faulty_relays,
+                            &hard_drain_relays,
                             keep_relay.as_deref(),
                             &healthy_affinity_relays,
                             &drain_label,
-                            from_faulty_relay || from_degraded_direct,
+                            from_faulty_relay || from_degraded_direct || switch_owed_direct,
+                            !affinity_protection_known,
                             &departed_hints,
-                            None,
-                            None,
+                            Some((confirmed_version, &switch_hard_cutoffs)),
+                            if affinity_protection_known {
+                                Some(&mut guard_state.drained_degraded_relays)
+                            } else {
+                                None
+                            },
+                            Some(&switch_global_scope),
                         )
                         .await;
-                        if closed > 0 && (from_faulty_relay || from_degraded_direct) {
-                            if from_faulty_relay {
-                                guard_state.last_hold_drain_at = Some(Instant::now());
+                        if !affinity_protection_known {
+                            for r in &hard_drain_relays {
+                                if r != PREACCEL_DEGRADED_DIRECT_TOKEN {
+                                    guard_state.drained_degraded_relays.remove(r);
+                                }
+                            }
+                        }
+                        if hard_drain_outcome.closed_concrete > 0 && from_faulty_relay {
+                            guard_state.last_hold_drain_at = Some(Instant::now());
+                        }
+                        if st.is_routing_version(confirmed_version)
+                            && !hard_drain_outcome.settled_concrete_relays.is_empty()
+                        {
+                            st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                                confirmed_version.core_session_id,
+                                &hard_drain_outcome.settled_concrete_relays,
+                                switch_observed_at,
+                            );
+                        }
+                        let settled_set: HashSet<&str> = hard_drain_outcome
+                            .settled_concrete_relays
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        if hard_drain_outcome.had_concrete_error
+                            || !st.is_routing_version(confirmed_version)
+                        {
+                            let unsettled_entries: Vec<
+                                super::chain_runtime::PendingHardDrainEntry,
+                            > = hard_drain_relays
+                                .iter()
+                                .filter(|n| {
+                                    n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN
+                                        && !settled_set.contains(n.as_str())
+                                })
+                                .map(|n| super::chain_runtime::PendingHardDrainEntry {
+                                    relay_name: n.clone(),
+                                    was_active_before: pre_active_carriers.contains(n.as_str()),
+                                    observed_at: switch_observed_at,
+                                    dial_fingerprint: relay_lookup
+                                        .get(n.as_str())
+                                        .map(|r| commands::preaccel_relay_endpoint_fingerprint(r)),
+                                })
+                                .collect();
+                            if !unsettled_entries.is_empty() {
+                                st.chain_runtime.enqueue_deferred_hard_drain_debt(
+                                    confirmed_version.core_session_id,
+                                    unsettled_entries,
+                                    0,
+                                );
+                            }
+                        }
+                        if switch_owed_direct {
+                            if hard_drain_outcome.settled_degraded_direct
+                                && st.is_routing_version(confirmed_version)
+                            {
+                                guard_state.pending_degraded_direct_teardown = false;
+                                if let Some(settled_seq) = switch_shared_owed_direct_seq {
+                                    st.chain_runtime
+                                        .clear_owed_degraded_direct_teardown_if_at_most(
+                                            confirmed_version.core_session_id,
+                                            settled_seq,
+                                        );
+                                }
+                            } else {
+                                guard_state.pending_degraded_direct_teardown = true;
+                                st.chain_runtime
+                                    .mark_owed_degraded_direct_teardown_with_seq(
+                                        confirmed_version.core_session_id,
+                                        st.next_preaccel_guard_ownership_seq(),
+                                    );
                             }
                         }
                     }
@@ -4934,16 +7386,28 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             }
                         }
                     }
-                    st.log_app_event(
-                        "warning",
-                        "国内提速",
-                        &format!(
-                            "运行时看门狗熔断切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；已启用 {} 秒防乒乓冷却{inhibit_suffix}）",
-                            PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
-                        ),
-                    );
+                    let from_soft_grace_only =
+                        from_faulty_relay && soft_grace_set.contains(from_target.as_str());
+                    if from_soft_grace_only {
+                        st.log_app_event(
+                            "info",
+                            "国内提速",
+                            &format!(
+                                "运行时看门狗温和切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；旧中转延迟正常且未塌陷，仅新连接切往健康备线，保留在途长流 5 分钟平滑排空；已启用 {} 秒防乒乓冷却{inhibit_suffix}）",
+                                PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
+                            ),
+                        );
+                    } else {
+                        st.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "运行时看门狗熔断切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；已启用 {} 秒防乒乓冷却{inhibit_suffix}）",
+                                PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
+                            ),
+                        );
+                    }
                     st.record_preaccel_auto_switch_at();
-                    st.clear_preaccel_smooth_return_grace();
                     for faulty_name in &faulty_relays {
                         if let Some(relay) = relay_lookup.get(faulty_name.as_str()) {
                             st.reset_preaccel_high_priority_healthy_streak(&relay.id);
@@ -4955,16 +7419,27 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    let from_confirmed_faulty = from_faulty_relay
+                    // Only emit `MitigatedFaultyRelay` (which clears global overseas silent-drop
+                    // & storm evidence) when EITHER the departed active carrier itself had a
+                    // confirmed hard fault OR concrete zombie connections were actually closed
+                    // cleanly (`closed_concrete > 0 && !had_concrete_error`). A 0-connection empty
+                    // sweep of an unrelated backup relay during a soft failover MUST return
+                    // `SmoothRestored` so live overseas fault evidence is never wiped!
+                    let actually_closed_hard_concrete = hard_drain_outcome.closed_global_concrete > 0
+                        && !hard_drain_outcome.had_concrete_error;
+                    let from_confirmed_hard_fault = from_faulty_relay
+                        && !from_soft_grace_only
                         && (confirmed_failed_domestic_relays.contains(from_target.as_str())
                             || snapshot.samples.iter().any(|s| {
                                 s.proxy_name == *from_target
                                     && (s.e2e_blackhole
-                                        || s.throughput_degraded
+                                        || s.throughput_collapsed
                                         || s.live_delay_ms
-                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
+                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+                                        || (s.live_delay_ms.is_none()
+                                            && !unknown_domestic_relays.contains(&s.proxy_name)))
                             }));
-                    if from_confirmed_faulty {
+                    if from_confirmed_hard_fault || actually_closed_hard_concrete {
                         PreAccelGuardTickOutcome::MitigatedFaultyRelay
                     } else {
                         PreAccelGuardTickOutcome::SmoothRestored
@@ -4979,16 +7454,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             "运行时看门狗尝试切备（{from_target} -> {to_relay}）失败：{err}"
                         ),
                     );
-                    let from_confirmed_faulty = from_faulty_relay
+                    let from_confirmed_hard_fault = from_faulty_relay
                         && (confirmed_failed_domestic_relays.contains(from_target.as_str())
                             || snapshot.samples.iter().any(|s| {
                                 s.proxy_name == *from_target
                                     && (s.e2e_blackhole
-                                        || s.throughput_degraded
+                                        || s.throughput_collapsed
                                         || s.live_delay_ms
-                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
+                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+                                        || (s.live_delay_ms.is_none()
+                                            && !unknown_domestic_relays.contains(&s.proxy_name)))
                             }));
-                    if from_confirmed_faulty {
+                    if from_confirmed_hard_fault {
                         PreAccelGuardTickOutcome::FaultyRelayObserved
                     } else {
                         if let Some(ticket) = due_wave_ticket
@@ -5014,12 +7491,34 @@ async fn maybe_run_preaccel_guard_tick_inner(
             from_target,
             reason,
         } => {
-            match select_guard_target_confirmed(st, controller, "DIRECT").await {
+            match select_guard_target_confirmed(
+                st,
+                controller,
+                "DIRECT",
+                guard_state.ownership_seq,
+            )
+            .await
+            {
                 Ok(()) => {
+                    // Separate candidate selection from scope-settled cache writes: when the
+                    // affinity protection domain is unknown, NEVER pre-populate
+                    // `guard_state.drained_degraded_relays` with concrete relays because this tick
+                    // will only sweep global-scope chains (preserving affinity safety while
+                    // keeping broken affinity relays eligible once affinity queries recover).
+                    let mut scratch_drained = if affinity_protection_known {
+                        HashSet::new()
+                    } else {
+                        guard_state.drained_degraded_relays.clone()
+                    };
+                    let drained_target = if affinity_protection_known {
+                        &mut guard_state.drained_degraded_relays
+                    } else {
+                        &mut scratch_drained
+                    };
                     let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
-                            &mut guard_state.drained_degraded_relays,
+                            drained_target,
                             &snapshot,
                             &decision,
                             &lb_members,
@@ -5033,7 +7532,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         &snapshot.samples,
                         &confirmed_failed_domestic_relays,
                         &unknown_domestic_relays,
-                        &mut guard_state.drained_degraded_relays,
+                        drained_target,
                     );
                     let mut departed_hints: Vec<&str> = Vec::new();
                     for cand in [
@@ -5079,6 +7578,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         );
                     }
                     guard_state.last_observed_actual_relay = None;
+                    guard_state.last_observed_active_carriers.clear();
+                    guard_state.direct_recovery_domestic_cursor = 0;
+                    guard_state.direct_recovery_e2e_cursor = 0;
+                    guard_state.ownership_seq = st.next_preaccel_guard_ownership_seq();
+                    guard_state.ownership_session_id = version.core_session_id;
+                    guard_state.pending_degraded_direct_teardown = false;
+                    st.chain_runtime
+                        .clear_owed_degraded_direct_teardown(version.core_session_id);
                     st.clear_active_relay_throughput_audit();
                     st.chain_runtime.update_relay_selection(
                         None,
@@ -5088,19 +7595,36 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         Duration::from_secs(180),
                     );
                     if !faulty_relays.is_empty() {
-                        drain_guard_zombie_connections_for_faulty_relays(
+                        let _ = drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
                             &healthy_affinity_relays,
                             "国内提速全池中转不可达已降级 DIRECT",
                             true,
+                            !affinity_protection_known,
                             &departed_hints,
                             None,
+                            if affinity_protection_known {
+                                Some(&mut guard_state.drained_degraded_relays)
+                            } else {
+                                None
+                            },
                             None,
                         )
                         .await;
                     }
+                    if !affinity_protection_known {
+                        guard_state
+                            .drained_degraded_relays
+                            .remove(PREACCEL_DEGRADED_DIRECT_TOKEN);
+                        for r in &faulty_relays {
+                            if r != PREACCEL_DEGRADED_DIRECT_TOKEN {
+                                guard_state.drained_degraded_relays.remove(r);
+                            }
+                        }
+                    }
+                    st.bump_preaccel_health_publish_epoch();
                     st.record_preaccel_auto_switch_at();
                     st.clear_preaccel_smooth_return_grace();
                     for relay in &enabled_relays {
@@ -5136,96 +7660,101 @@ async fn maybe_run_preaccel_guard_tick_inner(
             recovered_delay_ms,
             reason,
         } => {
-            match select_guard_target_confirmed(st, controller, PREACCEL_FALLBACK_GROUP).await {
-                Ok(()) => {
-                    // Smooth recovery from a healthy pinned backup relay never severs connections,
-                    // whereas recovering from temporary degraded `DIRECT` MUST drain trapped
-                    // overseas tunnels (`DIRECT` + `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP`)
-                    // so H2 pools immediately move back onto the recovered domestic relay.
-                    let (faulty_relays, keep_relay) =
-                        detect_zombie_relays_to_drain_after_tick_with_context(
-                            prev_observed_actual_relay.as_deref(),
-                            &mut guard_state.drained_degraded_relays,
-                            &snapshot,
-                            &decision,
-                            &lb_members,
-                            &healthy_affinity_relays,
-                            false,
-                        );
-                    guard_state.last_observed_actual_relay = if fallback_is_lb {
-                        None
-                    } else if from_target.trim().eq_ignore_ascii_case("DIRECT") {
-                        // Prefer the actual healthy fallback head when present so live runtime
-                        // selection tracking matches what `PREACCEL_FALLBACK_GROUP` really routes
-                        // through instead of a lower-priority relay with slightly lower RTT.
-                        snapshot
-                            .fallback_group_now
-                            .as_deref()
-                            .filter(|fb_name| {
-                                !is_control_proxy_entry(fb_name)
-                                    && snapshot
-                                        .samples
-                                        .iter()
-                                        .find(|s| s.proxy_name == *fb_name)
-                                        .is_some_and(|s| !is_live_sample_faulty(s))
-                            })
-                            .map(str::to_string)
-                            .or_else(|| Some(recovered_relay.clone()))
-                    } else {
-                        snapshot
-                            .fallback_group_now
-                            .clone()
-                            .or_else(|| Some(recovered_relay.clone()))
-                    };
-                    let departed_hints: Vec<&str> =
-                        if from_target.trim().eq_ignore_ascii_case("DIRECT") {
-                            vec!["DIRECT"]
-                        } else {
-                            Vec::new()
-                        };
-                    if !faulty_relays.is_empty() {
-                        let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
-                        st.reset_relay_path_storms_with_departed_list(
-                            &pre_affected,
-                            &departed_hints,
-                        );
+            let prior_direct = if from_target.trim().eq_ignore_ascii_case("DIRECT") {
+                if prev_state.degraded_to_direct_by_guard {
+                    super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+                } else {
+                    super::chain_runtime::RestorePriorDirectKind::ManualOuterDirect
+                }
+            } else {
+                super::chain_runtime::RestorePriorDirectKind::None
+            };
+            let restore_owed_direct = prev_state.pending_degraded_direct_teardown
+                || st
+                    .chain_runtime
+                    .has_owed_degraded_direct_teardown(version.core_session_id)
+                || matches!(
+                    prior_direct,
+                    super::chain_runtime::RestorePriorDirectKind::GuardOuterDirect
+                );
+            match select_guard_target_confirmed_for_restore(
+                st,
+                controller,
+                PREACCEL_FALLBACK_GROUP,
+                prior_direct,
+                restore_owed_direct,
+                guard_state.ownership_seq,
+            )
+            .await
+            {
+                Ok(confirmed_version) => {
+                    let post_restore_observed_at = Instant::now();
+                    let post_restore_inner =
+                        read_post_restore_inner_state(controller, Duration::from_millis(600)).await;
+                    // Strictly verify the POST-CONFIRMATION routing version after the async inner
+                    // readback before settling — never settle on a stale pre-write `version`!
+                    if !st.is_routing_version(confirmed_version) {
+                        guard_state.last_switch_at = prev_state.last_switch_at;
+                        guard_state.last_switch_was_restore = prev_state.last_switch_was_restore;
+                        if restore_owed_direct {
+                            guard_state.pending_degraded_direct_teardown = true;
+                            st.chain_runtime
+                                .mark_owed_degraded_direct_teardown_with_seq(
+                                    confirmed_version.core_session_id,
+                                    st.next_preaccel_guard_ownership_seq(),
+                                );
+                        }
+                        return PreAccelGuardTickOutcome::Noop;
                     }
-                    st.chain_runtime.update_relay_selection(
-                        guard_state.last_observed_actual_relay.clone(),
-                        false,
-                        false,
-                        &[],
-                        Duration::from_secs(180),
-                    );
-                    if !faulty_relays.is_empty() {
-                        drain_guard_zombie_connections_for_faulty_relays(
-                            st,
-                            &faulty_relays,
-                            keep_relay.as_deref(),
-                            &healthy_affinity_relays,
+                    let is_confirmed_direct =
+                        matches!(&post_restore_inner, PostRestoreInnerState::ConfirmedDirect);
+                    let is_unreadable =
+                        matches!(&post_restore_inner, PostRestoreInnerState::Unreadable);
+                    let restore_origin_seq = guard_state.ownership_seq;
+                    let outcome = settle_restore_fallback_inner_state(
+                        st,
+                        confirmed_version,
+                        guard_state,
+                        post_restore_inner,
+                        prior_direct,
+                        restore_owed_direct,
+                        prev_state.last_switch_at,
+                        prev_state.last_switch_was_restore,
+                        &healthy_affinity_relays,
+                        post_restore_observed_at,
+                        0,
+                        restore_origin_seq,
+                    )
+                    .await;
+                    if is_confirmed_direct {
+                        st.log_app_event(
+                            "warning",
+                            "国内提速",
                             &format!(
-                                "国内提速中转已恢复（{recovered_relay}）并切回「{PREACCEL_FALLBACK_GROUP}」"
+                                "已将国内提速外层交还「{PREACCEL_FALLBACK_GROUP}」，但实测内层仍停留在 DIRECT，暂不清理在用 DIRECT 隧道且不提交恢复冷却待下轮自动脱困"
                             ),
-                            true,
-                            &departed_hints,
-                            None,
-                            None,
-                        )
-                        .await;
+                        );
+                    } else if is_unreadable {
+                        st.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "已将国内提速外层交还「{PREACCEL_FALLBACK_GROUP}」，但内层载体回读暂不可用，已挂起对账待核验且未提交恢复标记"
+                            ),
+                        );
+                    } else {
+                        st.log_app_event(
+                            "info",
+                            "国内提速",
+                            &format!(
+                                "国内提速中转已恢复健康（{recovered_relay} 实测 {recovered_delay_ms} ms），已从「{from_target}」平滑切回「{PREACCEL_FALLBACK_GROUP}」（{reason}）"
+                            ),
+                        );
                     }
-                    st.record_preaccel_auto_switch_at();
-                    st.clear_preaccel_smooth_return_grace();
-                    st.log_app_event(
-                        "info",
-                        "国内提速",
-                        &format!(
-                            "国内提速中转已恢复健康（{recovered_relay} 实测 {recovered_delay_ms} ms），已从「{from_target}」平滑切回「{PREACCEL_FALLBACK_GROUP}」（{reason}）"
-                        ),
-                    );
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    PreAccelGuardTickOutcome::SmoothRestored
+                    outcome
                 }
                 Err(err) => {
                     *guard_state = prev_state;
@@ -5254,6 +7783,18 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms,
             throughput_degraded,
+            throughput_collapsed: throughput_degraded,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        }
+    }
+
+    fn soft_degraded_sample(name: &str, live_delay_ms: u64) -> RelayLiveSample {
+        RelayLiveSample {
+            proxy_name: name.into(),
+            live_delay_ms: Some(live_delay_ms),
+            throughput_degraded: true,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole: false,
         }
@@ -7607,6 +10148,9 @@ mod tests {
                 new_relay_name: "Relay-P2".to_string(),
                 started_at: now,
                 grace_duration: Duration::from_secs(1800),
+                expires_at: now + Duration::from_secs(1800),
+                is_soft_degraded_failover: false,
+                is_confirmed: true,
             },
             crate::commands::PreAccelSmoothReturnGrace {
                 id: 2,
@@ -7615,6 +10159,9 @@ mod tests {
                 new_relay_name: "Relay-P1".to_string(),
                 started_at: now,
                 grace_duration: Duration::from_secs(1800),
+                expires_at: now + Duration::from_secs(1800),
+                is_soft_degraded_failover: false,
+                is_confirmed: true,
             },
         ];
         // Case 1: Single 125ms latency spike on smoothly departed P2 & P3 -> MUST preserve BOTH.
@@ -7664,6 +10211,242 @@ mod tests {
             &graces,
         );
         assert_eq!(kept_bh, vec!["Relay-P2".to_string()]);
+
+        // Case 3: Mild non-collapsed throughput dip (2.35M / 17.5M, 20ms) on gracefully departed P2
+        //         MUST stay protected during grace and be removed from `drained_degraded_relays`.
+        let mut drained_soft: HashSet<String> = ["Relay-P2".to_string()].into_iter().collect();
+        let kept_soft = filter_hold_drain_targets_for_smooth_return_grace(
+            vec!["Relay-P2".to_string()],
+            &[sample("Relay-P1", Some(18), false), soft_degraded_sample("Relay-P2", 20)],
+            &mut drained_soft,
+            &graces,
+        );
+        assert!(
+            kept_soft.is_empty(),
+            "mild non-collapsed throughput dip must preserve live streams during grace window"
+        );
+        assert!(!drained_soft.contains("Relay-P2"));
+
+        // Case 4: Once gracefully departed P2 deteriorates into throughput collapse (< 1.0 Mbps),
+        //         it MUST immediately break through BOTH grace AND 120s anti-ping-pong cooldown!
+        let mut drained_col: HashSet<String> = HashSet::new();
+        let col_samples = vec![sample("Relay-P1", Some(18), false), sample("Relay-P2", Some(20), true)];
+        let kept_col = filter_hold_drain_targets_for_smooth_return_grace(
+            vec!["Relay-P2".to_string()],
+            &col_samples,
+            &mut drained_col,
+            &graces,
+        );
+        assert_eq!(kept_col, vec!["Relay-P2".to_string()]);
+        let after_cooldown = apply_hold_anti_pingpong_filter_with_hard_context(
+            kept_col,
+            &col_samples,
+            &mut drained_col,
+            Some(now - Duration::from_secs(30)),
+            now,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            after_cooldown,
+            vec!["Relay-P2".to_string()],
+            "throughput collapse MUST break through 120s Hold anti-ping-pong cooldown too"
+        );
+
+        // Case 5: Missing latency caused solely by an `Unknown` probe MUST NOT override grace or
+        //         anti-ping-pong cooldown, whereas explicit `confirmed_failed` (even if unsampled)
+        //         MUST break through immediately.
+        let mut drained_unk: HashSet<String> = ["Relay-P2".to_string()].into_iter().collect();
+        let unk_set = HashSet::from(["Relay-P2".to_string()]);
+        let kept_unk = filter_hold_drain_targets_for_smooth_return_grace_with_context(
+            vec!["Relay-P2".to_string()],
+            &[sample("Relay-P1", Some(18), false), sample("Relay-P2", None, false)],
+            &mut drained_unk,
+            &graces,
+            &HashSet::new(),
+            &unk_set,
+            &HashSet::new(),
+        );
+        assert!(kept_unk.is_empty(), "Unknown probe timeout must NOT break through grace");
+        assert!(!drained_unk.contains("Relay-P2"));
+
+        let mut drained_cf: HashSet<String> = HashSet::new();
+        let cf_set = HashSet::from(["Relay-P2".to_string()]);
+        let kept_cf = filter_hold_drain_targets_for_smooth_return_grace_with_context(
+            vec!["Relay-P2".to_string()],
+            &[sample("Relay-P1", Some(18), false)],
+            &mut drained_cf,
+            &graces,
+            &cf_set,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(kept_cf, vec!["Relay-P2".to_string()]);
+
+        // Case 6: 5-minute soft-degraded failover grace (`is_soft_degraded_failover: true`):
+        //         - Single 130ms spike stays protected;
+        //         - 2 consecutive >=120ms ticks OR single >=500ms spike breaks through immediately;
+        //         - Healthy 30m smooth-return grace (`is_soft_degraded_failover: false`) stays
+        //           immune even to 2 consecutive 130ms spikes.
+        let soft_graces = vec![
+            crate::commands::PreAccelSmoothReturnGrace {
+                id: 10,
+                core_session_id: 1,
+                departed_relay_name: "Relay-Soft".to_string(),
+                new_relay_name: "Relay-P1".to_string(),
+                started_at: now,
+                grace_duration: crate::commands::PREACCEL_SOFT_FAILOVER_GRACE_DURATION,
+                expires_at: now + crate::commands::PREACCEL_SOFT_FAILOVER_GRACE_DURATION,
+                is_soft_degraded_failover: true,
+                is_confirmed: true,
+            },
+            crate::commands::PreAccelSmoothReturnGrace {
+                id: 11,
+                core_session_id: 1,
+                departed_relay_name: "Relay-HealthySmooth".to_string(),
+                new_relay_name: "Relay-P1".to_string(),
+                started_at: now,
+                grace_duration: Duration::from_secs(1800),
+                expires_at: now + Duration::from_secs(1800),
+                is_soft_degraded_failover: false,
+                is_confirmed: true,
+            },
+        ];
+        let mut streaks: HashMap<u64, (u64, u32)> = HashMap::new();
+        let spike_130 = vec![
+            soft_degraded_sample("Relay-Soft", 130),
+            sample("Relay-HealthySmooth", Some(130), false),
+        ];
+        let ov1 = update_grace_high_latency_streaks(&mut streaks, 1, &spike_130, &soft_graces);
+        assert!(ov1.is_empty(), "single 130ms tick must not override soft failover grace");
+        // Missing/Unknown sample in between MUST reset consecutive adjacency so non-adjacent
+        // 130ms spikes do not falsely count as 2 consecutive rounds.
+        let ov_gap = update_grace_high_latency_streaks(
+            &mut streaks,
+            2,
+            &[sample("Relay-Soft", None, true)],
+            &soft_graces,
+        );
+        assert!(ov_gap.is_empty());
+        let ov_after_gap =
+            update_grace_high_latency_streaks(&mut streaks, 3, &spike_130, &soft_graces);
+        assert!(
+            ov_after_gap.is_empty(),
+            "non-adjacent 130ms across Unknown/missing sample must restart streak at 1"
+        );
+        // Skipped/aborted intermediate tick (tick_seq jumps 3 -> 5) MUST ALSO break adjacency!
+        let ov_after_skip =
+            update_grace_high_latency_streaks(&mut streaks, 5, &spike_130, &soft_graces);
+        assert!(
+            ov_after_skip.is_empty(),
+            "non-adjacent 130ms across aborted intermediate tick (3 -> 5) must restart streak at 1"
+        );
+        // Truly adjacent completed tick (5 -> 6) triggers sustained override.
+        let ov2 = update_grace_high_latency_streaks(&mut streaks, 6, &spike_130, &soft_graces);
+        assert!(ov2.contains("Relay-Soft"), "2 adjacent >=120ms ticks must override soft failover grace");
+        assert!(
+            !ov2.contains("Relay-HealthySmooth"),
+            "30m healthy smooth-return grace must stay immune to 130ms jitter"
+        );
+        // Recycled grace ID (same relay name, brand-new grace.id = 99) MUST NOT inherit old streak!
+        let mut recycled = soft_graces.clone();
+        recycled[0].id = 99;
+        let ov_recycled =
+            update_grace_high_latency_streaks(&mut streaks, 7, &spike_130, &recycled);
+        assert!(
+            ov_recycled.is_empty(),
+            "new grace generation ID must start fresh streak instead of inheriting old grace streak"
+        );
+        streaks.clear();
+        let extreme_550 = vec![soft_degraded_sample("Relay-Soft", 550)];
+        let ov_ext =
+            update_grace_high_latency_streaks(&mut streaks, 8, &extreme_550, &soft_graces);
+        assert!(ov_ext.contains("Relay-Soft"), "single >=500ms extreme latency must immediately override soft grace");
+    }
+
+    #[test]
+    fn fixed_selector_hold_safety_net_drains_collapsed_or_blackholed_but_spares_soft_low_speed() {
+        let mut bh = soft_degraded_sample("Relay-BH", 22);
+        bh.e2e_blackhole = true;
+        let snapshot = PreAccelGuardSnapshot {
+            select_target: "Relay-Active".to_string(),
+            effective_relay_name: Some("Relay-Active".to_string()),
+            fallback_group_now: None,
+            samples: vec![
+                sample("Relay-Active", Some(20), false),
+                soft_degraded_sample("Relay-Soft", 22),
+                sample("Relay-Collapsed", Some(24), true),
+                bh,
+                sample("Relay-Dead", None, false),
+            ],
+        };
+        let mut drained = HashSet::new();
+        let (targets, keep) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Relay-Active"),
+            &mut drained,
+            &snapshot,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(keep.as_deref(), Some("Relay-Active"));
+        assert!(targets.contains(&"Relay-Collapsed".to_string()));
+        assert!(targets.contains(&"Relay-BH".to_string()));
+        assert!(targets.contains(&"Relay-Dead".to_string()));
+        assert!(
+            !targets.contains(&"Relay-Soft".to_string()),
+            "fixed-selector Hold safety net must spare non-collapsed soft low-speed relays"
+        );
+    }
+
+    #[test]
+    fn guard_switch_partition_spares_soft_low_speed_and_drains_collapse_high_latency_or_blackhole() {
+        let mut bh = soft_degraded_sample("Relay-BH", 22);
+        bh.e2e_blackhole = true;
+        let samples = vec![
+            soft_degraded_sample("Relay-Soft", 20),
+            sample("Relay-Collapsed", Some(20), true),
+            soft_degraded_sample("Relay-HighLat", 140),
+            bh,
+            sample("Relay-Dead", None, false),
+        ];
+        let mut drained: HashSet<String> = [
+            "Relay-Soft".to_string(),
+            "Relay-Collapsed".to_string(),
+            "Relay-HighLat".to_string(),
+            "Relay-BH".to_string(),
+            "Relay-Dead".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let (hard, soft) = partition_guard_switch_drain_targets(
+            vec![
+                "Relay-Soft".to_string(),
+                "Relay-Collapsed".to_string(),
+                "Relay-HighLat".to_string(),
+                "Relay-BH".to_string(),
+                "Relay-Dead".to_string(),
+                PREACCEL_DEGRADED_DIRECT_TOKEN.to_string(),
+            ],
+            &samples,
+            &HashSet::from(["Relay-Dead".to_string()]),
+            &HashSet::new(),
+            &mut drained,
+        );
+        assert_eq!(soft, vec!["Relay-Soft".to_string()]);
+        assert!(!drained.contains("Relay-Soft"));
+        assert_eq!(
+            hard,
+            vec![
+                "Relay-Collapsed".to_string(),
+                "Relay-HighLat".to_string(),
+                "Relay-BH".to_string(),
+                "Relay-Dead".to_string(),
+                PREACCEL_DEGRADED_DIRECT_TOKEN.to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -7834,18 +10617,25 @@ mod tests {
         });
 
         let mut already_closed = HashSet::new();
-        let hard_dead = HashSet::new();
+        let hard_dead: HashMap<String, Option<Instant>> = HashMap::new();
         let healthy_aff = HashSet::new();
-        let (closed, skipped) = close_guard_zombie_connections_once(
+        let pass_out = close_guard_zombie_connections_once(
             &state,
             &["Relay-B".to_string(), "Relay-A".to_string()],
             Some("Relay-P1"),
             &healthy_aff,
             &mut already_closed,
             false,
-            Some((version, &hard_dead)),
+            Some((
+                version,
+                state.routing_transition_seq_if_current(version).unwrap_or(0),
+                &hard_dead,
+            )),
+            None,
         )
         .await;
+        let closed = pass_out.closed;
+        let skipped = pass_out.grace_or_version_skipped;
         srv.abort();
 
         let sent = deleted_ids.lock().unwrap().clone();
@@ -7878,6 +10668,7 @@ mod tests {
                     proxy_name: "Ali-SH-443".to_string(),
                     live_delay_ms: Some(42),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -7885,6 +10676,7 @@ mod tests {
                     proxy_name: "Ali-HZ-443".to_string(),
                     live_delay_ms: Some(46),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -7971,6 +10763,7 @@ mod tests {
                 proxy_name: "Relay-A".to_string(),
                 live_delay_ms: Some(25),
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -7978,6 +10771,7 @@ mod tests {
                 proxy_name: "Relay-B".to_string(),
                 live_delay_ms: Some(30),
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -7985,6 +10779,7 @@ mod tests {
                 proxy_name: "Relay-C".to_string(),
                 live_delay_ms: Some(35),
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -8060,6 +10855,7 @@ mod tests {
             proxy_name: "Relay-D".to_string(),
             live_delay_ms: Some(28),
             throughput_degraded: false,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole: false,
         });
@@ -8232,6 +11028,7 @@ mod tests {
                     proxy_name: "Relay-A".to_string(),
                     live_delay_ms: Some(25),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -8239,6 +11036,7 @@ mod tests {
                     proxy_name: "Relay-B".to_string(),
                     live_delay_ms: Some(30),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -8246,6 +11044,7 @@ mod tests {
                     proxy_name: "Relay-C".to_string(),
                     live_delay_ms: None,
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -8275,6 +11074,9 @@ mod tests {
         // 6. Pending selector late reconciliation idempotency (P1-4):
         let rt = crate::watchdog::chain_runtime::ChainRuntime::default();
         let pin_info = crate::watchdog::chain_runtime::PendingSelectorInhibit {
+            attempt_id: 0,
+            expected_target: "Ali-HZ-443".into(),
+            departed_relay_name: "Ali-SH-443".into(),
             entry_key: "hk-ip4.example.com:14000".into(),
             relay_dial_keys: vec!["relay-sh@fp1".into()],
             recorded_at: Instant::now(),
@@ -8301,6 +11103,7 @@ mod tests {
                 proxy_name: "Relay-A".into(),
                 live_delay_ms: Some(25),
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -8308,6 +11111,7 @@ mod tests {
                 proxy_name: "Relay-B".into(),
                 live_delay_ms: None,
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -8315,6 +11119,7 @@ mod tests {
                 proxy_name: "Relay-C".into(),
                 live_delay_ms: None,
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             },
@@ -8408,6 +11213,7 @@ mod tests {
             proxy_name: "Relay-SoftUnk".into(),
             live_delay_ms: None,
             throughput_degraded: true,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole: false,
         }];
@@ -8486,6 +11292,7 @@ mod tests {
                     proxy_name: "Relay-A".into(),
                     live_delay_ms: Some(25),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -8493,6 +11300,7 @@ mod tests {
                     proxy_name: "Relay-B".into(),
                     live_delay_ms: Some(30),
                     throughput_degraded: false,
+                    throughput_collapsed: false,
                     low_down_debouncing: false,
                     e2e_blackhole: false,
                 },
@@ -8735,5 +11543,1832 @@ mod tests {
         assert!(good_empty_all.all_valid);
         assert!(good_empty_all.dialer_proxy_valid);
         assert_eq!(good_empty_all.dialer_proxy.as_deref(), Some("⚡ 国内预加速入口"));
+    }
+
+    #[test]
+    fn partition_guard_switch_drain_targets_keeps_mild_degraded_with_unknown_rtt_in_soft_grace() {
+        let mild_unknown = RelayLiveSample {
+            proxy_name: "Relay-Mild-Unknown".into(),
+            live_delay_ms: None,
+            throughput_degraded: true,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let collapsed_unknown = RelayLiveSample {
+            proxy_name: "Relay-Collapsed-Unknown".into(),
+            live_delay_ms: None,
+            throughput_degraded: true,
+            throughput_collapsed: true,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let samples = vec![mild_unknown, collapsed_unknown];
+        let unknown_relays: HashSet<String> = [
+            "Relay-Mild-Unknown".to_string(),
+            "Relay-Collapsed-Unknown".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let mut drained: HashSet<String> = [
+            "Relay-Mild-Unknown".to_string(),
+            "Relay-Collapsed-Unknown".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let (hard, soft) = partition_guard_switch_drain_targets(
+            vec![
+                "Relay-Mild-Unknown".into(),
+                "Relay-Collapsed-Unknown".into(),
+            ],
+            &samples,
+            &HashSet::new(),
+            &unknown_relays,
+            &mut drained,
+        );
+        assert_eq!(
+            soft,
+            vec!["Relay-Mild-Unknown".to_string()],
+            "mild non-collapsed throughput degradation with Unknown RTT must stay in soft grace"
+        );
+        assert_eq!(
+            hard,
+            vec!["Relay-Collapsed-Unknown".to_string()],
+            "collapsed relay must still enter hard drain even when RTT is Unknown"
+        );
+        assert!(!drained.contains("Relay-Mild-Unknown"));
+    }
+
+    #[test]
+    fn fallback_inner_direct_escapes_deadlock_in_case1_and_case3() {
+        let now = Instant::now();
+        let healthy_relay = RelayLiveSample {
+            proxy_name: "Relay-SH".into(),
+            live_delay_ms: Some(28),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let order = vec!["Relay-SH".to_string()];
+        let empty = HashSet::new();
+
+        // 1. Case 1 (outer DIRECT recovery) while Mihomo inner fallback is STILL DIRECT:
+        //    MUST SwitchToBackup directly onto Relay-SH rather than RestoreAutoFallback into DIRECT!
+        let mut g1 = PreAccelGuardState::default();
+        g1.degraded_to_direct_by_guard = true;
+        let snap1 = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: vec![healthy_relay.clone()],
+        };
+        let d1 = g1.evaluate_with_full_context_and_inner_direct(
+            &snap1,
+            &order,
+            &order,
+            false,
+            &[],
+            false,
+            true,
+            now,
+            None,
+            false,
+            false,
+            &empty,
+        );
+        assert!(
+            matches!(d1, PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Relay-SH"),
+            "Case 1 must pin healthy relay instead of restoring into inner-DIRECT fallback, got {d1:?}"
+        );
+
+        // 2. Case 3 (outer PREACCEL_FALLBACK_GROUP, inner fallback STILL DIRECT):
+        //    MUST escape DIRECT via SwitchToBackup instead of stalling forever in Hold!
+        let mut g3 = PreAccelGuardState::default();
+        g3.pending_degraded_direct_teardown = true;
+        let snap3 = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: vec![healthy_relay],
+        };
+        let d3 = g3.evaluate_with_full_context_and_inner_direct(
+            &snap3,
+            &order,
+            &order,
+            false,
+            &[],
+            false,
+            true,
+            now,
+            None,
+            false,
+            false,
+            &empty,
+        );
+        assert!(
+            matches!(d3, PreAccelGuardDecision::SwitchToBackup { ref from_target, ref to_relay, .. } if from_target == "DIRECT" && to_relay == "Relay-SH"),
+            "Case 3 must escape PREACCEL_FALLBACK_GROUP -> DIRECT deadlock, got {d3:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_restore_fallback_reverts_restore_flag_on_confirmed_direct_and_unreadable() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-restore-fourstate-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = std::sync::Arc::new(
+            catcloud_core::process_guard::JobGuard::new().expect("job guard"),
+        );
+        let state = AppState::new(paths, catcloud_core::models::AppConfig::default(), storage, job_guard);
+        // Simulate an active core session (`core_session_id >= 1`) so transitional `session == 0`
+        // slot guards do not reject pending selector queueing.
+        let mut ver = state.routing_snapshot().0;
+        ver.core_session_id = 1;
+        let aff = HashSet::new();
+        let prev_ts = Instant::now() - Duration::from_secs(300);
+
+        // 1. ConfirmedDirect: reverts premature last_switch_was_restore & last_switch_at, sets
+        //    pending_degraded_direct_teardown, keeps degraded_direct=true, returns Noop.
+        let mut guard = PreAccelGuardState {
+            last_switch_at: Some(Instant::now()),
+            last_switch_was_restore: true,
+            ..Default::default()
+        };
+        let out_direct = settle_restore_fallback_inner_state(
+            &state,
+            ver,
+            &mut guard,
+            PostRestoreInnerState::ConfirmedDirect,
+            crate::watchdog::chain_runtime::RestorePriorDirectKind::GuardOuterDirect,
+            true,
+            Some(prev_ts),
+            false,
+            &aff,
+            Instant::now(),
+            0,
+            0,
+        )
+        .await;
+        assert_eq!(out_direct, PreAccelGuardTickOutcome::Noop);
+        assert!(!guard.last_switch_was_restore);
+        assert_eq!(guard.last_switch_at, Some(prev_ts));
+        assert!(guard.pending_degraded_direct_teardown);
+        assert!(state.chain_runtime.last_known_degraded_direct());
+        guard.reset();
+        assert!(
+            !guard.pending_degraded_direct_teardown,
+            "PreAccelGuardState::reset must clear pending_degraded_direct_teardown across sessions"
+        );
+
+        // 2. Unreadable: likewise reverts restore flag & queues bounded retry plan!
+        let mut guard2 = PreAccelGuardState {
+            last_switch_at: Some(Instant::now()),
+            last_switch_was_restore: true,
+            ..Default::default()
+        };
+        let out_unreadable = settle_restore_fallback_inner_state(
+            &state,
+            ver,
+            &mut guard2,
+            PostRestoreInnerState::Unreadable,
+            crate::watchdog::chain_runtime::RestorePriorDirectKind::GuardOuterDirect,
+            true,
+            Some(prev_ts),
+            false,
+            &aff,
+            Instant::now(),
+            0,
+            0,
+        )
+        .await;
+        assert_eq!(out_unreadable, PreAccelGuardTickOutcome::Noop);
+        assert!(!guard2.last_switch_was_restore);
+        assert_eq!(guard2.last_switch_at, Some(prev_ts));
+        assert!(guard2.pending_degraded_direct_teardown);
+        assert_eq!(
+            state.chain_runtime.pending_selector(ver.core_session_id).as_deref(),
+            Some(PREACCEL_FALLBACK_GROUP)
+        );
+        // R7 regression (F1): LB worst-member change among still-active `{Relay-A, Relay-B}`
+        // MUST NOT enqueue still-active `Relay-A` as a departed zombie target!
+        let mut drained = HashSet::new();
+        let lb_snap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: Some("Relay-B".into()),
+            fallback_group_now: Some("Relay-B".into()),
+            samples: vec![
+                RelayLiveSample {
+                    proxy_name: "Relay-A".into(),
+                    live_delay_ms: Some(180),
+                    e2e_blackhole: false,
+                    throughput_degraded: false,
+                    throughput_collapsed: false,
+                    low_down_debouncing: false,
+                },
+                RelayLiveSample {
+                    proxy_name: "Relay-B".into(),
+                    live_delay_ms: Some(220),
+                    e2e_blackhole: false,
+                    throughput_degraded: false,
+                    throughput_collapsed: false,
+                    low_down_debouncing: false,
+                },
+            ],
+        };
+        let active_lb = vec!["Relay-A".to_string(), "Relay-B".to_string()];
+        let (lb_targets, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Relay-A"),
+            &mut drained,
+            &lb_snap,
+            &PreAccelGuardDecision::Hold,
+            &active_lb,
+            &HashSet::new(),
+            false,
+        );
+        assert!(
+            !lb_targets.iter().any(|t| t == "Relay-A"),
+            "still-active LB member `Relay-A` MUST NOT be targeted for zombie drain when only LB worst member changed, got {lb_targets:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r9_direct_recovery_domestic_window_rotates_on_hold_and_respects_manual_direct() {
+        let all_relays: Vec<String> = (0..10).map(|i| format!("Relay-{i}")).collect();
+        let mut guard = PreAccelGuardState {
+            degraded_to_direct_by_guard: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        // Tick 1 (domestic_cursor = 0): first 8 relays all time out domestically -> evaluate returns Hold.
+        let win0 = select_direct_recovery_domestic_window(&all_relays, true, guard.direct_recovery_domestic_cursor);
+        assert_eq!(win0, (0..8).map(|i| format!("Relay-{i}")).collect::<Vec<_>>());
+        let snap0 = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: win0
+                .iter()
+                .map(|name| RelayLiveSample {
+                    proxy_name: name.clone(),
+                    live_delay_ms: None,
+                    e2e_blackhole: false,
+                    throughput_degraded: false,
+                    throughput_collapsed: false,
+                    low_down_debouncing: false,
+                })
+                .collect(),
+        };
+        let dec0 = guard.evaluate_with_full_context_and_inner_direct(
+            &snap0,
+            &all_relays,
+            &all_relays,
+            false,
+            &[],
+            false,
+            false,
+            now,
+            None,
+            false,
+            false,
+            &HashSet::new(),
+        );
+        assert_eq!(dec0, PreAccelGuardDecision::Hold);
+        // Simulate `Hold` domestic cursor advance (leaving E2E cursor untouched).
+        guard.direct_recovery_domestic_cursor = guard.direct_recovery_domestic_cursor.wrapping_add(1);
+        assert_eq!(guard.direct_recovery_domestic_cursor, 1);
+        assert_eq!(guard.direct_recovery_e2e_cursor, 0);
+
+        // Tick 2 (domestic_cursor = 1): window wraps across tail relays Relay-8 & Relay-9!
+        let win1 = select_direct_recovery_domestic_window(&all_relays, true, guard.direct_recovery_domestic_cursor);
+        assert!(win1.iter().any(|r| r == "Relay-8") && win1.iter().any(|r| r == "Relay-9"));
+        let snap1 = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: win1
+                .iter()
+                .map(|name| RelayLiveSample {
+                    proxy_name: name.clone(),
+                    live_delay_ms: if name == "Relay-8" || name == "Relay-9" {
+                        Some(38)
+                    } else {
+                        None
+                    },
+                    e2e_blackhole: false,
+                    throughput_degraded: false,
+                    throughput_collapsed: false,
+                    low_down_debouncing: false,
+                })
+                .collect(),
+        };
+        let dec1 = guard.evaluate_with_full_context_and_inner_direct(
+            &snap1,
+            &all_relays,
+            &all_relays,
+            false,
+            &[],
+            false,
+            false,
+            now + Duration::from_secs(125),
+            None,
+            false,
+            false,
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(
+                dec1,
+                PreAccelGuardDecision::RestoreAutoFallback { ref recovered_relay, .. }
+                    if recovered_relay == "Relay-8" || recovered_relay == "Relay-9"
+            ),
+            "Tick 2 MUST escape DIRECT via rotated tail relay, got {dec1:?}"
+        );
+        // Also verify faulty `fallback_group_now` head picks `SwitchToBackup` onto rotated tail.
+        let mut guard_sw = PreAccelGuardState {
+            degraded_to_direct_by_guard: true,
+            direct_recovery_domestic_cursor: 1,
+            ..Default::default()
+        };
+        let snap1_faulty_head = PreAccelGuardSnapshot {
+            fallback_group_now: Some("Relay-0".into()),
+            ..snap1
+        };
+        let dec1_switch = guard_sw.evaluate_with_full_context_and_inner_direct(
+            &snap1_faulty_head,
+            &all_relays,
+            &all_relays,
+            false,
+            &[],
+            false,
+            false,
+            now + Duration::from_secs(125),
+            None,
+            false,
+            false,
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(
+                dec1_switch,
+                PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. }
+                    if to_relay == "Relay-8" || to_relay == "Relay-9"
+            ),
+            "Tick 2 with faulty fallback head MUST SwitchToBackup onto rotated tail relay, got {dec1_switch:?}"
+        );
+
+        // Explicit manual DIRECT (`in_direct_recovery_sampling == false`) MUST NOT rotate window.
+        let manual_win = select_direct_recovery_domestic_window(&all_relays, false, 3);
+        assert_eq!(manual_win, (0..8).map(|i| format!("Relay-{i}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn r9_degrade_to_direct_unknown_affinity_does_not_precache_concrete_relays() {
+        let mut real_drained = HashSet::new();
+        let snap_fault = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: Some("Relay-Dead".into()),
+            fallback_group_now: Some("Relay-Dead".into()),
+            samples: vec![RelayLiveSample {
+                proxy_name: "Relay-Dead".into(),
+                live_delay_ms: None,
+                e2e_blackhole: false,
+                throughput_degraded: false,
+                throughput_collapsed: false,
+                low_down_debouncing: false,
+            }],
+        };
+        // Tick 1: affinity protection domain unknown -> DegradeToDirect runs detection against a
+        // scratch clone so `real_drained` is NOT pre-populated with `Relay-Dead`.
+        let mut scratch_drained = real_drained.clone();
+        let dec_degrade = PreAccelGuardDecision::DegradeToDirect {
+            from_target: "Relay-Dead".into(),
+            reason: "全池中转不可达".into(),
+        };
+        let (targets1, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Relay-Dead"),
+            &mut scratch_drained,
+            &snap_fault,
+            &dec_degrade,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        assert!(targets1.iter().any(|r| r == "Relay-Dead"));
+        assert!(
+            !real_drained.contains("Relay-Dead"),
+            "unknown affinity DegradeToDirect MUST NOT cache concrete Relay-Dead in real drained set"
+        );
+
+        // Tick 2: affinity query recovers while `Relay-Dead` is still faulty on DIRECT Hold ->
+        // safety net MUST still pick `Relay-Dead` to sweep broken affinity connections!
+        let snap_hold = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: vec![RelayLiveSample {
+                proxy_name: "Relay-Dead".into(),
+                live_delay_ms: None,
+                e2e_blackhole: false,
+                throughput_degraded: false,
+                throughput_collapsed: false,
+                low_down_debouncing: false,
+            }],
+        };
+        let (targets2, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+            None,
+            &mut real_drained,
+            &snap_hold,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        assert!(
+            targets2.iter().any(|r| r == "Relay-Dead"),
+            "once affinity recovers, Relay-Dead MUST remain eligible for full-scope sweep; got {targets2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r9_drain_aba_transition_unchanged_sets_sticky_abort_without_settling() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body_conns = serde_json::json!({
+            "downloadTotal": 0,
+            "uploadTotal": 0,
+            "connections": [{
+                "id": "z-1",
+                "upload": 100,
+                "download": 200,
+                "start": "",
+                "chains": ["Relay-Faulty", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "TW-01", "AI"],
+                "rule": "MATCH",
+                "rulePayload": "",
+                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51000","destinationIP":"198.51.100.1","destinationPort":"443","host":"example.com","process":"app.exe","processPath":""}
+            }],
+            "memory": 0
+        })
+        .to_string();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r9_aba_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let mut raw_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        raw_state.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-r9",
+            )
+            .expect("adapter"),
+        );
+        let state = Arc::new(raw_state);
+        let version = state.publish_test_routing_version();
+        let st_srv = Arc::clone(&state);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                // Simulate concurrent `begin_routing_transition()` active during `list_connections`
+                // return, followed shortly by `RoutingUpdate::Unchanged` (same version restored!).
+                st_srv.set_test_routing_transitioning(true);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_conns.len(),
+                    body_conns
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                st_srv.set_test_routing_transitioning(false);
+            }
+        });
+
+        let hard_dead: HashMap<String, Option<Instant>> = HashMap::new();
+        let outcome = drain_guard_zombie_connections_for_faulty_relays(
+            &state,
+            &["Relay-Faulty".to_string()],
+            Some("Relay-Keep"),
+            &HashSet::new(),
+            "r9-aba-test",
+            false,
+            false,
+            &[],
+            Some((version, &hard_dead)),
+            None,
+            None,
+        )
+        .await;
+        // Wait for simulated `RoutingUpdate::Unchanged` to finish restoring `is_routing_version`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        srv.abort();
+        assert!(state.is_routing_version(version));
+        assert!(
+            outcome.aborted_by_version_or_shutdown,
+            "transient VersionInvalid during pass 1 MUST set sticky aborted_by_version_or_shutdown even under Unchanged ABA"
+        );
+        assert!(
+            outcome.settled_concrete_relays.is_empty(),
+            "aborted drain MUST NOT report Relay-Faulty as settled"
+        );
+        assert_eq!(outcome.closed, 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r10_guard_ownership_seq_protects_newer_direct_and_respects_newer_manual_clear() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r10_ownership_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver1 = state.publish_test_routing_version();
+        // 1. Earlier user selection emits a delayed clear-pin request in session 1.
+        state.request_preaccel_guard_clear_pin();
+        let (old_seq, old_sid) = state.take_preaccel_guard_clear_pin().expect("clear req");
+        assert_eq!(old_sid, ver1.core_session_id);
+
+        // 2. Same-session newer automatic DIRECT commitment gets a strictly larger ownership seq.
+        let same_sess_auto_seq = state.next_preaccel_guard_ownership_seq();
+        assert!(same_sess_auto_seq > old_seq);
+        assert!(
+            !should_clear_guard_local_ownership(old_seq, old_sid, same_sess_auto_seq, ver1.core_session_id),
+            "delayed same-session clear_pin MUST NOT wipe newer automatic DIRECT ownership"
+        );
+
+        // 3. Cross-session newer automatic DIRECT commitment (session 2) is also immune to session 1 clear.
+        let ver2 = state.publish_test_routing_version();
+        assert!(ver2.core_session_id > ver1.core_session_id);
+        let next_sess_auto_seq = state.next_preaccel_guard_ownership_seq();
+        assert!(
+            !should_clear_guard_local_ownership(old_seq, old_sid, next_sess_auto_seq, ver2.core_session_id),
+            "delayed older-session clear_pin MUST NOT wipe newer session's automatic DIRECT ownership"
+        );
+
+        // 4. Genuine newer manual selection in session 2 receives a higher sequence and clears cleanly,
+        //    AND `has_pending_preaccel_guard_clear_pin_after(tick_start)` blocks stale guard commits.
+        let tick_start = state.current_preaccel_guard_ownership_seq();
+        state.request_preaccel_guard_clear_pin();
+        assert!(
+            state.has_pending_preaccel_guard_clear_pin_after(tick_start),
+            "concurrent manual selection MUST abort older guard commit before writing controller"
+        );
+        let (new_seq, new_sid) = state.take_preaccel_guard_clear_pin().expect("newer req");
+        assert!(
+            should_clear_guard_local_ownership(new_seq, new_sid, next_sess_auto_seq, ver2.core_session_id),
+            "genuine newer manual selection MUST take precedence and clear guard ownership"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r10_drain_detects_complete_unchanged_transition_strictly_between_point_checks() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let empty_conns = serde_json::json!({
+            "downloadTotal": 0,
+            "uploadTotal": 0,
+            "connections": [],
+            "memory": 0
+        })
+        .to_string();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r10_tseq_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let mut raw_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        raw_state.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-r10",
+            )
+            .expect("adapter"),
+        );
+        let state = Arc::new(raw_state);
+        let version = state.publish_test_routing_version();
+        let st_srv = Arc::clone(&state);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                // Complete transition (`true -> false`, Unchanged) strictly INSIDE `list_connections`
+                // BEFORE returning, so EVERY point-in-time `is_routing_version(version)` sees `true`!
+                st_srv.set_test_routing_transitioning(true);
+                st_srv.set_test_routing_transitioning(false);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    empty_conns.len(),
+                    empty_conns
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let hard_dead: HashMap<String, Option<Instant>> = HashMap::new();
+        let outcome = drain_guard_zombie_connections_for_faulty_relays(
+            &state,
+            &["Relay-Faulty".to_string()],
+            Some("Relay-Keep"),
+            &HashSet::new(),
+            "r10-transition-seq-test",
+            false,
+            false,
+            &[],
+            Some((version, &hard_dead)),
+            None,
+            None,
+        )
+        .await;
+        srv.abort();
+        assert!(state.is_routing_version(version));
+        assert!(
+            outcome.aborted_by_version_or_shutdown,
+            "monotonic routing_transition_seq MUST catch complete Unchanged transition between point checks"
+        );
+        assert!(
+            outcome.settled_concrete_relays.is_empty(),
+            "empty sweep crossing a transition MUST NOT mark Relay-Faulty settled"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r11_reconcile_selector_manual_supersede_and_name_mismatch_never_claim_ownership_or_rebuild_grace() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let current_now = Arc::new(Mutex::new("DIRECT".to_string()));
+        let now_srv = Arc::clone(&current_now);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let now_val = now_srv.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "name": PREACCEL_SELECT_GROUP,
+                        "now": now_val,
+                        "all": [PREACCEL_FALLBACK_GROUP, "Relay-X", "Relay-B", "Relay-C", "DIRECT"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r11_reconcile_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+        let http_client = reqwest::Client::new();
+        let controller = cross_cloud::Controller {
+            client: &http_client,
+            host: "127.0.0.1",
+            port,
+            secret: "secret-r11",
+        };
+        let mut guard = PreAccelGuardState::default();
+
+        // Scenario 1: Same-session stale PendingSelectorPlan superseded by newer manual selection
+        // (`clear_pin` + cleared graces) while controller reads `Relay-C` (or `DIRECT`).
+        // Must NEVER reconstruct revoked 30m grace, claim DIRECT/pin ownership, or mint higher seq!
+        *current_now.lock().unwrap() = "Relay-C".to_string();
+        let plan_origin_seq = state.current_preaccel_guard_ownership_seq();
+        let gid = state
+            .reserve_preaccel_smooth_return_grace(sid, "Relay-B".to_string(), "Relay-X".to_string())
+            .expect("reserve grace");
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "Relay-X",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: plan_origin_seq,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-B".to_string(),
+                    grace_id: gid,
+                    is_soft_degraded_failover: false,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        // Simulate newer explicit manual selection clearing graces and consuming clear_pin first.
+        state.clear_preaccel_smooth_return_grace();
+        state.request_preaccel_guard_clear_pin();
+        let (manual_seq, _) = state.take_preaccel_guard_clear_pin().expect("clear pin");
+        guard.ownership_seq = manual_seq;
+        guard.ownership_session_id = sid;
+        let resolved = reconcile_selector(&state, controller, &mut guard, "Relay-X").await;
+        assert!(resolved);
+        assert!(!guard.degraded_to_direct_by_guard);
+        assert!(guard.pinned_backup_by_guard.is_none());
+        assert_eq!(guard.ownership_seq, manual_seq);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .is_empty(),
+            "superseded plan MUST NOT reconstruct revoked 30m grace for Relay-B -> Relay-C"
+        );
+
+        // Scenario 2: Unsuperseded plan expected `Relay-X`, but controller actually shows external
+        // manual `DIRECT` (`name != expected`). Must NEVER claim `degraded_to_direct_by_guard` or
+        // mint a higher ownership_seq, and unrelated existing confirmed grace stays intact!
+        *current_now.lock().unwrap() = "DIRECT".to_string();
+        let unrelated_gid = state
+            .record_preaccel_smooth_return_grace(sid, "Relay-Unrelated".to_string(), "Relay-Z".to_string())
+            .expect("unrelated grace");
+        let seq_before_mismatch = state.current_preaccel_guard_ownership_seq();
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "Relay-X",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: seq_before_mismatch,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        let guard_seq_before = guard.ownership_seq;
+        let resolved2 = reconcile_selector(&state, controller, &mut guard, "Relay-X").await;
+        assert!(resolved2);
+        assert!(
+            !guard.degraded_to_direct_by_guard,
+            "name == DIRECT != expected MUST NOT claim automatic DIRECT ownership"
+        );
+        assert!(guard.pinned_backup_by_guard.is_none());
+        assert_eq!(guard.ownership_seq, guard_seq_before);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .iter()
+                .any(|g| g.id == unrelated_gid),
+            "unexpected external DIRECT landing MUST NOT wipe unrelated confirmed graces"
+        );
+
+        // Scenario 3: Genuine guard DIRECT degradation (`name == expected == "DIRECT"` and not
+        // superseded) DOES claim `degraded_to_direct_by_guard` and mints a strictly higher seq.
+        let seq_for_direct = state.current_preaccel_guard_ownership_seq();
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "DIRECT",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: seq_for_direct,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        let resolved3 = reconcile_selector(&state, controller, &mut guard, "DIRECT").await;
+        srv.abort();
+        assert!(resolved3);
+        assert!(guard.degraded_to_direct_by_guard);
+        assert!(guard.ownership_seq > guard_seq_before);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r11_emergency_pinned_backup_and_delayed_clear_pin_monotonic_invariants() {
+        use std::sync::Arc;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r11_em_seq_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+
+        // 1. Emergency backup handoff records its origin ownership seq; a newer manual selection
+        //    (even for the SAME relay name, already consumed from the clear_pin slot!) advances
+        //    `last_manual_clear_pin_seq() > em_origin_seq`, rejecting stale emergency takeover.
+        let em_origin_seq = state.current_preaccel_guard_ownership_seq();
+        state.chain_runtime.record_emergency_pinned_backup_with_seq(
+            sid,
+            em_origin_seq,
+            "Relay-B".to_string(),
+            "Relay-A".to_string(),
+        );
+        state.request_preaccel_guard_clear_pin();
+        let (manual_seq, _) = state.take_preaccel_guard_clear_pin().expect("clear pin");
+        let (handoff_id1, peek_seq, peek_backup, _) = state
+            .chain_runtime
+            .peek_emergency_pinned_backup_with_seq(sid)
+            .expect("peek handoff");
+        assert!(handoff_id1 > 0);
+        assert_eq!(peek_seq, em_origin_seq);
+        assert_eq!(peek_backup, "Relay-B");
+        assert!(
+            state.last_manual_clear_pin_seq() > peek_seq,
+            "consumed newer manual selection MUST still supersede stale emergency handoff"
+        );
+        assert_eq!(state.last_manual_clear_pin_seq(), manual_seq);
+
+        // Same-name newer emergency handoff gets a distinct `handoff_id`; clearing by old
+        // `handoff_id1` MUST NOT accidentally delete the newer replacement handoff!
+        let newer_em_seq = state.current_preaccel_guard_ownership_seq();
+        state.chain_runtime.record_emergency_pinned_backup_with_seq(
+            sid,
+            newer_em_seq,
+            "Relay-B".to_string(),
+            "Relay-C".to_string(),
+        );
+        state
+            .chain_runtime
+            .clear_emergency_pinned_backup_by_id(sid, handoff_id1);
+        let (handoff_id2, peek_seq2, peek_backup2, peek_dep2) = state
+            .chain_runtime
+            .peek_emergency_pinned_backup_with_seq(sid)
+            .expect("newer same-name handoff MUST survive stale handoff_id clear");
+        assert!(handoff_id2 > handoff_id1);
+        assert_eq!(peek_seq2, newer_em_seq);
+        assert_eq!(peek_backup2, "Relay-B");
+        assert_eq!(peek_dep2, "Relay-C");
+
+        // 2. Comparing against single-threaded `guard_baseline` catches concurrent manual selection
+        //    even after another thread already advanced the global ownership seq!
+        let guard_baseline = manual_seq;
+        state.request_preaccel_guard_clear_pin();
+        assert!(
+            state.has_pending_preaccel_guard_clear_pin_after(guard_baseline),
+            "single-threaded guard baseline MUST detect concurrent manual selection"
+        );
+
+        // 3. Delayed older same-session clear_pin MUST NOT clear newer automatic DIRECT ownership
+        //    OR shared `owed_degraded_direct_teardown` written by control plane AFTER clear_pin!
+        let (old_clear_seq, old_clear_sid) = state.take_preaccel_guard_clear_pin().expect("old");
+        let ctrl_debt_seq = state.next_preaccel_guard_ownership_seq();
+        assert!(ctrl_debt_seq > old_clear_seq);
+        state
+            .chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(sid, ctrl_debt_seq);
+        state
+            .chain_runtime
+            .clear_owed_degraded_direct_teardown_up_to_seq(old_clear_sid, old_clear_seq);
+        assert!(
+            state.chain_runtime.has_owed_degraded_direct_teardown(sid),
+            "delayed earlier same-session clear_pin MUST NOT wipe newer control-plane DIRECT teardown debt"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r12_guard_reset_preserves_manual_watermark_and_allows_subsequent_failover() {
+        use std::sync::Arc;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r12_reset_wm_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+        let mut guard = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Relay-Old".to_string()),
+            degraded_to_direct_by_guard: true,
+            ..Default::default()
+        };
+
+        // 1. User makes an explicit manual selection; watchdog consumes clear_pin.
+        state.request_preaccel_guard_clear_pin();
+        let (m1, sid1) = state.take_preaccel_guard_clear_pin().expect("clear 1");
+        assert!(should_clear_guard_local_ownership(
+            m1,
+            sid1,
+            guard.ownership_seq,
+            guard.ownership_session_id
+        ));
+        guard.ownership_seq = m1;
+        guard.ownership_session_id = sid1;
+        guard.pinned_backup_by_guard = None;
+        guard.degraded_to_direct_by_guard = false;
+
+        // 2. Transient controller disconnect / Direct mode / preaccel toggle calls `guard.reset()`.
+        //    Route ownership clears, yet `ownership_seq` MUST remain >= m1 so subsequent genuine
+        //    automatic failovers are NOT permanently starved!
+        guard.reset();
+        assert!(guard.pinned_backup_by_guard.is_none());
+        assert!(!guard.degraded_to_direct_by_guard);
+        assert_eq!(guard.ownership_seq, m1);
+        assert!(
+            !state.has_pending_preaccel_guard_clear_pin_after(guard.ownership_seq),
+            "guard.reset() MUST NOT starve future automatic failovers after a consumed manual selection"
+        );
+
+        // 3. A genuinely NEW manual selection mid-sampling STILL blocks stale guard writes!
+        let baseline_at_sample_start = guard.ownership_seq;
+        state.request_preaccel_guard_clear_pin();
+        assert!(
+            state.has_pending_preaccel_guard_clear_pin_after(baseline_at_sample_start),
+            "new mid-sampling manual selection MUST still block stale guard commit"
+        );
+        let _ = sid;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r12_landed_other_unowned_plan_and_cross_manual_merge_and_inner_unreadable_expiry() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // mode: "direct", "manual_single", or "fallback_inner_500"
+        let mode = Arc::new(Mutex::new("direct".to_string()));
+        let mode_srv = Arc::clone(&mode);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_mode = mode_srv.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let is_select = first.contains(PREACCEL_SELECT_GROUP)
+                        || first.contains("%E5%9B%BD%E5%86%85")
+                        || first.contains("%e5%9b%bd%e5%86%85");
+                    let resp = match cur_mode.as_str() {
+                        "direct" => {
+                            let body = serde_json::json!({
+                                "name": PREACCEL_SELECT_GROUP,
+                                "now": "DIRECT",
+                                "all": [PREACCEL_FALLBACK_GROUP, "Relay-B", "Relay-Manual", "DIRECT"]
+                            })
+                            .to_string();
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                        }
+                        "manual_single" => {
+                            let body = serde_json::json!({
+                                "name": PREACCEL_SELECT_GROUP,
+                                "now": "Relay-Manual",
+                                "all": [PREACCEL_FALLBACK_GROUP, "Relay-B", "Relay-Manual", "DIRECT"]
+                            })
+                            .to_string();
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                        }
+                        _ => {
+                            if is_select {
+                                let body = serde_json::json!({
+                                    "name": PREACCEL_SELECT_GROUP,
+                                    "now": PREACCEL_FALLBACK_GROUP,
+                                    "all": [PREACCEL_FALLBACK_GROUP, "Relay-B", "DIRECT"]
+                                })
+                                .to_string();
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                            } else {
+                                // Inner fallback returns 500 -> PostRestoreInnerState::Unreadable
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r12_p1_suite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+        let http_client = reqwest::Client::new();
+        let controller = cross_cloud::Controller {
+            client: &http_client,
+            host: "127.0.0.1",
+            port,
+            secret: "secret-r12",
+        };
+        let mut guard = PreAccelGuardState::default();
+
+        // Test A (P1-2): `CtrlUnownedSettlement` (from `LandedOther`) with external `DIRECT` or
+        // external single `Relay-Manual` MUST NEVER claim ownership, mint seq, or wipe unrelated grace!
+        let unrelated_gid = state
+            .record_preaccel_smooth_return_grace(sid, "Relay-Keep".to_string(), "Relay-B".to_string())
+            .expect("unrelated grace");
+        let seq_a = state.current_preaccel_guard_ownership_seq();
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "DIRECT",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
+                origin_ownership_seq: seq_a,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(reconcile_selector(&state, controller, &mut guard, "DIRECT").await);
+        assert!(!guard.degraded_to_direct_by_guard);
+        assert!(guard.pinned_backup_by_guard.is_none());
+        assert_eq!(guard.ownership_seq, 0);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .iter()
+                .any(|g| g.id == unrelated_gid),
+            "CtrlUnownedSettlement MUST NOT wipe unrelated confirmed graces even when outer is DIRECT"
+        );
+
+        *mode.lock().unwrap() = "manual_single".to_string();
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "Relay-Manual",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
+                origin_ownership_seq: seq_a,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(reconcile_selector(&state, controller, &mut guard, "Relay-Manual").await);
+        assert!(guard.pinned_backup_by_guard.is_none());
+        assert_eq!(guard.ownership_seq, 0);
+
+        // Test B (P1-3): Same-session plan merge across a manual-selection boundary MUST NOT
+        // launder pre-manual grace `Relay-A` into a post-manual plan, while preserving P1's own grace!
+        let p0_seq = state.current_preaccel_guard_ownership_seq();
+        let gid_a = state
+            .reserve_preaccel_smooth_return_grace(sid, "Relay-A".to_string(), "Relay-B".to_string())
+            .expect("gid a");
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: p0_seq,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-A".to_string(),
+                    grace_id: gid_a,
+                    is_soft_degraded_failover: false,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        // Explicit user manual selection clears graces and advances manual watermark!
+        state.clear_preaccel_smooth_return_grace();
+        state.request_preaccel_guard_clear_pin();
+        let (manual_wm, _) = state.take_preaccel_guard_clear_pin().expect("clear");
+        guard.ownership_seq = manual_wm;
+        guard.ownership_session_id = sid;
+        // Subsequent post-manual plan P1 in the SAME session carries its own grace `gid_b`:
+        let gid_b = state
+            .reserve_preaccel_soft_failover_grace(sid, "Relay-D".to_string(), PREACCEL_FALLBACK_GROUP.to_string())
+            .expect("gid b");
+        let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: manual_wm,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-D".to_string(),
+                    grace_id: gid_b,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(
+            superseded.contains(&gid_a),
+            "pre-manual grace MUST be dropped & returned as superseded across manual boundary"
+        );
+        let merged_after_manual = state
+            .chain_runtime
+            .resolve_selector_with_plan(sid, PREACCEL_FALLBACK_GROUP)
+            .expect("p1");
+        assert_eq!(merged_after_manual.owned_graces.len(), 1);
+        assert_eq!(merged_after_manual.owned_graces[0].grace_id, gid_b);
+        assert!(!merged_after_manual.owed_direct_teardown);
+
+        // Same-epoch merge (no manual selection in between) STILL preserves both graces!
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            merged_after_manual,
+        );
+        let gid_e = state
+            .reserve_preaccel_soft_failover_grace(sid, "Relay-E".to_string(), PREACCEL_FALLBACK_GROUP.to_string())
+            .expect("gid e");
+        let (_, sup_same) = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: manual_wm,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-E".to_string(),
+                    grace_id: gid_e,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(sup_same.is_empty());
+        let merged_same = state
+            .chain_runtime
+            .resolve_selector_with_plan(sid, PREACCEL_FALLBACK_GROUP)
+            .expect("same epoch");
+        assert_eq!(merged_same.owned_graces.len(), 2);
+
+        // Test C (P1-4): Outer fallback readable + inner 500 Unreadable hitting 3-attempt expiry
+        // MUST check manual supersede and NEVER resurrect superseded DIRECT debt or hard-drain debt!
+        *mode.lock().unwrap() = "fallback_inner_500".to_string();
+        let pre_inner_seq = state.current_preaccel_guard_ownership_seq();
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardRestore,
+                origin_ownership_seq: pre_inner_seq,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: vec![crate::watchdog::chain_runtime::PendingHardDrainEntry {
+                    relay_name: "Relay-StaleHard".to_string(),
+                    was_active_before: true,
+                    observed_at: Instant::now(),
+                    dial_fingerprint: None,
+                }],
+                restore_prior_direct:
+                    crate::watchdog::chain_runtime::RestorePriorDirectKind::GuardOuterDirect,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        // Newer manual selection supersedes the stale GuardRestore plan!
+        state.request_preaccel_guard_clear_pin();
+        let (m2, _) = state.take_preaccel_guard_clear_pin().expect("clear 2");
+        guard.ownership_seq = m2;
+        guard.pending_degraded_direct_teardown = false;
+        state
+            .chain_runtime
+            .clear_owed_degraded_direct_teardown_up_to_seq(sid, m2);
+        // Run 3 unreadable inner attempts to trigger bounded expiration release:
+        assert!(!reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(!reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(
+            !guard.pending_degraded_direct_teardown,
+            "superseded inner-unreadable expired plan MUST NOT resurrect local DIRECT debt"
+        );
+        assert!(
+            !state.chain_runtime.has_owed_degraded_direct_teardown(sid),
+            "superseded inner-unreadable expired plan MUST NOT resurrect shared DIRECT debt"
+        );
+        assert!(
+            state.chain_runtime.take_deferred_hard_drain_debt(sid).is_none(),
+            "superseded inner-unreadable expired plan MUST NOT enqueue stale hard-drain debt"
+        );
+
+        // Contrast: genuine NON-superseded inner-unreadable expired plan DOES preserve DIRECT debt!
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardRestore,
+                origin_ownership_seq: m2,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct:
+                    crate::watchdog::chain_runtime::RestorePriorDirectKind::GuardOuterDirect,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(!reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(!reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(reconcile_selector(&state, controller, &mut guard, PREACCEL_FALLBACK_GROUP).await);
+        assert!(guard.pending_degraded_direct_teardown);
+        assert!(state.chain_runtime.has_owed_degraded_direct_teardown(sid));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r12_routing_transition_seq_if_current_and_drain_after_switch_abort_preserves_grace() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r12_tseq_abort_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let mut raw_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        raw_state.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-r12-tseq",
+            )
+            .expect("adapter"),
+        );
+        let state = Arc::new(raw_state);
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+
+        // 1. In-flight transition MUST fail `routing_transition_seq_if_current` atomically.
+        state.set_test_routing_transitioning(true);
+        assert!(
+            state.routing_transition_seq_if_current(ver).is_none(),
+            "in-flight transition MUST NOT issue a valid start transition seq"
+        );
+        state.set_test_routing_transitioning(false);
+        let start_tseq = state
+            .routing_transition_seq_if_current(ver)
+            .expect("valid when idle");
+        assert!(state.is_routing_version_with_transition_seq(ver, start_tseq));
+
+        // 2. When `cached_runtime.running == false`, BOTH `is_routing_version_with_transition_seq`
+        //    and `routing_transition_seq_if_current` MUST return false/None!
+        {
+            let mut rt = state.cached_runtime.write().unwrap();
+            rt.running = false;
+        }
+        assert!(state.routing_transition_seq_if_current(ver).is_none());
+        assert!(!state.is_routing_version_with_transition_seq(ver, start_tseq));
+        {
+            let mut rt = state.cached_runtime.write().unwrap();
+            rt.running = true;
+        }
+
+        // 3. `drain_after_switch` experiencing a complete `Unchanged` transition between checks
+        //    MUST report `aborted == true` even with `closed == 0` so outer grace stays intact!
+        let grace_gid = state
+            .record_preaccel_smooth_return_grace(sid, "Relay-Old".to_string(), "Relay-New".to_string())
+            .expect("grace");
+        let st_srv = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st_inner = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let body = if first.contains("/connections") {
+                        // Complete Unchanged transition inside `list_connections`!
+                        st_inner.set_test_routing_transitioning(true);
+                        st_inner.set_test_routing_transitioning(false);
+                        serde_json::json!({
+                            "downloadTotal": 0,
+                            "uploadTotal": 0,
+                            "connections": [],
+                            "memory": 0
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "name": PREACCEL_SELECT_GROUP,
+                            "now": "Relay-New",
+                            "all": [PREACCEL_FALLBACK_GROUP, "Relay-Old", "Relay-New", "DIRECT"]
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let http_client = reqwest::Client::new();
+        let controller = cross_cloud::Controller {
+            client: &http_client,
+            host: "127.0.0.1",
+            port,
+            secret: "secret-r12-tseq",
+        };
+        let frozen = old_sessions::FrozenGlobal::default();
+        let res = frozen
+            .drain_after_switch(
+                &state,
+                controller,
+                ver,
+                Some(start_tseq),
+                "Relay-Old",
+                "Relay-New",
+                chrono::Utc::now(),
+            )
+            .await;
+        srv.abort();
+        assert_eq!(res.closed, 0);
+        assert!(
+            res.aborted,
+            "complete Unchanged transition inside drain_after_switch MUST report aborted=true"
+        );
+        // Because `res.aborted == true`, outer caller MUST NOT retire Relay-Old's confirmed grace!
+        if !res.aborted && state.is_routing_version_with_transition_seq(ver, start_tseq) {
+            state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                sid,
+                &["Relay-Old".to_string()],
+                Instant::now(),
+            );
+        }
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .iter()
+                .any(|g| g.id == grace_gid),
+            "departed relay's confirmed grace MUST survive an aborted post-switch drain"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r13_post_manual_handoff_and_plan_preserved_when_guard_has_unapplied_clear_pin() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let current_now = Arc::new(Mutex::new("Relay-B".to_string()));
+        let now_srv = Arc::clone(&current_now);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let now_val = now_srv.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "name": PREACCEL_SELECT_GROUP,
+                        "now": now_val,
+                        "all": [PREACCEL_FALLBACK_GROUP, "Relay-A", "Relay-B", "Relay-C", "DIRECT"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r13_post_manual_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+        let http_client = reqwest::Client::new();
+        let controller = cross_cloud::Controller {
+            client: &http_client,
+            host: "127.0.0.1",
+            port,
+            secret: "secret-r13",
+        };
+
+        // Direction 1 (R12 P1): Guard saw empty clear_pin at `G = 0`, paused; user performed manual
+        // selection M = 1 (still unconsumed in clear slot!); THEN control plane created a valid
+        // post-manual plan at `Q = M = 1` protecting departed Relay-A (`gid_new`).
+        // Calling real `reconcile_selector` with lagging `guard.ownership_seq == 0` MUST drain M
+        // onto `guard` first and CONFIRM Relay-A's post-manual protection instead of revoking it!
+        let mut guard = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Relay-OldStalePin".to_string()),
+            ownership_seq: 0,
+            ownership_session_id: sid,
+            ..Default::default()
+        };
+        // Manual selection M happens while guard still has `ownership_seq = 0`:
+        state.request_preaccel_guard_clear_pin();
+        let m_seq = state.last_manual_clear_pin_seq();
+        assert!(m_seq > guard.ownership_seq);
+        // Post-manual control-plane operation creates valid soft grace & PendingSelectorPlan at Q = m_seq:
+        let gid_new = state
+            .reserve_preaccel_soft_failover_grace(sid, "Relay-A".to_string(), "Relay-B".to_string())
+            .expect("reserve post-manual grace");
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "Relay-B",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: m_seq,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-A".to_string(),
+                    grace_id: gid_new,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        // Guard resumes with UNAPPLIED M (`guard.ownership_seq == 0`)!
+        assert!(reconcile_selector(&state, controller, &mut guard, "Relay-B").await);
+        assert_eq!(
+            guard.pinned_backup_by_guard.as_deref(),
+            Some("Relay-B"),
+            "valid post-manual CtrlReload emergency pin MUST be claimed even when guard had unapplied M"
+        );
+        assert!(guard.ownership_seq > m_seq);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .iter()
+                .any(|g| g.id == gid_new && g.departed_relay_name == "Relay-A" && g.new_relay_name == "Relay-B"),
+            "post-manual Relay-A grace MUST be confirmed onto Relay-B, NEVER revoked because of lagging guard seq"
+        );
+
+        // Direction 2 (Opposite): Stale pre-manual plan `Q < M2` MUST still be revoked & never claim!
+        let stale_q = state.current_preaccel_guard_ownership_seq();
+        let gid_stale = state
+            .reserve_preaccel_soft_failover_grace(sid, "Relay-A".to_string(), "Relay-B".to_string())
+            .expect("reserve stale grace");
+        let _ = state.chain_runtime.mark_selector_write_with_plan(
+            sid,
+            "Relay-B",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: stale_q,
+                inhibitions: Vec::new(),
+                owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                    departed_relay_name: "Relay-A".to_string(),
+                    grace_id: gid_stale,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        // Newer manual selection M2 > stale_q clears graces and leaves clear_pin pending!
+        state.clear_preaccel_smooth_return_grace();
+        state.request_preaccel_guard_clear_pin();
+        let m2_seq = state.last_manual_clear_pin_seq();
+        assert!(m2_seq > stale_q);
+        assert!(reconcile_selector(&state, controller, &mut guard, "Relay-B").await);
+        assert!(
+            guard.pinned_backup_by_guard.is_none(),
+            "stale pre-manual plan Q < M2 MUST clear old pin and MUST NOT reclaim Relay-B"
+        );
+        assert_eq!(guard.ownership_seq, m2_seq);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .is_empty(),
+            "stale pre-manual plan Q < M2 MUST NOT reconstruct revoked graces"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn r13_drain_after_switch_unresolved_close_error_aborts_and_hold_debt_seq_preserves_newer_d2() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r13_p2_suite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let mut raw_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        raw_state.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-r13-p2",
+            )
+            .expect("adapter"),
+        );
+        let state = Arc::new(raw_state);
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+        let switch_tseq = state
+            .routing_transition_seq_if_current(ver)
+            .expect("tseq");
+
+        // Part A (R12 P2-A): Both passes return a matching old connection on `Relay-Old`, and
+        // `DELETE /connections/conn-stuck` returns HTTP 500 (non-NotFound error!) without timing
+        // out the 1500ms budget or changing routing version -> `drain_after_switch` MUST return
+        // `aborted == true` so outer confirmed grace for `Relay-Old` stays intact!
+        let grace_gid = state
+            .record_preaccel_smooth_return_grace(sid, "Relay-Old".to_string(), "Relay-New".to_string())
+            .expect("grace");
+        let old_start = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let start_ts = old_start.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let resp = if first.starts_with("DELETE ") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if first.contains("/connections") {
+                        let body = serde_json::json!({
+                            "downloadTotal": 0,
+                            "uploadTotal": 0,
+                            "connections": [{
+                                "id": "conn-stuck",
+                                "upload": 100,
+                                "download": 100,
+                                "start": start_ts,
+                                "chains": ["Relay-Old", PREACCEL_SELECT_GROUP],
+                                "metadata": {
+                                    "type": "Inner",
+                                    "host": "example.test",
+                                    "destinationPort": "443",
+                                    "destinationIP": "203.0.113.50"
+                                }
+                            }],
+                            "memory": 0
+                        })
+                        .to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                    } else {
+                        let body = serde_json::json!({
+                            "name": PREACCEL_SELECT_GROUP,
+                            "now": "Relay-New",
+                            "all": [PREACCEL_FALLBACK_GROUP, "Relay-Old", "Relay-New", "DIRECT"]
+                        })
+                        .to_string();
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let http_client = reqwest::Client::new();
+        let controller = cross_cloud::Controller {
+            client: &http_client,
+            host: "127.0.0.1",
+            port,
+            secret: "secret-r13-p2",
+        };
+        let frozen = old_sessions::FrozenGlobal::default();
+        let res = frozen
+            .drain_after_switch(
+                &state,
+                controller,
+                ver,
+                Some(switch_tseq),
+                "Relay-Old",
+                "Relay-New",
+                chrono::Utc::now(),
+            )
+            .await;
+        srv.abort();
+        assert_eq!(res.closed, 0);
+        assert!(
+            res.aborted,
+            "unresolved non-NotFound DELETE failure in second pass MUST report aborted=true"
+        );
+        if !res.aborted && state.is_routing_version_with_transition_seq(ver, switch_tseq) {
+            state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                sid,
+                &["Relay-Old".to_string()],
+                Instant::now(),
+            );
+        }
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, Instant::now())
+                .iter()
+                .any(|g| g.id == grace_gid),
+            "departed relay's confirmed grace MUST remain intact when second-pass DELETE fails"
+        );
+
+        // Part B (R12 P2-B): Old Hold observes shared DIRECT debt D1 (seq1); before Hold clears
+        // shared slot, control plane records newer DIRECT debt D2 (seq2 > seq1) in same session;
+        // Hold clears with `clear_owed_degraded_direct_teardown_if_at_most(sid, seq1)` -> D2 MUST survive!
+        let seq_d1 = state.next_preaccel_guard_ownership_seq();
+        state
+            .chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(sid, seq_d1);
+        let observed_before_drain = state
+            .chain_runtime
+            .peek_owed_degraded_direct_teardown_seq(sid)
+            .expect("D1 seq");
+        assert_eq!(observed_before_drain, seq_d1);
+        // Concurrent control plane writes newer D2 in the same session!
+        let seq_d2 = state.next_preaccel_guard_ownership_seq();
+        assert!(seq_d2 > seq_d1);
+        state
+            .chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(sid, seq_d2);
+        // Old Hold finishes settling D1 and retires ONLY `<= observed_before_drain`:
+        state
+            .chain_runtime
+            .clear_owed_degraded_direct_teardown_if_at_most(sid, observed_before_drain);
+        assert_eq!(
+            state
+                .chain_runtime
+                .peek_owed_degraded_direct_teardown_seq(sid),
+            Some(seq_d2),
+            "settling old DIRECT debt D1 MUST NEVER wipe newer control-plane DIRECT debt D2"
+        );
+        // Settling D2 with `<= seq_d2` clears cleanly:
+        state
+            .chain_runtime
+            .clear_owed_degraded_direct_teardown_if_at_most(sid, seq_d2);
+        assert!(!state.chain_runtime.has_owed_degraded_direct_teardown(sid));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

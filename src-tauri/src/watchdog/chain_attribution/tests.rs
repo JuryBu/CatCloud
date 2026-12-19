@@ -74,6 +74,7 @@ async fn app_state_snapshots_missing_evidence_and_busy_isolated_probe_are_read_o
                 proxy_name: "cloud-a".into(),
                 live_delay_ms: None,
                 throughput_degraded: false,
+                throughput_collapsed: false,
                 low_down_debouncing: false,
                 e2e_blackhole: false,
             }],

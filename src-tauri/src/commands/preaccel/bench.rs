@@ -66,48 +66,74 @@ pub async fn test_preaccel_relays(
 ) -> Result<serde_json::Value, String> {
     const MAX_RELAY_PROBE_CONCURRENCY: usize = 6;
 
-    let relays = {
+    let relays_with_meta: Vec<(
+        PreAccelRelay,
+        catcloud_core::storage::PreAccelRelayDialIdentity,
+        (u64, u64),
+    )> = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let all = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
-        if let Some(ids) = relay_ids {
+        let filtered: Vec<PreAccelRelay> = if let Some(ids) = relay_ids {
             all.into_iter().filter(|r| ids.contains(&r.id)).collect()
         } else {
             all
-        }
+        };
+        filtered
+            .into_iter()
+            .map(|r| {
+                let ident = catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&r);
+                let row_ver = state.snapshot_relay_health_row_version(&r.id);
+                (r, ident, row_ver)
+            })
+            .collect()
     };
 
-    let total_count = relays.len();
+    let total_count = relays_with_meta.len();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_RELAY_PROBE_CONCURRENCY));
     let mut join_set = tokio::task::JoinSet::new();
 
-    for (idx, relay) in relays.into_iter().enumerate() {
+    for (idx, (relay, ident, row_ver)) in relays_with_meta.into_iter().enumerate() {
         let sem = Arc::clone(&semaphore);
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             let probe_res = measure_relay_real_rtt_ms(&relay).await;
-            (idx, relay, probe_res)
+            (idx, relay, ident, row_ver, probe_res)
         });
     }
 
-    let mut ordered_outcomes: Vec<(usize, PreAccelRelay, Result<f64, String>)> =
-        Vec::with_capacity(total_count);
+    let mut ordered_outcomes: Vec<(
+        usize,
+        PreAccelRelay,
+        catcloud_core::storage::PreAccelRelayDialIdentity,
+        (u64, u64),
+        Result<f64, String>,
+    )> = Vec::with_capacity(total_count);
     while let Some(joined) = join_set.join_next().await {
         if let Ok(item) = joined {
             ordered_outcomes.push(item);
         }
     }
-    ordered_outcomes.sort_by_key(|(idx, _, _)| *idx);
+    ordered_outcomes.sort_by_key(|(idx, _, _, _, _)| *idx);
 
     let mut results = Vec::with_capacity(total_count);
     let mut ok_count = 0usize;
-    let mut ok_updates: Vec<(String, f64)> = Vec::new();
-    let mut failed_relay_ids: Vec<String> = Vec::new();
-    for (_idx, relay, probe_res) in ordered_outcomes {
+    let mut ok_updates: Vec<(
+        String,
+        catcloud_core::storage::PreAccelRelayDialIdentity,
+        (u64, u64),
+        f64,
+    )> = Vec::new();
+    let mut failed_updates: Vec<(
+        String,
+        catcloud_core::storage::PreAccelRelayDialIdentity,
+        (u64, u64),
+    )> = Vec::new();
+    for (_idx, relay, ident, row_ver, probe_res) in ordered_outcomes {
         match probe_res {
             Ok(ms) if ms.is_finite() && ms > 0.0 => {
                 ok_count += 1;
                 let rounded = ((ms * 10.0).round() / 10.0).max(0.1);
-                ok_updates.push((relay.id.clone(), rounded));
+                ok_updates.push((relay.id.clone(), ident, row_ver, rounded));
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": true,
@@ -116,7 +142,7 @@ pub async fn test_preaccel_relays(
                 }));
             }
             Ok(_) => {
-                failed_relay_ids.push(relay.id.clone());
+                failed_updates.push((relay.id.clone(), ident, row_ver));
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": false,
@@ -125,7 +151,7 @@ pub async fn test_preaccel_relays(
                 }));
             }
             Err(err) => {
-                failed_relay_ids.push(relay.id.clone());
+                failed_updates.push((relay.id.clone(), ident, row_ver));
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": false,
@@ -135,32 +161,59 @@ pub async fn test_preaccel_relays(
             }
         }
     }
-    let any_probe_persisted = !ok_updates.is_empty() || !failed_relay_ids.is_empty();
-    if any_probe_persisted {
-        let mut committed_failed_ids: Vec<&str> = Vec::new();
+    let mut any_probe_committed = false;
+    if !ok_updates.is_empty() || !failed_updates.is_empty() {
+        let mut committed_failed: Vec<(String, String)> = Vec::new();
         if let Ok(db) = state.storage.lock() {
-            for (relay_id, rounded) in &ok_updates {
-                let _ = db.update_preaccel_probe_rtt_recovered(relay_id, *rounded);
+            for (relay_id, ident, exp_row_ver, rounded) in &ok_updates {
+                if state.snapshot_relay_health_row_version(relay_id) != *exp_row_ver {
+                    continue;
+                }
+                if let Ok((true, cleared_sentinel)) = db
+                    .update_preaccel_probe_rtt_recovered_if_endpoint_matches(
+                        relay_id, ident, *rounded,
+                    )
+                {
+                    any_probe_committed = true;
+                    if cleared_sentinel {
+                        state.reset_relay_low_down_streak(relay_id);
+                    }
+                    // Only advance throughput row version when a failed `0.0` sentinel was
+                    // actually cleared, avoiding spurious throughput conflicts on healthy RTT runs.
+                    state.bump_relay_health_row_version(relay_id, cleared_sentinel, true);
+                }
             }
-            for relay_id in &failed_relay_ids {
-                if db.mark_preaccel_relay_probe_failed(relay_id, None).is_ok() {
-                    committed_failed_ids.push(relay_id.as_str());
+            for (relay_id, ident, exp_row_ver) in &failed_updates {
+                if state.snapshot_relay_health_row_version(relay_id) != *exp_row_ver {
+                    continue;
+                }
+                if matches!(
+                    db.mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+                        relay_id, ident, None,
+                    ),
+                    Ok(true)
+                ) {
+                    any_probe_committed = true;
+                    committed_failed.push((relay_id.clone(), ident.fingerprint()));
+                    state.reset_relay_low_down_streak(relay_id);
+                    // `None` clears `last_probe_ms = NULL`, touching BOTH throughput and RTT axes.
+                    state.bump_relay_health_row_version(relay_id, true, true);
                 }
             }
         }
-        // Strictly clear debounce streak & soft-hold AFTER storage lock release (`W1 -> W2`).
-        for relay_id in committed_failed_ids {
-            state.reset_relay_low_down_streak(relay_id);
-            state.remove_relay_from_batch_soft_hold(relay_id);
+        for (relay_id, fp) in committed_failed {
+            state.remove_relay_from_batch_soft_hold_if_endpoint_matches(&relay_id, &fp);
         }
-        emit_relays_updated(&app);
+        if any_probe_committed {
+            emit_relays_updated(&app);
+        }
     }
     state.log_app_event(
         if ok_count == total_count { "info" } else { "warning" },
         "国内提速",
         &format!("国内中转真实 RTT 测速完成：可用 {ok_count}/{total_count}"),
     );
-    if any_probe_persisted {
+    if any_probe_committed {
         let _ = maybe_auto_failover_degraded_preaccel_relay(&app, &state, "延迟测速").await;
     }
     Ok(serde_json::Value::Array(results))
@@ -801,7 +854,7 @@ pub async fn benchmark_preaccel_comparison(
         return Err("未找到 Mihomo 核心文件，无法执行国内提速对比测速".to_string());
     };
 
-    let (relay, target_node, fallback_reason) = {
+    let (relay, sampled_relay_identity, sampled_relay_row_ver, target_node, fallback_reason) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let relay = if let Some(rid) = relay_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -837,7 +890,9 @@ pub async fn benchmark_preaccel_comparison(
             node_id.as_deref(),
             relay.supports_ipv6,
         )?;
-        (relay, target_node, fallback_reason)
+        let ident = catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&relay);
+        let row_ver = state.snapshot_relay_health_row_version(&relay.id);
+        (relay, ident, row_ver, target_node, fallback_reason)
     };
 
     state.log_app_event(
@@ -897,36 +952,81 @@ pub async fn benchmark_preaccel_comparison(
     let relay_proven_failed =
         should_mark_comparison_relay_failed(accelerated.ok, direct.ok, recorded_relay_ms);
     let updated_cmp_metrics = relay_proven_failed || has_fresh_speed || recorded_relay_ms.is_some();
+    let mut any_cmp_committed = false;
     if updated_cmp_metrics {
         let mut committed_failed = false;
         let mut committed_fresh_speed = false;
+        let mut committed_rtt_only = false;
         if let Ok(db) = state.storage.lock() {
-            if relay_proven_failed {
-                let failed_probe_ms =
-                    recorded_relay_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
-                committed_failed = db
-                    .mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms)
-                    .is_ok();
-            } else if has_fresh_speed {
-                committed_fresh_speed = db
-                    .replace_preaccel_e2e_speed_metrics(
+            if state.snapshot_relay_health_row_version(&relay.id) == sampled_relay_row_ver {
+                let mut committed_rtt_cleared_sentinel = false;
+                let mut touched_rtt = false;
+                if relay_proven_failed {
+                    let failed_probe_ms =
+                        recorded_relay_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
+                    committed_failed = matches!(
+                        db.mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+                            &relay.id,
+                            &sampled_relay_identity,
+                            failed_probe_ms,
+                        ),
+                        Ok(true)
+                    );
+                    // `mark_preaccel_relay_probe_failed*` unconditionally writes `last_probe_ms`
+                    // (setting `NULL` when `None`), so the RTT axis is always touched.
+                    touched_rtt = true;
+                } else if has_fresh_speed {
+                    let ident_ok = db.get_preaccel_relay(&relay.id).ok().flatten().is_some_and(
+                        |cur| {
+                            catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                                == sampled_relay_identity
+                        },
+                    );
+                    if ident_ok {
+                        committed_fresh_speed = matches!(
+                            db.replace_preaccel_e2e_speed_metrics(
+                                &relay.id,
+                                recorded_relay_ms,
+                                fresh_up_mbps,
+                                fresh_down_mbps,
+                                Some(Some(target_node.name.as_str())),
+                            ),
+                            Ok(true)
+                        );
+                        touched_rtt = recorded_relay_ms.is_some();
+                    }
+                } else if let Some(rtt_ms) = recorded_relay_ms {
+                    if let Ok((true, cleared_sentinel)) = db
+                        .update_preaccel_probe_rtt_recovered_if_endpoint_matches(
+                            &relay.id,
+                            &sampled_relay_identity,
+                            rtt_ms,
+                        )
+                    {
+                        committed_rtt_only = true;
+                        committed_rtt_cleared_sentinel = cleared_sentinel;
+                        touched_rtt = true;
+                    }
+                }
+                if committed_failed || committed_fresh_speed {
+                    state.reset_relay_low_down_streak(&relay.id);
+                    state.bump_relay_health_row_version(&relay.id, true, touched_rtt);
+                } else if committed_rtt_only {
+                    if committed_rtt_cleared_sentinel {
+                        state.reset_relay_low_down_streak(&relay.id);
+                    }
+                    state.bump_relay_health_row_version(
                         &relay.id,
-                        recorded_relay_ms,
-                        fresh_up_mbps,
-                        fresh_down_mbps,
-                        Some(Some(target_node.name.as_str())),
-                    )
-                    .is_ok();
-            } else if let Some(rtt_ms) = recorded_relay_ms {
-                let _ = db.update_preaccel_probe_rtt_recovered(&relay.id, rtt_ms);
+                        committed_rtt_cleared_sentinel,
+                        true,
+                    );
+                }
             }
         }
-        // Release storage lock before updating streak / soft-hold (`W1: DB -> W2: streak`).
+        let sampled_fp = sampled_relay_identity.fingerprint();
         if committed_failed {
-            state.reset_relay_low_down_streak(&relay.id);
-            state.remove_relay_from_batch_soft_hold(&relay.id);
+            state.remove_relay_from_batch_soft_hold_if_endpoint_matches(&relay.id, &sampled_fp);
         } else if committed_fresh_speed {
-            state.reset_relay_low_down_streak(&relay.id);
             let bidir_healthy = fresh_up_mbps
                 .is_some_and(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
                 && fresh_down_mbps.is_some_and(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
@@ -936,10 +1036,13 @@ pub async fn benchmark_preaccel_comparison(
             if bidir_healthy {
                 state.clear_relay_batch_soft_hold();
             } else if collapsed {
-                state.remove_relay_from_batch_soft_hold(&relay.id);
+                state.remove_relay_from_batch_soft_hold_if_endpoint_matches(&relay.id, &sampled_fp);
             }
         }
-        emit_relays_updated(&app);
+        if committed_failed || committed_fresh_speed || committed_rtt_only {
+            any_cmp_committed = true;
+            emit_relays_updated(&app);
+        }
     }
 
     let up_boost_ratio = calc_boost_ratio(accelerated.up_mbps, direct.up_mbps);
@@ -984,7 +1087,7 @@ pub async fn benchmark_preaccel_comparison(
     );
 
     drop(_isolated_probe_guard);
-    if updated_cmp_metrics {
+    if any_cmp_committed {
         let _ = maybe_auto_failover_degraded_preaccel_relay(&app, &state, "对比测速").await;
     }
 
@@ -1266,7 +1369,7 @@ pub async fn test_preaccel_relay_speeds(
         return Err("未找到 Mihomo 核心文件，无法执行国内中转上下行测速".to_string());
     };
 
-    let (target_relays, reference_node) = {
+    let (target_relays, sampled_relay_meta, reference_node) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let all_relays = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
         let target_relays = select_target_relays_ordered(all_relays, relay_ids);
@@ -1355,7 +1458,22 @@ pub async fn test_preaccel_relay_speeds(
             })
         };
 
-        (target_relays, reference_node)
+        let sampled_relay_meta: HashMap<
+            String,
+            (catcloud_core::storage::PreAccelRelayDialIdentity, (u64, u64)),
+        > = target_relays
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    (
+                        catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(r),
+                        state.snapshot_relay_health_row_version(&r.id),
+                    ),
+                )
+            })
+            .collect();
+        (target_relays, sampled_relay_meta, reference_node)
     };
 
     let mode_str = if reference_node.is_some() {
@@ -1658,15 +1776,25 @@ pub async fn test_preaccel_relay_speeds(
         let exempt_for_suspect_ref =
             has_chain_probe && reference_verdict.reference_suspect && !individually_dead;
 
-        let mut committed_reset_streak = false;
-        let mut committed_evict_soft_hold = false;
-        if let Ok(db) = state.storage.lock() {
-            if exempt_for_suspect_ref {
+        let mut committed_evict_soft_hold: Option<String> = None;
+        if let Ok(db) = state.storage.lock()
+            && let Some((sampled_ident, exp_row_ver)) = sampled_relay_meta.get(&relay.id)
+            && state.snapshot_relay_health_row_version(&relay.id) == *exp_row_ver
+        {
+            let ident_still_matches = db.get_preaccel_relay(&relay.id).ok().flatten().is_some_and(
+                |cur| {
+                    catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                        == *sampled_ident
+                },
+            );
+            if !ident_still_matches {
+                // Relay was edited concurrently during speed bench — do not poison the new endpoint.
+            } else if exempt_for_suspect_ref {
                 // Preserve prior end-to-end speed baselines when the shared overseas reference
                 // node is suspect; only persist real direct domestic RTT & direct single-hop speed.
                 if recorded_direct_ms.is_some() || direct_ok {
-                    if db
-                        .replace_preaccel_dual_speed_metrics(
+                    if matches!(
+                        db.replace_preaccel_dual_speed_metrics(
                             &relay.id,
                             recorded_direct_ms.is_some(),
                             recorded_direct_ms,
@@ -1677,21 +1805,34 @@ pub async fn test_preaccel_relay_speeds(
                             None,
                             None,
                             None,
-                        )
-                        .is_ok()
-                    {
+                        ),
+                        Ok(true)
+                    ) {
+                        // Direct speed columns belong to the 5-column throughput signature!
+                        state.bump_relay_health_row_version(
+                            &relay.id,
+                            direct_ok,
+                            recorded_direct_ms.is_some(),
+                        );
                         any_metrics_updated = true;
                     }
                 }
             } else if !ok {
                 let failed_probe_ms =
                     recorded_direct_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
-                if db
-                    .mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms)
-                    .is_ok()
-                {
-                    committed_reset_streak = true;
-                    committed_evict_soft_hold = true;
+                if matches!(
+                    db.mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+                        &relay.id,
+                        sampled_ident,
+                        failed_probe_ms,
+                    ),
+                    Ok(true)
+                ) {
+                    state.reset_relay_low_down_streak(&relay.id);
+                    // `mark_preaccel_relay_probe_failed*` unconditionally writes `last_probe_ms`
+                    // (including `NULL` when `None`), touching BOTH throughput and RTT axes.
+                    state.bump_relay_health_row_version(&relay.id, true, true);
+                    committed_evict_soft_hold = Some(sampled_ident.fingerprint());
                     any_metrics_updated = true;
                     any_substantive_health_change = true;
                 }
@@ -1699,8 +1840,8 @@ pub async fn test_preaccel_relay_speeds(
                 // Domestic single-hop mirror succeeded, yet two-hop egress via overseas reference
                 // node completely failed: record fresh direct speeds while marking e2e degraded so
                 // stale positive e2e speeds can never keep a broken-egress relay pinned first.
-                if db
-                    .replace_preaccel_dual_speed_metrics(
+                if matches!(
+                    db.replace_preaccel_dual_speed_metrics(
                         &relay.id,
                         recorded_direct_ms.is_some(),
                         recorded_direct_ms,
@@ -1711,17 +1852,22 @@ pub async fn test_preaccel_relay_speeds(
                         Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
                         Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
                         Some(None),
-                    )
-                    .is_ok()
-                {
-                    committed_reset_streak = true;
-                    committed_evict_soft_hold = true;
+                    ),
+                    Ok(true)
+                ) {
+                    state.reset_relay_low_down_streak(&relay.id);
+                    state.bump_relay_health_row_version(
+                        &relay.id,
+                        true,
+                        recorded_direct_ms.is_some(),
+                    );
+                    committed_evict_soft_hold = Some(sampled_ident.fingerprint());
                     any_metrics_updated = true;
                     any_substantive_health_change = true;
                 }
             } else if has_chain_probe {
-                if db
-                    .replace_preaccel_dual_speed_metrics(
+                if matches!(
+                    db.replace_preaccel_dual_speed_metrics(
                         &relay.id,
                         recorded_direct_ms.is_some(),
                         recorded_direct_ms,
@@ -1732,10 +1878,15 @@ pub async fn test_preaccel_relay_speeds(
                         recorded_up,
                         recorded_down,
                         Some(reference_node_name.as_deref()),
-                    )
-                    .is_ok()
-                {
-                    committed_reset_streak = true;
+                    ),
+                    Ok(true)
+                ) {
+                    state.reset_relay_low_down_streak(&relay.id);
+                    state.bump_relay_health_row_version(
+                        &relay.id,
+                        true,
+                        recorded_direct_ms.is_some(),
+                    );
                     any_metrics_updated = true;
                     any_substantive_health_change = true;
                     comparable_chain_count += 1;
@@ -1755,15 +1906,15 @@ pub async fn test_preaccel_relay_speeds(
                             .moderate_non_collapsed_relay_ids
                             .insert(relay.id.clone());
                     } else {
-                        committed_evict_soft_hold = true;
+                        committed_evict_soft_hold = Some(sampled_ident.fingerprint());
                     }
                 }
             } else {
                 let clear_stale_sentinel = is_relay_failed_speed_sentinel(relay.last_up_mbps)
                     || is_relay_failed_speed_sentinel(relay.last_down_mbps)
                     || is_relay_failed_speed_sentinel(relay.last_mbps);
-                if db
-                    .replace_preaccel_dual_speed_metrics(
+                if matches!(
+                    db.replace_preaccel_dual_speed_metrics(
                         &relay.id,
                         recorded_direct_ms.is_some(),
                         recorded_direct_ms,
@@ -1778,20 +1929,26 @@ pub async fn test_preaccel_relay_speeds(
                         } else {
                             None
                         },
-                    )
-                    .is_ok()
-                {
+                    ),
+                    Ok(true)
+                ) {
+                    if clear_stale_sentinel {
+                        state.reset_relay_low_down_streak(&relay.id);
+                    }
+                    // `update_direct = true` writes direct up/down columns in the 5-column
+                    // throughput signature, so always advance throughput row version!
+                    state.bump_relay_health_row_version(
+                        &relay.id,
+                        true,
+                        recorded_direct_ms.is_some(),
+                    );
                     any_metrics_updated = true;
                     any_substantive_health_change = true;
                 }
             }
         }
-        // Strictly release storage lock before resetting debounce streak or soft-hold (`W1 -> W2`).
-        if committed_reset_streak {
-            state.reset_relay_low_down_streak(&relay.id);
-        }
-        if committed_evict_soft_hold {
-            state.remove_relay_from_batch_soft_hold(&relay.id);
+        if let Some(evict_fp) = committed_evict_soft_hold {
+            state.remove_relay_from_batch_soft_hold_if_endpoint_matches(&relay.id, &evict_fp);
         }
 
         let dto_direct_ms = if ok || exempt_for_suspect_ref {
@@ -1872,9 +2029,18 @@ pub async fn test_preaccel_relay_speeds(
         if bench_batch_ctx.batch_no_fresh_bidirectional_healthy
             && !bench_batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
         {
-            state.record_relay_batch_soft_hold(
-                bench_batch_ctx.moderate_non_collapsed_relay_ids.clone(),
-            );
+            let hold_fps: HashMap<String, String> = bench_batch_ctx
+                .moderate_non_collapsed_relay_ids
+                .iter()
+                .map(|rid| {
+                    let fp = sampled_relay_meta
+                        .get(rid)
+                        .map(|(ident, _)| ident.fingerprint())
+                        .unwrap_or_default();
+                    (rid.clone(), fp)
+                })
+                .collect();
+            state.record_relay_batch_soft_hold_with_fps(hold_fps);
         } else if !bench_batch_ctx.fresh_healthy_relay_ids.is_empty()
             || bench_batch_ctx.batch_no_fresh_bidirectional_healthy
         {

@@ -332,6 +332,133 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Atomically mark a relay probe failed ONLY when its 7-column dial identity matches
+    /// `expected` (covering both enabled and disabled relays for manual latency probes so an edit
+    /// during probing can NEVER poison the newly configured endpoint).
+    pub fn mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+        &self,
+        id: &str,
+        expected: &PreAccelRelayDialIdentity,
+        fresh_probe_ms: Option<f64>,
+    ) -> CatResult<bool> {
+        let clean_probe_ms = fresh_probe_ms.filter(|&v| v.is_finite() && v > 0.0);
+        let changed = self.conn.execute(
+            "
+            UPDATE preaccel_relays
+            SET last_probe_ms = ?2,
+                last_mbps = ?3,
+                last_up_mbps = ?3,
+                last_down_mbps = ?3,
+                last_direct_up_mbps = NULL,
+                last_direct_down_mbps = NULL,
+                last_speed_ref_node = NULL
+            WHERE id = ?1
+              AND lower(trim(protocol)) = ?4
+              AND lower(trim(server)) = ?5
+              AND port = ?6
+              AND password = ?7
+              AND COALESCE(trim(sni), '') = ?8
+              AND skip_cert_verify = ?9
+              AND supports_ipv6 = ?10
+            ",
+            params![
+                id,
+                clean_probe_ms,
+                RELAY_FAILED_SPEED_SENTINEL_MBPS,
+                expected.protocol,
+                expected.server,
+                i64::from(expected.port),
+                expected.password,
+                expected.sni,
+                i64::from(expected.skip_cert_verify),
+                i64::from(expected.supports_ipv6),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically persist a fresh positive domestic RTT (`rtt_ms`) ONLY when the relay's 7-column
+    /// dial identity still matches `expected`, clearing any prior `0.0..=0.005` failed sentinel
+    /// when `rtt_ms < RELAY_HIGH_LATENCY_DEGRADED_MS`.
+    /// Returns `Ok((updated, cleared_sentinel))` so callers advance throughput vs RTT row versions
+    /// accurately without spurious conflicts on healthy RTT-only refreshes.
+    pub fn update_preaccel_probe_rtt_recovered_if_endpoint_matches(
+        &self,
+        id: &str,
+        expected: &PreAccelRelayDialIdentity,
+        rtt_ms: f64,
+    ) -> CatResult<(bool, bool)> {
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+            return Ok((false, false));
+        }
+        let clear_sentinel =
+            i64::from(rtt_ms < crate::preaccel::generator::RELAY_HIGH_LATENCY_DEGRADED_MS);
+        let had_sentinel = self
+            .get_preaccel_relay(id)?
+            .filter(|row| PreAccelRelayDialIdentity::from_relay(row) == *expected)
+            .is_some_and(|row| {
+                row.last_up_mbps
+                    .is_some_and(|v| v >= 0.0 && v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+                    || row
+                        .last_down_mbps
+                        .is_some_and(|v| v >= 0.0 && v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+                    || row
+                        .last_mbps
+                        .is_some_and(|v| v >= 0.0 && v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+            });
+        let changed = self.conn.execute(
+            "
+            UPDATE preaccel_relays
+            SET last_mbps = CASE
+                    WHEN ?4 != 0
+                     AND (
+                         (last_up_mbps IS NOT NULL AND last_up_mbps >= 0.0 AND last_up_mbps <= ?3)
+                         OR (last_down_mbps IS NOT NULL AND last_down_mbps >= 0.0 AND last_down_mbps <= ?3)
+                         OR (last_mbps IS NOT NULL AND last_mbps >= 0.0 AND last_mbps <= ?3)
+                     )
+                    THEN NULL
+                    ELSE last_mbps
+                END,
+                last_up_mbps = CASE
+                    WHEN ?4 != 0
+                     AND last_up_mbps IS NOT NULL AND last_up_mbps >= 0.0 AND last_up_mbps <= ?3
+                    THEN NULL
+                    ELSE last_up_mbps
+                END,
+                last_down_mbps = CASE
+                    WHEN ?4 != 0
+                     AND last_down_mbps IS NOT NULL AND last_down_mbps >= 0.0 AND last_down_mbps <= ?3
+                    THEN NULL
+                    ELSE last_down_mbps
+                END,
+                last_probe_ms = ?2
+            WHERE id = ?1
+              AND lower(trim(protocol)) = ?5
+              AND lower(trim(server)) = ?6
+              AND port = ?7
+              AND password = ?8
+              AND COALESCE(trim(sni), '') = ?9
+              AND skip_cert_verify = ?10
+              AND supports_ipv6 = ?11
+            ",
+            params![
+                id,
+                rtt_ms,
+                RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS,
+                clear_sentinel,
+                expected.protocol,
+                expected.server,
+                i64::from(expected.port),
+                expected.password,
+                expected.sni,
+                i64::from(expected.skip_cert_verify),
+                i64::from(expected.supports_ipv6),
+            ],
+        )?;
+        let updated = changed > 0;
+        Ok((updated, updated && clear_sentinel != 0 && had_sentinel))
+    }
+
     /// Persist a fresh positive domestic RTT (`last_probe_ms`) WITHOUT clearing any existing
     /// failed-throughput sentinel (`0.0 Mbps`). Used when an end-to-end relay check was aborted
     /// due to an unhealthy overseas reference node so previously proven dead relays are NEVER
@@ -363,13 +490,15 @@ impl Storage {
         let clean_up = last_up_mbps.filter(|&v| v.is_finite() && v >= 0.0);
         let clean_down = last_down_mbps.filter(|&v| v.is_finite() && v >= 0.0);
         // Preserve explicit 0.0 failed-direction sentinels in legacy `last_mbps` so a one-way
-        // dead relay (e.g. upload=0.0, download=8.0) is never masked by backfilling `last_mbps`.
+        // dead relay (e.g. upload=0.0, download=8.0) is never masked, and NEVER backfill legacy
+        // `last_mbps` (which readers treat as upload fallback) from `clean_down` when `clean_up`
+        // is `None`.
         let clean_mbps = if clean_up.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
             || clean_down.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
         {
             Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
         } else {
-            clean_up.or(clean_down)
+            clean_up
         };
         let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
             None => (0, None),
@@ -424,7 +553,7 @@ impl Storage {
         {
             Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
         } else {
-            clean_up.or(clean_down)
+            clean_up
         };
         let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
             None => (0, None),
@@ -580,7 +709,17 @@ impl Storage {
         let clean_direct_down = last_direct_down_mbps.filter(|&v| v.is_finite() && v >= 0.0);
         let clean_up = last_up_mbps.filter(|&v| v.is_finite() && v >= 0.0);
         let clean_down = last_down_mbps.filter(|&v| v.is_finite() && v >= 0.0);
-        let e2e_mbps = clean_up.or(clean_down);
+        let any_e2e_failed = clean_up
+            .is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+            || clean_down.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS);
+        // Mirror `replace_preaccel_e2e_speed_metrics`: preserve 0.0 failed sentinel if either
+        // direction failed, and otherwise mirror ONLY measured upload (`clean_up`) — NEVER fall
+        // back to `clean_down` so a healthy download can never fabricate an E2E upload baseline.
+        let e2e_mbps = if any_e2e_failed {
+            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
+        } else {
+            clean_up
+        };
         let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
             None => (0, None),
             Some(None) => (1, None),
@@ -1190,6 +1329,28 @@ mod tests {
         );
         assert_eq!(after_dual.last_speed_ref_node, None);
         assert!(is_relay_throughput_degraded(&after_dual));
+
+        // Download-only E2E write (`up=None, down=Some(17.5)`) MUST NOT backfill legacy `last_mbps`
+        // from download, preventing readers from fabricating a fake 17.5 Mbps upload baseline.
+        let r_down_only = sample_relay("r-down-only", "Down-Only", "203.0.113.19", 10);
+        storage.upsert_preaccel_relay(&r_down_only).unwrap();
+        let ident = PreAccelRelayDialIdentity::from_relay(&r_down_only);
+        assert!(
+            storage
+                .replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                    "r-down-only",
+                    &ident,
+                    Some(20.0),
+                    None,
+                    Some(17.5),
+                    Some(Some("TW-05")),
+                )
+                .unwrap()
+        );
+        let after_down_only = storage.get_preaccel_relay("r-down-only").unwrap().unwrap();
+        assert_eq!(after_down_only.last_up_mbps, None);
+        assert_eq!(after_down_only.last_down_mbps, Some(17.5));
+        assert_eq!(after_down_only.last_mbps, None);
     }
 
     #[test]
@@ -1377,5 +1538,104 @@ mod tests {
         assert_eq!(after.last_direct_up_mbps, None);
         assert_eq!(after.last_direct_down_mbps, None);
         assert_eq!(after.last_speed_ref_node, None);
+
+        // `replace_preaccel_dual_speed_metrics` must NEVER copy healthy download into `last_mbps`
+        // when E2E upload is missing, and must write 0.0 sentinel when E2E download fails.
+        storage
+            .replace_preaccel_dual_speed_metrics(
+                &relay.id,
+                true,
+                Some(20.0),
+                false,
+                None,
+                None,
+                true,
+                None,
+                Some(17.5),
+                Some(Some("TW-Ref")),
+            )
+            .unwrap();
+        let after_down_only = storage.get_preaccel_relay(&relay.id).unwrap().unwrap();
+        assert_eq!(after_down_only.last_up_mbps, None);
+        assert_eq!(after_down_only.last_down_mbps, Some(17.5));
+        assert_eq!(
+            after_down_only.last_mbps, None,
+            "dual writer must NEVER fabricate E2E upload via last_mbps from clean_down"
+        );
+
+        storage
+            .replace_preaccel_dual_speed_metrics(
+                &relay.id,
+                false,
+                None,
+                false,
+                None,
+                None,
+                true,
+                Some(18.0),
+                Some(0.0),
+                None,
+            )
+            .unwrap();
+        let after_down_zero = storage.get_preaccel_relay(&relay.id).unwrap().unwrap();
+        assert_eq!(after_down_zero.last_mbps, Some(0.0));
+
+        // R7 regressions (D2 + P2-H):
+        // 1. `update_preaccel_probe_rtt_recovered_if_endpoint_matches` distinguishes actual
+        //    sentinel clearance (`cleared_sentinel=true`) from healthy RTT-only refresh
+        //    (`cleared_sentinel=false`), and atomically rejects stale dial identities.
+        let (stale_rtt_ok, stale_cleared) = storage
+            .update_preaccel_probe_rtt_recovered_if_endpoint_matches(&relay.id, &sampled_ident, 18.0)
+            .unwrap();
+        assert!(!stale_rtt_ok && !stale_cleared);
+
+        let (rec_ok, rec_cleared) = storage
+            .update_preaccel_probe_rtt_recovered_if_endpoint_matches(&relay.id, &rotated_ident, 24.5)
+            .unwrap();
+        assert!(
+            rec_ok && rec_cleared,
+            "recovering a 0.0-sentinel row with <120ms RTT must report cleared_sentinel=true"
+        );
+        let after_rec = storage.get_preaccel_relay(&relay.id).unwrap().unwrap();
+        assert_eq!(after_rec.last_probe_ms, Some(24.5));
+        assert_eq!(after_rec.last_down_mbps, None);
+        assert_eq!(after_rec.last_mbps, None);
+
+        // Subsequent healthy RTT-only refresh on a clean row MUST report `cleared_sentinel=false`!
+        let (clean_ok, clean_cleared) = storage
+            .update_preaccel_probe_rtt_recovered_if_endpoint_matches(&relay.id, &rotated_ident, 21.0)
+            .unwrap();
+        assert!(
+            clean_ok && !clean_cleared,
+            "healthy RTT-only refresh without 0.0 sentinel must report cleared_sentinel=false"
+        );
+
+        // 2. `mark_preaccel_relay_probe_failed_if_dial_identity_matches` rejects edited endpoints
+        //    even for disabled relays, while succeeding for matching disabled relays.
+        relay.enabled = false;
+        storage.upsert_preaccel_relay(&relay).unwrap();
+        assert!(
+            !storage
+                .mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+                    &relay.id,
+                    &sampled_ident,
+                    None
+                )
+                .unwrap(),
+            "old dial identity MUST NOT poison an edited disabled relay"
+        );
+        assert!(
+            storage
+                .mark_preaccel_relay_probe_failed_if_dial_identity_matches(
+                    &relay.id,
+                    &rotated_ident,
+                    None
+                )
+                .unwrap(),
+            "matching dial identity on disabled relay must commit failed sentinel"
+        );
+        let after_disabled_fail = storage.get_preaccel_relay(&relay.id).unwrap().unwrap();
+        assert_eq!(after_disabled_fail.last_probe_ms, None);
+        assert_eq!(after_disabled_fail.last_mbps, Some(0.0));
     }
 }

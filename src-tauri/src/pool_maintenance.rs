@@ -166,11 +166,13 @@ const POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE: Duration = Duration::from_secs(
 const POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS: u64 = 600;
 const POOL_MAINT_PRUNE_KEEP_PER_PROBE: usize = 20;
 /// End-to-end relay throughput threshold (Mbps) matching `is_relay_throughput_degraded`.
-pub(crate) const RELAY_DEGRADED_SPEED_THRESHOLD_MBPS: f64 = 3.0;
-/// Severe download collapse floor (Mbps): values below this bypass cross-round debounce immediately.
-pub(crate) const RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS: f64 = 1.0;
-/// Consecutive moderate download-only low-speed rounds (`up >= 3.0 && 1.0 <= down < 3.0`) required
-/// before persisting the low download reading and triggering relay failover.
+pub(crate) const RELAY_DEGRADED_SPEED_THRESHOLD_MBPS: f64 =
+    catcloud_core::preaccel::generator::RELAY_E2E_MIN_MBPS;
+/// Severe directional collapse floor (Mbps): values below this bypass cross-round debounce immediately.
+pub(crate) const RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS: f64 =
+    catcloud_core::preaccel::generator::RELAY_E2E_COLLAPSE_MBPS;
+/// Consecutive moderate one-way low-speed rounds (`1.0 <= weak < 3.0 && strong >= 3.0`, either
+/// download-only or upload-only) required before persisting the low reading and triggering failover.
 const RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED: u32 = 2;
 
 /// RAII guard for the dedicated `st.pool_maintenance_cancel_tx` slot.
@@ -3058,16 +3060,161 @@ pub(crate) fn merge_relay_recheck_probe(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayModerateDipDirection {
+    UpOnly,
+    DownOnly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RelayModerateDipDebounceOutcome {
+    /// Persist `effective_up_mbps` and `effective_down_mbps` directly into DB.
+    Persist {
+        effective_up_mbps: Option<f64>,
+        effective_down_mbps: Option<f64>,
+        confirmed_after_debounce: bool,
+        confirmed_direction: Option<RelayModerateDipDirection>,
+        reset_streak: bool,
+    },
+    /// First moderate one-way dip (`1.0 <= weak < 3.0 && strong >= 3.0`, either upload-only or
+    /// download-only) on a bidirectionally healthy prior DB baseline: preserve the prior healthy
+    /// baseline on the dipped direction while updating the healthy direction and direct RTT until
+    /// a second consecutive round confirms.
+    HoldBaselineForDebounce {
+        direction: RelayModerateDipDirection,
+        effective_up_mbps: Option<f64>,
+        effective_down_mbps: Option<f64>,
+        observed_up_mbps: f64,
+        observed_down_mbps: f64,
+    },
+}
+
+/// Evaluate symmetric cross-round 2-strike debounce for moderate one-way relay throughput dips
+/// (either upload-only `down >= 3.0 && 1.0 <= up < 3.0` OR download-only `up >= 3.0 && 1.0 <= down < 3.0`):
+/// - Severe collapse on either side (`< 1.0 Mbps`, `0.0` sentinel, or missing), bidirectional
+///   sub-3.0 Mbps dips, or bidirectional healthy readings (`>= 3.0 Mbps`) take effect immediately
+///   and reset the debounce streak.
+/// - `prev_relay_degraded` (authoritative `is_relay_throughput_degraded(r)`, covering BOTH E2E
+///   and direct-hop metrics) MUST be `false` so an already-degraded relay (including direct-only
+///   degradation) can NEVER be whitewashed by holding a dipped direction.
+/// - For upload-only dips (`UpOnly`), require a trustworthy healthy prior E2E upload baseline
+///   (`prev_db_up_mbps >= 3.0`) so an unmeasured relay never holds a `None` upload baseline.
+/// - Sharing one monotonic streak across both directions prevents oscillating relays
+///   (up dip -> down dip -> up dip) from staying debounced indefinitely.
+pub(crate) fn apply_relay_moderate_dip_debounce<F>(
+    up_mbps: Option<f64>,
+    down_mbps: Option<f64>,
+    prev_db_up_mbps: Option<f64>,
+    prev_db_down_mbps: Option<f64>,
+    prev_relay_degraded: bool,
+    increment_streak: F,
+) -> RelayModerateDipDebounceOutcome
+where
+    F: FnOnce() -> u32,
+{
+    let healthy_up = up_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let healthy_down =
+        down_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let moderate_up = up_mbps.filter(|v| {
+        v.is_finite()
+            && *v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+            && *v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+    });
+    let moderate_down = down_mbps.filter(|v| {
+        v.is_finite()
+            && *v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+            && *v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+    });
+
+    let one_way_dip = match (healthy_up, moderate_up, healthy_down, moderate_down) {
+        (Some(obs_up), None, None, Some(obs_down)) => {
+            Some((RelayModerateDipDirection::DownOnly, obs_up, obs_down))
+        }
+        (None, Some(obs_up), Some(obs_down), None) => {
+            Some((RelayModerateDipDirection::UpOnly, obs_up, obs_down))
+        }
+        _ => None,
+    };
+
+    let Some((direction, obs_up, obs_down)) = one_way_dip else {
+        return RelayModerateDipDebounceOutcome::Persist {
+            effective_up_mbps: up_mbps,
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: false,
+            confirmed_direction: None,
+            reset_streak: true,
+        };
+    };
+
+    let prev_up_healthy = prev_db_up_mbps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let prev_down_healthy = prev_db_down_mbps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let has_trusted_up_baseline = prev_db_up_mbps
+        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let has_trusted_down_baseline = prev_db_down_mbps
+        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    // Symmetrically require a trustworthy healthy baseline for the dipped direction (`UpOnly`
+    // requires prior healthy upload; `DownOnly` requires prior healthy download) AND require the
+    // prior relay not to be already degraded (including direct-only degradation). Without a
+    // trusted healthy baseline, persist the measured low speed directly rather than writing NULL.
+    if prev_relay_degraded
+        || !prev_up_healthy
+        || !prev_down_healthy
+        || (direction == RelayModerateDipDirection::UpOnly && !has_trusted_up_baseline)
+        || (direction == RelayModerateDipDirection::DownOnly && !has_trusted_down_baseline)
+    {
+        return RelayModerateDipDebounceOutcome::Persist {
+            effective_up_mbps: up_mbps,
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: false,
+            confirmed_direction: None,
+            reset_streak: true,
+        };
+    }
+
+    let streak = increment_streak();
+    if streak < RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED {
+        let (effective_up_mbps, effective_down_mbps) = match direction {
+            RelayModerateDipDirection::DownOnly => (
+                up_mbps,
+                prev_db_down_mbps
+                    .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
+            ),
+            RelayModerateDipDirection::UpOnly => (
+                prev_db_up_mbps
+                    .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
+                down_mbps,
+            ),
+        };
+        RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+            direction,
+            effective_up_mbps,
+            effective_down_mbps,
+            observed_up_mbps: obs_up,
+            observed_down_mbps: obs_down,
+        }
+    } else {
+        RelayModerateDipDebounceOutcome::Persist {
+            effective_up_mbps: up_mbps,
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: true,
+            confirmed_direction: Some(direction),
+            reset_streak: true,
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RelayLowDownDebounceOutcome {
-    /// Persist `effective_down_mbps` directly into DB.
     Persist {
         effective_down_mbps: Option<f64>,
         confirmed_after_debounce: bool,
         reset_streak: bool,
     },
-    /// First moderate download-only dip (`up >= 3.0 && 1.0 <= down < 3.0`) on a healthy baseline:
-    /// preserve prior healthy `last_down_mbps` (`None` or `>= 3.0`) until next round confirms.
     HoldBaselineForDebounce {
         preserved_down_mbps: Option<f64>,
         observed_down_mbps: f64,
@@ -3075,14 +3222,7 @@ pub(crate) enum RelayLowDownDebounceOutcome {
     },
 }
 
-/// Evaluate cross-round 2-strike debounce for moderate evening download-only relay throttling:
-/// - Upload `< 3.0 Mbps`, one-way `0.0` sentinel, or download collapse `< 1.0 Mbps` take effect
-///   immediately without delay (and reset the moderate-dip streak).
-/// - Download `>= 3.0 Mbps` takes effect immediately and resets the streak.
-/// - Only when `up >= 3.0 && 1.0 <= down < 3.0` on a healthy prior DB baseline (`None` or `>= 3.0`):
-///   - 1st consecutive round (`streak == 1`): preserve prior healthy `last_down_mbps` while updating
-///     `direct_rtt_ms` and healthy `up_mbps`.
-///   - 2nd consecutive round (`streak >= 2`): persist the real low download reading and reset streak.
+#[cfg(test)]
 pub(crate) fn apply_relay_low_down_debounce<F>(
     up_mbps: Option<f64>,
     down_mbps: Option<f64>,
@@ -3092,49 +3232,44 @@ pub(crate) fn apply_relay_low_down_debounce<F>(
 where
     F: FnOnce() -> u32,
 {
-    let healthy_up = up_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
-    let valid_down = down_mbps.filter(|v| v.is_finite());
-
-    let is_moderate_down_only = healthy_up.is_some()
-        && valid_down.is_some_and(|d| {
-            d >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS && d < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
-        });
-
-    if !is_moderate_down_only {
-        return RelayLowDownDebounceOutcome::Persist {
-            effective_down_mbps: down_mbps,
+    match apply_relay_moderate_dip_debounce(
+        up_mbps,
+        down_mbps,
+        None,
+        prev_db_down_mbps,
+        false,
+        increment_streak,
+    ) {
+        RelayModerateDipDebounceOutcome::Persist {
+            effective_down_mbps,
+            confirmed_after_debounce,
+            reset_streak,
+            ..
+        } => RelayLowDownDebounceOutcome::Persist {
+            effective_down_mbps,
+            confirmed_after_debounce,
+            reset_streak,
+        },
+        RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+            direction: RelayModerateDipDirection::DownOnly,
+            effective_down_mbps,
+            observed_up_mbps,
+            observed_down_mbps,
+            ..
+        } => RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+            preserved_down_mbps: effective_down_mbps,
+            observed_down_mbps,
+            observed_up_mbps,
+        },
+        RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+            direction: RelayModerateDipDirection::UpOnly,
+            effective_down_mbps,
+            ..
+        } => RelayLowDownDebounceOutcome::Persist {
+            effective_down_mbps,
             confirmed_after_debounce: false,
             reset_streak: true,
-        };
-    }
-
-    let prev_baseline_healthy = prev_db_down_mbps
-        .filter(|v| v.is_finite())
-        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
-    if !prev_baseline_healthy {
-        return RelayLowDownDebounceOutcome::Persist {
-            effective_down_mbps: down_mbps,
-            confirmed_after_debounce: false,
-            reset_streak: true,
-        };
-    }
-
-    let obs_up = healthy_up.unwrap_or(0.0);
-    let obs_down = valid_down.unwrap_or(0.0);
-    let streak = increment_streak();
-    if streak < RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED {
-        RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
-            preserved_down_mbps: prev_db_down_mbps
-                .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
-            observed_down_mbps: obs_down,
-            observed_up_mbps: obs_up,
-        }
-    } else {
-        RelayLowDownDebounceOutcome::Persist {
-            effective_down_mbps: down_mbps,
-            confirmed_after_debounce: true,
-            reset_streak: true,
-        }
+        },
     }
 }
 
@@ -4478,15 +4613,52 @@ async fn run_background_relay_speed_check(
     if !cfg.preaccel.enabled || cfg.proxy_mode == ProxyMode::Direct {
         return RelaySpeedCheckOutcome::Completed;
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct RelayThroughputSignature {
+        up_bits: Option<u64>,
+        down_bits: Option<u64>,
+        legacy_bits: Option<u64>,
+        direct_up_bits: Option<u64>,
+        direct_down_bits: Option<u64>,
+    }
+    let throughput_sig_of = |r: &catcloud_core::models::PreAccelRelay| RelayThroughputSignature {
+        up_bits: r.last_up_mbps.filter(|v| v.is_finite()).map(f64::to_bits),
+        down_bits: r.last_down_mbps.filter(|v| v.is_finite()).map(f64::to_bits),
+        legacy_bits: r.last_mbps.filter(|v| v.is_finite()).map(f64::to_bits),
+        direct_up_bits: r
+            .last_direct_up_mbps
+            .filter(|v| v.is_finite())
+            .map(f64::to_bits),
+        direct_down_bits: r
+            .last_direct_down_mbps
+            .filter(|v| v.is_finite())
+            .map(f64::to_bits),
+    };
+    let rtt_bits_of = |r: &catcloud_core::models::PreAccelRelay| {
+        r.last_probe_ms.filter(|v| v.is_finite()).map(f64::to_bits)
+    };
     let fresh_guidance = st
         .chain_runtime
         .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
     let debouncing_ids_for_check = st.snapshot_active_low_down_debounce_relay_ids();
-    let (enabled_relays, reference_node) = {
+    let (
+        enabled_relays,
+        reference_node,
+        pre_probe_up_by_id,
+        pre_probe_down_by_id,
+        pre_probe_degraded_by_id,
+        pre_probe_throughput_sig_by_id,
+        pre_probe_rtt_bits_by_id,
+        pre_probe_row_ver_by_id,
+        pre_probe_streak_entry_by_id,
+        pre_probe_soft_hold_version,
+    ) = {
         let Ok(db) = st.storage.lock() else {
             return RelaySpeedCheckOutcome::YieldedOrBusy;
         };
-        let mut relays = db.list_preaccel_relays(true).unwrap_or_default();
+        let Ok(mut relays) = db.list_preaccel_relays(true) else {
+            return RelaySpeedCheckOutcome::YieldedOrBusy;
+        };
         relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
         relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let allow_recovery_fallback = expedited_recovery
@@ -4508,6 +4680,44 @@ async fn run_background_relay_speed_check(
         if batch_relays.is_empty() {
             return RelaySpeedCheckOutcome::Completed;
         }
+        // Snapshot pre-probe 5-column throughput signatures SEPARATELY from `last_probe_ms` RTT
+        // plus current streak tombstone metadata BEFORE any network probing begins:
+        // - Concurrent throughput/collapse commits (e.g. watchdog 0.0/0.0 blackhole or manual
+        //   benchmark) are never overwritten by this older probe window;
+        // - Concurrent RTT-only pings (e.g. `bench.rs` latency refresh) NEVER cause us to discard
+        //   the sole valid bidirectional E2E throughput measurement (we simply preserve the newer
+        //   RTT column while committing the fresh E2E speeds);
+        // - Reference-exempt RTT-only backfills check `pre_probe_rtt_bits_by_id` so they never
+        //   overwrite a newer RTT reading.
+        let ups: HashMap<String, Option<f64>> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), r.last_up_mbps.filter(|v| v.is_finite() && *v >= 0.0)))
+            .collect();
+        let downs: HashMap<String, Option<f64>> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), r.last_down_mbps.filter(|v| v.is_finite() && *v >= 0.0)))
+            .collect();
+        let degs: HashMap<String, bool> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), is_relay_throughput_degraded(r)))
+            .collect();
+        let sigs: HashMap<String, RelayThroughputSignature> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), throughput_sig_of(r)))
+            .collect();
+        let rtts: HashMap<String, Option<u64>> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), rtt_bits_of(r)))
+            .collect();
+        let row_vers: HashMap<String, (u64, u64)> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), st.snapshot_relay_health_row_version(&r.id)))
+            .collect();
+        let streaks: HashMap<String, (u32, String, u64, u64)> = batch_relays
+            .iter()
+            .map(|r| (r.id.clone(), st.peek_relay_low_down_streak_entry(&r.id)))
+            .collect();
+        let pre_soft_hold_ver = st.relay_batch_soft_hold_version();
         let relays_support_ipv6 = batch_relays.iter().all(|r| r.supports_ipv6);
         let groups = db.list_multi_groups().unwrap_or_default();
         let nodes = db.list_nodes().unwrap_or_default();
@@ -4525,7 +4735,18 @@ async fn run_background_relay_speed_check(
             relays_support_ipv6,
             allow_recovery_fallback,
         );
-        (batch_relays, ref_node)
+        (
+            batch_relays,
+            ref_node,
+            ups,
+            downs,
+            degs,
+            sigs,
+            rtts,
+            row_vers,
+            streaks,
+            pre_soft_hold_ver,
+        )
     };
 
     let Some(ref_node) = reference_node else {
@@ -4769,47 +4990,36 @@ async fn run_background_relay_speed_check(
     let mut summary_parts: Vec<String> = Vec::with_capacity(observations.len());
     let mut debounce_observe_logs: Vec<String> = Vec::new();
 
-    // Snapshot latest DB `last_down_mbps` baselines and prior degradation state first (brief lock,
-    // released before touching `st.relay_low_down_streaks` to avoid any nested lock ordering).
-    let (prev_down_by_id, prev_degraded_by_id): (HashMap<String, Option<f64>>, HashMap<String, bool>) = st
-        .storage
-        .lock()
-        .ok()
-        .map(|db| {
-            let relays = db.list_preaccel_relays(false).unwrap_or_default();
-            let downs = relays.iter().map(|r| (r.id.clone(), r.last_down_mbps)).collect();
-            let degs = relays
-                .iter()
-                .map(|r| (r.id.clone(), is_relay_throughput_degraded(r)))
-                .collect();
-            (downs, degs)
-        })
-        .unwrap_or_else(|| {
-            let downs = enabled_relays
-                .iter()
-                .map(|r| (r.id.clone(), r.last_down_mbps))
-                .collect();
-            let degs = enabled_relays
-                .iter()
-                .map(|r| (r.id.clone(), is_relay_throughput_degraded(r)))
-                .collect();
-            (downs, degs)
-        });
-
     enum ResolvedRelayPersistOp<'a> {
         UpdateE2e {
             relay_id: &'a str,
+            relay_name: &'a str,
             direct_rtt_ms: Option<f64>,
             up_mbps: Option<f64>,
             down_mbps: Option<f64>,
-            reset_streak_after_commit: bool,
+            is_debounce_hold: bool,
+            debounce_direction: Option<RelayModerateDipDirection>,
+            observed_up_mbps: Option<f64>,
+            observed_down_mbps: Option<f64>,
+            confirmed_after_debounce: bool,
+            expected_prev_streak: u32,
+            expected_prev_fp: String,
+            expected_prev_batch_seq: u64,
+            expected_prev_gen: u64,
+            commit_next_streak: u32,
         },
         MarkFailed {
             relay_id: &'a str,
+            relay_name: &'a str,
             failed_probe_ms: Option<f64>,
+            expected_prev_streak: u32,
+            expected_prev_fp: String,
+            expected_prev_batch_seq: u64,
+            expected_prev_gen: u64,
         },
         UpdateDirectRttOnly {
             relay_id: &'a str,
+            relay_name: &'a str,
             direct_rtt_ms: f64,
         },
     }
@@ -4825,69 +5035,90 @@ async fn run_background_relay_speed_check(
                 up_mbps,
                 down_mbps,
             } => {
-                let prev_down = prev_down_by_id.get(relay_id.as_str()).copied().flatten();
-                let debounce = apply_relay_low_down_debounce(*up_mbps, *down_mbps, prev_down, || {
-                    st.increment_relay_low_down_streak(relay_id)
-                });
-                let u = up_mbps
-                    .map(|v| {
-                        if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
-                            "↑失速0M".to_string()
-                        } else {
-                            format!("↑{v:.1}M")
-                        }
-                    })
-                    .unwrap_or_else(|| "↑--".to_string());
+                let prev_up = pre_probe_up_by_id.get(relay_id.as_str()).copied().flatten();
+                let prev_down = pre_probe_down_by_id
+                    .get(relay_id.as_str())
+                    .copied()
+                    .flatten();
+                let prev_degraded = pre_probe_degraded_by_id
+                    .get(relay_id.as_str())
+                    .copied()
+                    .unwrap_or(false);
+                // Read pre-probe streak metadata without mutating shared state; commit atomically
+                // inside `st.storage.lock()` right after the conditional SQLite write succeeds so
+                // DB lock/SQL errors leave zero leaked streaks and zero `DB(healthy)+streak(0)` gap.
+                let (
+                    expected_prev_streak,
+                    expected_prev_fp,
+                    expected_prev_batch_seq,
+                    expected_prev_gen,
+                ) = pre_probe_streak_entry_by_id
+                    .get(relay_id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| (0, String::new(), 0, 0));
+                let mut local_streak = expected_prev_streak;
+                let debounce = apply_relay_moderate_dip_debounce(
+                    *up_mbps,
+                    *down_mbps,
+                    prev_up,
+                    prev_down,
+                    prev_degraded,
+                    || {
+                        local_streak = local_streak.saturating_add(1);
+                        local_streak
+                    },
+                );
                 match debounce {
-                    RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
-                        preserved_down_mbps,
-                        observed_down_mbps,
+                    RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                        direction,
+                        effective_up_mbps,
+                        effective_down_mbps,
                         observed_up_mbps,
+                        observed_down_mbps,
                     } => {
                         debounced_this_batch_ids.insert(relay_id.clone());
                         persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
                             relay_id: relay_id.as_str(),
+                            relay_name: obs.relay_name.as_str(),
                             direct_rtt_ms: *direct_rtt_ms,
-                            up_mbps: *up_mbps,
-                            down_mbps: preserved_down_mbps,
-                            reset_streak_after_commit: false,
+                            up_mbps: effective_up_mbps,
+                            down_mbps: effective_down_mbps,
+                            is_debounce_hold: true,
+                            debounce_direction: Some(direction),
+                            observed_up_mbps: Some(observed_up_mbps),
+                            observed_down_mbps: Some(observed_down_mbps),
+                            confirmed_after_debounce: false,
+                            expected_prev_streak,
+                            expected_prev_fp,
+                            expected_prev_batch_seq,
+                            expected_prev_gen,
+                            commit_next_streak: local_streak,
                         });
-                        debounce_observe_logs.push(format!(
-                            "中转「{}」首轮纯下行偏低 ({observed_down_mbps:.1}M，上行 {observed_up_mbps:.1}M 正常)，防抖观察暂保留原下行基线，待下轮二次确认",
-                            obs.relay_name
-                        ));
-                        summary_parts.push(format!(
-                            "{}({u}/↓{observed_down_mbps:.1}M防抖观察)",
-                            obs.relay_name
-                        ));
                     }
-                    RelayLowDownDebounceOutcome::Persist {
+                    RelayModerateDipDebounceOutcome::Persist {
+                        effective_up_mbps,
                         effective_down_mbps,
                         confirmed_after_debounce,
+                        confirmed_direction,
                         reset_streak,
                     } => {
-                        // Defer `reset_relay_low_down_streak` strictly until AFTER DB write
-                        // commits (`W1: DB -> W2: reset streak`) so concurrent readers taking
-                        // (`R1: streak -> R2: DB`) can NEVER observe stale healthy DB + streak 0.
                         persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
                             relay_id: relay_id.as_str(),
+                            relay_name: obs.relay_name.as_str(),
                             direct_rtt_ms: *direct_rtt_ms,
-                            up_mbps: *up_mbps,
+                            up_mbps: effective_up_mbps,
                             down_mbps: effective_down_mbps,
-                            reset_streak_after_commit: reset_streak,
+                            is_debounce_hold: false,
+                            debounce_direction: confirmed_direction,
+                            observed_up_mbps: *up_mbps,
+                            observed_down_mbps: *down_mbps,
+                            confirmed_after_debounce,
+                            expected_prev_streak,
+                            expected_prev_fp,
+                            expected_prev_batch_seq,
+                            expected_prev_gen,
+                            commit_next_streak: if reset_streak { 0 } else { local_streak },
                         });
-                        let d = effective_down_mbps
-                            .map(|v| {
-                                if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
-                                    "↓失速0M".to_string()
-                                } else if confirmed_after_debounce {
-                                    format!("↓{v:.1}M(连续2轮确认)")
-                                } else {
-                                    format!("↓{v:.1}M")
-                                }
-                            })
-                            .unwrap_or_else(|| "↓--".to_string());
-                        summary_parts.push(format!("{}({u}/{d})", obs.relay_name));
                     }
                 }
             }
@@ -4895,11 +5126,24 @@ async fn run_background_relay_speed_check(
                 relay_id,
                 failed_probe_ms,
             } => {
+                let (
+                    expected_prev_streak,
+                    expected_prev_fp,
+                    expected_prev_batch_seq,
+                    expected_prev_gen,
+                ) = pre_probe_streak_entry_by_id
+                    .get(relay_id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| (0, String::new(), 0, 0));
                 persist_ops.push(ResolvedRelayPersistOp::MarkFailed {
                     relay_id: relay_id.as_str(),
+                    relay_name: obs.relay_name.as_str(),
                     failed_probe_ms: *failed_probe_ms,
+                    expected_prev_streak,
+                    expected_prev_fp,
+                    expected_prev_batch_seq,
+                    expected_prev_gen,
                 });
-                summary_parts.push(format!("{}(端到端失速/失败)", obs.relay_name));
             }
             RelayMaintAction::UpdateDirectRttOnly {
                 relay_id,
@@ -4909,12 +5153,9 @@ async fn run_background_relay_speed_check(
                 // (no valid throughput verdict was produced this round).
                 persist_ops.push(ResolvedRelayPersistOp::UpdateDirectRttOnly {
                     relay_id: relay_id.as_str(),
+                    relay_name: obs.relay_name.as_str(),
                     direct_rtt_ms: *direct_rtt_ms,
                 });
-                summary_parts.push(format!(
-                    "{}(仅更新RTT={:.1}ms，参考节点异常免责)",
-                    obs.relay_name, direct_rtt_ms
-                ));
             }
             RelayMaintAction::NoOp => {}
         }
@@ -4941,16 +5182,18 @@ async fn run_background_relay_speed_check(
         .iter()
         .any(|op| !matches!(op, ResolvedRelayPersistOp::UpdateDirectRttOnly { .. }));
     // Pre-verify at least 2 comparable relays (and >= 1 moderate non-collapsed relay) still match
-    // their sampled dial identities before pre-publishing a provisional batch soft-hold, and
-    // snapshot any prior active hold so a rejected/invalidated batch restores it cleanly without
-    // clobbering (strictly preserving zero nested locks: DB pre-check releases lock before state).
-    let prev_soft_hold = st.snapshot_relay_batch_soft_hold_state();
-    let mut pre_published_soft_hold = false;
+    // their sampled dial identities, then atomically swap (snapshot + pre-publish with fingerprints)
+    // under a single lock so rollback NEVER clobbers concurrent writes or revives evicted members.
+    let mut prev_soft_hold: Option<commands::RelayBatchSoftHoldState> = None;
+    let mut published_provisional_soft_hold = false;
+    // Anchor soft-hold CAS ownership to the pre-probe version token so a stale batch can NEVER
+    // transiently revive a soft-hold cleared or evicted while network probing was in flight!
+    let mut soft_hold_token: u64 = pre_probe_soft_hold_version;
     if has_substantive_persist_ops
         && batch_ctx.batch_no_fresh_bidirectional_healthy
         && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
     {
-        let (matching_comparable_count, matching_moderate_ids): (usize, HashSet<String>) =
+        let (matching_comparable_count, matching_moderate_map): (usize, HashMap<String, String>) =
             if let Ok(db) = st.storage.lock() {
                 let comparable_matches = observations
                     .iter()
@@ -4961,29 +5204,58 @@ async fn run_background_relay_speed_check(
                             })
                     })
                     .count();
-                let moderate_matches: HashSet<String> = batch_ctx
+                let moderate_matches: HashMap<String, String> = batch_ctx
                     .moderate_non_collapsed_relay_ids
                     .iter()
-                    .filter(|rid| {
-                        fp_by_id.get(rid.as_str()).is_some_and(|exp| {
-                            matches!(db.get_preaccel_relay(rid), Ok(Some(live)) if live.enabled && crate::commands::preaccel_relay_endpoint_fingerprint(&live) == *exp)
-                        })
+                    .filter_map(|rid| {
+                        let exp = fp_by_id.get(rid.as_str())?;
+                        matches!(db.get_preaccel_relay(rid), Ok(Some(live)) if live.enabled && crate::commands::preaccel_relay_endpoint_fingerprint(&live) == *exp)
+                            .then(|| (rid.clone(), exp.clone()))
                     })
-                    .cloned()
                     .collect();
                 (comparable_matches, moderate_matches)
             } else {
-                (0, HashSet::new())
+                (0, HashMap::new())
             };
-        if matching_comparable_count >= 2 && !matching_moderate_ids.is_empty() {
-            st.record_relay_batch_soft_hold(matching_moderate_ids);
-            pre_published_soft_hold = true;
+        if matching_comparable_count >= 2 && !matching_moderate_map.is_empty() {
+            if let Some((prev, ver)) = st.swap_provisional_relay_batch_soft_hold_if_version(
+                pre_probe_soft_hold_version,
+                matching_moderate_map,
+            ) {
+                prev_soft_hold = prev;
+                soft_hold_token = ver;
+                published_provisional_soft_hold = true;
+            }
         }
     }
 
+    let fmt_up = |val: Option<f64>, confirmed: bool| {
+        val.map(|v| {
+            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                "↑失速0M".to_string()
+            } else if confirmed {
+                format!("↑{v:.1}M(连续2轮确认)")
+            } else {
+                format!("↑{v:.1}M")
+            }
+        })
+        .unwrap_or_else(|| "↑--".to_string())
+    };
+    let fmt_down = |val: Option<f64>, confirmed: bool| {
+        val.map(|v| {
+            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                "↓失速0M".to_string()
+            } else if confirmed {
+                format!("↓{v:.1}M(连续2轮确认)")
+            } else {
+                format!("↓{v:.1}M")
+            }
+        })
+        .unwrap_or_else(|| "↓--".to_string())
+    };
+
     let batch_seq = st.next_preaccel_maint_batch_seq();
     let batch_commit_now = Instant::now();
-    let mut committed_streak_resets: Vec<&str> = Vec::new();
     let mut committed_collapsed_ids: Vec<&str> = Vec::new();
     let mut committed_e2e_ids: HashSet<String> = HashSet::new();
     let mut committed_relay_dial_fps: HashMap<String, String> = HashMap::new();
@@ -4991,7 +5263,21 @@ async fn run_background_relay_speed_check(
     let mut committed_not_full_blood_ids: Vec<&str> = Vec::new();
     let mut committed_ref_fault_skip_ids: Vec<&str> = Vec::new();
     let mut rejected_stale_endpoint_ids: Vec<String> = Vec::new();
-    if let Ok(db) = st.storage.lock() {
+    let mut sql_error_ids: Vec<String> = Vec::new();
+    let mut health_conflict_skipped_ids: Vec<String> = Vec::new();
+    let had_persist_ops = !persist_ops.is_empty();
+    {
+        let Ok(db) = st.storage.lock() else {
+            // No shared streak was mutated before acquiring the DB lock; only version-checked rollback.
+            if published_provisional_soft_hold {
+                let _ = st.restore_relay_batch_soft_hold_state_if_version(
+                    soft_hold_token,
+                    prev_soft_hold,
+                    commands::RELAY_BATCH_SOFT_HOLD_TTL,
+                );
+            }
+            return RelaySpeedCheckOutcome::YieldedOrBusy;
+        };
         for op in persist_ops {
             let op_relay_id = match &op {
                 ResolvedRelayPersistOp::UpdateE2e { relay_id, .. }
@@ -5002,126 +5288,375 @@ async fn run_background_relay_speed_check(
                 rejected_stale_endpoint_ids.push(op_relay_id.to_string());
                 continue;
             };
+            let fp = fp_by_id.get(op_relay_id).map(String::as_str).unwrap_or("");
 
             // Atomic single-SQL dial-identity-conditioned updates close concurrent endpoint,
             // credential, TLS SNI, and IPv6 edit TOCTOU across desktop and CLI processes.
             match op {
                 ResolvedRelayPersistOp::UpdateE2e {
                     relay_id,
+                    relay_name,
                     direct_rtt_ms,
                     up_mbps,
                     down_mbps,
-                    reset_streak_after_commit,
+                    is_debounce_hold,
+                    debounce_direction,
+                    observed_up_mbps,
+                    observed_down_mbps,
+                    confirmed_after_debounce,
+                    expected_prev_streak,
+                    expected_prev_fp,
+                    expected_prev_batch_seq,
+                    expected_prev_gen,
+                    commit_next_streak,
                 } => {
-                    if matches!(
-                        db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
-                            relay_id,
-                            exp_identity,
-                            direct_rtt_ms,
-                            up_mbps,
-                            down_mbps,
-                            Some(Some(ref_node.name.as_str())),
-                        ),
-                        Ok(true)
+                    // Under `st.storage.lock()`, verify the 5 throughput columns separately from
+                    // `last_probe_ms`:
+                    // - Concurrent throughput/collapse commits reject this older batch cleanly;
+                    // - Concurrent RTT-only pings preserve the newer `last_probe_ms` (`None`)
+                    //   instead of throwing away the sole valid bidirectional E2E measurement;
+                    // - Streak tombstone CAS is checked BEFORE writing SQLite inside
+                    //   `try_commit_relay_streak_transaction` so a lightweight save / reset during
+                    //   probing NEVER allows stale 2-strike promotion to write SQLite!
+                    let effective_write_rtt = match db.get_preaccel_relay(relay_id) {
+                        Ok(Some(cur_row)) => {
+                            if !cur_row.enabled
+                                || catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(
+                                    &cur_row,
+                                ) != *exp_identity
+                            {
+                                rejected_stale_endpoint_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                            let expected_sig =
+                                pre_probe_throughput_sig_by_id.get(relay_id).copied();
+                            let cur_sig = throughput_sig_of(&cur_row);
+                            let expected_row_ver =
+                                pre_probe_row_ver_by_id.get(relay_id).copied().unwrap_or((0, 0));
+                            let cur_row_ver = st.snapshot_relay_health_row_version(relay_id);
+                            if expected_sig != Some(cur_sig) || cur_row_ver.0 != expected_row_ver.0 {
+                                health_conflict_skipped_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                            let expected_rtt = pre_probe_rtt_bits_by_id.get(relay_id).copied();
+                            if expected_rtt == Some(rtt_bits_of(&cur_row))
+                                && cur_row_ver.1 == expected_row_ver.1
+                            {
+                                direct_rtt_ms
+                            } else {
+                                // A newer RTT-only observation (even same-value ABA) landed while
+                                // we probed: preserve that fresher RTT while committing valid E2E.
+                                None
+                            }
+                        }
+                        Ok(None) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                    };
+                    match st.try_commit_relay_streak_transaction(
+                        relay_id,
+                        expected_prev_streak,
+                        &expected_prev_fp,
+                        expected_prev_batch_seq,
+                        expected_prev_gen,
+                        commit_next_streak,
+                        fp,
+                        batch_seq,
+                        || {
+                            db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                                relay_id,
+                                exp_identity,
+                                effective_write_rtt,
+                                up_mbps,
+                                down_mbps,
+                                Some(Some(ref_node.name.as_str())),
+                            )
+                        },
                     ) {
-                        any_updated = true;
-                        any_substantive_health_change = true;
-                        committed_e2e_ids.insert(relay_id.to_string());
-                        if let Some(fp) = fp_by_id.get(relay_id) {
-                            committed_relay_dial_fps.insert(relay_id.to_string(), fp.clone());
-                        }
-                        if reset_streak_after_commit {
-                            committed_streak_resets.push(relay_id);
-                        }
-                        // Only increment consecutive full-blood streak when this batch was NOT
-                        // held under low-down debounce (`reset_streak_after_commit == true`) and
-                        // achieved >= 6.0 Mbps both ways.
-                        let full_blood_healthy = reset_streak_after_commit
-                            && up_mbps.is_some_and(|v| {
-                                v.is_finite()
-                                    && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
-                            })
-                            && down_mbps.is_some_and(|v| {
-                                v.is_finite()
-                                    && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+                        Ok(commands::RelayStreakTxOutcome::Committed) => {
+                            st.bump_relay_health_row_version(
+                                relay_id,
+                                true,
+                                effective_write_rtt.is_some(),
+                            );
+                            any_updated = true;
+                            any_substantive_health_change = true;
+                            committed_e2e_ids.insert(relay_id.to_string());
+                            if !fp.is_empty() {
+                                committed_relay_dial_fps.insert(relay_id.to_string(), fp.to_string());
+                            }
+                            if is_debounce_hold {
+                                let obs_u = observed_up_mbps.unwrap_or(0.0);
+                                let obs_d = observed_down_mbps.unwrap_or(0.0);
+                                match debounce_direction {
+                                    Some(RelayModerateDipDirection::DownOnly) => {
+                                        let u = fmt_up(observed_up_mbps, false);
+                                        debounce_observe_logs.push(format!(
+                                            "中转「{relay_name}」首轮纯下行偏低 ({obs_d:.1}M，上行 {obs_u:.1}M 正常)，防抖观察暂保留原下行基线，待下轮二次确认"
+                                        ));
+                                        summary_parts.push(format!(
+                                            "{relay_name}({u}/↓{obs_d:.1}M防抖观察)"
+                                        ));
+                                    }
+                                    Some(RelayModerateDipDirection::UpOnly) => {
+                                        let d = fmt_down(observed_down_mbps, false);
+                                        debounce_observe_logs.push(format!(
+                                            "中转「{relay_name}」首轮纯上行偏低 ({obs_u:.1}M，下行 {obs_d:.1}M 正常)，防抖观察暂保留原上行基线，待下轮二次确认"
+                                        ));
+                                        summary_parts.push(format!(
+                                            "{relay_name}(↑{obs_u:.1}M防抖观察/{d})"
+                                        ));
+                                    }
+                                    None => {
+                                        let u = fmt_up(up_mbps, false);
+                                        let d = fmt_down(down_mbps, false);
+                                        summary_parts.push(format!("{relay_name}({u}/{d})"));
+                                    }
+                                }
+                            } else {
+                                let u = fmt_up(
+                                    up_mbps,
+                                    confirmed_after_debounce
+                                        && debounce_direction
+                                            == Some(RelayModerateDipDirection::UpOnly),
+                                );
+                                let d = fmt_down(
+                                    down_mbps,
+                                    confirmed_after_debounce
+                                        && debounce_direction
+                                            == Some(RelayModerateDipDirection::DownOnly),
+                                );
+                                summary_parts.push(format!("{relay_name}({u}/{d})"));
+                            }
+                            let full_blood_healthy = !is_debounce_hold
+                                && up_mbps.is_some_and(|v| {
+                                    v.is_finite()
+                                        && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+                                })
+                                && down_mbps.is_some_and(|v| {
+                                    v.is_finite()
+                                        && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+                                });
+                            if full_blood_healthy {
+                                committed_full_blood_healthy_ids.push(relay_id);
+                            } else {
+                                committed_not_full_blood_ids.push(relay_id);
+                            }
+                            let collapsed = up_mbps.is_some_and(|v| {
+                                !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+                            }) || down_mbps.is_some_and(|v| {
+                                !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
                             });
-                        if full_blood_healthy {
-                            committed_full_blood_healthy_ids.push(relay_id);
-                        } else {
-                            committed_not_full_blood_ids.push(relay_id);
+                            if collapsed {
+                                committed_collapsed_ids.push(relay_id);
+                            }
+                            let new_degraded = up_mbps.is_some_and(|v| {
+                                !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                            }) || down_mbps.is_some_and(|v| {
+                                !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                            });
+                            let prev_degraded = pre_probe_degraded_by_id
+                                .get(relay_id)
+                                .copied()
+                                .unwrap_or(false);
+                            if new_degraded || new_degraded != prev_degraded {
+                                any_degradation_change_or_degraded = true;
+                            }
                         }
-                        let collapsed = up_mbps.is_some_and(|v| {
-                            !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
-                        }) || down_mbps.is_some_and(|v| {
-                            !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
-                        });
-                        if collapsed {
-                            committed_collapsed_ids.push(relay_id);
+                        Ok(commands::RelayStreakTxOutcome::StreakConflict) => {
+                            health_conflict_skipped_ids.push(relay_id.to_string());
                         }
-                        let new_degraded = up_mbps.is_some_and(|v| {
-                            !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
-                        }) || down_mbps.is_some_and(|v| {
-                            !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
-                        });
-                        let prev_degraded = prev_degraded_by_id
-                            .get(relay_id)
-                            .copied()
-                            .unwrap_or(false);
-                        if new_degraded || new_degraded != prev_degraded {
-                            any_degradation_change_or_degraded = true;
+                        Ok(commands::RelayStreakTxOutcome::EndpointRejected) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
                         }
-                    } else {
-                        rejected_stale_endpoint_ids.push(relay_id.to_string());
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                        }
                     }
                 }
                 ResolvedRelayPersistOp::MarkFailed {
                     relay_id,
+                    relay_name,
                     failed_probe_ms,
+                    expected_prev_streak,
+                    expected_prev_fp,
+                    expected_prev_batch_seq,
+                    expected_prev_gen,
                 } => {
-                    if matches!(
-                        db.mark_preaccel_relay_probe_failed_if_endpoint_matches(
-                            relay_id,
-                            exp_identity,
-                            failed_probe_ms,
-                        ),
-                        Ok(true)
-                    ) {
-                        any_updated = true;
-                        any_substantive_health_change = true;
-                        any_degradation_change_or_degraded = true;
-                        if let Some(fp) = fp_by_id.get(relay_id) {
-                            committed_relay_dial_fps.insert(relay_id.to_string(), fp.clone());
+                    let effective_failed_rtt = match db.get_preaccel_relay(relay_id) {
+                        Ok(Some(cur_row)) => {
+                            if !cur_row.enabled
+                                || catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(
+                                    &cur_row,
+                                ) != *exp_identity
+                            {
+                                rejected_stale_endpoint_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                            let expected_sig =
+                                pre_probe_throughput_sig_by_id.get(relay_id).copied();
+                            let cur_sig = throughput_sig_of(&cur_row);
+                            let expected_row_ver =
+                                pre_probe_row_ver_by_id.get(relay_id).copied().unwrap_or((0, 0));
+                            let cur_row_ver = st.snapshot_relay_health_row_version(relay_id);
+                            if expected_sig != Some(cur_sig) || cur_row_ver.0 != expected_row_ver.0 {
+                                health_conflict_skipped_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                            let expected_rtt = pre_probe_rtt_bits_by_id.get(relay_id).copied();
+                            if expected_rtt == Some(rtt_bits_of(&cur_row))
+                                && cur_row_ver.1 == expected_row_ver.1
+                            {
+                                failed_probe_ms
+                            } else {
+                                cur_row.last_probe_ms
+                            }
                         }
-                        committed_streak_resets.push(relay_id);
-                        committed_collapsed_ids.push(relay_id);
-                        committed_not_full_blood_ids.push(relay_id);
-                    } else {
-                        rejected_stale_endpoint_ids.push(relay_id.to_string());
+                        Ok(None) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                    };
+                    match st.try_commit_relay_streak_transaction(
+                        relay_id,
+                        expected_prev_streak,
+                        &expected_prev_fp,
+                        expected_prev_batch_seq,
+                        expected_prev_gen,
+                        0,
+                        fp,
+                        batch_seq,
+                        || {
+                            db.mark_preaccel_relay_probe_failed_if_endpoint_matches(
+                                relay_id,
+                                exp_identity,
+                                effective_failed_rtt,
+                            )
+                        },
+                    ) {
+                        Ok(commands::RelayStreakTxOutcome::Committed) => {
+                            // `mark_preaccel_relay_probe_failed_if_endpoint_matches` ALWAYS writes
+                            // `last_probe_ms` (either `Some(ms)` or `NULL`), so advance BOTH axes.
+                            st.bump_relay_health_row_version(relay_id, true, true);
+                            any_updated = true;
+                            any_substantive_health_change = true;
+                            any_degradation_change_or_degraded = true;
+                            if !fp.is_empty() {
+                                committed_relay_dial_fps.insert(relay_id.to_string(), fp.to_string());
+                            }
+                            committed_collapsed_ids.push(relay_id);
+                            committed_not_full_blood_ids.push(relay_id);
+                            summary_parts.push(format!("{relay_name}(端到端失速/失败)"));
+                        }
+                        Ok(commands::RelayStreakTxOutcome::StreakConflict) => {
+                            health_conflict_skipped_ids.push(relay_id.to_string());
+                        }
+                        Ok(commands::RelayStreakTxOutcome::EndpointRejected) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
+                        }
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                        }
                     }
                 }
                 ResolvedRelayPersistOp::UpdateDirectRttOnly {
                     relay_id,
+                    relay_name,
                     direct_rtt_ms,
                 } => {
-                    // Strictly update RTT ONLY without clearing prior 0.0 Mbps failed sentinels
-                    // so dead relays are never whitewashed during an overseas reference outage;
-                    // bound consecutive reference-exempt skips via `record_preaccel_high_priority_ref_fault_skip`.
-                    if matches!(
-                        db.update_preaccel_probe_rtt_only_if_endpoint_matches(
-                            relay_id,
-                            exp_identity,
-                            direct_rtt_ms,
-                        ),
-                        Ok(true)
+                    // Strictly update RTT ONLY when BOTH dial identity AND pre-probe `last_probe_ms`
+                    // still match (never overwriting a fresher RTT written during probing) and
+                    // without clearing prior 0.0 Mbps failed sentinels.
+                    match db.get_preaccel_relay(relay_id) {
+                        Ok(Some(cur_row)) => {
+                            if !cur_row.enabled
+                                || catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(
+                                    &cur_row,
+                                ) != *exp_identity
+                            {
+                                rejected_stale_endpoint_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                            let expected_rtt = pre_probe_rtt_bits_by_id.get(relay_id).copied();
+                            let expected_row_ver =
+                                pre_probe_row_ver_by_id.get(relay_id).copied().unwrap_or((0, 0));
+                            let cur_row_ver = st.snapshot_relay_health_row_version(relay_id);
+                            if expected_rtt != Some(rtt_bits_of(&cur_row))
+                                || cur_row_ver.1 != expected_row_ver.1
+                            {
+                                health_conflict_skipped_ids.push(relay_id.to_string());
+                                continue;
+                            }
+                        }
+                        Ok(None) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                            continue;
+                        }
+                    }
+                    match db.update_preaccel_probe_rtt_only_if_endpoint_matches(
+                        relay_id,
+                        exp_identity,
+                        direct_rtt_ms,
                     ) {
-                        any_updated = true;
-                        committed_ref_fault_skip_ids.push(relay_id);
-                    } else {
-                        rejected_stale_endpoint_ids.push(relay_id.to_string());
+                        Ok(true) => {
+                            st.bump_relay_health_row_version(relay_id, false, true);
+                            any_updated = true;
+                            committed_ref_fault_skip_ids.push(relay_id);
+                            summary_parts.push(format!(
+                                "{relay_name}(仅更新RTT={direct_rtt_ms:.1}ms，参考节点异常免责)"
+                            ));
+                        }
+                        Ok(false) => {
+                            rejected_stale_endpoint_ids.push(relay_id.to_string());
+                        }
+                        Err(_) => {
+                            sql_error_ids.push(relay_id.to_string());
+                        }
                     }
                 }
             }
         }
+    }
+    let prev_soft_hold_filtered = prev_soft_hold.and_then(|mut hold| {
+        for stale_id in &rejected_stale_endpoint_ids {
+            hold.moderate_non_collapsed_relays.remove(stale_id);
+        }
+        for collapsed_id in &committed_collapsed_ids {
+            hold.moderate_non_collapsed_relays.remove(*collapsed_id);
+        }
+        for conflicted_id in &health_conflict_skipped_ids {
+            hold.moderate_non_collapsed_relays.remove(conflicted_id);
+        }
+        (!hold.moderate_non_collapsed_relays.is_empty()).then_some(hold)
+    });
+    if had_persist_ops && !any_updated && !sql_error_ids.is_empty() {
+        if published_provisional_soft_hold {
+            let _ = st.restore_relay_batch_soft_hold_state_if_version(
+                soft_hold_token,
+                prev_soft_hold_filtered,
+                commands::RELAY_BATCH_SOFT_HOLD_TTL,
+            );
+        }
+        for stale_id in &rejected_stale_endpoint_ids {
+            let old_fp = fp_by_id.get(stale_id.as_str()).map(String::as_str).unwrap_or("");
+            st.reset_relay_low_down_streak_if_endpoint_matches(stale_id, old_fp);
+            st.reset_preaccel_high_priority_healthy_streak_if_endpoint_matches(stale_id, old_fp);
+            st.remove_relay_from_batch_soft_hold_if_endpoint_matches(stale_id, old_fp);
+        }
+        return RelaySpeedCheckOutcome::YieldedOrBusy;
     }
     for stale_id in &rejected_stale_endpoint_ids {
         batch_ctx.fresh_healthy_relay_ids.remove(stale_id);
@@ -5129,20 +5664,32 @@ async fn run_background_relay_speed_check(
         batch_ctx.fresh_direct_rtt_ms.remove(stale_id);
         batch_ctx.moderate_non_collapsed_relay_ids.remove(stale_id);
         batch_ctx.debounced_this_batch_relay_ids.remove(stale_id);
-        st.reset_relay_low_down_streak(stale_id);
-        st.reset_preaccel_high_priority_healthy_streak(stale_id);
-        st.remove_relay_from_batch_soft_hold(stale_id);
+        let old_fp = fp_by_id.get(stale_id.as_str()).map(String::as_str).unwrap_or("");
+        st.reset_relay_low_down_streak_if_endpoint_matches(stale_id, old_fp);
+        st.reset_preaccel_high_priority_healthy_streak_if_endpoint_matches(stale_id, old_fp);
     }
-    if !rejected_stale_endpoint_ids.is_empty() {
+    for skipped_id in sql_error_ids.iter().chain(health_conflict_skipped_ids.iter()) {
+        batch_ctx.fresh_healthy_relay_ids.remove(skipped_id);
+        batch_ctx.fresh_e2e_speeds.remove(skipped_id);
+        batch_ctx.fresh_direct_rtt_ms.remove(skipped_id);
+        batch_ctx.moderate_non_collapsed_relay_ids.remove(skipped_id);
+        batch_ctx.debounced_this_batch_relay_ids.remove(skipped_id);
+    }
+    if !rejected_stale_endpoint_ids.is_empty()
+        || !sql_error_ids.is_empty()
+        || !health_conflict_skipped_ids.is_empty()
+    {
         // Recompute `batch_no_fresh_bidirectional_healthy` strictly over the remaining
-        // non-rejected comparable observations so stale/deleted rows never skew batch verdict.
-        let rejected_set: HashSet<&str> = rejected_stale_endpoint_ids
+        // committed comparable observations so stale/deleted/errored/conflicted rows never skew verdict.
+        let excluded_set: HashSet<&str> = rejected_stale_endpoint_ids
             .iter()
+            .chain(sql_error_ids.iter())
+            .chain(health_conflict_skipped_ids.iter())
             .map(String::as_str)
             .collect();
         let remaining_obs: Vec<_> = observations
             .iter()
-            .filter(|o| !rejected_set.contains(o.relay_id.as_str()))
+            .filter(|o| !excluded_set.contains(o.relay_id.as_str()))
             .cloned()
             .collect();
         let recomputed = build_relay_batch_failover_context(&remaining_obs);
@@ -5155,18 +5702,13 @@ async fn run_background_relay_speed_check(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    for relay_id in committed_streak_resets {
-        st.reset_relay_low_down_streak(relay_id);
-    }
-    for relay_id in &committed_collapsed_ids {
-        st.remove_relay_from_batch_soft_hold(relay_id);
-    }
     for relay_id in committed_full_blood_healthy_ids {
         let fp = fp_by_id.get(relay_id).map(String::as_str).unwrap_or("");
         st.record_preaccel_high_priority_healthy_pass(relay_id, fp, batch_seq, batch_commit_now);
     }
     for relay_id in committed_not_full_blood_ids {
-        st.reset_preaccel_high_priority_healthy_streak(relay_id);
+        let fp = fp_by_id.get(relay_id).map(String::as_str).unwrap_or("");
+        st.reset_preaccel_high_priority_healthy_streak_if_endpoint_matches(relay_id, fp);
     }
     for relay_id in committed_ref_fault_skip_ids {
         let fp = fp_by_id.get(relay_id).map(String::as_str).unwrap_or("");
@@ -5190,35 +5732,63 @@ async fn run_background_relay_speed_check(
             ),
         );
     }
-    let prev_soft_hold_filtered = prev_soft_hold.and_then(|mut hold| {
-        for stale_id in &rejected_stale_endpoint_ids {
-            hold.moderate_non_collapsed_relay_ids.remove(stale_id);
-        }
-        for collapsed_id in &committed_collapsed_ids {
-            hold.moderate_non_collapsed_relay_ids.remove(*collapsed_id);
-        }
-        (!hold.moderate_non_collapsed_relay_ids.is_empty()).then_some(hold)
-    });
+    // Settle version-CAS soft-hold publication/clear/rollback FIRST (never mutating our own
+    // `soft_hold_token` ahead of CAS!), then apply fingerprint-scoped post-settlement evictions so
+    // any concurrently updated hold is also stripped of stale/collapsed endpoints.
+    let mut soft_hold_cas_published = true;
     if any_substantive_health_change {
-        // Re-confirm, clear, or roll back provisional cross-module soft-hold AFTER DB commit so
-        // Subcase 3c strictly shares `ctrl.rs`'s blind-switch guard across subsequent ticks, and a
-        // batch whose comparable count dropped below 2 after conditional SQL rejections never
-        // leaves an orphaned soft-hold or revives collapsed/mutated relays from a prior hold.
         if batch_ctx.batch_no_fresh_bidirectional_healthy
             && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
         {
-            st.record_relay_batch_soft_hold(batch_ctx.moderate_non_collapsed_relay_ids.clone());
+            let final_soft_hold_map: HashMap<String, String> = batch_ctx
+                .moderate_non_collapsed_relay_ids
+                .iter()
+                .map(|id| {
+                    let fp = fp_by_id
+                        .get(id.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    (id.clone(), fp)
+                })
+                .collect();
+            soft_hold_cas_published =
+                st.commit_relay_batch_soft_hold_if_version(soft_hold_token, final_soft_hold_map);
         } else if !batch_ctx.fresh_healthy_relay_ids.is_empty()
             || batch_ctx.batch_no_fresh_bidirectional_healthy
         {
-            st.clear_relay_batch_soft_hold();
-        } else if pre_published_soft_hold {
-            st.restore_relay_batch_soft_hold_state(
+            soft_hold_cas_published = st.clear_relay_batch_soft_hold_if_version(soft_hold_token);
+        } else if published_provisional_soft_hold {
+            let _ = st.restore_relay_batch_soft_hold_state_if_version(
+                soft_hold_token,
                 prev_soft_hold_filtered,
                 commands::RELAY_BATCH_SOFT_HOLD_TTL,
             );
         }
-        let failover_batch_ctx = if batch_ctx.batch_no_fresh_bidirectional_healthy
+    } else if published_provisional_soft_hold {
+        // Every conditional DB write in this batch was rejected/conflicted; version-checked rollback
+        // restores prior soft-hold (stripped of mutated/collapsed/conflicted relays) without clobbering newer holds.
+        let _ = st.restore_relay_batch_soft_hold_state_if_version(
+            soft_hold_token,
+            prev_soft_hold_filtered,
+            commands::RELAY_BATCH_SOFT_HOLD_TTL,
+        );
+    }
+    for stale_id in &rejected_stale_endpoint_ids {
+        let old_fp = fp_by_id.get(stale_id.as_str()).map(String::as_str).unwrap_or("");
+        st.remove_relay_from_batch_soft_hold_if_endpoint_matches(stale_id, old_fp);
+    }
+    for relay_id in &committed_collapsed_ids {
+        let fp = fp_by_id.get(*relay_id).map(String::as_str).unwrap_or("");
+        st.remove_relay_from_batch_soft_hold_if_endpoint_matches(relay_id, fp);
+    }
+
+    if any_substantive_health_change {
+        // If our batch's soft-hold CAS was superseded by a newer concurrent writer, do NOT feed
+        // this superseded local `batch_ctx` as authoritative soft-hold facts into `ctrl.rs` — pass
+        // `None` so `ctrl.rs` reads the latest fingerprint-authenticated shared soft-hold instead!
+        let failover_batch_ctx = if !soft_hold_cas_published {
+            None
+        } else if batch_ctx.batch_no_fresh_bidirectional_healthy
             || !batch_ctx.fresh_healthy_relay_ids.is_empty()
         {
             Some(&batch_ctx)
@@ -5233,9 +5803,12 @@ async fn run_background_relay_speed_check(
         )
         .await
         {
-            st.reset_relay_low_down_streak(&failover.departed_relay_id);
+            if let Some(ref dep_id) = failover.departed_relay_id {
+                st.reset_relay_low_down_streak(dep_id);
+            }
         } else {
-            let smooth_returned = !batch_ctx.batch_no_fresh_bidirectional_healthy
+            let smooth_returned = soft_hold_cas_published
+                && !batch_ctx.batch_no_fresh_bidirectional_healthy
                 && !batch_ctx.fresh_e2e_speeds.is_empty()
                 && commands::maybe_smooth_return_to_higher_priority_preaccel_relay(
                     app,
@@ -5267,13 +5840,12 @@ async fn run_background_relay_speed_check(
                 }
             }
         }
-    } else if pre_published_soft_hold {
-        // Every conditional DB write in this batch was rejected as stale; restore prior soft-hold
-        // with mutated/stale relays stripped.
-        st.restore_relay_batch_soft_hold_state(
-            prev_soft_hold_filtered,
-            commands::RELAY_BATCH_SOFT_HOLD_TTL,
-        );
+    }
+
+    if !sql_error_ids.is_empty() || !health_conflict_skipped_ids.is_empty() {
+        // Preserve retry / fast-recovery eligibility whenever any row failed with a SQL error OR
+        // was skipped due to a concurrent health/streak conflict in this batch.
+        return RelaySpeedCheckOutcome::YieldedOrBusy;
     }
 
     RelaySpeedCheckOutcome::Completed
@@ -5848,15 +6420,31 @@ mod tests {
         );
         assert_eq!(streak, 0, "collapse path must not wait on debounce streak");
 
-        // Mid-window recovery (>= 3.0M) resets streak so a later dip starts fresh at round 1.
-        let dip_again = apply_relay_low_down_debounce(Some(15.0), Some(2.4), None, || {
+        // Unmeasured download baseline (`prev_down == None`) MUST persist the measured dip
+        // directly rather than writing NULL and masquerading as healthy in SQLite.
+        let dip_no_baseline = apply_relay_low_down_debounce(Some(15.0), Some(2.4), None, || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            dip_no_baseline,
+            RelayLowDownDebounceOutcome::Persist {
+                effective_down_mbps: Some(2.4),
+                confirmed_after_debounce: false,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+
+        // Mid-window recovery (>= 3.0M) resets streak so a later dip with a healthy baseline starts fresh at round 1.
+        let dip_again = apply_relay_low_down_debounce(Some(15.0), Some(2.4), Some(14.0), || {
             streak += 1;
             streak
         });
         assert_eq!(
             dip_again,
             RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
-                preserved_down_mbps: None,
+                preserved_down_mbps: Some(14.0),
                 observed_down_mbps: 2.4,
                 observed_up_mbps: 15.0,
             }
@@ -5891,6 +6479,337 @@ mod tests {
             }
         );
         assert_eq!(streak, 1);
+    }
+
+    #[test]
+    fn relay_moderate_upload_dip_debounces_first_round_confirms_second_blocks_oscillation_and_whitewash() {
+        let mut streak = 0u32;
+
+        // 1. Exact 11:37:08 replay: Ali-SH single-round moderate upload dip (2.35M up / 17.5M down)
+        //    on healthy prior baseline (26.0M up / 14.0M down) -> hold prior upload baseline.
+        let r1 = apply_relay_moderate_dip_debounce(
+            Some(2.35),
+            Some(17.5),
+            Some(26.0),
+            Some(14.0),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            r1,
+            RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                direction: RelayModerateDipDirection::UpOnly,
+                effective_up_mbps: Some(26.0),
+                effective_down_mbps: Some(17.5),
+                observed_up_mbps: 2.35,
+                observed_down_mbps: 17.5,
+            }
+        );
+        assert_eq!(streak, 1);
+
+        // 2. Exact 11:38:54 recovery (26.9M up / 14.1M down) -> persists immediately and resets streak.
+        let rec = apply_relay_moderate_dip_debounce(
+            Some(26.9),
+            Some(14.1),
+            Some(26.0),
+            Some(17.5),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            rec,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(26.9),
+                effective_down_mbps: Some(14.1),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        streak = 0;
+
+        // 3. Two consecutive moderate upload dips -> 2nd round confirms and persists 2.2M.
+        let u1 = apply_relay_moderate_dip_debounce(
+            Some(2.35),
+            Some(17.5),
+            Some(26.9),
+            Some(14.1),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert!(matches!(
+            u1,
+            RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                direction: RelayModerateDipDirection::UpOnly,
+                ..
+            }
+        ));
+        let u2 = apply_relay_moderate_dip_debounce(
+            Some(2.2),
+            Some(16.0),
+            Some(26.9),
+            Some(17.5),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            u2,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(2.2),
+                effective_down_mbps: Some(16.0),
+                confirmed_after_debounce: true,
+                confirmed_direction: Some(RelayModerateDipDirection::UpOnly),
+                reset_streak: true,
+            }
+        );
+        streak = 0;
+
+        // 4. Cross-direction oscillation (Round 1 up-only dip -> Round 2 down-only dip) MUST NOT
+        //    stay debounced indefinitely: Round 2 hits streak == 2 and confirms immediately.
+        let osc1 = apply_relay_moderate_dip_debounce(
+            Some(2.4),
+            Some(17.0),
+            Some(20.0),
+            Some(15.0),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert!(matches!(
+            osc1,
+            RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                direction: RelayModerateDipDirection::UpOnly,
+                ..
+            }
+        ));
+        let osc2 = apply_relay_moderate_dip_debounce(
+            Some(18.0),
+            Some(2.4),
+            Some(20.0),
+            Some(17.0),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            osc2,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(18.0),
+                effective_down_mbps: Some(2.4),
+                confirmed_after_debounce: true,
+                confirmed_direction: Some(RelayModerateDipDirection::DownOnly),
+                reset_streak: true,
+            }
+        );
+        streak = 0;
+
+        // 5. Severe upload collapse (< 1.0 Mbps) and bidirectional < 3.0 Mbps MUST persist on Round 1.
+        let col = apply_relay_moderate_dip_debounce(
+            Some(0.7),
+            Some(17.5),
+            Some(20.0),
+            Some(15.0),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            col,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(0.7),
+                effective_down_mbps: Some(17.5),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+
+        let both_low = apply_relay_moderate_dip_debounce(
+            Some(2.4),
+            Some(2.4),
+            Some(20.0),
+            Some(15.0),
+            false,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            both_low,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(2.4),
+                effective_down_mbps: Some(2.4),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+
+        // 6. Anti-whitewash: a relay already degraded in DB on upload (1.8M) that measures
+        //    (20.0M up, 2.4M down) MUST NOT debounce down and accidentally write (20.0M, 15.0M).
+        let no_whitewash_down = apply_relay_moderate_dip_debounce(
+            Some(20.0),
+            Some(2.4),
+            Some(1.8),
+            Some(15.0),
+            true,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            no_whitewash_down,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(20.0),
+                effective_down_mbps: Some(2.4),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+
+        // Symmetric anti-whitewash: degraded in DB on download (1.8M) measuring (2.4M up, 20.0M down).
+        let no_whitewash_up = apply_relay_moderate_dip_debounce(
+            Some(2.4),
+            Some(20.0),
+            Some(15.0),
+            Some(1.8),
+            true,
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            no_whitewash_up,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(2.4),
+                effective_down_mbps: Some(20.0),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+
+        // 7. SQLite round-trip: unmeasured relay (`prev_up=None`) on first upload dip MUST NOT
+        //    fabricate fake upload via legacy `last_mbps`, and a direct-only degraded relay MUST
+        //    NOT be whitewashed by a first-round one-way dip.
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("mem storage");
+        let mut r_new = catcloud_core::models::PreAccelRelay {
+            id: "r-new".into(),
+            name: "New-Relay".into(),
+            protocol: "anytls".into(),
+            server: "203.0.113.50".into(),
+            port: 443,
+            password: "pw".into(),
+            enabled: true,
+            priority: 10,
+            last_probe_ms: Some(20.0),
+            ..Default::default()
+        };
+        storage.upsert_preaccel_relay(&r_new).unwrap();
+        let ident_new = catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&r_new);
+        let first_unmeasured_up = apply_relay_moderate_dip_debounce(
+            Some(2.35),
+            Some(17.5),
+            r_new.last_up_mbps,
+            r_new.last_down_mbps,
+            is_relay_throughput_degraded(&r_new),
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            first_unmeasured_up,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(2.35),
+                effective_down_mbps: Some(17.5),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0);
+        storage
+            .replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                &r_new.id,
+                &ident_new,
+                Some(20.0),
+                Some(2.35),
+                Some(17.5),
+                Some(Some("TW-05")),
+            )
+            .unwrap();
+        let reloaded_new = storage.get_preaccel_relay(&r_new.id).unwrap().unwrap();
+        assert_eq!(reloaded_new.last_up_mbps, Some(2.35));
+        assert!(is_relay_throughput_degraded(&reloaded_new));
+
+        // Direct-only degraded relay (`last_direct_down_mbps=1.2`, E2E fields None) -> MUST persist
+        // low E2E instead of whitewashing direct degradation.
+        r_new.id = "r-direct-deg".into();
+        r_new.last_direct_up_mbps = Some(15.0);
+        r_new.last_direct_down_mbps = Some(1.2);
+        storage.upsert_preaccel_relay(&r_new).unwrap();
+        let ident_dir = catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&r_new);
+        assert!(is_relay_throughput_degraded(&r_new));
+        let dir_deb = apply_relay_moderate_dip_debounce(
+            Some(17.5),
+            Some(2.35),
+            r_new.last_up_mbps,
+            r_new.last_down_mbps,
+            is_relay_throughput_degraded(&r_new),
+            || {
+                streak += 1;
+                streak
+            },
+        );
+        assert_eq!(
+            dir_deb,
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: Some(17.5),
+                effective_down_mbps: Some(2.35),
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            }
+        );
+        storage
+            .replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                &r_new.id,
+                &ident_dir,
+                Some(20.0),
+                Some(17.5),
+                Some(2.35),
+                Some(Some("TW-05")),
+            )
+            .unwrap();
+        let reloaded_dir = storage.get_preaccel_relay(&r_new.id).unwrap().unwrap();
+        assert!(is_relay_throughput_degraded(&reloaded_dir));
     }
 
     #[test]
@@ -7266,7 +8185,7 @@ mod tests {
             hard_unhealthy_relay_names: ["Ali-HZ".to_string(), "Ali-SH".to_string()]
                 .into_iter()
                 .collect(),
-            soft_degraded_relay_names: HashSet::new(),
+            ..Default::default()
         };
         assert!(!evaluate_domestic_preaccel_live_healthy(
             &cfg,
@@ -7289,7 +8208,7 @@ mod tests {
             pinned_single_relay: true,
             active_relay_name: Some("Ali-HZ".to_string()),
             hard_unhealthy_relay_names: ["Ali-HZ".to_string()].into_iter().collect(),
-            soft_degraded_relay_names: HashSet::new(),
+            ..Default::default()
         };
         assert!(!evaluate_domestic_preaccel_live_healthy(
             &cfg,
@@ -7304,7 +8223,7 @@ mod tests {
             pinned_single_relay: false,
             active_relay_name: Some("Ali-SH".to_string()),
             hard_unhealthy_relay_names: ["Ali-HZ".to_string()].into_iter().collect(),
-            soft_degraded_relay_names: HashSet::new(),
+            ..Default::default()
         };
         assert!(evaluate_domestic_preaccel_live_healthy(
             &cfg,
@@ -7319,8 +8238,7 @@ mod tests {
                 degraded_direct: false,
                 pinned_single_relay: true,
                 active_relay_name: Some(missing_name.to_string()),
-                hard_unhealthy_relay_names: HashSet::new(),
-                soft_degraded_relay_names: HashSet::new(),
+                ..Default::default()
             };
             assert!(
                 !evaluate_domestic_preaccel_live_healthy(
@@ -8655,6 +9573,7 @@ mod tests {
             active_relay_name: Some(name_map["r1"].clone()),
             hard_unhealthy_relay_names: HashSet::from([name_map["r2"].clone()]),
             soft_degraded_relay_names: HashSet::from([name_map["r1"].clone()]),
+            ..Default::default()
         };
         assert!(all_reachable_enabled_relays_throughput_degraded(
             &mixed_one_dead,
@@ -8977,7 +9896,7 @@ mod tests {
             degraded_direct: false,
             pinned_single_relay: true,
             hard_unhealthy_relay_names: HashSet::from(["Ali-SH-Self".to_string()]),
-            soft_degraded_relay_names: HashSet::new(),
+            ..Default::default()
         };
         let batch = select_expedited_audit_relay_batch(
             &relays,

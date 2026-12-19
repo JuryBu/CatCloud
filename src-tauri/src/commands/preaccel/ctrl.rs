@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use catcloud_core::CatError;
 use catcloud_core::config;
-use catcloud_core::core_adapter::{ActiveConnection, MihomoAdapter};
+#[cfg(test)]
+use catcloud_core::core_adapter::ActiveConnection;
+use catcloud_core::core_adapter::MihomoAdapter;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::GlobalPreAccelScope;
 use catcloud_core::models::HostRelayAffinity;
@@ -17,7 +19,7 @@ use catcloud_core::preaccel::generator::{
     PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
     describe_relay_degradation_reason, format_preaccel_drain_target_label,
     is_preaccel_degraded_direct_chain, is_preaccel_dialer_target, is_relay_degraded_in_pool,
-    is_relay_high_latency_degraded,
+    is_relay_hard_degraded_in_pool, is_relay_high_latency_degraded, is_relay_throughput_collapsed,
 };
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
 use catcloud_core::preaccel::schema::{PhysicalRelaySelection, select_physical_host_relays};
@@ -286,6 +288,7 @@ pub async fn upsert_preaccel_relay(
     let _cfg_guard = state.config_transition_lock.lock().await;
     let (
         prev_relay,
+        prev_compiled_name,
         written_relay,
         prev_affinities,
         written_priorities,
@@ -305,17 +308,38 @@ pub async fn upsert_preaccel_relay(
             state.clone_config()
         };
         let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
-        let (prev_relay, written_relay, prev_affinities, written_priorities, enabled_relay_ids) = {
+        let (
+            prev_relay,
+            prev_compiled_name,
+            written_relay,
+            prev_affinities,
+            written_priorities,
+            enabled_relay_ids,
+        ) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
             let prev = db
                 .get_preaccel_relay(&relay.id)
                 .map_err(|e| e.to_string())?;
+            let prev_compiled_name = db
+                .list_preaccel_relays(true)
+                .ok()
+                .and_then(|mut rels| {
+                    rels.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+                    build_compiled_preaccel_relay_id_to_name(&rels)
+                        .get(&relay.id)
+                        .cloned()
+                });
             let dial_identity_changed = prev.as_ref().is_some_and(|old| {
                 catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(old)
                     != catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&relay)
             });
             preserve_relay_speed_ref_on_edit(&mut relay, prev.as_ref());
             db.upsert_preaccel_relay(&relay).map_err(|e| e.to_string())?;
+            // Linearize streak reset + row metric version + health publish epoch inside the
+            // FIRST `storage.lock()` (strict lock order `storage -> relay_low_down_streaks`) so
+            // no in-flight background batch can slip in between DB upsert and reload completion.
+            state.reset_relay_low_down_streak(&relay.id);
+            state.bump_relay_health_row_version(&relay.id, true, true);
             let written_relay = db
                 .get_preaccel_relay(&relay.id)
                 .map_err(|e| e.to_string())?;
@@ -363,6 +387,7 @@ pub async fn upsert_preaccel_relay(
                 .collect();
             (
                 prev,
+                prev_compiled_name,
                 written_relay,
                 prev_affinities,
                 written_priorities,
@@ -402,6 +427,8 @@ pub async fn upsert_preaccel_relay(
                         &aff.tested_relay_hosts,
                     );
                 }
+                state.reset_relay_low_down_streak(&relay.id);
+                state.bump_relay_health_row_version(&relay.id, true, true);
             }
             return Err(err.to_string());
         }
@@ -410,6 +437,7 @@ pub async fn upsert_preaccel_relay(
         }
         (
             prev_relay,
+            prev_compiled_name,
             written_relay,
             prev_affinities,
             written_priorities,
@@ -464,6 +492,8 @@ pub async fn upsert_preaccel_relay(
                                         &aff.tested_relay_hosts,
                                     );
                                 }
+                                state.reset_relay_low_down_streak(&relay.id);
+                                state.bump_relay_health_row_version(&relay.id, true, true);
                             }
                             ok
                         } else {
@@ -494,6 +524,8 @@ pub async fn upsert_preaccel_relay(
                                     Some(&old_relay.server),
                                 );
                             }
+                            state.reset_relay_low_down_streak(&relay.id);
+                            state.bump_relay_health_row_version(&relay.id, true, true);
                         }
                     }
                 } else if let Ok(mut guard) = state.config.write() {
@@ -513,8 +545,32 @@ pub async fn upsert_preaccel_relay(
             ));
         }
     }
-    state.reset_relay_low_down_streak(&relay.id);
     state.clear_preaccel_exit_relay_inhibit_for_relay_id(&relay.id);
+    // Clear stale runtime fault samples ONLY for this exact `relay.id`'s previous and new compiled
+    // proxy identities — NEVER by bare display name `relay.name`, which would accidentally wipe
+    // fault evidence belonging to a different same-named relay!
+    if let Some(ref prev_compiled) = prev_compiled_name {
+        state
+            .chain_runtime
+            .clear_relay_blackhole_sample(prev_compiled);
+    }
+    if let Ok(db) = state.storage.lock() {
+        // Reset streak + bump health publish epoch INSIDE `storage.lock()` (strict lock order
+        // `storage -> relay_low_down_streaks`) so an in-flight background batch cannot interleave
+        // a stale commit between DB upsert and streak tombstone publication.
+        state.reset_relay_low_down_streak(&relay.id);
+        state.bump_preaccel_health_publish_epoch();
+        if let Ok(mut relays_after) = db.list_preaccel_relays(true) {
+            relays_after.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+            let compiled_names = build_compiled_preaccel_relay_id_to_name(&relays_after);
+            if let Some(compiled) = compiled_names.get(&relay.id) {
+                state.chain_runtime.clear_relay_blackhole_sample(compiled);
+            }
+        }
+    } else {
+        state.reset_relay_low_down_streak(&relay.id);
+        state.bump_preaccel_health_publish_epoch();
+    }
     let cfg = state.snapshot_config();
     if auto_disabled_preaccel {
         if state.global_preaccel.status().running
@@ -576,6 +632,10 @@ pub async fn delete_preaccel_relay(
             let deleted = db
                 .delete_preaccel_relay(&relay_id)
                 .map_err(|e| e.to_string())?;
+            if deleted {
+                state.reset_relay_low_down_streak(&relay_id);
+                state.bump_relay_health_row_version(&relay_id, true, true);
+            }
             let prev_affinities: Vec<HostRelayAffinity> = if deleted {
                 let affected: Vec<HostRelayAffinity> = db
                     .list_host_relay_affinities()
@@ -639,6 +699,8 @@ pub async fn delete_preaccel_relay(
                             &aff.tested_relay_hosts,
                         );
                     }
+                    state.reset_relay_low_down_streak(&relay_id);
+                    state.bump_relay_health_row_version(&relay_id, true, true);
                 }
                 return Err(err.to_string());
             }
@@ -692,6 +754,8 @@ pub async fn delete_preaccel_relay(
                                             &aff.tested_relay_hosts,
                                         );
                                     }
+                                    state.reset_relay_low_down_streak(&relay_id);
+                                    state.bump_relay_health_row_version(&relay_id, true, true);
                                 }
                                 ok
                             } else {
@@ -713,6 +777,8 @@ pub async fn delete_preaccel_relay(
                                 if !prev_affinities.is_empty() {
                                     let _ = db.prune_relay_id_from_affinities(&relay_id);
                                 }
+                                state.reset_relay_low_down_streak(&relay_id);
+                                state.bump_relay_health_row_version(&relay_id, true, true);
                             }
                         }
                     } else if let Ok(mut guard) = state.config.write() {
@@ -1549,6 +1615,7 @@ pub(crate) fn collect_healthy_affinity_relay_names_for_ctrl(
 ///
 /// Includes both application connections and `Inner` dialer-proxy tunnel connections carrying
 /// multiplexed HTTP/2 / AnyTLS sessions over the faulty domestic relay.
+#[cfg(test)]
 pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
     connections: &[ActiveConnection],
     faulty_relay_names: &[String],
@@ -1613,76 +1680,283 @@ pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
     ids
 }
 
-async fn close_matching_zombie_connections_once_with_adapter(
+/// Structured per-target settlement result from control-plane zombie draining so callers NEVER
+/// conflate controller unavailability, DB read failures, list/close errors, or mid-drain routing
+/// version changes with clean empty/settled completion.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CtrlDrainOutcome {
+    pub(crate) closed: usize,
+    pub(crate) settled_concrete_relays: Vec<String>,
+    pub(crate) unsettled_concrete_relays: Vec<String>,
+    pub(crate) settled_degraded_direct: bool,
+    pub(crate) had_direct_error: bool,
+}
+
+fn select_zombie_connection_ids_with_targets(
+    connections: &[catcloud_core::core_adapter::ActiveConnection],
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let mut drain_degraded_direct = false;
+    let mut faulty_set: HashSet<&str> = HashSet::new();
+    for raw in faulty_relay_names {
+        let trimmed = raw.trim();
+        if trimmed == PREACCEL_DEGRADED_DIRECT_TOKEN {
+            drain_degraded_direct = true;
+        } else if !is_preaccel_control_proxy_name(trimmed) && Some(trimmed) != keep {
+            faulty_set.insert(trimmed);
+        }
+    }
+    if faulty_set.is_empty() && !drain_degraded_direct {
+        return Vec::new();
+    }
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut results: Vec<(String, Vec<String>)> = Vec::new();
+    for conn in connections {
+        let id = conn.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(keep_name) = keep {
+            if conn.chains.iter().any(|c| c.trim() == keep_name) {
+                continue;
+            }
+        }
+        let uses_affinity_group = conn
+            .chains
+            .iter()
+            .any(|c| c.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX));
+        if uses_affinity_group
+            && conn
+                .chains
+                .iter()
+                .any(|c| healthy_affinity_relays.contains(c.trim()))
+        {
+            continue;
+        }
+        let mut matched_targets: Vec<String> = Vec::new();
+        if !faulty_set.is_empty() {
+            for c in &conn.chains {
+                let ct = c.trim();
+                if faulty_set.contains(ct) && !matched_targets.iter().any(|t| t == ct) {
+                    matched_targets.push(ct.to_string());
+                }
+            }
+        }
+        if drain_degraded_direct && is_preaccel_degraded_direct_chain(&conn.chains) {
+            matched_targets.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+        }
+        if !matched_targets.is_empty() && seen_ids.insert(id) {
+            results.push((id.to_string(), matched_targets));
+        }
+    }
+    results
+}
+
+async fn close_matching_zombie_connections_once_detailed(
     adapter: &MihomoAdapter,
     effective_faulty: &[String],
     keep: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
     already_closed: &mut HashSet<String>,
-) -> usize {
+) -> (usize, HashSet<String>) {
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), adapter.list_connections())
         .await
     {
         Ok(Ok(snap)) => snap,
         Ok(Err(err)) => {
             tracing::debug!("failed to list Mihomo connections for preaccel zombie drain: {err}");
-            return 0;
+            return (0, effective_faulty.iter().cloned().collect());
         }
         Err(_) => {
             tracing::debug!("timed out listing Mihomo connections for preaccel zombie drain");
-            return 0;
+            return (0, effective_faulty.iter().cloned().collect());
         }
     };
 
-    let target_ids: Vec<String> = select_zombie_connection_ids_for_faulty_relays(
+    let target_entries: Vec<(String, Vec<String>)> = select_zombie_connection_ids_with_targets(
         &snapshot.connections,
         effective_faulty,
         keep,
         healthy_affinity_relays,
     )
     .into_iter()
-    .filter(|id| !already_closed.contains(id))
+    .filter(|(id, _)| !already_closed.contains(id))
     .collect();
-    if target_ids.is_empty() {
-        return 0;
+    if target_entries.is_empty() {
+        return (0, HashSet::new());
     }
 
     let mut closed = 0usize;
-    for chunk in target_ids.chunks(8) {
+    let mut failed_targets: HashSet<String> = HashSet::new();
+    for chunk in target_entries.chunks(8) {
         let mut join_set = tokio::task::JoinSet::new();
-        for id in chunk {
+        for (id, matched) in chunk {
             let adapter_owned = adapter.clone();
             let conn_id = id.clone();
+            let matched_owned = matched.clone();
             join_set.spawn(async move {
                 let res = adapter_owned
                     .close_connection_with_timeout(&conn_id, Duration::from_millis(2500))
                     .await;
-                (conn_id, res)
+                (conn_id, matched_owned, res)
             });
         }
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((conn_id, Ok(()))) => {
+                Ok((conn_id, _matched, Ok(()))) => {
                     if already_closed.insert(conn_id) {
                         closed += 1;
                     }
                 }
-                Ok((conn_id, Err(CatError::NotFound(_)))) => {
+                Ok((conn_id, _matched, Err(CatError::NotFound(_)))) => {
                     already_closed.insert(conn_id);
                 }
-                Ok((conn_id, Err(err))) => {
+                Ok((conn_id, matched, Err(err))) => {
                     tracing::debug!(
                         "failed to close zombie preaccel connection `{conn_id}`: {err}"
                     );
+                    failed_targets.extend(matched);
                 }
                 Err(join_err) => {
                     tracing::debug!("zombie preaccel connection close task failed: {join_err}");
+                    failed_targets.extend(effective_faulty.iter().cloned());
                 }
             }
         }
     }
 
-    closed
+    (closed, failed_targets)
+}
+
+fn build_all_unsettled_ctrl_outcome(effective_faulty: &[String], closed: usize) -> CtrlDrainOutcome {
+    let mut unsettled_concrete_relays: Vec<String> = Vec::new();
+    let mut had_direct_error = false;
+    for target in effective_faulty {
+        if target == PREACCEL_DEGRADED_DIRECT_TOKEN {
+            had_direct_error = true;
+        } else {
+            unsettled_concrete_relays.push(target.clone());
+        }
+    }
+    CtrlDrainOutcome {
+        closed,
+        settled_concrete_relays: Vec::new(),
+        unsettled_concrete_relays,
+        settled_degraded_direct: false,
+        had_direct_error,
+    }
+}
+
+async fn drain_zombie_connections_detailed_with_adapter_and_shutdown(
+    adapter: &MihomoAdapter,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    shutting_down: Option<&std::sync::atomic::AtomicBool>,
+    version_check: Option<(&AppState, crate::commands::TopologyVersion)>,
+) -> (Vec<String>, CtrlDrainOutcome) {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_faulty: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_drainable_preaccel_faulty_target(s) && Some(*s) != keep)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_faulty.is_empty() {
+        return (Vec::new(), CtrlDrainOutcome::default());
+    }
+    let version_invalid = || {
+        shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || version_check.is_some_and(|(st, ver)| !st.is_routing_version(ver))
+    };
+    if version_invalid() {
+        let out = build_all_unsettled_ctrl_outcome(&effective_faulty, 0);
+        return (effective_faulty, out);
+    }
+
+    let mut already_closed: HashSet<String> = HashSet::new();
+    let (first_pass, mut failed_targets) = close_matching_zombie_connections_once_detailed(
+        adapter,
+        &effective_faulty,
+        keep,
+        healthy_affinity_relays,
+        &mut already_closed,
+    )
+    .await;
+    let second_pass = if first_pass > 0 {
+        if version_invalid() {
+            failed_targets.extend(effective_faulty.iter().cloned());
+            0
+        } else {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if version_invalid() {
+                failed_targets.extend(effective_faulty.iter().cloned());
+                0
+            } else {
+                let (pass2_closed, pass2_failed) = close_matching_zombie_connections_once_detailed(
+                    adapter,
+                    &effective_faulty,
+                    keep,
+                    healthy_affinity_relays,
+                    &mut already_closed,
+                )
+                .await;
+                for target in &effective_faulty {
+                    if !pass2_failed.contains(target) {
+                        failed_targets.remove(target);
+                    }
+                }
+                failed_targets.extend(pass2_failed);
+                pass2_closed
+            }
+        }
+    } else {
+        0
+    };
+
+    let closed = first_pass + second_pass;
+    // End-of-drain version fence: if routing changed or shutdown began during the final close
+    // await, NEVER mark any target settled!
+    if version_invalid() {
+        let out = build_all_unsettled_ctrl_outcome(&effective_faulty, closed);
+        return (effective_faulty, out);
+    }
+
+    let mut settled_concrete_relays: Vec<String> = Vec::new();
+    let mut unsettled_concrete_relays: Vec<String> = Vec::new();
+    let mut settled_degraded_direct = false;
+    let mut had_direct_error = false;
+    for target in &effective_faulty {
+        let is_failed = failed_targets.contains(target);
+        if target == PREACCEL_DEGRADED_DIRECT_TOKEN {
+            if is_failed {
+                had_direct_error = true;
+            } else {
+                settled_degraded_direct = true;
+            }
+        } else if is_failed {
+            unsettled_concrete_relays.push(target.clone());
+        } else {
+            settled_concrete_relays.push(target.clone());
+        }
+    }
+    let outcome = CtrlDrainOutcome {
+        closed,
+        settled_concrete_relays,
+        unsettled_concrete_relays,
+        settled_degraded_direct,
+        had_direct_error,
+    };
+    (effective_faulty, outcome)
 }
 
 /// Core adapter-level zombie connection drainer shared by runtime guard and control commands.
@@ -1697,53 +1971,19 @@ pub(crate) async fn drain_zombie_connections_with_adapter_and_shutdown(
     healthy_affinity_relays: &HashSet<String>,
     shutting_down: Option<&std::sync::atomic::AtomicBool>,
 ) -> (Vec<String>, usize) {
-    let keep = keep_relay_name
-        .map(str::trim)
-        .filter(|s| !is_preaccel_control_proxy_name(s));
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let effective_faulty: Vec<String> = faulty_relay_names
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| is_drainable_preaccel_faulty_target(s) && Some(*s) != keep)
-        .filter(|s| seen_names.insert((*s).to_string()))
-        .map(ToString::to_string)
-        .collect();
-    if effective_faulty.is_empty()
-        || shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst))
-    {
+    if shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return (Vec::new(), 0);
     }
-
-    let mut already_closed: HashSet<String> = HashSet::new();
-    let first_pass = close_matching_zombie_connections_once_with_adapter(
+    let (effective_faulty, outcome) = drain_zombie_connections_detailed_with_adapter_and_shutdown(
         adapter,
-        &effective_faulty,
-        keep,
+        faulty_relay_names,
+        keep_relay_name,
         healthy_affinity_relays,
-        &mut already_closed,
+        shutting_down,
+        None,
     )
     .await;
-    let second_pass = if first_pass > 0
-        && !shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst))
-    {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            0
-        } else {
-            close_matching_zombie_connections_once_with_adapter(
-                adapter,
-                &effective_faulty,
-                keep,
-                healthy_affinity_relays,
-                &mut already_closed,
-            )
-            .await
-        }
-    } else {
-        0
-    };
-
-    (effective_faulty, first_pass + second_pass)
+    (effective_faulty, outcome.closed)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1763,34 +2003,54 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
     .await
 }
 
-/// Precisely drain lingering Mihomo connections pinned to departed faulty/degraded domestic
-/// pre-acceleration relays while strictly protecting live connections carried by healthy
-/// per-host affinity relays, and record a `[国内提速]` event when any zombie connections were closed.
-pub(crate) async fn drain_zombie_connections_for_faulty_relays(
+/// Detailed control-plane zombie drainer that fails closed when the controller is unreachable,
+/// when either SQLite protection query fails, or when `expected_version` changes before/during
+/// connection close awaits, returning exact per-target settled vs unsettled outcomes.
+pub(crate) async fn drain_zombie_connections_for_faulty_relays_detailed(
     state: &AppState,
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
     departed_global_egresses: &[&str],
     context_label: &str,
-) -> usize {
-    if !state.adapter.has_live_controller().await {
-        return 0;
+    expected_version: Option<crate::commands::TopologyVersion>,
+) -> CtrlDrainOutcome {
+    let keep_trimmed = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_targets: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| is_drainable_preaccel_faulty_target(s) && Some(*s) != keep_trimmed)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_targets.is_empty() {
+        return CtrlDrainOutcome::default();
     }
-    let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = state
-        .storage
-        .lock()
-        .ok()
-        .map(|db| {
-            let relays = db.list_preaccel_relays(true).unwrap_or_default();
-            let aff_ids: HashSet<String> = db
-                .list_host_relay_affinities()
-                .unwrap_or_default()
-                .into_values()
-                .flat_map(|aff| aff.relay_ids.into_iter())
-                .collect();
-            (relays, aff_ids)
-        })
-        .unwrap_or_default();
+    if expected_version.is_some_and(|ver| !state.is_routing_version(ver))
+        || !state.adapter.has_live_controller().await
+    {
+        return build_all_unsettled_ctrl_outcome(&effective_targets, 0);
+    }
+    // Fail closed if EITHER SQLite protection query fails so healthy per-host affinity chains
+    // can NEVER be severed by an empty fallback protection set.
+    let Some((mut enabled_relays, affinity_relay_ids)) = state.storage.lock().ok().and_then(|db| {
+        let relays = db.list_preaccel_relays(true).ok()?;
+        let aff_ids: HashSet<String> = db
+            .list_host_relay_affinities()
+            .ok()?
+            .into_values()
+            .flat_map(|aff| aff.relay_ids.into_iter())
+            .collect();
+        Some((relays, aff_ids))
+    }) else {
+        tracing::warn!(
+            context_label,
+            "skipping control-plane preaccel zombie drain because SQLite affinity protection query failed (fail-closed)"
+        );
+        return build_all_unsettled_ctrl_outcome(&effective_targets, 0);
+    };
     let healthy_affinity_relays = if !enabled_relays.is_empty() && !affinity_relay_ids.is_empty() {
         enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let id_to_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
@@ -1809,34 +2069,23 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     } else {
         HashSet::new()
     };
-    let keep_trimmed = keep_relay_name
-        .map(str::trim)
-        .filter(|s| !is_preaccel_control_proxy_name(s));
-    let has_effective_faulty = faulty_relay_names.iter().any(|s| {
-        let trimmed = s.trim();
-        is_drainable_preaccel_faulty_target(trimmed) && Some(trimmed) != keep_trimmed
-    });
-    if has_effective_faulty {
-        let affected: HashSet<String> = faulty_relay_names
-            .iter()
-            .filter(|name| {
-                is_drainable_preaccel_faulty_target(name.trim()) && Some(name.trim()) != keep_trimmed
-            })
-            .cloned()
-            .collect();
-        state.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
-        state.suppress_planned_closes();
+    if expected_version.is_some_and(|ver| !state.is_routing_version(ver)) {
+        return build_all_unsettled_ctrl_outcome(&effective_targets, 0);
     }
+    let affected: HashSet<String> = effective_targets.iter().cloned().collect();
+    state.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
+    state.suppress_planned_closes();
 
-    let (effective_faulty, closed) = drain_zombie_connections_with_adapter_and_shutdown(
+    let (effective_faulty, outcome) = drain_zombie_connections_detailed_with_adapter_and_shutdown(
         &state.adapter,
-        faulty_relay_names,
+        &effective_targets,
         keep_relay_name,
         &healthy_affinity_relays,
         Some(&state.shutting_down),
+        expected_version.map(|v| (state, v)),
     )
     .await;
-    if closed > 0 {
+    if outcome.closed > 0 {
         let eff_set: HashSet<String> = effective_faulty.iter().cloned().collect();
         state.reset_relay_path_storms_with_departed_list(&eff_set, departed_global_egresses);
         let only_degraded_direct = effective_faulty
@@ -1851,8 +2100,9 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
                 "info",
                 "国内提速",
                 &format!(
-                    "{context_label}（旧通道：{}），已清理临时降级直连残留隧道 {closed} 条",
-                    labels.join("、")
+                    "{context_label}（旧通道：{}），已清理临时降级直连残留隧道 {} 条",
+                    labels.join("、"),
+                    outcome.closed
                 ),
             );
         } else {
@@ -1860,23 +2110,72 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
                 "warning",
                 "国内提速",
                 &format!(
-                    "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {closed} 条",
-                    labels.join("、")
+                    "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {} 条",
+                    labels.join("、"),
+                    outcome.closed
                 ),
             );
         }
     }
-    closed
+    outcome
 }
 
+/// Precisely drain lingering Mihomo connections pinned to departed faulty/degraded domestic
+/// pre-acceleration relays while strictly protecting live connections carried by healthy
+/// per-host affinity relays, and record a `[国内提速]` event when any zombie connections were closed.
+pub(crate) async fn drain_zombie_connections_for_faulty_relays(
+    state: &AppState,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    departed_global_egresses: &[&str],
+    context_label: &str,
+) -> usize {
+    drain_zombie_connections_for_faulty_relays_detailed(
+        state,
+        faulty_relay_names,
+        keep_relay_name,
+        departed_global_egresses,
+        context_label,
+        None,
+    )
+    .await
+    .closed
+}
+
+/// Maximum age (seconds) for a Mihomo `/proxies/{name}` history entry to count as fresh live
+/// hard-fault evidence during failover classification (5 minutes).
+const PREACCEL_CONTROLLER_HISTORY_MAX_AGE_SECS: i64 = 300;
+/// Maximum allowed future clock skew (seconds) for a Mihomo history timestamp.
+const PREACCEL_CONTROLLER_HISTORY_MAX_FUTURE_SKEW_SECS: i64 = 60;
+
 /// Inspect a Mihomo `/proxies/{name}` JSON payload and return `true` when its latest recorded
-/// health-check history entry indicates timeout (`delay == 0`) or severe high latency (`>= 120ms`).
+/// health-check history entry carries a valid RFC3339 timestamp within `[-60s, +300s]` of now
+/// (rejecting missing, malformed, stale, or far-future timestamps fail-closed) and indicates
+/// timeout (`delay == 0`) or severe high latency (`>= 120ms`).
 pub(crate) fn is_controller_proxy_history_faulty(proxy_json: &serde_json::Value) -> bool {
-    let Some(last_delay) = proxy_json
+    let Some(last_entry) = proxy_json
         .get("history")
         .and_then(serde_json::Value::as_array)
         .and_then(|arr| arr.last())
-        .and_then(|entry| entry.get("delay"))
+    else {
+        return false;
+    };
+    let Some(time_str) = last_entry.get("time").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(time_str.trim()) else {
+        return false;
+    };
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(ts.with_timezone(&chrono::Utc))
+        .num_seconds();
+    if age_secs > PREACCEL_CONTROLLER_HISTORY_MAX_AGE_SECS
+        || age_secs < -PREACCEL_CONTROLLER_HISTORY_MAX_FUTURE_SKEW_SECS
+    {
+        return false;
+    }
+    let Some(last_delay) = last_entry
+        .get("delay")
         .and_then(serde_json::Value::as_u64)
     else {
         return false;
@@ -1974,11 +2273,14 @@ pub(crate) fn collect_degraded_departed_relays_for_reorder(
 
 /// Structured representation of what the live Mihomo controller currently routes through under
 /// `PREACCEL_SELECT_GROUP`, preserving ownership/mode distinction between direct single-relay
-/// selection, single-relay fallback, active multi-cloud LB, and unavailable/DIRECT states.
+/// selection, single-relay fallback, active multi-cloud LB, confirmed `DIRECT`, and unreachable
+/// controller states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LivePreAccelSelection {
-    /// Core stopped, controller unreachable, or `DIRECT`/unknown control target.
-    UnavailableOrDirect,
+    /// Core stopped, controller unreachable, or group readback failed.
+    ControllerUnavailable,
+    /// Controller explicitly confirmed routing is currently on `DIRECT` (or other control entry).
+    ConfirmedDirect,
     /// `PREACCEL_SELECT_GROUP` directly targets a concrete physical relay (e.g. guard pinned).
     DirectSelectedRelay(String),
     /// `PREACCEL_SELECT_GROUP -> PREACCEL_FALLBACK_GROUP -> concrete physical relay`.
@@ -1990,7 +2292,7 @@ pub(crate) enum LivePreAccelSelection {
 impl LivePreAccelSelection {
     pub(crate) fn active_proxy_names(&self) -> Vec<String> {
         match self {
-            Self::UnavailableOrDirect => Vec::new(),
+            Self::ControllerUnavailable | Self::ConfirmedDirect => Vec::new(),
             Self::DirectSelectedRelay(name) | Self::FallbackSingleRelay(name) => {
                 vec![name.clone()]
             }
@@ -1999,13 +2301,93 @@ impl LivePreAccelSelection {
     }
 }
 
+/// Parse and semantically validate a Mihomo `/proxies/{group}` JSON response, enforcing the exact
+/// same consistency contract as `preaccel_guard::group_members_semantically_consistent`:
+/// - `all` must be a non-empty array of valid non-empty strings;
+/// - `now` may be absent/`null` (valid headless `load-balance` group) or a string, NEVER a
+///   malformed non-string JSON type;
+/// - whenever a non-empty `now` head is advertised, `now` MUST appear inside `all`.
+pub(crate) fn parse_live_group_members_from_body(body: &serde_json::Value) -> Option<Vec<String>> {
+    let obj = body.as_object()?;
+    let advertised_now = match obj.get("now") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return None,
+    };
+    let arr = obj.get("all").and_then(serde_json::Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut raw_all = Vec::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::new();
+    for item in arr {
+        // Fail closed on any malformed / non-string / empty entry rather than returning a partial
+        // member list that could masquerade as complete live LB membership.
+        let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return None;
+        };
+        raw_all.push(name);
+        if !is_preaccel_control_proxy_name(name) && seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    if let Some(head) = advertised_now
+        && !raw_all.contains(&head)
+    {
+        return None;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+async fn query_live_group_members_from_controller(
+    state: &AppState,
+    group_name: &str,
+) -> Option<Vec<String>> {
+    if !state.adapter.has_live_controller().await {
+        return None;
+    }
+    let rt = state.adapter.runtime_status().await;
+    if !rt.running || rt.controller_port == 0 {
+        return None;
+    }
+    let secret = state.adapter.controller_secret().await;
+    let ctrl_host = match rt.controller_host.trim() {
+        "" | "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(800))
+        .build()
+        .ok()?;
+    let encoded = percent_encode_path_segment(group_name);
+    let url = format!("http://{ctrl_host}:{}/proxies/{encoded}", rt.controller_port);
+    let mut req = client.get(&url);
+    if !secret.trim().is_empty() {
+        req = req.bearer_auth(secret.trim());
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    parse_live_group_members_from_body(&body)
+}
+
 async fn resolve_live_preaccel_selection(
     state: &AppState,
-    enabled_relays_sorted: &[PreAccelRelay],
-    id_to_proxy_name: &HashMap<String, String>,
+    _enabled_relays_sorted: &[PreAccelRelay],
+    _id_to_proxy_name: &HashMap<String, String>,
 ) -> LivePreAccelSelection {
     if !state.adapter.has_live_controller().await {
-        return LivePreAccelSelection::UnavailableOrDirect;
+        return LivePreAccelSelection::ControllerUnavailable;
     }
     let Some(select_now) = state
         .adapter
@@ -2014,7 +2396,7 @@ async fn resolve_live_preaccel_selection(
         .ok()
         .flatten()
     else {
-        return LivePreAccelSelection::UnavailableOrDirect;
+        return LivePreAccelSelection::ControllerUnavailable;
     };
     if select_now == PREACCEL_FALLBACK_GROUP {
         let Some(fb_now) = state
@@ -2024,31 +2406,25 @@ async fn resolve_live_preaccel_selection(
             .ok()
             .flatten()
         else {
-            return LivePreAccelSelection::UnavailableOrDirect;
+            return LivePreAccelSelection::ControllerUnavailable;
         };
         if fb_now == PREACCEL_LB_GROUP {
-            let selection = select_physical_host_relays(enabled_relays_sorted);
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            for r in &selection.primary_host_relays {
-                let name = id_to_proxy_name
-                    .get(&r.id)
-                    .cloned()
-                    .unwrap_or_else(|| r.name.trim().to_string());
-                if !is_preaccel_control_proxy_name(&name) && seen.insert(name.clone()) {
-                    out.push(name);
-                }
+            // Never fabricate live LB membership from DB `primary_host_relays` when controller
+            // readback fails: fail closed to `ControllerUnavailable` so we neither mis-drain
+            // active relays nor miss promoted secondary members.
+            match query_live_group_members_from_controller(state, PREACCEL_LB_GROUP).await {
+                Some(live_members) => LivePreAccelSelection::FallbackLoadBalance(live_members),
+                None => LivePreAccelSelection::ControllerUnavailable,
             }
-            LivePreAccelSelection::FallbackLoadBalance(out)
         } else if !is_preaccel_control_proxy_name(&fb_now) {
             LivePreAccelSelection::FallbackSingleRelay(fb_now)
         } else {
-            LivePreAccelSelection::UnavailableOrDirect
+            LivePreAccelSelection::ConfirmedDirect
         }
     } else if !is_preaccel_control_proxy_name(&select_now) {
         LivePreAccelSelection::DirectSelectedRelay(select_now)
     } else {
-        LivePreAccelSelection::UnavailableOrDirect
+        LivePreAccelSelection::ConfirmedDirect
     }
 }
 
@@ -2753,7 +3129,9 @@ fn format_relay_health_brief(relay: &PreAccelRelay) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreAccelFailoverResult {
-    pub departed_relay_id: String,
+    /// Confirmed single concrete departed relay ID (`None` when pre-switch live carrier was not
+    /// proven to be a specific single relay, e.g. `ConfirmedDirect` / LB / `ControllerUnavailable`).
+    pub departed_relay_id: Option<String>,
     #[allow(dead_code)]
     pub selected_relay_id: String,
 }
@@ -3023,56 +3401,630 @@ enum PreAccelRollbackOutcome {
     Failed,
 }
 
-/// Fail-closed detection of external disk `config.json` or SQLite relay priority/endpoint mutations
-/// while desktop awaited controller RPCs. Any read/lock/serialization error fails closed (`true`)
-/// so a stale background batch can NEVER clobber external user/CLI writes (including non-routing
-/// preaccel edits such as `probe_url` or `skip_443_native`).
-fn preaccel_disk_or_db_changed_externally(
+/// Enqueue unsettled control-plane hard-drain targets into the bounded session-scoped retry debt
+/// slot (with exact 7-column dial fingerprints and `was_active_before` provenance) and wake the
+/// watchdog so failed/interrupted control-plane drains are never silently dropped.
+fn enqueue_unsettled_ctrl_hard_debt(
     state: &AppState,
-    prev_cfg: &AppConfig,
-    expected_relay_order: &[(String, i32, String)],
+    session_id: u64,
+    unsettled_names: &[String],
+    live_active_relays: &[String],
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    observed_at: std::time::Instant,
+) {
+    if unsettled_names.is_empty() {
+        return;
+    }
+    let entries: Vec<crate::watchdog::chain_runtime::PendingHardDrainEntry> = unsettled_names
+        .iter()
+        .filter(|n| n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+        .map(|n| {
+            let fp = enabled_relays
+                .iter()
+                .find(|r| {
+                    id_to_proxy_name
+                        .get(&r.id)
+                        .map(String::as_str)
+                        .unwrap_or(r.name.trim())
+                        == n.as_str()
+                })
+                .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+            crate::watchdog::chain_runtime::PendingHardDrainEntry {
+                relay_name: n.clone(),
+                was_active_before: live_active_relays.iter().any(|live| live == n),
+                observed_at,
+                dial_fingerprint: fp,
+            }
+        })
+        .collect();
+    if !entries.is_empty() {
+        state
+            .chain_runtime
+            .enqueue_deferred_hard_drain_debt(session_id, entries, 0);
+        state.watchdog_wake_notify.notify_one();
+    }
+}
+
+/// Compare two `LivePreAccelSelection` snapshots by their normalized active carrier set
+/// (ignoring irrelevant LB member permutation order).
+fn live_preaccel_selection_same_carriers(
+    a: &LivePreAccelSelection,
+    b: &LivePreAccelSelection,
 ) -> bool {
-    let Ok(disk_cfg) = config::load_or_default(&state.paths) else {
-        return true;
-    };
-    let (Ok(disk_preaccel), Ok(prev_preaccel)) = (
-        serde_json::to_vec(&disk_cfg.preaccel),
-        serde_json::to_vec(&prev_cfg.preaccel),
-    ) else {
-        return true;
-    };
-    if disk_preaccel != prev_preaccel {
+    match (a, b) {
+        (LivePreAccelSelection::DirectSelectedRelay(x), LivePreAccelSelection::DirectSelectedRelay(y))
+        | (LivePreAccelSelection::FallbackSingleRelay(x), LivePreAccelSelection::FallbackSingleRelay(y)) => {
+            x == y
+        }
+        (
+            LivePreAccelSelection::FallbackLoadBalance(xs),
+            LivePreAccelSelection::FallbackLoadBalance(ys),
+        ) => {
+            let mut sx: Vec<&str> = xs.iter().map(String::as_str).collect();
+            let mut sy: Vec<&str> = ys.iter().map(String::as_str).collect();
+            sx.sort_unstable();
+            sx.dedup();
+            sy.sort_unstable();
+            sy.dedup();
+            !sx.is_empty() && sx == sy
+        }
+        (LivePreAccelSelection::ConfirmedDirect, LivePreAccelSelection::ConfirmedDirect)
+        | (
+            LivePreAccelSelection::ControllerUnavailable,
+            LivePreAccelSelection::ControllerUnavailable,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Verify that EVERY relay in `target_relay_ids` (non-empty) is simultaneously present, enabled,
+/// non-degraded, non-collapsed, non-debouncing, and free of live runtime hard faults under ONE
+/// single `storage.lock()` snapshot AND ONE single `chain_runtime` guidance snapshot framed by the
+/// SAME `preaccel_health_publish_epoch` (`ep_before == ep_after`).
+///
+/// Eliminates cross-epoch piecing across LB member sets where member A was checked under epoch N
+/// and member B under epoch N+1 even though no single epoch ever saw `{A, B}` simultaneously clean.
+fn verify_preaccel_carrier_set_still_clean_same_epoch(
+    state: &AppState,
+    target_relay_ids: &[&str],
+) -> Option<u64> {
+    if target_relay_ids.is_empty() {
+        return None;
+    }
+    let db = state.storage.lock().ok()?;
+    let ep_before = state.preaccel_health_publish_epoch();
+    let mut relays = db.list_preaccel_relays(true).ok()?;
+    relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let debouncing = state.snapshot_active_low_down_debounce_relay_ids();
+    let fresh_names = build_compiled_preaccel_relay_id_to_name(&relays);
+    let live_guidance = state
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(600));
+    for &target_relay_id in target_relay_ids {
+        if debouncing.contains(target_relay_id) {
+            return None;
+        }
+        let fresh_target = relays.iter().find(|r| r.id == target_relay_id)?;
+        if is_relay_degraded_in_pool(fresh_target, &relays)
+            || is_relay_throughput_collapsed(fresh_target)
+        {
+            return None;
+        }
+        let fresh_proxy_name = fresh_names
+            .get(&fresh_target.id)
+            .map(String::as_str)
+            .unwrap_or(fresh_target.name.trim());
+        if live_guidance
+            .as_ref()
+            .is_some_and(|g| g.hard_unhealthy_relay_names.contains(fresh_proxy_name))
+        {
+            return None;
+        }
+    }
+    if state.preaccel_health_publish_epoch() != ep_before {
+        return None;
+    }
+    Some(ep_before)
+}
+
+/// Structured result of post-drain controller readback + single-epoch whole-set health verification.
+/// Callers MUST consume this verdict rather than blindly committing prior pre-drain success state
+/// when live carriers drifted, became unreadable, or failed single-epoch qualification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostDrainCarrierVerification {
+    /// Controller readback confirmed the expected carrier set stayed stable AND every carrier
+    /// passed single-epoch health qualification.
+    StableClean(LivePreAccelSelection),
+    /// Controller readback confirmed the expected carrier set stayed stable, but at least one
+    /// carrier failed single-epoch qualification (a controlled watchdog health recheck is queued).
+    StableUnhealthy(LivePreAccelSelection),
+    /// Controller readback drifted to a different carrier set or became unreadable during the
+    /// async drain/reload window (a controlled watchdog health recheck is queued).
+    DriftedOrUnreadable(LivePreAccelSelection),
+}
+
+/// Re-verify every actual landed carrier (single relay, LB member set, DIRECT, unmapped name, or
+/// unreadable controller) under ONE single consistent health publish epoch.
+/// Returns `true` ONLY when all actual carriers are mapped and simultaneously clean.
+fn verify_ctrl_landed_carriers_or_recheck(
+    state: &AppState,
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    selection: &LivePreAccelSelection,
+    pre_verified_single_proxy: Option<&str>,
+    epoch_unchanged: bool,
+) -> bool {
+    if epoch_unchanged
+        && let Some(expected_proxy) = pre_verified_single_proxy
+        && matches!(
+            selection,
+            LivePreAccelSelection::DirectSelectedRelay(actual)
+                | LivePreAccelSelection::FallbackSingleRelay(actual)
+                if actual == expected_proxy
+        )
+    {
         return true;
     }
-    let Ok(db) = state.storage.lock() else {
-        return true;
+    let resolve_id = |proxy_name: &str| -> Option<&str> {
+        enabled_relays.iter().find_map(|r| {
+            let cname = id_to_proxy_name
+                .get(&r.id)
+                .map(String::as_str)
+                .unwrap_or(r.name.trim());
+            (cname == proxy_name).then_some(r.id.as_str())
+        })
     };
-    let Ok(mut current_relays) = db.list_preaccel_relays(true) else {
-        return true;
+    let needs_recheck = match selection {
+        LivePreAccelSelection::DirectSelectedRelay(actual)
+        | LivePreAccelSelection::FallbackSingleRelay(actual) => resolve_id(actual).is_none_or(
+            |rid| verify_preaccel_carrier_set_still_clean_same_epoch(state, &[rid]).is_none(),
+        ),
+        LivePreAccelSelection::FallbackLoadBalance(members) => {
+            if members.is_empty() {
+                true
+            } else {
+                let mut member_ids: Vec<&str> = Vec::with_capacity(members.len());
+                let mut all_mapped = true;
+                for m in members {
+                    if let Some(rid) = resolve_id(m) {
+                        member_ids.push(rid);
+                    } else {
+                        all_mapped = false;
+                        break;
+                    }
+                }
+                !all_mapped
+                    || verify_preaccel_carrier_set_still_clean_same_epoch(state, &member_ids)
+                        .is_none()
+            }
+        }
+        LivePreAccelSelection::ConfirmedDirect | LivePreAccelSelection::ControllerUnavailable => {
+            true
+        }
     };
-    current_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-    snapshot_enabled_relay_order_and_fps(&current_relays) != expected_relay_order
+    if needs_recheck {
+        state.request_preaccel_health_recheck();
+        false
+    } else {
+        true
+    }
+}
+
+/// Post-drain readback & single-epoch whole-set qualification check.
+///
+/// Re-queries the live controller AFTER async reload / zombie draining settles so any carrier
+/// drift during drain (e.g. Mihomo inner Fallback rotating from A to B while closing connections,
+/// or controller becoming unreadable / falling to DIRECT) immediately triggers a controlled
+/// watchdog health recheck AND reports the exact structured verdict back to the caller.
+async fn reverify_live_ctrl_landed_carriers_after_drain(
+    state: &AppState,
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    observed_before_drain: &LivePreAccelSelection,
+) -> PostDrainCarrierVerification {
+    let live_after_drain =
+        resolve_live_preaccel_selection(state, enabled_relays, id_to_proxy_name).await;
+    if matches!(
+        live_after_drain,
+        LivePreAccelSelection::ControllerUnavailable | LivePreAccelSelection::ConfirmedDirect
+    ) || !live_preaccel_selection_same_carriers(&live_after_drain, observed_before_drain)
+    {
+        state.request_preaccel_health_recheck();
+        return PostDrainCarrierVerification::DriftedOrUnreadable(live_after_drain);
+    }
+    if verify_ctrl_landed_carriers_or_recheck(
+        state,
+        enabled_relays,
+        id_to_proxy_name,
+        &live_after_drain,
+        None,
+        false,
+    ) {
+        PostDrainCarrierVerification::StableClean(live_after_drain)
+    } else {
+        PostDrainCarrierVerification::StableUnhealthy(live_after_drain)
+    }
+}
+
+/// Sync `chain_runtime`'s observed carrier pointer to match a newly re-read controller selection.
+fn sync_chain_runtime_to_live_selection(state: &AppState, selection: &LivePreAccelSelection) {
+    match selection {
+        LivePreAccelSelection::DirectSelectedRelay(actual) => {
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(actual.clone(), true);
+        }
+        LivePreAccelSelection::FallbackSingleRelay(actual) => {
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(actual.clone(), false);
+        }
+        LivePreAccelSelection::FallbackLoadBalance(_) => {
+            state.chain_runtime.sync_non_relay_selection(false);
+        }
+        LivePreAccelSelection::ConfirmedDirect => {
+            state.chain_runtime.sync_non_relay_selection(true);
+        }
+        LivePreAccelSelection::ControllerUnavailable => {}
+    }
+}
+
+/// Finalize ONLY the caller-owned soft/smooth grace reservations against the FINAL post-drain
+/// live controller selection (never globally clearing unrelated graces).
+///
+/// - If a newer manual selection (`last_manual_clear_pin_seq > origin_ownership_seq`) superseded
+///   this operation while reload/drain was in flight, revoke every owned grace ID and NEVER
+///   re-record protection or enqueue a stale `PendingSelectorPlan`.
+/// - If the final selection is readable, confirm protection (with the exact final landing label)
+///   ONLY for owned relays that actually departed the final active carrier set, and revoke
+///   reservations for any relay that remained/returned active.
+/// - If the final selection is `ControllerUnavailable`, preserve the owned reservations (never
+///   dropping them!) by handing them off to `reconcile_selector` inside a `PendingSelectorPlan`
+///   stamped with `origin_ownership_seq`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_ctrl_owned_soft_graces_for_final_selection(
+    state: &AppState,
+    final_selection: &LivePreAccelSelection,
+    session_id: u64,
+    origin_ownership_seq: u64,
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    owned_graces: &[(String, u64)],
+    is_soft_degraded_failover: bool,
+    primary_departed_name: Option<&str>,
+    fallback_new_label: &str,
+    plan_expected_proxy: &str,
+    plan_origin: crate::watchdog::chain_runtime::PendingSelectorOrigin,
+) -> (usize, bool) {
+    if owned_graces.is_empty() {
+        return (0, false);
+    }
+    if state.last_manual_clear_pin_seq() > origin_ownership_seq {
+        for (_, gid) in owned_graces {
+            state.remove_preaccel_smooth_return_grace(*gid);
+        }
+        return (0, false);
+    }
+    if matches!(final_selection, LivePreAccelSelection::ControllerUnavailable) {
+        let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+            session_id,
+            plan_expected_proxy,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: plan_origin,
+                origin_ownership_seq,
+                inhibitions: Vec::new(),
+                owned_graces: owned_graces
+                    .iter()
+                    .map(|(departed_relay_name, grace_id)| {
+                        let fp = enabled_relays
+                            .iter()
+                            .find(|r| {
+                                id_to_proxy_name
+                                    .get(&r.id)
+                                    .map(String::as_str)
+                                    .unwrap_or(r.name.trim())
+                                    == departed_relay_name.as_str()
+                            })
+                            .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                        crate::watchdog::chain_runtime::OwnedPendingGrace {
+                            departed_relay_name: departed_relay_name.clone(),
+                            grace_id: *grace_id,
+                            is_soft_degraded_failover,
+                            dial_fingerprint: fp,
+                        }
+                    })
+                    .collect(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct:
+                    crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(std::time::Instant::now()),
+            },
+        );
+        for stale_gid in superseded {
+            state.remove_preaccel_smooth_return_grace(stale_gid);
+        }
+        state.watchdog_wake_notify.notify_one();
+        return (0, false);
+    }
+    let active_set: HashSet<String> = final_selection.active_proxy_names().into_iter().collect();
+    let landing_label = match final_selection {
+        LivePreAccelSelection::DirectSelectedRelay(a)
+        | LivePreAccelSelection::FallbackSingleRelay(a) => Some(a.as_str()),
+        LivePreAccelSelection::FallbackLoadBalance(lbs) if !lbs.is_empty() => {
+            Some(PREACCEL_LB_GROUP)
+        }
+        LivePreAccelSelection::ConfirmedDirect => Some("DIRECT"),
+        LivePreAccelSelection::FallbackLoadBalance(_)
+        | LivePreAccelSelection::ControllerUnavailable => None,
+    };
+    let mut confirmed_count = 0usize;
+    let mut primary_protected = false;
+    for (departed_name, gid) in owned_graces {
+        if !active_set.contains(departed_name) {
+            let protected = state.confirm_preaccel_smooth_return_grace(*gid, landing_label)
+                || if is_soft_degraded_failover {
+                    state
+                        .record_preaccel_soft_failover_grace(
+                            session_id,
+                            departed_name.clone(),
+                            landing_label.unwrap_or(fallback_new_label).to_string(),
+                        )
+                        .is_some()
+                } else {
+                    state
+                        .record_preaccel_smooth_return_grace(
+                            session_id,
+                            departed_name.clone(),
+                            landing_label.unwrap_or(fallback_new_label).to_string(),
+                        )
+                        .is_some()
+                };
+            if protected {
+                confirmed_count += 1;
+                if primary_departed_name.is_some_and(|p| p == departed_name.as_str()) {
+                    primary_protected = true;
+                }
+            }
+        } else {
+            state.remove_preaccel_smooth_return_grace(*gid);
+        }
+    }
+    (confirmed_count, primary_protected)
+}
+
+/// Shared post-reload / post-emergency-PIN carrier settlement helper used by BOTH normal L2
+/// auto-failover AND readable `EmergencyPinReadback::LandedOther` branches so runtime pointer sync,
+/// departed hard-fault storm reset + structured per-target zombie draining, unsettled debt handoff,
+/// persistent degraded-DIRECT debt, and post-drain version-fenced grace retirement follow one
+/// single source of truth.
+///
+/// NOTE: Owned soft-grace reservations are intentionally kept in provisional reserved state during
+/// draining and finalized ONCE against the FINAL post-drain readback via
+/// `finalize_ctrl_owned_soft_graces_for_final_selection` (never prematurely destroyed or confirmed
+/// on a stale pre-drain readback).
+#[allow(clippy::too_many_arguments)]
+async fn settle_ctrl_post_reload_carriers(
+    state: &AppState,
+    selection: &LivePreAccelSelection,
+    observed_ver: crate::commands::TopologyVersion,
+    observed_at: std::time::Instant,
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    hard_faulty_to_drain: &[String],
+    live_active_relays: &[String],
+    prev_was_degraded_direct: bool,
+    drain_label: &str,
+) -> Option<String> {
+    let session_id = if observed_ver.core_session_id != 0 {
+        observed_ver.core_session_id
+    } else {
+        state.last_known_core_session_id()
+    };
+    let active_set: HashSet<String> = selection.active_proxy_names().into_iter().collect();
+    let (actual_proxy, on_relay) = match selection {
+        LivePreAccelSelection::DirectSelectedRelay(a) => {
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(a.clone(), true);
+            (Some(a.clone()), true)
+        }
+        LivePreAccelSelection::FallbackSingleRelay(a) => {
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(a.clone(), false);
+            (Some(a.clone()), true)
+        }
+        LivePreAccelSelection::FallbackLoadBalance(lbs) => {
+            state.chain_runtime.sync_non_relay_selection(false);
+            (None, !lbs.is_empty())
+        }
+        LivePreAccelSelection::ConfirmedDirect => {
+            state.chain_runtime.sync_non_relay_selection(true);
+            (None, false)
+        }
+        LivePreAccelSelection::ControllerUnavailable => (None, false),
+    };
+    let mut hard_to_drain: Vec<String> = hard_faulty_to_drain
+        .iter()
+        .filter(|name| {
+            if name.as_str() == PREACCEL_DEGRADED_DIRECT_TOKEN {
+                on_relay
+            } else {
+                !active_set.contains(name.as_str())
+            }
+        })
+        .cloned()
+        .collect();
+    if prev_was_degraded_direct && !on_relay {
+        // Still on DIRECT (or empty LB) — NEVER drop the degraded-DIRECT teardown responsibility!
+        // Mint a monotonic sequence so a delayed earlier same-session `clear_pin` can never wipe
+        // this newly recorded DIRECT teardown debt!
+        state
+            .chain_runtime
+            .mark_owed_degraded_direct_teardown_with_seq(
+                session_id,
+                state.next_preaccel_guard_ownership_seq(),
+            );
+        state.watchdog_wake_notify.notify_one();
+    } else if prev_was_degraded_direct
+        && on_relay
+        && !hard_to_drain
+            .iter()
+            .any(|n| n == PREACCEL_DEGRADED_DIRECT_TOKEN)
+    {
+        hard_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+    }
+    // Retire stale confirmed graces on the active landing carrier(s) immediately, while keeping
+    // departed hard-relay grace retirement strictly AFTER structured zombie drain settles!
+    let active_carriers_vec: Vec<String> = active_set.iter().cloned().collect();
+    if !active_carriers_vec.is_empty() && state.is_routing_version(observed_ver) {
+        state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+            session_id,
+            &active_carriers_vec,
+            observed_at,
+        );
+    }
+    if !hard_to_drain.is_empty() {
+        let affected: HashSet<String> = hard_to_drain.iter().cloned().collect();
+        let mut departed_egresses: Vec<&str> = Vec::new();
+        if on_relay
+            && prev_was_degraded_direct
+            && hard_to_drain
+                .iter()
+                .any(|n| n == PREACCEL_DEGRADED_DIRECT_TOKEN)
+        {
+            departed_egresses.push("DIRECT");
+        }
+        for name in &hard_to_drain {
+            if name != PREACCEL_DEGRADED_DIRECT_TOKEN
+                && live_active_relays.iter().any(|live| live == name)
+                && !departed_egresses.contains(&name.as_str())
+            {
+                departed_egresses.push(name.as_str());
+            }
+        }
+        if state.has_applied_routing() {
+            state.reset_relay_path_storms_with_departed_list(&affected, &departed_egresses);
+        } else {
+            state.reset_all_session_storms_after_relay_failover();
+        }
+        let drain_out = drain_zombie_connections_for_faulty_relays_detailed(
+            state,
+            &hard_to_drain,
+            actual_proxy.as_deref(),
+            &departed_egresses,
+            drain_label,
+            Some(observed_ver),
+        )
+        .await;
+        if state.is_routing_version(observed_ver) && !drain_out.settled_concrete_relays.is_empty() {
+            state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                session_id,
+                &drain_out.settled_concrete_relays,
+                observed_at,
+            );
+        }
+        if !drain_out.unsettled_concrete_relays.is_empty() {
+            enqueue_unsettled_ctrl_hard_debt(
+                state,
+                session_id,
+                &drain_out.unsettled_concrete_relays,
+                live_active_relays,
+                enabled_relays,
+                id_to_proxy_name,
+                observed_at,
+            );
+        }
+        if prev_was_degraded_direct && on_relay {
+            if drain_out.settled_degraded_direct
+                && !drain_out.had_direct_error
+                && state.is_routing_version(observed_ver)
+            {
+                state
+                    .chain_runtime
+                    .clear_owed_degraded_direct_teardown(session_id);
+            } else {
+                state
+                    .chain_runtime
+                    .mark_owed_degraded_direct_teardown_with_seq(
+                        session_id,
+                        state.next_preaccel_guard_ownership_seq(),
+                    );
+                state.watchdog_wake_notify.notify_one();
+            }
+        }
+    }
+    actual_proxy
+}
+
+/// Verify that `target_relay_id` is still present, healthy, non-collapsed, non-debouncing, and
+/// not flagged hard-unhealthy in live runtime guidance under a single linearized `storage.lock()`
+/// snapshot framed by `ep_before == ep_after` so a stale judgment can NEVER be stamped with a
+/// newer health publish epoch. Returns `Some(ep_before)` when clean, `None` when stale/degraded.
+fn verify_preaccel_target_still_clean_with_epoch(
+    state: &AppState,
+    target_relay_id: &str,
+    expected_relay_order: Option<&[(String, i32, String)]>,
+) -> Option<u64> {
+    let db = state.storage.lock().ok()?;
+    let ep_before = state.preaccel_health_publish_epoch();
+    let mut relays = db.list_preaccel_relays(true).ok()?;
+    relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    if let Some(expected_order) = expected_relay_order
+        && snapshot_enabled_relay_order_and_fps(&relays) != expected_order
+    {
+        return None;
+    }
+    let debouncing = state.snapshot_active_low_down_debounce_relay_ids();
+    if debouncing.contains(target_relay_id) {
+        return None;
+    }
+    let fresh_target = relays.iter().find(|r| r.id == target_relay_id)?;
+    if is_relay_degraded_in_pool(fresh_target, &relays)
+        || is_relay_throughput_collapsed(fresh_target)
+    {
+        return None;
+    }
+    let fresh_names = build_compiled_preaccel_relay_id_to_name(&relays);
+    let fresh_proxy_name = fresh_names
+        .get(&fresh_target.id)
+        .map(String::as_str)
+        .unwrap_or(fresh_target.name.trim());
+    if state
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(600))
+        .is_some_and(|g| g.hard_unhealthy_relay_names.contains(fresh_proxy_name))
+    {
+        return None;
+    }
+    if state.preaccel_health_publish_epoch() != ep_before {
+        return None;
+    }
+    Some(ep_before)
 }
 
 /// Atomically re-read the latest on-disk `config.json` under the short cross-process config write
-/// lock, verify fail-closed that neither `preaccel` (including `write_revision`) nor SQLite
-/// enabled relay order/dial-identities changed externally, apply ONLY our owned relay selection
-/// fields on top of the latest disk config (preserving any concurrent non-preaccel edits), bump
-/// `write_revision`, save, and return `(committed_cfg, written_rev, written_preaccel_bytes)`.
-fn commit_preaccel_auto_selection_if_unmodified(
+/// lock, verify fail-closed INSIDE `storage.lock()` that neither `preaccel` (including
+/// `write_revision`), SQLite enabled relay order/dial-identities, target health/debounce/runtime
+/// guidance, nor `preaccel_health_publish_epoch` changed concurrently, apply ONLY our owned relay
+/// selection fields on top of the latest disk config, bump `write_revision`, save, publish
+/// `state.config`, and return `(committed_cfg, written_rev, written_preaccel_bytes, health_epoch)`.
+fn commit_preaccel_auto_selection_if_unmodified_verified(
     state: &AppState,
     prev_cfg: &AppConfig,
     expected_relay_order: &[(String, i32, String)],
     target_relay: &PreAccelRelay,
-) -> Result<Option<(AppConfig, u64, Vec<u8>)>, String> {
+    require_target_healthy_and_non_debouncing: bool,
+) -> Result<Option<(AppConfig, u64, Vec<u8>, u64)>, String> {
     let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
         &state.paths.root_data_dir,
         Duration::from_secs(3),
     )
     .map_err(|e| e.to_string())?;
-    if preaccel_disk_or_db_changed_externally(state, prev_cfg, expected_relay_order) {
-        return Ok(None);
-    }
     let mut latest_disk_cfg = config::load_or_default(&state.paths).map_err(|e| e.to_string())?;
     if latest_disk_cfg.preaccel.write_revision != prev_cfg.preaccel.write_revision {
         return Ok(None);
@@ -3086,6 +4038,53 @@ fn commit_preaccel_auto_selection_if_unmodified(
     if disk_preaccel != prev_preaccel {
         return Ok(None);
     }
+    // Hold `storage.lock()` across BOTH the linearized DB+debounce+runtime health check AND the
+    // sub-millisecond local `config.json` + `state.config` commit (strict lock order:
+    // `config_write.lock -> storage.lock -> relay_low_down_streaks / chain_runtime / config.write`)
+    // so no in-process `pool_maintenance` or `bench` commit can interleave between health proof
+    // and config commit!
+    let Ok(db) = state.storage.lock() else {
+        return Ok(None);
+    };
+    let Ok(mut latest_relays) = db.list_preaccel_relays(true) else {
+        return Ok(None);
+    };
+    latest_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    if snapshot_enabled_relay_order_and_fps(&latest_relays) != expected_relay_order {
+        return Ok(None);
+    }
+    let verified_health_epoch = state.preaccel_health_publish_epoch();
+    if require_target_healthy_and_non_debouncing {
+        let debouncing_now = state.snapshot_active_low_down_debounce_relay_ids();
+        if debouncing_now.contains(&target_relay.id) {
+            return Ok(None);
+        }
+        let Some(fresh_target) = latest_relays.iter().find(|r| r.id == target_relay.id) else {
+            return Ok(None);
+        };
+        if is_relay_degraded_in_pool(fresh_target, &latest_relays)
+            || is_relay_throughput_collapsed(fresh_target)
+        {
+            return Ok(None);
+        }
+        let fresh_names = build_compiled_preaccel_relay_id_to_name(&latest_relays);
+        let fresh_proxy_name = fresh_names
+            .get(&fresh_target.id)
+            .map(String::as_str)
+            .unwrap_or(fresh_target.name.trim());
+        if state
+            .chain_runtime
+            .live_preaccel_relay_guidance(Duration::from_secs(600))
+            .is_some_and(|g| g.hard_unhealthy_relay_names.contains(fresh_proxy_name))
+        {
+            return Ok(None);
+        }
+        // Fail closed if an asynchronous runtime-only health publication (e.g. watchdog blackhole)
+        // advanced `preaccel_health_publish_epoch` between our snapshot and disk commit.
+        if state.preaccel_health_publish_epoch() != verified_health_epoch {
+            return Ok(None);
+        }
+    }
     apply_preaccel_relay_selection_to_config(&mut latest_disk_cfg, Some(target_relay), None);
     let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
     let written_preaccel_bytes =
@@ -3094,7 +4093,12 @@ fn commit_preaccel_auto_selection_if_unmodified(
     if let Ok(mut guard) = state.config.write() {
         *guard = Arc::new(latest_disk_cfg.clone());
     }
-    Ok(Some((latest_disk_cfg, written_rev, written_preaccel_bytes)))
+    Ok(Some((
+        latest_disk_cfg,
+        written_rev,
+        written_preaccel_bytes,
+        verified_health_epoch,
+    )))
 }
 
 /// Roll back disk `config.json`'s `preaccel` section to `prev_cfg.preaccel` under the short
@@ -3254,10 +4258,79 @@ pub(crate) fn resolve_effective_primary_relay<'a>(
             }
         }
         LivePreAccelSelection::FallbackLoadBalance(_)
-        | LivePreAccelSelection::UnavailableOrDirect => {}
+        | LivePreAccelSelection::ConfirmedDirect
+        | LivePreAccelSelection::ControllerUnavailable => {}
     }
 
     (configured_primary, configured_primary, false)
+}
+
+/// Partition departed relays during automatic failover into:
+/// - `hard_faulty_to_drain`: relays with confirmed outage, E2E blackhole, live controller history
+///   timeout/high-latency, throughput collapse (`< 1.0 Mbps` / `0.0` sentinel), relative high
+///   latency (`>= 100 ms`), or `PREACCEL_DEGRADED_DIRECT_TOKEN` — these MUST be immediately drained.
+/// - `soft_departed_to_grace`: relays degraded ONLY by moderate, non-collapsed throughput
+///   (`>= 1.0 Mbps` all measured directions, `< 3.0 Mbps` on at least one) with healthy live
+///   latency and zero blackhole/outage evidence — new dials move to the healthier backup while
+///   existing healthy streams drain gracefully under a smooth-return grace window.
+pub(crate) fn partition_failover_departed_relays(
+    candidates: &[String],
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    hard_unhealthy_live_names: &HashSet<String>,
+    live_faulty_history_names: &HashSet<String>,
+    keep_proxy_name: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let keep = keep_proxy_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let name_to_relay: HashMap<&str, &PreAccelRelay> = enabled_relays
+        .iter()
+        .map(|r| {
+            let compiled = id_to_proxy_name
+                .get(&r.id)
+                .map(String::as_str)
+                .unwrap_or(r.name.trim());
+            (compiled, r)
+        })
+        .collect();
+
+    let mut hard_faulty = Vec::new();
+    let mut soft_grace = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+
+    for raw in candidates {
+        let name = raw.trim();
+        if name.is_empty() || !seen.insert(name) {
+            continue;
+        }
+        if name == PREACCEL_DEGRADED_DIRECT_TOKEN {
+            hard_faulty.push(name.to_string());
+            continue;
+        }
+        if is_preaccel_control_proxy_name(name) || Some(name) == keep {
+            continue;
+        }
+        // Positive hard-evidence gate (tri-state safe: HardVerified vs SoftVerified/Unknown):
+        // ONLY immediately hard-drain relays with explicit hard-fault evidence (live outage /
+        // blackhole / collapse in runtime guidance, fresh faulty Mihomo history, or persisted
+        // throughput collapse `< 1.0 Mbps` / relative high latency `>= 100 ms`). Relays that are
+        // either positively soft-degraded OR merely lacking a second-direction baseline (Unknown,
+        // non-collapsed, low/unknown RTT) receive a bounded 5-minute graceful drain window where
+        // new dials leave immediately while subsequent confirmed outage/collapse breaks through.
+        let is_confirmed_hard = hard_unhealthy_live_names.contains(name)
+            || live_faulty_history_names.contains(name)
+            || name_to_relay
+                .get(name)
+                .is_some_and(|r| is_relay_hard_degraded_in_pool(r, enabled_relays));
+        if is_confirmed_hard {
+            hard_faulty.push(name.to_string());
+        } else {
+            soft_grace.push(name.to_string());
+        }
+    }
+
+    (hard_faulty, soft_grace)
 }
 
 /// Select the best healthy backup relay ID for automatic failover while enforcing two safeguards:
@@ -3298,6 +4371,7 @@ pub(crate) fn select_failover_backup_relay_id_excluding(
     let require_fresh_batch_healthy = batch_ctx.is_some_and(|ctx| {
         ctx.batch_no_fresh_bidirectional_healthy
             && ctx.moderate_non_collapsed_relay_ids.contains(&current_primary.id)
+            && !is_relay_throughput_collapsed(current_primary)
             && !is_relay_high_latency_degraded(current_primary, enabled_relays)
     });
 
@@ -3307,6 +4381,8 @@ pub(crate) fn select_failover_backup_relay_id_excluding(
             r.enabled
                 && r.id != current_primary.id
                 && !low_down_debouncing_ids.contains(&r.id)
+                && !batch_ctx
+                    .is_some_and(|ctx| ctx.debounced_this_batch_relay_ids.contains(&r.id))
                 && !excluded_relay_ids.contains(&r.id)
                 && !is_relay_degraded_in_pool(r, enabled_relays)
                 && (!require_fresh_batch_healthy
@@ -3379,13 +4455,25 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         return None;
     }
 
-    // Strictly snapshot debounce flags & batch soft-hold BEFORE locking SQLite (`R1 -> R2: DB`)
-    // to pair with writers (`W1: DB -> W2: reset`), eliminating phantom healthy interleavings and
-    // preventing latency-only failover triggers (`batch_ctx == None`) from bypassing active
-    // cross-module soft-hold onto stale unprobed DB caches.
-    let debouncing_relay_ids = state.snapshot_active_low_down_debounce_relay_ids();
-    let soft_hold_relay_ids =
-        state.snapshot_relay_batch_soft_hold_ids(crate::commands::state::RELAY_BATCH_SOFT_HOLD_TTL);
+    // Strictly snapshot SQLite relays + debounce flags + fingerprint-verified batch soft-hold
+    // INSIDE a single `storage.lock()` (strict lock order `storage -> streaks / soft_hold`),
+    // ensuring edited relay endpoints never inherit stale soft-hold protection from an older generation.
+    let (mut enabled_relays, mut debouncing_relay_ids, soft_hold_relay_ids) =
+        match state.storage.lock() {
+            Ok(db) => {
+                let relays = db.list_preaccel_relays(true).unwrap_or_default();
+                let debouncing = state.snapshot_active_low_down_debounce_relay_ids();
+                let soft_hold = state.snapshot_relay_batch_soft_hold_ids_for_relays(
+                    &relays,
+                    crate::commands::state::RELAY_BATCH_SOFT_HOLD_TTL,
+                );
+                (relays, debouncing, soft_hold)
+            }
+            Err(_) => return None,
+        };
+    if let Some(ctx) = batch_ctx {
+        debouncing_relay_ids.extend(ctx.debounced_this_batch_relay_ids.iter().cloned());
+    }
     let inherited_soft_hold_ctx = if batch_ctx.is_none() && !soft_hold_relay_ids.is_empty() {
         Some(RelayBatchFailoverContext {
             fresh_healthy_relay_ids: HashSet::new(),
@@ -3397,10 +4485,6 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         None
     };
     let effective_batch_ctx = batch_ctx.or(inherited_soft_hold_ctx.as_ref());
-    let mut enabled_relays = match state.storage.lock() {
-        Ok(db) => db.list_preaccel_relays(true).unwrap_or_default(),
-        Err(_) => return None,
-    };
     if enabled_relays.len() < 2 {
         return None;
     }
@@ -3443,52 +4527,334 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         // guard has pinned traffic onto a single healthy backup), silently hot-reload so
         // `build_preaccel_proxy_groups` demotes degraded LB members out of the inner LB group.
         if in_two_layer_lb && !using_live_single_override {
+            // Only perform live LB demotion when controller readback actually confirms active LB
+            // membership — NEVER guess membership from DB `primary_host_relays` when controller is
+            // unreachable, and scan the REAL active LB members so promoted secondaries are covered.
+            let LivePreAccelSelection::FallbackLoadBalance(ref pre_lb_live_members) =
+                live_selection
+            else {
+                return None;
+            };
+            let pre_lb_live_set: HashSet<&str> =
+                pre_lb_live_members.iter().map(String::as_str).collect();
             let mut degraded_lb_members: Vec<String> = Vec::new();
             let mut degraded_lb_proxy_names: Vec<String> = Vec::new();
             let mut degraded_lb_relay_ids: Vec<String> = Vec::new();
-            for r in &host_selection.primary_host_relays {
+            for r in &enabled_relays {
+                let compiled_name = id_to_proxy_name
+                    .get(&r.id)
+                    .cloned()
+                    .unwrap_or_else(|| r.name.trim().to_string());
+                if !pre_lb_live_set.contains(compiled_name.as_str()) {
+                    continue;
+                }
                 if is_relay_degraded_in_pool(r, &enabled_relays) {
                     let reason = describe_relay_degradation_reason(r, &enabled_relays)
                         .unwrap_or_else(|| "性能劣化".to_string());
                     degraded_lb_members.push(format!("「{}」({reason})", r.name));
-                    let compiled_name = id_to_proxy_name
-                        .get(&r.id)
-                        .cloned()
-                        .unwrap_or_else(|| r.name.trim().to_string());
                     degraded_lb_proxy_names.push(compiled_name);
                     degraded_lb_relay_ids.push(r.id.clone());
                 }
             }
             if !degraded_lb_members.is_empty() {
-                let lb_affected: HashSet<String> =
-                    degraded_lb_proxy_names.iter().cloned().collect();
-                let lb_departed: Vec<&str> = degraded_lb_proxy_names
-                    .iter()
-                    .filter(|name| live_active_relays.iter().any(|live| live == *name))
-                    .map(String::as_str)
-                    .collect();
-                if !lb_departed.is_empty() {
-                    state.reset_relay_path_storms_with_departed_list(&lb_affected, &lb_departed);
-                }
-                state.suppress_planned_closes();
-                let _ = trigger_reload_if_running(app, state, false).await;
-                drain_zombie_connections_for_faulty_relays(
-                    state,
+                let lb_hard_guidance = state
+                    .chain_runtime
+                    .live_preaccel_relay_guidance(Duration::from_secs(600))
+                    .map(|g| g.hard_unhealthy_relay_names)
+                    .unwrap_or_default();
+                let lb_live_faulty_history =
+                    query_live_faulty_relay_names_from_history(state, &degraded_lb_proxy_names)
+                        .await;
+                let (hard_lb_drain, soft_lb_grace) = partition_failover_departed_relays(
                     &degraded_lb_proxy_names,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &lb_hard_guidance,
+                    &lb_live_faulty_history,
                     None,
-                    &lb_departed,
-                    &format!("{trigger_source}将劣化中转移出多云均衡主池"),
+                );
+                let lb_origin_ownership_seq = state.current_preaccel_guard_ownership_seq();
+                let lb_session_id = state.routing_snapshot().0.core_session_id;
+                let mut owned_lb_graces: Vec<(String, u64)> = Vec::new();
+                if !soft_lb_grace.is_empty() {
+                    for soft_name in &soft_lb_grace {
+                        let Some(gid) = state.reserve_preaccel_soft_failover_grace(
+                            lb_session_id,
+                            soft_name.clone(),
+                            PREACCEL_LB_GROUP.to_string(),
+                        ) else {
+                            for (_, prev_gid) in owned_lb_graces {
+                                state.remove_preaccel_smooth_return_grace(prev_gid);
+                            }
+                            tracing::warn!(
+                                trigger_source,
+                                relay = %soft_name,
+                                "failed to reserve soft-failover grace before LB demotion (cap/session); deferring"
+                            );
+                            return None;
+                        };
+                        owned_lb_graces.push((soft_name.clone(), gid));
+                    }
+                    if tokio::time::timeout(
+                        Duration::from_secs(3),
+                        state.preaccel_hold_drain_barrier.write(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        for (_, gid) in owned_lb_graces {
+                            state.remove_preaccel_smooth_return_grace(gid);
+                        }
+                        tracing::warn!(
+                            trigger_source,
+                            "timed out waiting for preaccel_hold_drain_barrier before LB soft demotion; deferring"
+                        );
+                        return None;
+                    }
+                }
+                if !hard_lb_drain.is_empty() {
+                    state.suppress_planned_closes();
+                }
+                let lb_reload_ok =
+                    trigger_reload_if_running_with_options(app, state, false, false)
+                        .await
+                        .is_some_and(|o| !o.rejected);
+                if !lb_reload_ok {
+                    for (_, gid) in owned_lb_graces {
+                        state.remove_preaccel_smooth_return_grace(gid);
+                    }
+                    return None;
+                }
+                let post_lb_observed_at = std::time::Instant::now();
+                let post_lb_ver = state.routing_snapshot().0;
+                let post_lb_session_id = if post_lb_ver.core_session_id != 0 {
+                    post_lb_ver.core_session_id
+                } else {
+                    state.last_known_core_session_id()
+                };
+                let post_lb_selection =
+                    resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name)
+                        .await;
+                if matches!(post_lb_selection, LivePreAccelSelection::ControllerUnavailable) {
+                    state.request_preaccel_health_recheck();
+                    // Reload was accepted yet post-reload membership readback is temporarily
+                    // unavailable: NEVER treat unknown as empty (which would mis-drain still-active
+                    // LB relays) and NEVER drop reserved graces or hard-drain candidates (attach
+                    // both with exact active-before provenance & dial fingerprints to
+                    // `PendingSelectorPlan` so `reconcile_selector` settles against reality).
+                    if state.last_manual_clear_pin_seq() > lb_origin_ownership_seq {
+                        for (_, gid) in owned_lb_graces {
+                            state.remove_preaccel_smooth_return_grace(gid);
+                        }
+                    } else if !owned_lb_graces.is_empty() || !hard_lb_drain.is_empty() {
+                        let observed_now = std::time::Instant::now();
+                        let hard_entries: Vec<crate::watchdog::chain_runtime::PendingHardDrainEntry> =
+                            hard_lb_drain
+                                .iter()
+                                .filter(|n| n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                                .map(|n| {
+                                    let fp = enabled_relays
+                                        .iter()
+                                        .find(|r| {
+                                            id_to_proxy_name
+                                                .get(&r.id)
+                                                .map(String::as_str)
+                                                .unwrap_or(r.name.trim())
+                                                == n.as_str()
+                                        })
+                                        .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                                    crate::watchdog::chain_runtime::PendingHardDrainEntry {
+                                        relay_name: n.clone(),
+                                        was_active_before: pre_lb_live_set.contains(n.as_str()),
+                                        observed_at: observed_now,
+                                        dial_fingerprint: fp,
+                                    }
+                                })
+                                .collect();
+                        let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+                            post_lb_session_id,
+                            PREACCEL_FALLBACK_GROUP,
+                            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                                attempt_id: 0,
+                                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                                origin_ownership_seq: lb_origin_ownership_seq,
+                                inhibitions: Vec::new(),
+                                owned_graces: owned_lb_graces
+                                    .into_iter()
+                                    .map(|(departed_relay_name, grace_id)| {
+                                        let fp = enabled_relays
+                                            .iter()
+                                            .find(|r| {
+                                                id_to_proxy_name
+                                                    .get(&r.id)
+                                                    .map(String::as_str)
+                                                    .unwrap_or(r.name.trim())
+                                                    == departed_relay_name.as_str()
+                                            })
+                                            .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                                        crate::watchdog::chain_runtime::OwnedPendingGrace {
+                                            departed_relay_name,
+                                            grace_id,
+                                            is_soft_degraded_failover: true,
+                                            dial_fingerprint: fp,
+                                        }
+                                    })
+                                    .collect(),
+                                hard_drain_entries: hard_entries,
+                                restore_prior_direct:
+                                    crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                                owed_direct_teardown: false,
+                                drain_retry_count: 0,
+                                created_at: Some(observed_now),
+                            },
+                        );
+                        for stale_gid in superseded {
+                            state.remove_preaccel_smooth_return_grace(stale_gid);
+                        }
+                        state.watchdog_wake_notify.notify_one();
+                    }
+                    state.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "{trigger_source}多云均衡池重编译已受理但控制器回读暂不可达，暂延后旧连接清理与离场结算待下轮对账"
+                        ),
+                    );
+                    return None;
+                }
+                let post_lb_active = post_lb_selection.active_proxy_names();
+                let post_lb_active_set: HashSet<&str> =
+                    post_lb_active.iter().map(String::as_str).collect();
+                if matches!(post_lb_selection, LivePreAccelSelection::ConfirmedDirect) {
+                    state.chain_runtime.sync_non_relay_selection(true);
+                }
+                // Keep `owned_lb_graces` in provisional reserved state during hard-fault draining
+                // and finalize ONCE against the FINAL post-drain readback!
+                let confirmed_hard_lb_drain: Vec<String> = hard_lb_drain
+                    .into_iter()
+                    .filter(|name| !post_lb_active_set.contains(name.as_str()))
+                    .collect();
+                if !confirmed_hard_lb_drain.is_empty() {
+                    let lb_hard_affected: HashSet<String> =
+                        confirmed_hard_lb_drain.iter().cloned().collect();
+                    let lb_hard_departed: Vec<&str> = confirmed_hard_lb_drain
+                        .iter()
+                        .filter(|name| pre_lb_live_set.contains(name.as_str()))
+                        .map(String::as_str)
+                        .collect();
+                    if !lb_hard_departed.is_empty() {
+                        state.reset_relay_path_storms_with_departed_list(
+                            &lb_hard_affected,
+                            &lb_hard_departed,
+                        );
+                    }
+                    // NEVER delete graces before drain completes! Retire confirmed graces ONLY for
+                    // targets that positively settled under the same routing version, and hand off
+                    // any unsettled targets to bounded deferred hard-drain debt.
+                    let lb_drain_out = drain_zombie_connections_for_faulty_relays_detailed(
+                        state,
+                        &confirmed_hard_lb_drain,
+                        None,
+                        &lb_hard_departed,
+                        &format!("{trigger_source}将劣化中转移出多云均衡主池"),
+                        Some(post_lb_ver),
+                    )
+                    .await;
+                    if state.is_routing_version(post_lb_ver)
+                        && !lb_drain_out.settled_concrete_relays.is_empty()
+                    {
+                        state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                            post_lb_session_id,
+                            &lb_drain_out.settled_concrete_relays,
+                            post_lb_observed_at,
+                        );
+                    }
+                    if !lb_drain_out.unsettled_concrete_relays.is_empty() {
+                        enqueue_unsettled_ctrl_hard_debt(
+                            state,
+                            post_lb_session_id,
+                            &lb_drain_out.unsettled_concrete_relays,
+                            pre_lb_live_members,
+                            &enabled_relays,
+                            &id_to_proxy_name,
+                            post_lb_observed_at,
+                        );
+                    }
+                }
+                // Re-query the live controller AFTER draining finishes and settle BOTH owned soft
+                // graces AND degraded-member `low_down_streak` resets STRICTLY from the FINAL
+                // verifiable carrier set (never clearing any streak on `ControllerUnavailable` or
+                // for members still present in the final active set!).
+                let lb_reverify = reverify_live_ctrl_landed_carriers_after_drain(
+                    state,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &post_lb_selection,
                 )
                 .await;
-                for rid in &degraded_lb_relay_ids {
-                    state.reset_relay_low_down_streak(rid);
+                let final_lb_sel = match lb_reverify {
+                    PostDrainCarrierVerification::StableClean(sel) => sel,
+                    PostDrainCarrierVerification::StableUnhealthy(sel) => {
+                        state.watchdog_wake_notify.notify_one();
+                        sel
+                    }
+                    PostDrainCarrierVerification::DriftedOrUnreadable(sel) => {
+                        sync_chain_runtime_to_live_selection(state, &sel);
+                        state.watchdog_wake_notify.notify_one();
+                        sel
+                    }
+                };
+                let (confirmed_soft_lb_count, _) =
+                    finalize_ctrl_owned_soft_graces_for_final_selection(
+                        state,
+                        &final_lb_sel,
+                        post_lb_session_id,
+                        lb_origin_ownership_seq,
+                        &enabled_relays,
+                        &id_to_proxy_name,
+                        &owned_lb_graces,
+                        true,
+                        None,
+                        PREACCEL_LB_GROUP,
+                        PREACCEL_FALLBACK_GROUP,
+                        crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                    );
+                let final_lb_unreadable =
+                    matches!(final_lb_sel, LivePreAccelSelection::ControllerUnavailable);
+                let mut actually_departed_lb_count = 0usize;
+                if !final_lb_unreadable {
+                    let final_lb_active = final_lb_sel.active_proxy_names();
+                    let final_lb_active_set: HashSet<&str> =
+                        final_lb_active.iter().map(String::as_str).collect();
+                    for rid in &degraded_lb_relay_ids {
+                        let cname = id_to_proxy_name.get(rid).map(String::as_str).unwrap_or("");
+                        if !final_lb_active_set.contains(cname) {
+                            state.reset_relay_low_down_streak(rid);
+                            actually_departed_lb_count += 1;
+                        }
+                    }
                 }
                 sync_running_global_preaccel_if_active(state, &prev_cfg).await;
+                let drain_note = if final_lb_unreadable {
+                    "已重编译但清理后控制器复读暂不可达，已保留在途流保护并移交看门狗对账（未清劣化计数）"
+                } else if actually_departed_lb_count == 0 {
+                    "已重编译，最终复读劣化成员仍在活跃池中（未签结移出、保留劣化计数）"
+                } else if actually_departed_lb_count < degraded_lb_relay_ids.len() {
+                    if confirmed_hard_lb_drain.is_empty() && confirmed_soft_lb_count > 0 {
+                        "已自动重编译，部分劣化成员已移出均衡主池（保留在途健康长流 5 分钟平滑排空），其余仍留在活跃池中"
+                    } else {
+                        "已自动重编译，部分劣化成员已移出均衡主池，其余仍留在活跃池中"
+                    }
+                } else if confirmed_hard_lb_drain.is_empty() && confirmed_soft_lb_count > 0 {
+                    "已自动重编译并移出均衡主池（保留在途健康长流 5 分钟平滑排空）"
+                } else {
+                    "已自动重编译并移出均衡主池（保留兜底）"
+                };
                 state.log_app_event(
                     "warning",
                     "国内提速",
                     &format!(
-                        "{trigger_source}检测到多云均衡池内中转劣化：{}，已自动重编译并移出均衡主池（保留兜底）",
+                        "{trigger_source}检测到多云均衡池内中转劣化：{}，{drain_note}",
                         degraded_lb_members.join("、")
                     ),
                 );
@@ -3500,9 +4866,25 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         return None;
     }
 
-    // Prefer healthy backup relays that are NOT currently under per-exit cross-cloud E2E return
-    // inhibition for the active physical exit entry; fall back to the full pool only if every
-    // healthy backup is inhibited so emergency failover is never blocked.
+    // Prefer healthy backup relays that are NOT confirmed hard-unhealthy/blackholed in fresh
+    // runtime guidance and NOT currently under per-exit cross-cloud E2E return inhibition. Never
+    // actively failover onto a relay already proven hard-unhealthy in live guidance!
+    let live_hard_unhealthy_names = state
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(600))
+        .map(|g| g.hard_unhealthy_relay_names)
+        .unwrap_or_default();
+    let live_hard_unhealthy_ids: HashSet<String> = enabled_relays
+        .iter()
+        .filter(|r| {
+            let compiled = id_to_proxy_name
+                .get(&r.id)
+                .map(String::as_str)
+                .unwrap_or(r.name.trim());
+            live_hard_unhealthy_names.contains(compiled)
+        })
+        .map(|r| r.id.clone())
+        .collect();
     let best_id = {
         let now_failover = std::time::Instant::now();
         let inhibited_relay_ids: HashSet<String> =
@@ -3540,24 +4922,36 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
             } else {
                 HashSet::new()
             };
-        let preferred_pick = if !inhibited_relay_ids.is_empty() {
+        let mut strict_excluded = live_hard_unhealthy_ids.clone();
+        strict_excluded.extend(inhibited_relay_ids.iter().cloned());
+        let preferred_pick = if !strict_excluded.is_empty() {
             select_failover_backup_relay_id_excluding(
                 &enabled_relays,
                 current_primary,
                 &debouncing_relay_ids,
-                &inhibited_relay_ids,
+                &strict_excluded,
                 effective_batch_ctx,
             )
         } else {
             None
         };
         preferred_pick.or_else(|| {
-            select_failover_backup_relay_id(
-                &enabled_relays,
-                current_primary,
-                &debouncing_relay_ids,
-                effective_batch_ctx,
-            )
+            if !live_hard_unhealthy_ids.is_empty() {
+                select_failover_backup_relay_id_excluding(
+                    &enabled_relays,
+                    current_primary,
+                    &debouncing_relay_ids,
+                    &live_hard_unhealthy_ids,
+                    effective_batch_ctx,
+                )
+            } else {
+                select_failover_backup_relay_id(
+                    &enabled_relays,
+                    current_primary,
+                    &debouncing_relay_ids,
+                    effective_batch_ctx,
+                )
+            }
         })
     }?;
     if best_id == current_primary.id {
@@ -3578,13 +4972,15 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         .unwrap_or_else(|| "吞吐或延迟劣化".to_string());
     let backup_brief = format_relay_health_brief(best_relay);
 
-    let (cfg, written_rev, written_preaccel_bytes) = match commit_preaccel_auto_selection_if_unmodified(
-        state,
-        &prev_cfg,
-        &pre_await_relay_snapshot,
-        best_relay,
-    ) {
-        Ok(Some(triple)) => triple,
+    let (cfg, written_rev, written_preaccel_bytes, written_health_epoch) =
+        match commit_preaccel_auto_selection_if_unmodified_verified(
+            state,
+            &prev_cfg,
+            &pre_await_relay_snapshot,
+            best_relay,
+            true,
+        ) {
+        Ok(Some(quad)) => quad,
         Ok(None) => {
             tracing::info!(
                 trigger_source,
@@ -3605,6 +5001,12 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         }
     };
 
+    let prev_confirmed_single_primary = matches!(
+        &live_selection,
+        LivePreAccelSelection::DirectSelectedRelay(live_name)
+            | LivePreAccelSelection::FallbackSingleRelay(live_name)
+            if live_name.trim() == old_proxy_name
+    );
     let prev_was_degraded_direct = is_live_preaccel_on_degraded_direct(state).await;
     let prev_live_selected = if state.adapter.has_live_controller().await {
         state
@@ -3618,15 +5020,17 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
     };
     let mut extra_degraded_live_relay_ids: Vec<String> = Vec::new();
     let mut extra_degraded_live_proxy_names: Vec<String> = Vec::new();
-    let mut post_l2_actual_proxy: Option<String> = None;
-    if state.adapter.has_live_controller().await {
+    let post_l2_actual_proxy: Option<String>;
+    let primary_soft_grace_active: bool;
+    let live_controller_active = state.adapter.has_live_controller().await;
+    if live_controller_active {
         let mut faulty_to_drain: Vec<String> = vec![old_proxy_name.clone()];
         if prev_was_degraded_direct {
             faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
         }
         // If `configured_primary` differs from the live `current_primary` (e.g. guard pinned a
         // backup while configured primary remained degraded) and is not the target backup, include
-        // it in drain & streak reset so no lingering sockets stay behind on either faulty relay.
+        // it in drain & streak reset ONLY when it has hard degradation or is actively carrying traffic.
         if let Some(cfg_p) = configured_primary
             && cfg_p.id != current_primary.id
             && cfg_p.id != best_relay.id
@@ -3636,16 +5040,25 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                 .get(&cfg_p.id)
                 .cloned()
                 .unwrap_or_else(|| cfg_p.name.trim().to_string());
-            if cfg_p_name != new_proxy_name && !faulty_to_drain.iter().any(|n| n == &cfg_p_name) {
-                faulty_to_drain.push(cfg_p_name.clone());
-            }
-            if cfg_p_name != new_proxy_name
-                && !extra_degraded_live_proxy_names.iter().any(|n| n == &cfg_p_name)
-            {
-                extra_degraded_live_proxy_names.push(cfg_p_name);
-            }
-            if !extra_degraded_live_relay_ids.iter().any(|id| id == &cfg_p.id) {
-                extra_degraded_live_relay_ids.push(cfg_p.id.clone());
+            let cfg_p_was_live = live_active_relays.iter().any(|live| live == &cfg_p_name);
+            let cfg_p_is_hard = is_relay_hard_degraded_in_pool(cfg_p, &enabled_relays)
+                || live_hard_unhealthy_names.contains(&cfg_p_name);
+            if cfg_p_was_live || cfg_p_is_hard {
+                if cfg_p_name != new_proxy_name
+                    && !faulty_to_drain.iter().any(|n| n == &cfg_p_name)
+                {
+                    faulty_to_drain.push(cfg_p_name.clone());
+                }
+                if cfg_p_was_live {
+                    if cfg_p_name != new_proxy_name
+                        && !extra_degraded_live_proxy_names.iter().any(|n| n == &cfg_p_name)
+                    {
+                        extra_degraded_live_proxy_names.push(cfg_p_name);
+                    }
+                    if !extra_degraded_live_relay_ids.iter().any(|id| id == &cfg_p.id) {
+                        extra_degraded_live_relay_ids.push(cfg_p.id.clone());
+                    }
+                }
             }
         }
         // Unwrap the live controller selection (including `PREACCEL_FALLBACK_GROUP` and
@@ -3675,37 +5088,170 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                 }
             }
         }
-        if in_two_layer_lb {
-            for r in &host_selection.primary_host_relays {
-                if is_relay_degraded_in_pool(r, &enabled_relays) {
-                    let compiled_name = id_to_proxy_name
-                        .get(&r.id)
-                        .cloned()
-                        .unwrap_or_else(|| r.name.trim().to_string());
-                    if compiled_name != new_proxy_name
-                        && !faulty_to_drain.contains(&compiled_name)
-                    {
-                        faulty_to_drain.push(compiled_name);
+        let concrete_candidates: Vec<String> = faulty_to_drain
+            .iter()
+            .filter(|name| name.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+            .cloned()
+            .collect();
+        let live_faulty_history_names =
+            query_live_faulty_relay_names_from_history(state, &concrete_candidates).await;
+        let (hard_faulty_to_drain, mut soft_departed_to_grace) = partition_failover_departed_relays(
+            &faulty_to_drain,
+            &enabled_relays,
+            &id_to_proxy_name,
+            &live_hard_unhealthy_names,
+            &live_faulty_history_names,
+            Some(&new_proxy_name),
+        );
+        // Only grant/refresh 5-minute soft-failover grace windows for carriers that were ACTUALLY
+        // observed carrying live traffic (or `old_proxy_name` when pre-switch controller readback
+        // was temporarily unavailable) — NEVER repeatedly extend 5m grace on inactive relays or
+        // when pre-switch traffic was confirmed on `DIRECT`.
+        match &live_selection {
+            LivePreAccelSelection::ConfirmedDirect => {
+                soft_departed_to_grace.clear();
+            }
+            LivePreAccelSelection::ControllerUnavailable => {
+                soft_departed_to_grace.retain(|name| name == &old_proxy_name);
+            }
+            LivePreAccelSelection::DirectSelectedRelay(_)
+            | LivePreAccelSelection::FallbackSingleRelay(_)
+            | LivePreAccelSelection::FallbackLoadBalance(_) => {
+                soft_departed_to_grace
+                    .retain(|name| live_active_relays.iter().any(|live| live == name));
+            }
+        }
+        // Pre-publish bounded 5-minute graceful-failover grace records for moderately degraded
+        // (non-blackhole, non-collapsed, low-latency) departed relays BEFORE L2 reload / controller
+        // switching becomes externally visible and serialize ahead of any in-flight `preaccel_guard
+        // Hold` DELETE chunk via `preaccel_hold_drain_barrier`.
+        let failover_session_id = state.routing_snapshot().0.core_session_id;
+        let mut owned_soft_graces: Vec<(String, u64)> = Vec::new();
+        if !soft_departed_to_grace.is_empty() {
+            for soft_name in &soft_departed_to_grace {
+                let Some(gid) = state.reserve_preaccel_soft_failover_grace(
+                    failover_session_id,
+                    soft_name.clone(),
+                    new_proxy_name.clone(),
+                ) else {
+                    tracing::warn!(
+                        trigger_source,
+                        relay = %soft_name,
+                        "failed to reserve soft-failover grace before L2 reload (cap/session); rolling back"
+                    );
+                    for (_, prev_gid) in owned_soft_graces {
+                        state.remove_preaccel_smooth_return_grace(prev_gid);
                     }
-                }
+                    let _ = rollback_preaccel_config_if_unmodified(
+                        state,
+                        &prev_cfg,
+                        written_rev,
+                        &written_preaccel_bytes,
+                    );
+                    let live_cfg = state.snapshot_config();
+                    sync_tray_and_window_side_effects(app, state, &live_cfg);
+                    return None;
+                };
+                owned_soft_graces.push((soft_name.clone(), gid));
             }
-        }
-        let pre_failover_affected: HashSet<String> = faulty_to_drain.iter().cloned().collect();
-        let mut departed_egresses: Vec<&str> = vec![old_proxy_name.as_str()];
-        if prev_was_degraded_direct {
-            departed_egresses.push("DIRECT");
-        }
-        for name in &faulty_to_drain {
-            if name != PREACCEL_DEGRADED_DIRECT_TOKEN && !departed_egresses.contains(&name.as_str())
+            if tokio::time::timeout(
+                Duration::from_secs(3),
+                state.preaccel_hold_drain_barrier.write(),
+            )
+            .await
+            .is_err()
             {
-                departed_egresses.push(name.as_str());
+                tracing::warn!(
+                    trigger_source,
+                    "timed out waiting for in-flight preaccel_guard Hold drain chunk before graceful failover; aborting L2 and rolling back"
+                );
+                for (_, gid) in owned_soft_graces {
+                    state.remove_preaccel_smooth_return_grace(gid);
+                }
+                let rb_outcome = rollback_preaccel_config_if_unmodified(
+                    state,
+                    &prev_cfg,
+                    written_rev,
+                    &written_preaccel_bytes,
+                );
+                if rb_outcome == PreAccelRollbackOutcome::Failed {
+                    state.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "{trigger_source}温和切备等待连接屏障超时且配置回退写盘失败，请留意当前磁盘配置状态"
+                        ),
+                    );
+                }
+                let live_cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(app, state, &live_cfg);
+                return None;
             }
         }
-        state.suppress_planned_closes();
-        if let Some(outcome) =
-            trigger_reload_if_running_with_options(app, state, true, false).await
+        let revoke_owned_soft_graces = |graces: &[(String, u64)]| {
+            for (_, gid) in graces {
+                state.remove_preaccel_smooth_return_grace(*gid);
+            }
+        };
+        // Re-verify target health right before dispatching L2 reload if `preaccel_health_publish_epoch`
+        // advanced after disk commit (e.g. concurrent watchdog blackhole or maintenance collapse):
+        // cancel and roll back instead of pushing a newly degraded/collapsed target live!
+        if state.preaccel_health_publish_epoch() != written_health_epoch
+            && verify_preaccel_target_still_clean_with_epoch(
+                state,
+                &best_relay.id,
+                Some(&pre_await_relay_snapshot),
+            )
+            .is_none()
         {
-            if outcome.rejected {
+            revoke_owned_soft_graces(&owned_soft_graces);
+            let _ = rollback_preaccel_config_if_unmodified(
+                state,
+                &prev_cfg,
+                written_rev,
+                &written_preaccel_bytes,
+            );
+            let live_cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(app, state, &live_cfg);
+            tracing::info!(
+                trigger_source,
+                target = %best_relay.name,
+                "target relay health changed before L2 dispatch; rolled back stale auto-failover"
+            );
+            return None;
+        }
+        let build_hard_entries = |names: &[String]| -> Vec<crate::watchdog::chain_runtime::PendingHardDrainEntry> {
+            let observed_now = std::time::Instant::now();
+            names
+                .iter()
+                .filter(|n| n.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                .map(|n| {
+                    let fp = enabled_relays
+                        .iter()
+                        .find(|r| {
+                            id_to_proxy_name
+                                .get(&r.id)
+                                .map(String::as_str)
+                                .unwrap_or(r.name.trim())
+                                == n.as_str()
+                        })
+                        .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                    crate::watchdog::chain_runtime::PendingHardDrainEntry {
+                        relay_name: n.clone(),
+                        was_active_before: live_active_relays.iter().any(|live| live == n),
+                        observed_at: observed_now,
+                        dial_fingerprint: fp,
+                    }
+                })
+                .collect()
+        };
+        let l2_origin_ownership_seq = state.current_preaccel_guard_ownership_seq();
+        if !hard_faulty_to_drain.is_empty() {
+            state.suppress_planned_closes();
+        }
+        match trigger_reload_if_running_with_options(app, state, true, false).await {
+            None => {
+                revoke_owned_soft_graces(&owned_soft_graces);
                 let rb_outcome = rollback_preaccel_config_if_unmodified(
                     state,
                     &prev_cfg,
@@ -3714,19 +5260,66 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                 );
                 let live_cfg_after_rb = state.snapshot_config();
                 sync_tray_and_window_side_effects(app, state, &live_cfg_after_rb);
-                // If an external CLI/GUI write superseded our batch while L2 reload was running,
-                // abort immediately without falling through into emergency backup pinning!
-                if rb_outcome == PreAccelRollbackOutcome::SupersededByExternalWrite {
-                    tracing::info!(
-                        trigger_source,
-                        "external preaccel write superseded rejected auto-failover batch; skipping emergency pin"
-                    );
-                    return None;
+                let rb_note = match rb_outcome {
+                    PreAccelRollbackOutcome::RolledBack => "已回退原配置",
+                    PreAccelRollbackOutcome::SupersededByExternalWrite => "期间已有外部新配置写入，保留外部配置",
+                    PreAccelRollbackOutcome::Failed => "配置回退写盘失败，请留意当前状态",
+                };
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}自动切备至「{}」未获运行核重载确认，{rb_note}",
+                        best_relay.name
+                    ),
+                );
+                return None;
+            }
+            Some(outcome) if outcome.rejected => {
+                let rb_outcome = rollback_preaccel_config_if_unmodified(
+                    state,
+                    &prev_cfg,
+                    written_rev,
+                    &written_preaccel_bytes,
+                );
+                let live_cfg_after_rb = state.snapshot_config();
+                sync_tray_and_window_side_effects(app, state, &live_cfg_after_rb);
+                match rb_outcome {
+                    PreAccelRollbackOutcome::SupersededByExternalWrite => {
+                        revoke_owned_soft_graces(&owned_soft_graces);
+                        tracing::info!(
+                            trigger_source,
+                            "external preaccel write superseded rejected auto-failover batch; skipping emergency pin"
+                        );
+                        return None;
+                    }
+                    PreAccelRollbackOutcome::Failed => {
+                        revoke_owned_soft_graces(&owned_soft_graces);
+                        state.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "{trigger_source}自动切备至「{}」热重载未通过且配置回退写盘失败，跳过应急锁定待下次对账",
+                                best_relay.name
+                            ),
+                        );
+                        return None;
+                    }
+                    PreAccelRollbackOutcome::RolledBack => {}
                 }
-                // If an earlier tick already emergency-pinned the live controller onto this exact
-                // healthy backup relay, stay quiet and idempotent instead of bumping route
-                // generations or spamming duplicate warning logs every maintenance cycle.
-                if prev_live_selected.as_deref() == Some(new_proxy_name.as_str()) {
+                // Re-confirm live controller state before skipping idempotently.
+                let fresh_live_selected = state
+                    .adapter
+                    .get_group_selected_proxy(
+                        catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                if fresh_live_selected.as_deref() == Some(new_proxy_name.as_str())
+                    && prev_live_selected.as_deref() == Some(new_proxy_name.as_str())
+                {
+                    revoke_owned_soft_graces(&owned_soft_graces);
                     return None;
                 }
                 let detail = outcome
@@ -3734,13 +5327,28 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                     .as_deref()
                     .map(format_mihomo_error_for_user)
                     .unwrap_or_else(|| "未知原因".to_string());
-                // Last-resort emergency protection: if L2 hot reload was rejected (e.g. an
-                // unexpected L3 TUN gate) while the live controller is still reachable and already
-                // carries the healthy backup relay, switch `PREACCEL_SELECT_GROUP_NAME` directly
-                // via the controller and verify readback so traffic never remains deadlocked on a
-                // 0.00 Mbps stalled relay.
-                let emergency_switched = if !new_proxy_name.is_empty()
+                // Re-validate backup against BOTH fresh runtime guidance (incl. collapse) AND
+                // linearized SQLite health + debounce inside one `storage.lock()` before emergency pin,
+                // capturing `pin_health_epoch` so post-PUT staleness triggers controlled recheck.
+                let pin_health_epoch = verify_preaccel_target_still_clean_with_epoch(
+                    state,
+                    &best_relay.id,
+                    Some(&pre_await_relay_snapshot),
+                );
+                enum EmergencyPinReadback {
+                    NotAttemptedOrRejected,
+                    ConfirmedTarget,
+                    AmbiguousReadback,
+                    LandedOther(String),
+                }
+                let em_origin_ownership_seq = state.current_preaccel_guard_ownership_seq();
+                let emergency_outcome = if let Some(verified_pin_epoch) = pin_health_epoch
+                    && state.last_manual_clear_pin_seq() <= l2_origin_ownership_seq
+                    && state.preaccel_health_publish_epoch() == verified_pin_epoch
+                    && !new_proxy_name.is_empty()
                     && state.adapter.has_live_controller().await
+                    && state.last_manual_clear_pin_seq() <= em_origin_ownership_seq
+                    && state.preaccel_health_publish_epoch() == verified_pin_epoch
                     && state
                         .adapter
                         .select_group_proxy(
@@ -3750,7 +5358,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                         .await
                         .is_ok()
                 {
-                    state
+                    match state
                         .adapter
                         .get_group_selected_proxy(
                             catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
@@ -3758,109 +5366,515 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                         .await
                         .ok()
                         .flatten()
-                        .as_deref()
-                        == Some(new_proxy_name.as_str())
-                } else {
-                    false
-                };
-                if emergency_switched {
-                    state.bump_route_selection();
-                    let session_id = state.routing_snapshot().0.core_session_id;
-                    state.chain_runtime.record_emergency_pinned_backup(
-                        session_id,
-                        new_proxy_name.clone(),
-                        old_proxy_name.clone(),
-                    );
-                    let mut emergency_blackholed: Vec<String> = vec![old_proxy_name.clone()];
-                    for name in &extra_degraded_live_proxy_names {
-                        if !emergency_blackholed.iter().any(|n| n == name) {
-                            emergency_blackholed.push(name.clone());
+                    {
+                        Some(actual) if actual == new_proxy_name => {
+                            EmergencyPinReadback::ConfirmedTarget
                         }
+                        Some(other) => EmergencyPinReadback::LandedOther(other),
+                        None => EmergencyPinReadback::AmbiguousReadback,
                     }
-                    state.chain_runtime.update_relay_selection(
-                        Some(new_proxy_name.clone()),
-                        false,
-                        true,
-                        &emergency_blackholed,
-                        Duration::from_secs(300),
-                    );
-                    if state.has_applied_routing() {
-                        state.reset_relay_path_storms_with_departed_list(
-                            &pre_failover_affected,
-                            &departed_egresses,
+                } else {
+                    EmergencyPinReadback::NotAttemptedOrRejected
+                };
+                match emergency_outcome {
+                    EmergencyPinReadback::ConfirmedTarget => {
+                        state.bump_route_selection();
+                        let em_observed_at = std::time::Instant::now();
+                        let em_ver = state.routing_snapshot().0;
+                        let session_id = if em_ver.core_session_id != 0 {
+                            em_ver.core_session_id
+                        } else {
+                            state.last_known_core_session_id()
+                        };
+                        // Controlled compensation BEFORE `sync_active_relay_selection_only` bumps
+                        // the health epoch: if health published during controller PUT and the newly
+                        // pinned target degraded/collapsed/debounced, wake watchdog immediately!
+                        if pin_health_epoch
+                            .is_some_and(|ep| state.preaccel_health_publish_epoch() != ep)
+                            && verify_preaccel_target_still_clean_with_epoch(
+                                state,
+                                &best_relay.id,
+                                None,
+                            )
+                            .is_none()
+                        {
+                            state.request_preaccel_health_recheck();
+                        }
+                        // Sync selector pointer ONLY without fabricating 1ms latency or marking
+                        // non-blackhole high-latency relays as E2E blackholes.
+                        state
+                            .chain_runtime
+                            .sync_active_relay_selection_only(new_proxy_name.clone(), true);
+                        // Only retire stale confirmed grace on the active landing carrier itself;
+                        // departed hard-relay grace retirement MUST wait until drain settles, and
+                        // owned soft graces + `emergency_pinned_backup` handoff MUST wait until the
+                        // FINAL post-drain readback confirms where traffic actually landed!
+                        state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                            session_id,
+                            std::slice::from_ref(&new_proxy_name),
+                            em_observed_at,
                         );
-                    } else {
-                        state.reset_all_session_storms_after_relay_failover();
-                    }
-                    drain_zombie_connections_for_faulty_relays(
-                        state,
-                        &faulty_to_drain,
-                        Some(&new_proxy_name),
-                        &departed_egresses,
-                        &format!("{trigger_source}应急控制器切备至「{}」", best_relay.name),
-                    )
-                    .await;
-                    state.reset_relay_low_down_streak(&current_primary.id);
-                    for rid in &extra_degraded_live_relay_ids {
-                        state.reset_relay_low_down_streak(rid);
-                    }
-                    if in_two_layer_lb {
-                        for r in &host_selection.primary_host_relays {
-                            if is_relay_degraded_in_pool(r, &enabled_relays) {
-                                state.reset_relay_low_down_streak(&r.id);
+                        let mut em_hard_targets = hard_faulty_to_drain.clone();
+                        if prev_was_degraded_direct
+                            && !em_hard_targets
+                                .iter()
+                                .any(|n| n == PREACCEL_DEGRADED_DIRECT_TOKEN)
+                        {
+                            em_hard_targets.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                        }
+                        if !em_hard_targets.is_empty() {
+                            let em_affected: HashSet<String> =
+                                em_hard_targets.iter().cloned().collect();
+                            let mut em_departed: Vec<&str> = Vec::new();
+                            if prev_was_degraded_direct
+                                && em_hard_targets
+                                    .iter()
+                                    .any(|n| n == PREACCEL_DEGRADED_DIRECT_TOKEN)
+                            {
+                                em_departed.push("DIRECT");
+                            }
+                            for name in &em_hard_targets {
+                                if name != PREACCEL_DEGRADED_DIRECT_TOKEN
+                                    && live_active_relays.iter().any(|live| live == name)
+                                    && !em_departed.contains(&name.as_str())
+                                {
+                                    em_departed.push(name.as_str());
+                                }
+                            }
+                            if state.has_applied_routing() {
+                                state.reset_relay_path_storms_with_departed_list(
+                                    &em_affected,
+                                    &em_departed,
+                                );
+                            } else {
+                                state.reset_all_session_storms_after_relay_failover();
+                            }
+                            let em_drain_out = drain_zombie_connections_for_faulty_relays_detailed(
+                                state,
+                                &em_hard_targets,
+                                Some(&new_proxy_name),
+                                &em_departed,
+                                &format!("{trigger_source}应急控制器切备至「{}」", best_relay.name),
+                                Some(em_ver),
+                            )
+                            .await;
+                            if state.is_routing_version(em_ver)
+                                && !em_drain_out.settled_concrete_relays.is_empty()
+                            {
+                                state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                                    session_id,
+                                    &em_drain_out.settled_concrete_relays,
+                                    em_observed_at,
+                                );
+                            }
+                            if !em_drain_out.unsettled_concrete_relays.is_empty() {
+                                enqueue_unsettled_ctrl_hard_debt(
+                                    state,
+                                    session_id,
+                                    &em_drain_out.unsettled_concrete_relays,
+                                    &live_active_relays,
+                                    &enabled_relays,
+                                    &id_to_proxy_name,
+                                    em_observed_at,
+                                );
+                            }
+                            if prev_was_degraded_direct {
+                                if em_drain_out.settled_degraded_direct
+                                    && !em_drain_out.had_direct_error
+                                    && state.is_routing_version(em_ver)
+                                {
+                                    state
+                                        .chain_runtime
+                                        .clear_owed_degraded_direct_teardown(session_id);
+                                } else {
+                                    state
+                                        .chain_runtime
+                                        .mark_owed_degraded_direct_teardown_with_seq(
+                                            session_id,
+                                            state.next_preaccel_guard_ownership_seq(),
+                                        );
+                                    state.watchdog_wake_notify.notify_one();
+                                }
                             }
                         }
-                    }
-                    if should_schedule_post_failover_relay_audit(
-                        &enabled_relays,
-                        &best_relay.id,
-                        batch_ctx,
-                        true,
-                    ) {
-                        state.request_active_relay_throughput_audit(
-                            Some(new_proxy_name.clone()),
+                        // Final post-drain readback & single-epoch verification of the emergency
+                        // pinned carrier: finalize owned soft graces and `emergency_pinned_backup`
+                        // handoff STRICTLY from this final verdict (never pre-committing before
+                        // drain or claiming ownership after a newer manual selection!).
+                        let expected_em_sel =
+                            LivePreAccelSelection::DirectSelectedRelay(new_proxy_name.clone());
+                        let em_departed_for_handoff = if prev_confirmed_single_primary {
+                            old_proxy_name.clone()
+                        } else {
+                            String::new()
+                        };
+                        let em_primary_soft_protected = match reverify_live_ctrl_landed_carriers_after_drain(
+                            state,
+                            &enabled_relays,
+                            &id_to_proxy_name,
+                            &expected_em_sel,
+                        )
+                        .await
+                        {
+                            PostDrainCarrierVerification::StableClean(final_em_sel) => {
+                                let (_, protected_primary) =
+                                    finalize_ctrl_owned_soft_graces_for_final_selection(
+                                        state,
+                                        &final_em_sel,
+                                        session_id,
+                                        em_origin_ownership_seq,
+                                        &enabled_relays,
+                                        &id_to_proxy_name,
+                                        &owned_soft_graces,
+                                        true,
+                                        Some(&old_proxy_name),
+                                        &new_proxy_name,
+                                        &new_proxy_name,
+                                        crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                                    );
+                                if state.last_manual_clear_pin_seq() > em_origin_ownership_seq {
+                                    state.log_app_event(
+                                        "info",
+                                        "国内提速",
+                                        &format!(
+                                            "{trigger_source}应急锁定备线「{}」清理期间检测到更新的手动切换，已让出所有权未签结自动切备",
+                                            best_relay.name
+                                        ),
+                                    );
+                                    emit_runtime_snapshot(app, state);
+                                    return None;
+                                }
+                                state.chain_runtime.record_emergency_pinned_backup_with_seq(
+                                    session_id,
+                                    em_origin_ownership_seq,
+                                    new_proxy_name.clone(),
+                                    em_departed_for_handoff,
+                                );
+                                protected_primary
+                            }
+                            PostDrainCarrierVerification::DriftedOrUnreadable(actual) => {
+                                sync_chain_runtime_to_live_selection(state, &actual);
+                                let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                                    state,
+                                    &actual,
+                                    session_id,
+                                    em_origin_ownership_seq,
+                                    &enabled_relays,
+                                    &id_to_proxy_name,
+                                    &owned_soft_graces,
+                                    true,
+                                    Some(&old_proxy_name),
+                                    &new_proxy_name,
+                                    &new_proxy_name,
+                                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                                );
+                                // If our emergency PUT was ALREADY confirmed on `new_proxy_name`
+                                // before draining and final post-drain readback merely timed out
+                                // (`ControllerUnavailable`), still hand off the emergency backup
+                                // pin (with `em_origin_ownership_seq`) so watchdog verifies and
+                                // tracks auto-recovery instead of treating an unowned pin as manual!
+                                if matches!(actual, LivePreAccelSelection::ControllerUnavailable)
+                                    && state.last_manual_clear_pin_seq() <= em_origin_ownership_seq
+                                {
+                                    state.chain_runtime.record_emergency_pinned_backup_with_seq(
+                                        session_id,
+                                        em_origin_ownership_seq,
+                                        new_proxy_name.clone(),
+                                        em_departed_for_handoff,
+                                    );
+                                }
+                                state.watchdog_wake_notify.notify_one();
+                                state.log_app_event(
+                                    "warning",
+                                    "国内提速",
+                                    &format!(
+                                        "{trigger_source}应急锁定备线「{}」清理后复读发现运行态漂移或暂不可达（{actual:?}），已移交看门狗实时复核，未按旧落点签结成功",
+                                        best_relay.name
+                                    ),
+                                );
+                                emit_runtime_snapshot(app, state);
+                                return None;
+                            }
+                            PostDrainCarrierVerification::StableUnhealthy(final_em_sel) => {
+                                let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                                    state,
+                                    &final_em_sel,
+                                    session_id,
+                                    em_origin_ownership_seq,
+                                    &enabled_relays,
+                                    &id_to_proxy_name,
+                                    &owned_soft_graces,
+                                    true,
+                                    Some(&old_proxy_name),
+                                    &new_proxy_name,
+                                    &new_proxy_name,
+                                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                                );
+                                if state.last_manual_clear_pin_seq() <= em_origin_ownership_seq {
+                                    state.chain_runtime.record_emergency_pinned_backup_with_seq(
+                                        session_id,
+                                        em_origin_ownership_seq,
+                                        new_proxy_name.clone(),
+                                        em_departed_for_handoff,
+                                    );
+                                }
+                                state.watchdog_wake_notify.notify_one();
+                                state.log_app_event(
+                                    "warning",
+                                    "国内提速",
+                                    &format!(
+                                        "{trigger_source}应急锁定备线「{}」清理后复核发现目标健康已失效，已排队看门狗复核，未按旧落点签结成功",
+                                        best_relay.name
+                                    ),
+                                );
+                                emit_runtime_snapshot(app, state);
+                                return None;
+                            }
+                        };
+                        if prev_confirmed_single_primary {
+                            state.reset_relay_low_down_streak(&current_primary.id);
+                            state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
+                        }
+                        for rid in &extra_degraded_live_relay_ids {
+                            state.reset_relay_low_down_streak(rid);
+                            state.reset_preaccel_high_priority_healthy_streak(rid);
+                        }
+                        if should_schedule_post_failover_relay_audit(
+                            &enabled_relays,
+                            &best_relay.id,
+                            batch_ctx,
                             true,
+                        ) {
+                            state.request_active_relay_throughput_audit(
+                                Some(new_proxy_name.clone()),
+                                true,
+                            );
+                        }
+                        sync_running_global_preaccel_if_active(state, &live_cfg_after_rb).await;
+                        let em_soft_note = if em_primary_soft_protected {
+                            "（仅新连接切往健康备线，保留在途健康长流 5 分钟平滑排空）"
+                        } else {
+                            ""
+                        };
+                        state.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），热重载受限已回退磁盘配置（{detail}），已通过运行时控制器应急锁定备线「{}」（{backup_brief}）{em_soft_note}并移交看门狗自动回切跟踪（按需重启核心可固化主配置）",
+                                current_primary.name, best_relay.name
+                            ),
                         );
+                        state.reset_preaccel_high_priority_healthy_streak(&best_relay.id);
+                        state.set_preaccel_active_relay_is_auto_failover(false);
+                        state.record_preaccel_auto_switch_at();
+                        emit_runtime_snapshot(app, state);
+                        return Some(PreAccelFailoverResult {
+                            departed_relay_id: prev_confirmed_single_primary
+                                .then(|| current_primary.id.clone()),
+                            selected_relay_id: best_relay.id.clone(),
+                        });
                     }
-                    sync_running_global_preaccel_if_active(state, &live_cfg_after_rb).await;
-                    state.log_app_event(
-                        "warning",
-                        "国内提速",
-                        &format!(
-                            "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），热重载受限已保留原配置（{detail}），已通过运行时控制器应急锁定备线「{}」（{backup_brief}）止血并移交看门狗自动回切跟踪（按需重启核心可固化主配置）",
-                            current_primary.name, best_relay.name
-                        ),
-                    );
-                    state.reset_relay_low_down_streak(&current_primary.id);
-                    state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
-                    state.reset_preaccel_high_priority_healthy_streak(&best_relay.id);
-                    state.clear_preaccel_smooth_return_grace();
-                    state.set_preaccel_active_relay_is_auto_failover(false);
-                    state.record_preaccel_auto_switch_at();
-                    emit_runtime_snapshot(app, state);
-                    return Some(PreAccelFailoverResult {
-                        departed_relay_id: current_primary.id.clone(),
-                        selected_relay_id: best_relay.id.clone(),
-                    });
+                    EmergencyPinReadback::AmbiguousReadback => {
+                        // Emergency PUT returned Ok but readback timed out: do NOT revoke owned
+                        // soft graces or drop hard-drain candidates. Hand off to `reconcile_selector`
+                        // via `PendingSelectorPlan` (preserving `owed_direct_teardown`!) and wake watchdog.
+                        state.bump_route_selection();
+                        let session_id = state.last_known_core_session_id();
+                        if state.last_manual_clear_pin_seq() > em_origin_ownership_seq {
+                            revoke_owned_soft_graces(&owned_soft_graces);
+                        } else {
+                            let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+                                session_id,
+                                &new_proxy_name,
+                                crate::watchdog::chain_runtime::PendingSelectorPlan {
+                                    attempt_id: 0,
+                                    origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                                    origin_ownership_seq: em_origin_ownership_seq,
+                                    inhibitions: Vec::new(),
+                                    owned_graces: owned_soft_graces
+                                        .into_iter()
+                                        .map(|(departed_relay_name, grace_id)| {
+                                            let fp = enabled_relays
+                                                .iter()
+                                                .find(|r| {
+                                                    id_to_proxy_name
+                                                        .get(&r.id)
+                                                        .map(String::as_str)
+                                                        .unwrap_or(r.name.trim())
+                                                        == departed_relay_name.as_str()
+                                                })
+                                                .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                                            crate::watchdog::chain_runtime::OwnedPendingGrace {
+                                                departed_relay_name,
+                                                grace_id,
+                                                is_soft_degraded_failover: true,
+                                                dial_fingerprint: fp,
+                                            }
+                                        })
+                                        .collect(),
+                                    hard_drain_entries: build_hard_entries(&hard_faulty_to_drain),
+                                    restore_prior_direct:
+                                        crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                                    owed_direct_teardown: prev_was_degraded_direct,
+                                    drain_retry_count: 0,
+                                    created_at: Some(std::time::Instant::now()),
+                                },
+                            );
+                            for stale_gid in superseded {
+                                state.remove_preaccel_smooth_return_grace(stale_gid);
+                            }
+                            state.watchdog_wake_notify.notify_one();
+                        }
+                        state.request_preaccel_health_recheck();
+                        state.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "{trigger_source}热重载受限已回退磁盘配置（{detail}），运行时应急锁定「{}」已发往控制器但回读暂不可达，已保留在途流保护并移交看门狗下轮对账",
+                                best_relay.name
+                            ),
+                        );
+                        return None;
+                    }
+                    EmergencyPinReadback::LandedOther(other) => {
+                        // Settle BOTH owned soft graces AND departed hard-fault drains through the
+                        // shared `settle_ctrl_post_reload_carriers` helper, mirroring L2 settlement.
+                        let observed_at = std::time::Instant::now();
+                        let actual_sel = resolve_live_preaccel_selection(
+                            state,
+                            &enabled_relays,
+                            &id_to_proxy_name,
+                        )
+                        .await;
+                        if matches!(actual_sel, LivePreAccelSelection::ControllerUnavailable) {
+                            state.bump_route_selection();
+                            let session_id = state.last_known_core_session_id();
+                            if state.last_manual_clear_pin_seq() > em_origin_ownership_seq {
+                                revoke_owned_soft_graces(&owned_soft_graces);
+                            } else {
+                                let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+                                    session_id,
+                                    &new_proxy_name,
+                                    crate::watchdog::chain_runtime::PendingSelectorPlan {
+                                        attempt_id: 0,
+                                        origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
+                                        origin_ownership_seq: em_origin_ownership_seq,
+                                        inhibitions: Vec::new(),
+                                        owned_graces: owned_soft_graces
+                                            .into_iter()
+                                            .map(|(departed_relay_name, grace_id)| {
+                                                let fp = enabled_relays
+                                                    .iter()
+                                                    .find(|r| {
+                                                        id_to_proxy_name
+                                                            .get(&r.id)
+                                                            .map(String::as_str)
+                                                            .unwrap_or(r.name.trim())
+                                                            == departed_relay_name.as_str()
+                                                    })
+                                                    .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                                                crate::watchdog::chain_runtime::OwnedPendingGrace {
+                                                    departed_relay_name,
+                                                    grace_id,
+                                                    is_soft_degraded_failover: true,
+                                                    dial_fingerprint: fp,
+                                                }
+                                            })
+                                            .collect(),
+                                        hard_drain_entries: build_hard_entries(&hard_faulty_to_drain),
+                                        restore_prior_direct:
+                                            crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                                        owed_direct_teardown: prev_was_degraded_direct,
+                                        drain_retry_count: 0,
+                                        created_at: Some(observed_at),
+                                    },
+                                );
+                                for stale_gid in superseded {
+                                    state.remove_preaccel_smooth_return_grace(stale_gid);
+                                }
+                                state.watchdog_wake_notify.notify_one();
+                            }
+                            state.request_preaccel_health_recheck();
+                        } else {
+                            // Bump routing selection BEFORE capturing `landed_ver` for the drain
+                            // fence, then finalize owned soft graces against the FINAL post-drain
+                            // carrier set.
+                            state.bump_route_selection();
+                            let landed_ver = state.routing_snapshot().0;
+                            let landed_session_id = if landed_ver.core_session_id != 0 {
+                                landed_ver.core_session_id
+                            } else {
+                                state.last_known_core_session_id()
+                            };
+                            let _landed_proxy = settle_ctrl_post_reload_carriers(
+                                state,
+                                &actual_sel,
+                                landed_ver,
+                                observed_at,
+                                &enabled_relays,
+                                &id_to_proxy_name,
+                                &hard_faulty_to_drain,
+                                &live_active_relays,
+                                prev_was_degraded_direct,
+                                &format!("{trigger_source}应急切备实际落位「{other}」清理已离场硬故障中转"),
+                            )
+                            .await;
+                            let final_other_sel = match reverify_live_ctrl_landed_carriers_after_drain(
+                                state,
+                                &enabled_relays,
+                                &id_to_proxy_name,
+                                &actual_sel,
+                            )
+                            .await
+                            {
+                                PostDrainCarrierVerification::StableClean(sel)
+                                | PostDrainCarrierVerification::StableUnhealthy(sel) => sel,
+                                PostDrainCarrierVerification::DriftedOrUnreadable(sel) => {
+                                    sync_chain_runtime_to_live_selection(state, &sel);
+                                    state.watchdog_wake_notify.notify_one();
+                                    sel
+                                }
+                            };
+                            let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                                state,
+                                &final_other_sel,
+                                landed_session_id,
+                                em_origin_ownership_seq,
+                                &enabled_relays,
+                                &id_to_proxy_name,
+                                &owned_soft_graces,
+                                true,
+                                Some(&old_proxy_name),
+                                other.as_str(),
+                                &new_proxy_name,
+                                crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
+                            );
+                        }
+                        state.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "{trigger_source}热重载受限已回退磁盘配置（{detail}），运行时应急锁定回读落点为「{other}」而非预期备线「{}」",
+                                best_relay.name
+                            ),
+                        );
+                        return None;
+                    }
+                    EmergencyPinReadback::NotAttemptedOrRejected => {
+                        revoke_owned_soft_graces(&owned_soft_graces);
+                        state.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」热重载未通过已回退磁盘配置：{detail}",
+                                current_primary.name, best_relay.name
+                            ),
+                        );
+                        return None;
+                    }
                 }
-                state.log_app_event(
-                    "warning",
-                    "国内提速",
-                    &format!(
-                        "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」热重载未通过已回滚：{detail}",
-                        current_primary.name, best_relay.name
-                    ),
-                );
-                return None;
             }
-        }
-        if state.has_applied_routing() {
-            state.reset_relay_path_storms_with_departed_list(
-                &pre_failover_affected,
-                &departed_egresses,
-            );
-        } else {
-            state.reset_all_session_storms_after_relay_failover();
+            Some(_) => {}
         }
         if state
             .adapter
@@ -3873,106 +5887,395 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         {
             state.bump_route_selection();
         }
-        // Read back the actual structured selection after L2 reload + fallback reset:
-        // - Preserves true `pinned_single_relay` ownership if `select_group_proxy` failed and left
-        //   the selector pinned on a concrete relay;
-        // - Never drains `PREACCEL_DEGRADED_DIRECT_TOKEN` when the controller is still on `DIRECT`
-        //   (`post_l2_actual_proxy.is_none()`), matching `select_preaccel_relay_locked`;
-        // - Protects the actual live landing relay via `keep_after_l2`.
+        // Read back the actual structured selection AFTER L2 reload + fallback reset before
+        // performing any storm reset, grace confirmation, or zombie drain:
+        // - `ControllerUnavailable`: reload was accepted yet readback is unavailable — NEVER revoke
+        //   reserved soft graces prematurely; hand off to `reconcile_selector` via `PendingSelectorPlan`.
+        // - `ConfirmedDirect` / `FallbackLoadBalance` / still on `old_proxy_name`: sync runtime
+        //   truth and NEVER misreport a single-relay failover onto `best_relay`.
+        let post_l2_observed_at = std::time::Instant::now();
+        let post_l2_ver = state.routing_snapshot().0;
+        let post_l2_session_id = if post_l2_ver.core_session_id != 0 {
+            post_l2_ver.core_session_id
+        } else {
+            state.last_known_core_session_id()
+        };
         let post_l2_selection =
             resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
-        let post_l2_on_relay = match &post_l2_selection {
-            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
-                post_l2_actual_proxy = Some(actual_name.clone());
-                state
-                    .chain_runtime
-                    .sync_active_relay_selection_only(actual_name.clone(), true);
-                true
+        if matches!(post_l2_selection, LivePreAccelSelection::ControllerUnavailable) {
+            let is_non_top_backup = enabled_relays
+                .first()
+                .is_some_and(|top| top.id != best_relay.id);
+            if is_non_top_backup {
+                state.set_preaccel_active_relay_is_auto_failover(true);
             }
-            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
-                post_l2_actual_proxy = Some(actual_name.clone());
-                state
-                    .chain_runtime
-                    .sync_active_relay_selection_only(actual_name.clone(), false);
-                true
+            let hard_entries = build_hard_entries(&hard_faulty_to_drain);
+            if state.last_manual_clear_pin_seq() > l2_origin_ownership_seq {
+                revoke_owned_soft_graces(&owned_soft_graces);
+            } else if !owned_soft_graces.is_empty()
+                || !hard_entries.is_empty()
+                || prev_was_degraded_direct
+            {
+                let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+                    post_l2_session_id,
+                    PREACCEL_FALLBACK_GROUP,
+                    crate::watchdog::chain_runtime::PendingSelectorPlan {
+                        attempt_id: 0,
+                        origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                        origin_ownership_seq: l2_origin_ownership_seq,
+                        inhibitions: Vec::new(),
+                        owned_graces: owned_soft_graces
+                            .into_iter()
+                            .map(|(departed_relay_name, grace_id)| {
+                                let fp = enabled_relays
+                                    .iter()
+                                    .find(|r| {
+                                        id_to_proxy_name
+                                            .get(&r.id)
+                                            .map(String::as_str)
+                                            .unwrap_or(r.name.trim())
+                                            == departed_relay_name.as_str()
+                                    })
+                                    .map(crate::commands::preaccel_relay_endpoint_fingerprint);
+                                crate::watchdog::chain_runtime::OwnedPendingGrace {
+                                    departed_relay_name,
+                                    grace_id,
+                                    is_soft_degraded_failover: true,
+                                    dial_fingerprint: fp,
+                                }
+                            })
+                            .collect(),
+                        hard_drain_entries: hard_entries,
+                        restore_prior_direct:
+                            crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                        owed_direct_teardown: prev_was_degraded_direct,
+                        drain_retry_count: 0,
+                        created_at: Some(post_l2_observed_at),
+                    },
+                );
+                for stale_gid in superseded {
+                    state.remove_preaccel_smooth_return_grace(stale_gid);
+                }
+                state.watchdog_wake_notify.notify_one();
             }
-            LivePreAccelSelection::FallbackLoadBalance(lb_names) => {
-                post_l2_actual_proxy = None;
-                !lb_names.is_empty()
-            }
-            LivePreAccelSelection::UnavailableOrDirect => {
-                post_l2_actual_proxy = None;
-                false
-            }
-        };
-        let post_l2_faulty_to_drain: Vec<String> = if post_l2_on_relay {
-            faulty_to_drain.clone()
-        } else {
-            faulty_to_drain
-                .iter()
-                .filter(|name| name.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
-                .cloned()
-                .collect()
-        };
-        let post_l2_departed_egresses: Vec<&str> = if post_l2_on_relay {
-            departed_egresses.clone()
-        } else {
-            departed_egresses
-                .iter()
-                .copied()
-                .filter(|name| *name != "DIRECT")
-                .collect()
-        };
-        let keep_after_l2 = post_l2_actual_proxy
-            .as_deref()
-            .or(Some(new_proxy_name.as_str()));
-        drain_zombie_connections_for_faulty_relays(
+            // Readback unavailable -> actual landing carrier cannot be certified healthy.
+            state.request_preaccel_health_recheck();
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}自动切备至「{}」完成重载但控制器回读不可达，已保留在途流保护并暂跳过强制断连待看门狗对账",
+                    best_relay.name
+                ),
+            );
+            sync_tray_and_window_side_effects(app, state, &cfg);
+            emit_config_updated(app, &cfg);
+            emit_relays_updated(app);
+            emit_runtime_snapshot(app, state);
+            return None;
+        }
+        let settled_actual_proxy = settle_ctrl_post_reload_carriers(
             state,
-            &post_l2_faulty_to_drain,
-            keep_after_l2,
-            &post_l2_departed_egresses,
+            &post_l2_selection,
+            post_l2_ver,
+            post_l2_observed_at,
+            &enabled_relays,
+            &id_to_proxy_name,
+            &hard_faulty_to_drain,
+            &live_active_relays,
+            prev_was_degraded_direct,
             &format!("{trigger_source}自动熔断切备至「{}」", best_relay.name),
         )
         .await;
+        // Re-query the live controller AFTER draining finishes and verify the entire stable
+        // post-L2 carrier set under one single health publish epoch: finalize owned soft graces
+        // ONCE against this FINAL readback, and NEVER commit failover success, clear streaks,
+        // clear `is_auto_failover`, or stamp cooldown on a drifted/unreadable/unhealthy carrier!
+        let disk_target_is_non_top = enabled_relays
+            .first()
+            .is_some_and(|top| top.id != best_relay.id);
+        let settled_primary_soft = match reverify_live_ctrl_landed_carriers_after_drain(
+            state,
+            &enabled_relays,
+            &id_to_proxy_name,
+            &post_l2_selection,
+        )
+        .await
+        {
+            PostDrainCarrierVerification::StableClean(final_l2_sel) => {
+                let (_, protected_primary) = finalize_ctrl_owned_soft_graces_for_final_selection(
+                    state,
+                    &final_l2_sel,
+                    post_l2_session_id,
+                    l2_origin_ownership_seq,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &owned_soft_graces,
+                    true,
+                    Some(&old_proxy_name),
+                    &new_proxy_name,
+                    PREACCEL_FALLBACK_GROUP,
+                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                );
+                protected_primary
+            }
+            PostDrainCarrierVerification::DriftedOrUnreadable(actual) => {
+                sync_chain_runtime_to_live_selection(state, &actual);
+                let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                    state,
+                    &actual,
+                    post_l2_session_id,
+                    l2_origin_ownership_seq,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &owned_soft_graces,
+                    true,
+                    Some(&old_proxy_name),
+                    &new_proxy_name,
+                    PREACCEL_FALLBACK_GROUP,
+                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                );
+                if disk_target_is_non_top
+                    && state.last_manual_clear_pin_seq() <= l2_origin_ownership_seq
+                {
+                    state.set_preaccel_active_relay_is_auto_failover(true);
+                }
+                state.watchdog_wake_notify.notify_one();
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}切备重载清理后复读发现实际载体已漂移或暂不可达（{actual:?}），已排队看门狗实时复核，未按旧落点签结切备成功"
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &cfg);
+                emit_config_updated(app, &cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+            PostDrainCarrierVerification::StableUnhealthy(actual) => {
+                let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                    state,
+                    &actual,
+                    post_l2_session_id,
+                    l2_origin_ownership_seq,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &owned_soft_graces,
+                    true,
+                    Some(&old_proxy_name),
+                    &new_proxy_name,
+                    PREACCEL_FALLBACK_GROUP,
+                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                );
+                if disk_target_is_non_top
+                    && state.last_manual_clear_pin_seq() <= l2_origin_ownership_seq
+                {
+                    state.set_preaccel_active_relay_is_auto_failover(true);
+                }
+                state.watchdog_wake_notify.notify_one();
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}切备重载清理后同代核验发现实际落点（{actual:?}）健康已失效，已排队看门狗复核，未按旧落点签结切备成功"
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &cfg);
+                emit_config_updated(app, &cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+        };
+        if state.last_manual_clear_pin_seq() > l2_origin_ownership_seq {
+            state.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "{trigger_source}切备重载清理期间检测到更新的手动切换，已让出所有权未签结自动切备"
+                ),
+            );
+            let live_cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(app, state, &live_cfg);
+            emit_runtime_snapshot(app, state);
+            return None;
+        }
+        primary_soft_grace_active = settled_primary_soft;
+        post_l2_actual_proxy = settled_actual_proxy;
+        // Only proceed to single-relay failover completion when live readback confirmed an actual
+        // concrete single relay DIFFERENT from `old_proxy_name`! `ConfirmedDirect`,
+        // `FallbackLoadBalance`, or staying on `old_proxy_name` MUST NOT report switching to B.
+        match &post_l2_selection {
+            LivePreAccelSelection::ConfirmedDirect => {
+                if disk_target_is_non_top {
+                    state.set_preaccel_active_relay_is_auto_failover(true);
+                }
+                sync_running_global_preaccel_if_active(state, &cfg).await;
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}切备重载后运行态回读为 DIRECT，未确认落位备线「{}」",
+                        best_relay.name
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &cfg);
+                emit_config_updated(app, &cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+            LivePreAccelSelection::FallbackLoadBalance(lb_names) => {
+                if disk_target_is_non_top {
+                    state.set_preaccel_active_relay_is_auto_failover(true);
+                }
+                sync_running_global_preaccel_if_active(state, &cfg).await;
+                state.log_app_event(
+                    "info",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}重载后运行态由多云均衡池承载（{} 条活跃成员），不伪报单中转切备「{}」",
+                        lb_names.len(),
+                        best_relay.name
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &cfg);
+                emit_config_updated(app, &cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+            LivePreAccelSelection::DirectSelectedRelay(actual)
+            | LivePreAccelSelection::FallbackSingleRelay(actual)
+                if actual == &old_proxy_name =>
+            {
+                if disk_target_is_non_top {
+                    state.set_preaccel_active_relay_is_auto_failover(true);
+                }
+                sync_running_global_preaccel_if_active(state, &cfg).await;
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}切备重载后运行态仍停留在原中转「{actual}」，未实际切离至「{}」",
+                        best_relay.name
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &cfg);
+                emit_config_updated(app, &cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+            LivePreAccelSelection::DirectSelectedRelay(_)
+            | LivePreAccelSelection::FallbackSingleRelay(_) => {}
+            LivePreAccelSelection::ControllerUnavailable => return None,
+        }
+    } else {
+        // Offline / no live controller: configuration has been updated for the next core start,
+        // NOT a verified live runtime switch — still mark `auto_failover` ownership so smooth
+        // higher-priority return can activate once the core starts, without touching runtime
+        // failover cooldowns or emitting a fake live departure result.
+        let is_non_top_backup = enabled_relays
+            .first()
+            .is_some_and(|top| top.id != best_relay.id);
+        state.set_preaccel_active_relay_is_auto_failover(is_non_top_backup);
+        state.log_app_event(
+            "info",
+            "国内提速",
+            &format!(
+                "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），当前无运行中核心，已将默认备线配置更新为「{}」（{backup_brief}，核心启动后生效）",
+                current_primary.name, best_relay.name
+            ),
+        );
+        sync_tray_and_window_side_effects(app, state, &cfg);
+        emit_config_updated(app, &cfg);
+        emit_relays_updated(app);
+        return None;
     }
 
-    state.reset_relay_low_down_streak(&current_primary.id);
-    state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
+    let Some(actual_landing_proxy) = post_l2_actual_proxy.as_deref() else {
+        return None;
+    };
+    let landed_on_different_relay = actual_landing_proxy != new_proxy_name;
+    let resolved_landing_relay_id: Option<String> = if landed_on_different_relay {
+        enabled_relays
+            .iter()
+            .find(|r| {
+                id_to_proxy_name
+                    .get(&r.id)
+                    .map(String::as_str)
+                    .unwrap_or(r.name.trim())
+                    == actual_landing_proxy
+            })
+            .map(|r| r.id.clone())
+    } else {
+        Some(best_relay.id.clone())
+    };
+    let Some(effective_selected_id) = resolved_landing_relay_id else {
+        // Never masquerade an unmapped Mihomo proxy display name as a SQLite relay ID.
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{trigger_source}切备重载后实际落点「{actual_landing_proxy}」未映射到本地中转库，跳过伪报选定 ID"
+            ),
+        );
+        sync_tray_and_window_side_effects(app, state, &cfg);
+        emit_config_updated(app, &cfg);
+        emit_relays_updated(app);
+        emit_runtime_snapshot(app, state);
+        return None;
+    };
+    let audit_target_id = effective_selected_id.clone();
+    let audit_target_proxy_name = actual_landing_proxy.to_string();
+    // Controlled post-L2 health re-verification: if health published while L2 reload/drain was in
+    // flight and the actual landed relay is no longer clean, ABORT committing failover success
+    // (never reset streaks, stamp cooldown, emit success logs, or return `Some` on a stale ticket!).
+    if state.preaccel_health_publish_epoch() != written_health_epoch
+        && verify_preaccel_target_still_clean_with_epoch(state, &effective_selected_id, None)
+            .is_none()
+    {
+        state.request_preaccel_health_recheck();
+        if enabled_relays
+            .first()
+            .is_some_and(|top| top.id != best_relay.id)
+        {
+            state.set_preaccel_active_relay_is_auto_failover(true);
+        }
+        state.watchdog_wake_notify.notify_one();
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{trigger_source}切备重载落位「{actual_landing_proxy}」后二次健康核验已失效，已中止旧票成功签结并排队看门狗复核"
+            ),
+        );
+        sync_tray_and_window_side_effects(app, state, &cfg);
+        emit_config_updated(app, &cfg);
+        emit_relays_updated(app);
+        emit_runtime_snapshot(app, state);
+        return None;
+    }
+
+    if prev_confirmed_single_primary {
+        state.reset_relay_low_down_streak(&current_primary.id);
+        state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
+    }
     state.reset_preaccel_high_priority_healthy_streak(&best_relay.id);
-    state.clear_preaccel_smooth_return_grace();
+    if effective_selected_id != best_relay.id {
+        state.reset_preaccel_high_priority_healthy_streak(&effective_selected_id);
+    }
     let is_non_top_backup = enabled_relays
         .first()
-        .is_some_and(|top| top.id != best_relay.id);
+        .is_some_and(|top| top.id != effective_selected_id);
     state.set_preaccel_active_relay_is_auto_failover(is_non_top_backup);
     for rid in &extra_degraded_live_relay_ids {
         state.reset_relay_low_down_streak(rid);
         state.reset_preaccel_high_priority_healthy_streak(rid);
     }
-    if in_two_layer_lb {
-        for r in &host_selection.primary_host_relays {
-            if is_relay_degraded_in_pool(r, &enabled_relays) {
-                state.reset_relay_low_down_streak(&r.id);
-            }
-        }
-    }
-    let (audit_target_id, audit_target_proxy_name, landed_on_different_relay) =
-        match post_l2_actual_proxy.as_deref() {
-            Some(actual_name) if actual_name != new_proxy_name => {
-                let matched_id = enabled_relays
-                    .iter()
-                    .find(|r| {
-                        id_to_proxy_name
-                            .get(&r.id)
-                            .map(String::as_str)
-                            .unwrap_or(r.name.trim())
-                            == actual_name
-                    })
-                    .map(|r| r.id.clone())
-                    .unwrap_or_else(|| actual_name.to_string());
-                (matched_id, actual_name.to_string(), true)
-            }
-            _ => (best_relay.id.clone(), new_proxy_name.clone(), false),
-        };
     if landed_on_different_relay
         || should_schedule_post_failover_relay_audit(
             &enabled_relays,
@@ -3992,22 +6295,33 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
     } else {
         String::new()
     };
-    state.log_app_event(
-        "warning",
-        "国内提速",
-        &format!(
-            "{trigger_source}触发国内提速自动熔断切备：原主力「{}」劣化（{degradation_reason}）→ 已切换至健康备线「{}」（{backup_brief}）{landing_note}",
-            current_primary.name, best_relay.name
-        ),
-    );
+    if primary_soft_grace_active {
+        state.log_app_event(
+            "info",
+            "国内提速",
+            &format!(
+                "{trigger_source}触发国内提速温和切备：原主力「{}」轻度吞吐劣化（{degradation_reason}）→ 已将新连接切至健康备线「{}」（{backup_brief}），保留旧中转在途长流平滑排空（若旧中转转为黑洞/失速/持续高延迟将自动穿透清理）{landing_note}",
+                current_primary.name, best_relay.name
+            ),
+        );
+    } else {
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{trigger_source}触发国内提速自动熔断切备：原主力「{}」劣化（{degradation_reason}）→ 已切换至健康备线「{}」（{backup_brief}）{landing_note}",
+                current_primary.name, best_relay.name
+            ),
+        );
+    }
     state.record_preaccel_auto_switch_at();
     sync_tray_and_window_side_effects(app, state, &cfg);
     emit_config_updated(app, &cfg);
     emit_relays_updated(app);
     emit_runtime_snapshot(app, state);
     Some(PreAccelFailoverResult {
-        departed_relay_id: current_primary.id.clone(),
-        selected_relay_id: best_relay.id.clone(),
+        departed_relay_id: prev_confirmed_single_primary.then(|| current_primary.id.clone()),
+        selected_relay_id: effective_selected_id,
     })
 }
 
@@ -4183,14 +6497,16 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     }
 
     // Fail-closed cross-process race guard: re-read latest disk config & SQLite order/endpoints
-    // and modify only our owned preaccel fields (never clobbering newer CLI/user writes).
-    let (cfg, written_rev, written_preaccel_bytes) = match commit_preaccel_auto_selection_if_unmodified(
-        state,
-        &prev_cfg,
-        &pre_await_relay_snapshot,
-        target_relay,
-    ) {
-        Ok(Some(triple)) => triple,
+    // AND re-verify target health, debounce, and runtime hard-fault guidance under the commit lock.
+    let (cfg, written_rev, written_preaccel_bytes, written_health_epoch) =
+        match commit_preaccel_auto_selection_if_unmodified_verified(
+            state,
+            &prev_cfg,
+            &pre_await_relay_snapshot,
+            target_relay,
+            true,
+        ) {
+        Ok(Some(quad)) => quad,
         Ok(None) => {
             tracing::info!(
                 trigger_source,
@@ -4220,12 +6536,28 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     // BEFORE the L2 reload / selector switch becomes externally visible so a concurrent
     // `preaccel_guard` `Hold` tick can NEVER kill draining streams on `current_proxy_name` or lose
     // protection for any earlier still-active smooth return.
+    let smooth_origin_ownership_seq = state.current_preaccel_guard_ownership_seq();
     let smooth_session_id = state.routing_snapshot().0.core_session_id;
-    let owned_grace_id = state.record_preaccel_smooth_return_grace(
+    let Some(owned_grace_id) = state.reserve_preaccel_smooth_return_grace(
         smooth_session_id,
         current_proxy_name.clone(),
         target_proxy_name.clone(),
-    );
+    ) else {
+        tracing::warn!(
+            trigger_source,
+            relay = %current_proxy_name,
+            "failed to reserve smooth-return grace (cap/session); rolling back config"
+        );
+        let _ = rollback_preaccel_config_if_unmodified(
+            state,
+            &prev_cfg,
+            written_rev,
+            &written_preaccel_bytes,
+        );
+        let live_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(app, state, &live_cfg);
+        return None;
+    };
     // Drain any already-dispatched Hold close chunk (<= 8 loopback DELETEs) AFTER publishing grace
     // and strictly BEFORE dispatching L2 reload (write guard dropped immediately, never held across
     // L2 `.await`), proving no late Hold DELETE can land after smooth return becomes active.
@@ -4243,6 +6575,35 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
             "timed out waiting for in-flight preaccel_guard Hold drain chunk before smooth return; aborting L2 and rolling back"
         );
         state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        let rb_outcome = rollback_preaccel_config_if_unmodified(
+            state,
+            &prev_cfg,
+            written_rev,
+            &written_preaccel_bytes,
+        );
+        if rb_outcome == PreAccelRollbackOutcome::Failed {
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切等待连接屏障超时且配置回退写盘失败，请留意当前磁盘配置状态"
+                ),
+            );
+        }
+        let live_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(app, state, &live_cfg);
+        return None;
+    }
+    // Re-verify target health right before L2 reload if health published during the barrier wait.
+    if state.preaccel_health_publish_epoch() != written_health_epoch
+        && verify_preaccel_target_still_clean_with_epoch(
+            state,
+            &target_relay.id,
+            Some(&pre_await_relay_snapshot),
+        )
+        .is_none()
+    {
+        state.remove_preaccel_smooth_return_grace(owned_grace_id);
         let _ = rollback_preaccel_config_if_unmodified(
             state,
             &prev_cfg,
@@ -4251,47 +6612,55 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
         );
         let live_cfg = state.snapshot_config();
         sync_tray_and_window_side_effects(app, state, &live_cfg);
+        tracing::info!(
+            trigger_source,
+            target = %target_relay.name,
+            "target relay health changed before smooth-return L2 dispatch; rolled back"
+        );
         return None;
     }
 
     let reload_outcome = trigger_reload_if_running_with_options(app, state, true, false).await;
-    let reload_ok = match reload_outcome {
-        Some(ref outcome) if !outcome.rejected => true,
+    let (reload_ok, reload_fail_reason) = match reload_outcome {
+        Some(ref outcome) if !outcome.rejected => (true, None),
         Some(ref outcome) => {
             let detail = outcome
                 .error
                 .as_deref()
                 .map(format_mihomo_error_for_user)
                 .unwrap_or_else(|| "未知原因".to_string());
-            state.log_app_event(
-                "info",
-                "国内提速",
-                &format!(
-                    "{trigger_source}平滑回切高优中转「{}」未获 L2 放行，已无损保持现役「{}」：{detail}",
-                    target_relay.name, current_primary.name
-                ),
-            );
-            false
+            (false, Some(format!("未获 L2 放行（{detail}）")))
         }
-        None => {
-            state.log_app_event(
-                "info",
-                "国内提速",
-                &format!(
-                    "{trigger_source}平滑回切高优中转「{}」未获得运行核重载确认，已回退保持现役「{}」",
-                    target_relay.name, current_primary.name
-                ),
-            );
-            false
-        }
+        None => (false, Some("未获得运行核重载确认".to_string())),
     };
     if !reload_ok {
         state.remove_preaccel_smooth_return_grace(owned_grace_id);
-        let _ = rollback_preaccel_config_if_unmodified(
+        let rb_outcome = rollback_preaccel_config_if_unmodified(
             state,
             &prev_cfg,
             written_rev,
             &written_preaccel_bytes,
+        );
+        let rb_note = match rb_outcome {
+            PreAccelRollbackOutcome::RolledBack => "已回退磁盘配置保持现役",
+            PreAccelRollbackOutcome::SupersededByExternalWrite => {
+                "期间已有外部新配置写入，保留外部配置"
+            }
+            PreAccelRollbackOutcome::Failed => "磁盘配置回退写盘失败，请留意当前配置状态",
+        };
+        state.log_app_event(
+            if rb_outcome == PreAccelRollbackOutcome::Failed {
+                "warning"
+            } else {
+                "info"
+            },
+            "国内提速",
+            &format!(
+                "{trigger_source}平滑回切高优中转「{}」{}，{rb_note}「{}」",
+                target_relay.name,
+                reload_fail_reason.as_deref().unwrap_or("未通过"),
+                current_primary.name
+            ),
         );
         let live_cfg = state.snapshot_config();
         sync_tray_and_window_side_effects(app, state, &live_cfg);
@@ -4309,15 +6678,72 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     if select_ok {
         state.bump_route_selection();
     }
+    let post_smooth_session_id = state.last_known_core_session_id();
     let post_sel =
         resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+    if matches!(post_sel, LivePreAccelSelection::ControllerUnavailable) {
+        // Reload was accepted yet readback is transiently unreachable: preserve the reserved
+        // 30-minute smooth-return grace (`is_soft_degraded_failover: false`) via
+        // `PendingSelectorPlan` stamped with `smooth_origin_ownership_seq` (unless superseded by a
+        // newer manual selection), wake watchdog promptly, AND emit UI/tray sync events since
+        // `config.json` and `state.config` have already advanced!
+        if state.last_manual_clear_pin_seq() > smooth_origin_ownership_seq {
+            state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        } else {
+            let (_, superseded) = state.chain_runtime.mark_selector_write_with_plan(
+                post_smooth_session_id,
+                PREACCEL_FALLBACK_GROUP,
+                crate::watchdog::chain_runtime::PendingSelectorPlan {
+                    attempt_id: 0,
+                    origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                    origin_ownership_seq: smooth_origin_ownership_seq,
+                    inhibitions: Vec::new(),
+                    owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
+                        departed_relay_name: current_proxy_name.clone(),
+                        grace_id: owned_grace_id,
+                        is_soft_degraded_failover: false,
+                        dial_fingerprint: Some(crate::commands::preaccel_relay_endpoint_fingerprint(
+                            current_primary,
+                        )),
+                    }],
+                    hard_drain_entries: Vec::new(),
+                    restore_prior_direct:
+                        crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                    owed_direct_teardown: false,
+                    drain_retry_count: 0,
+                    created_at: Some(std::time::Instant::now()),
+                },
+            );
+            for stale_gid in superseded {
+                state.remove_preaccel_smooth_return_grace(stale_gid);
+            }
+            state.watchdog_wake_notify.notify_one();
+        }
+        // Landing carrier is unreadable: unconditionally schedule a controlled health recheck!
+        state.request_preaccel_health_recheck();
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{trigger_source}平滑回切高优中转「{}」重载已受理但控制器回读暂不可达，已保留在途流保护待看门狗对账",
+                target_relay.name
+            ),
+        );
+        sync_tray_and_window_side_effects(app, state, &cfg);
+        emit_config_updated(app, &cfg);
+        emit_relays_updated(app);
+        emit_runtime_snapshot(app, state);
+        return None;
+    }
     let landed_on_target = select_ok
         && matches!(
             &post_sel,
             LivePreAccelSelection::FallbackSingleRelay(actual) if actual == &target_proxy_name
         );
     if !landed_on_target {
-        state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        // Do NOT revoke `owned_grace_id` before compensation finishes: keep ownership until
+        // readback proves we actually returned onto `current_proxy_name`; if compensation leaves
+        // live traffic on another carrier or becomes unreadable, confirm or hand off protection!
         let rb_outcome = rollback_preaccel_config_if_unmodified(
             state,
             &prev_cfg,
@@ -4330,22 +6756,35 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
         } else {
             post_sel
         };
-        match &effective_post_sel {
-            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
-                state
-                    .chain_runtime
-                    .sync_active_relay_selection_only(actual_name.clone(), false);
-            }
-            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
-                state
-                    .chain_runtime
-                    .sync_active_relay_selection_only(actual_name.clone(), true);
-            }
-            LivePreAccelSelection::FallbackLoadBalance(_) => {
-                state.chain_runtime.sync_non_relay_selection(false);
-            }
-            LivePreAccelSelection::UnavailableOrDirect => {}
-        }
+        let comp_session_id = state.last_known_core_session_id();
+        let final_comp_sel = match reverify_live_ctrl_landed_carriers_after_drain(
+            state,
+            &enabled_relays,
+            &id_to_proxy_name,
+            &effective_post_sel,
+        )
+        .await
+        {
+            PostDrainCarrierVerification::StableClean(sel)
+            | PostDrainCarrierVerification::StableUnhealthy(sel)
+            | PostDrainCarrierVerification::DriftedOrUnreadable(sel) => sel,
+        };
+        sync_chain_runtime_to_live_selection(state, &final_comp_sel);
+        let owned_smooth_slice = [(current_proxy_name.clone(), owned_grace_id)];
+        let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+            state,
+            &final_comp_sel,
+            comp_session_id,
+            smooth_origin_ownership_seq,
+            &enabled_relays,
+            &id_to_proxy_name,
+            &owned_smooth_slice,
+            false,
+            Some(&current_proxy_name),
+            PREACCEL_FALLBACK_GROUP,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
         let live_cfg = state.snapshot_config();
         sync_tray_and_window_side_effects(app, state, &live_cfg);
         let rb_note = match rb_outcome {
@@ -4359,18 +6798,162 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
             "info",
             "国内提速",
             &format!(
-                "{trigger_source}尝试平滑回切至高优中转「{}」，但控制器回读实际未落位（最终状态：{effective_post_sel:?}），{rb_note}",
+                "{trigger_source}尝试平滑回切至高优中转「{}」，但控制器回读实际未落位（最终状态：{final_comp_sel:?}），{rb_note}",
                 target_relay.name
             ),
         );
         return None;
     }
 
-    state
-        .chain_runtime
-        .sync_active_relay_selection_only(target_proxy_name.clone(), false);
-    // Refresh the formal 30-minute smooth-return grace start timestamp on our owned entry.
-    state.refresh_preaccel_smooth_return_grace(owned_grace_id);
+    // Controlled post-L2 readback & single-epoch health verification BEFORE committing smooth-return
+    // grace, clearing auto-failover ownership, or returning `Some(target_relay.id)`!
+    let owned_smooth_slice = [(current_proxy_name.clone(), owned_grace_id)];
+    let smooth_grace_protected = match reverify_live_ctrl_landed_carriers_after_drain(
+        state,
+        &enabled_relays,
+        &id_to_proxy_name,
+        &post_sel,
+    )
+    .await
+    {
+        PostDrainCarrierVerification::StableClean(final_smooth_sel) => {
+            if state.last_manual_clear_pin_seq() > smooth_origin_ownership_seq {
+                state.remove_preaccel_smooth_return_grace(owned_grace_id);
+                state.log_app_event(
+                    "info",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}平滑回切高优中转「{}」复读期间检测到更新的手动切换，已让出所有权未签结回切成功",
+                        target_relay.name
+                    ),
+                );
+                let live_cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(app, state, &live_cfg);
+                emit_runtime_snapshot(app, state);
+                return None;
+            }
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(target_proxy_name.clone(), false);
+            let (_, protected) = finalize_ctrl_owned_soft_graces_for_final_selection(
+                state,
+                &final_smooth_sel,
+                post_smooth_session_id,
+                smooth_origin_ownership_seq,
+                &enabled_relays,
+                &id_to_proxy_name,
+                &owned_smooth_slice,
+                false,
+                Some(&current_proxy_name),
+                &target_proxy_name,
+                PREACCEL_FALLBACK_GROUP,
+                crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+            );
+            protected
+        }
+        PostDrainCarrierVerification::DriftedOrUnreadable(actual) => {
+            let back_on_departed = matches!(
+                &actual,
+                LivePreAccelSelection::DirectSelectedRelay(a)
+                    | LivePreAccelSelection::FallbackSingleRelay(a)
+                    if a == &current_proxy_name
+            );
+            if back_on_departed {
+                // Controller actually remained/reverted onto old backup `current_proxy_name`:
+                // revoke the unused `B -> A` grace reservation, conditionally roll back the
+                // unmodified `config.json` write so subsequent smooth-return cycles are NOT wedged
+                // by a stale config-vs-live override mismatch, and keep auto-failover ownership!
+                state.remove_preaccel_smooth_return_grace(owned_grace_id);
+                let _ = rollback_preaccel_config_if_unmodified(
+                    state,
+                    &prev_cfg,
+                    written_rev,
+                    &written_preaccel_bytes,
+                );
+                sync_chain_runtime_to_live_selection(state, &actual);
+            } else {
+                // Readable external drift (including manual DIRECT / LB / another relay) settles
+                // owned grace immediately without queuing a stale `PendingSelectorPlan`; ONLY
+                // `ControllerUnavailable` hands off to `reconcile_selector` with
+                // `smooth_origin_ownership_seq`!
+                sync_chain_runtime_to_live_selection(state, &actual);
+                let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                    state,
+                    &actual,
+                    post_smooth_session_id,
+                    smooth_origin_ownership_seq,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                    &owned_smooth_slice,
+                    false,
+                    Some(&current_proxy_name),
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_FALLBACK_GROUP,
+                    crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                );
+            }
+            state.watchdog_wake_notify.notify_one();
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切高优中转「{}」后复读发现运行态已漂移或暂不可达（{actual:?}），保留自动切备跟踪并已排队看门狗复核，未按旧目标签结成功",
+                    target_relay.name
+                ),
+            );
+            let live_cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(app, state, &live_cfg);
+            emit_config_updated(app, &live_cfg);
+            emit_relays_updated(app);
+            emit_runtime_snapshot(app, state);
+            return None;
+        }
+        PostDrainCarrierVerification::StableUnhealthy(final_smooth_sel) => {
+            // Traffic IS confirmed on `target_proxy_name`, so confirm the 30m grace (unless a newer
+            // manual selection superseded us) to shield old streams while watchdog immediately
+            // rechecks the degraded target, yet NEVER clear `preaccel_active_relay_is_auto_failover`
+            // or report smooth-return success!
+            state
+                .chain_runtime
+                .sync_active_relay_selection_only(target_proxy_name.clone(), false);
+            let _ = finalize_ctrl_owned_soft_graces_for_final_selection(
+                state,
+                &final_smooth_sel,
+                post_smooth_session_id,
+                smooth_origin_ownership_seq,
+                &enabled_relays,
+                &id_to_proxy_name,
+                &owned_smooth_slice,
+                false,
+                Some(&current_proxy_name),
+                &target_proxy_name,
+                PREACCEL_FALLBACK_GROUP,
+                crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+            );
+            state.watchdog_wake_notify.notify_one();
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切高优中转「{}」后同代核验发现目标健康已失效，已保护存量流并排队看门狗复核，未签结回切成功",
+                    target_relay.name
+                ),
+            );
+            sync_tray_and_window_side_effects(app, state, &cfg);
+            emit_config_updated(app, &cfg);
+            emit_relays_updated(app);
+            emit_runtime_snapshot(app, state);
+            return None;
+        }
+    };
+    if !smooth_grace_protected {
+        tracing::warn!(
+            trigger_source,
+            departed = %current_proxy_name,
+            target = %target_proxy_name,
+            "smooth-return landed yet 30-minute grace confirmation/re-arm failed (cap/session)"
+        );
+    }
     let returned_to_top = enabled_relays
         .first()
         .is_some_and(|top| top.id == target_relay.id);
@@ -4398,11 +6981,16 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
             candidate.healthy_streak, candidate.cand_up_mbps, candidate.cand_down_mbps
         ),
     };
+    let grace_note = if smooth_grace_protected {
+        "保留存量连接零断流，新连接平滑切换"
+    } else {
+        "新连接已切换（旧中转在途保护因上限或会话切换未能登记）"
+    };
     state.log_app_event(
-        "info",
+        if smooth_grace_protected { "info" } else { "warning" },
         "国内提速",
         &format!(
-            "{trigger_source}触发高优中转平滑回切：「{}」→「{}」（{reason_desc}；保留存量连接零断流，新连接平滑切换）",
+            "{trigger_source}触发高优中转平滑回切：「{}」→「{}」（{reason_desc}；{grace_note}）",
             current_primary.name, target_relay.name
         ),
     );
@@ -4411,7 +6999,7 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     emit_relays_updated(app);
     emit_runtime_snapshot(app, state);
     Some(PreAccelFailoverResult {
-        departed_relay_id: current_primary.id.clone(),
+        departed_relay_id: Some(current_primary.id.clone()),
         selected_relay_id: target_relay.id.clone(),
     })
 }
@@ -4990,18 +7578,30 @@ mod zombie_drain_tests {
             vec!["Ali-HZ-AnyTLS".to_string()]
         );
 
-        // Live controller history shows timeout (0ms) or severe high latency (1030ms) even before DB update.
+        // Live controller history shows timeout (0ms) or severe high latency (1030ms) with a fresh
+        // RFC3339 timestamp; missing/malformed/future/stale timestamps MUST fail closed.
+        let fresh_ts = chrono::Utc::now().to_rfc3339();
         assert!(is_controller_proxy_history_faulty(&serde_json::json!({
-            "history": [{ "delay": 20 }, { "delay": 0 }]
+            "history": [{ "time": fresh_ts, "delay": 20 }, { "time": fresh_ts, "delay": 0 }]
         })));
         assert!(is_controller_proxy_history_faulty(&serde_json::json!({
-            "history": [{ "delay": 1030 }]
+            "history": [{ "time": fresh_ts, "delay": 1030 }]
         })));
         assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
-            "history": [{ "delay": 22 }]
+            "history": [{ "time": fresh_ts, "delay": 22 }]
         })));
         assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
             "history": []
+        })));
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "delay": 0 }]
+        })));
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "time": 12345, "delay": 0 }]
+        })));
+        let future_ts = (chrono::Utc::now() + chrono::Duration::seconds(180)).to_rfc3339();
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "time": future_ts, "delay": 0 }]
         })));
 
         let live_faults: HashSet<String> = ["Ali-HZ-AnyTLS".to_string()].into_iter().collect();
@@ -5393,10 +7993,21 @@ mod zombie_drain_tests {
             Some("r3"),
             false,
             &host_sel,
-            &LivePreAccelSelection::UnavailableOrDirect,
+            &LivePreAccelSelection::ConfirmedDirect,
         );
         assert_eq!(eff_direct.map(|r| r.id.as_str()), Some("r3"));
         assert!(!is_ov_direct);
+
+        let (eff_unavail, _, is_ov_unavail) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            Some("r3"),
+            false,
+            &host_sel,
+            &LivePreAccelSelection::ControllerUnavailable,
+        );
+        assert_eq!(eff_unavail.map(|r| r.id.as_str()), Some("r3"));
+        assert!(!is_ov_unavail);
 
         let (eff_ghost, _, is_ov_ghost) = resolve_effective_primary_relay(
             &relays,
@@ -6075,11 +8686,13 @@ mod zombie_drain_tests {
         let job_guard = Arc::new(JobGuard::new().expect("job guard"));
         let state = crate::commands::AppState::new(paths, AppConfig::default(), storage, job_guard);
 
-        let grace_id = state.record_preaccel_smooth_return_grace(
-            1,
-            "Ali-HZ".to_string(),
-            "Ali-SH".to_string(),
-        );
+        let grace_id = state
+            .record_preaccel_smooth_return_grace(
+                1,
+                "Ali-HZ".to_string(),
+                "Ali-SH".to_string(),
+            )
+            .expect("smooth grace");
         let hold_read_guard = state.preaccel_hold_drain_barrier.read().await;
         let timed_out = tokio::time::timeout(
             Duration::from_millis(60),
@@ -6104,6 +8717,590 @@ mod zombie_drain_tests {
             .await
             .is_ok(),
             "write barrier must succeed immediately once Hold chunk releases read guard"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn partition_failover_departed_relays_gracefully_spares_soft_low_speed_and_drains_hard_faults() {
+        let mut sh_soft = mk_test_relay("r-sh", "Ali-SH", "203.0.113.10", 1, Some(20.0), Some(2.35), Some(17.5));
+        sh_soft.last_probe_ms = Some(20.0);
+        let hz_healthy = mk_test_relay("r-hz", "Ali-HZ", "203.0.113.11", 2, Some(20.5), Some(18.4), Some(13.6));
+        let tx_collapsed = mk_test_relay("r-tx", "Tencent-SH", "203.0.113.12", 3, Some(18.0), Some(0.4), Some(12.0));
+        let hi_lat = mk_test_relay("r-hi", "High-Lat", "203.0.113.13", 4, Some(140.0), Some(2.2), Some(14.0));
+        let relays = vec![sh_soft, hz_healthy, tx_collapsed, hi_lat];
+        let id_to_name = build_compiled_preaccel_relay_id_to_name(&relays);
+        let sh_name = id_to_name["r-sh"].clone();
+        let hz_name = id_to_name["r-hz"].clone();
+        let tx_name = id_to_name["r-tx"].clone();
+        let hi_name = id_to_name["r-hi"].clone();
+
+        // 1. Soft-only Ali-SH goes to graceful drain; collapsed/high-lat/DIRECT token MUST hard-drain.
+        let (hard, soft) = partition_failover_departed_relays(
+            &[
+                sh_name.clone(),
+                tx_name.clone(),
+                hi_name.clone(),
+                PREACCEL_DEGRADED_DIRECT_TOKEN.to_string(),
+                hz_name.clone(),
+            ],
+            &relays,
+            &id_to_name,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&hz_name),
+        );
+        assert_eq!(soft, vec![sh_name.clone()]);
+        assert_eq!(
+            hard,
+            vec![tx_name, hi_name, PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()]
+        );
+
+        // 2. If live guidance marks Ali-SH as blackhole/hard-unhealthy OR live history reports fault,
+        //    Ali-SH MUST be promoted back to hard drain.
+        let live_hard: HashSet<String> = [sh_name.clone()].into_iter().collect();
+        let (hard_bh, soft_bh) = partition_failover_departed_relays(
+            &[sh_name.clone()],
+            &relays,
+            &id_to_name,
+            &live_hard,
+            &HashSet::new(),
+            Some(&hz_name),
+        );
+        assert_eq!(hard_bh, vec![sh_name.clone()]);
+        assert!(soft_bh.is_empty());
+
+        let (hard_hist, soft_hist) = partition_failover_departed_relays(
+            &[sh_name.clone()],
+            &relays,
+            &id_to_name,
+            &HashSet::new(),
+            &live_hard,
+            Some(&hz_name),
+        );
+        assert_eq!(hard_hist, vec![sh_name]);
+        assert!(soft_hist.is_empty());
+    }
+
+    #[test]
+    fn select_failover_backup_respects_batch_debounced_ids_and_overrides_soft_hold_on_collapse() {
+        let mut sh_collapsed = mk_test_relay("r-sh", "Ali-SH", "203.0.113.10", 1, Some(20.0), Some(0.5), Some(14.0));
+        sh_collapsed.last_probe_ms = Some(20.0);
+        let mut hz_debounced = mk_test_relay("r-hz", "Ali-HZ", "203.0.113.11", 2, Some(18.0), Some(18.0), Some(16.0));
+        hz_debounced.last_probe_ms = Some(18.0);
+        let mut tx_healthy = mk_test_relay("r-tx", "Tencent-SH", "203.0.113.12", 3, Some(22.0), Some(15.0), Some(15.0));
+        tx_healthy.last_probe_ms = Some(22.0);
+        let relays = vec![sh_collapsed.clone(), hz_debounced, tx_healthy];
+
+        let batch_ctx = RelayBatchFailoverContext {
+            batch_no_fresh_bidirectional_healthy: true,
+            fresh_healthy_relay_ids: HashSet::new(),
+            moderate_non_collapsed_relay_ids: HashSet::from(["r-sh".to_string()]),
+            debounced_this_batch_relay_ids: HashSet::from(["r-hz".to_string()]),
+            ..Default::default()
+        };
+
+        // 1. Primary collapsed (< 1.0 Mbps) MUST bypass stale `moderate_non_collapsed` hold AND
+        //    skip `r-hz` (debounced in this batch) to pick `r-tx` cleanly.
+        let picked = select_failover_backup_relay_id_excluding(
+            &relays,
+            &sh_collapsed,
+            &HashSet::new(),
+            &HashSet::new(),
+            Some(&batch_ctx),
+        );
+        assert_eq!(picked.as_deref(), Some("r-tx"));
+
+        // 2. If `r-tx` is excluded as live hard-unhealthy, selector returns None instead of
+        //    promoting the debounced `r-hz` or broken `r-tx`.
+        let excluded = HashSet::from(["r-tx".to_string()]);
+        let none_picked = select_failover_backup_relay_id_excluding(
+            &relays,
+            &sh_collapsed,
+            &HashSet::new(),
+            &excluded,
+            Some(&batch_ctx),
+        );
+        assert!(none_picked.is_none());
+
+        // 3. Stale Mihomo proxy history (> 5 min old) MUST NOT escalate a mild failover to hard kill,
+        //    whereas fresh timeout history (< 5 min) MUST be detected as faulty.
+        let stale_ts = (chrono::Utc::now() - chrono::Duration::seconds(900)).to_rfc3339();
+        let fresh_ts = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "time": stale_ts, "delay": 0 }]
+        })));
+        assert!(is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "time": fresh_ts, "delay": 0 }]
+        })));
+
+        // 4. Tri-state partition: one-way moderate dip with missing opposite direction (Unknown,
+        //    non-collapsed, low RTT) MUST go to graceful 5m drain rather than hard kill.
+        let mut r_partial =
+            mk_test_relay("r-part", "Partial-SH", "203.0.113.99", 5, Some(22.0), Some(2.2), None);
+        r_partial.last_probe_ms = Some(22.0);
+        let id_map = build_compiled_preaccel_relay_id_to_name(&[r_partial.clone()]);
+        let part_name = id_map["r-part"].clone();
+        let (hard_u, soft_u) = partition_failover_departed_relays(
+            &[part_name.clone()],
+            &[r_partial],
+            &id_map,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+        );
+        assert!(hard_u.is_empty(), "non-collapsed Unknown direction must NOT escalate to hard kill");
+        assert_eq!(soft_u, vec![part_name]);
+
+        // 5. P1-1: live LB member parser MUST enforce the same semantic consistency contract as
+        //    `preaccel_guard::group_members_semantically_consistent` (headless LB allowed, but
+        //    malformed `now` type or contradictory `now ∉ all` fail closed to `None`).
+        assert_eq!(
+            parse_live_group_members_from_body(&serde_json::json!({
+                "all": ["Relay-A", "Relay-B"]
+            })),
+            Some(vec!["Relay-A".to_string(), "Relay-B".to_string()])
+        );
+        assert_eq!(
+            parse_live_group_members_from_body(&serde_json::json!({
+                "now": null,
+                "all": ["Relay-A", "Relay-B"]
+            })),
+            Some(vec!["Relay-A".to_string(), "Relay-B".to_string()])
+        );
+        assert_eq!(
+            parse_live_group_members_from_body(&serde_json::json!({
+                "now": "Relay-A",
+                "all": ["Relay-A", "Relay-B"]
+            })),
+            Some(vec!["Relay-A".to_string(), "Relay-B".to_string()])
+        );
+        assert!(
+            parse_live_group_members_from_body(&serde_json::json!({
+                "now": "Relay-C-Outside",
+                "all": ["Relay-A", "Relay-B"]
+            }))
+            .is_none(),
+            "contradictory now not in all MUST fail closed"
+        );
+        assert!(
+            parse_live_group_members_from_body(&serde_json::json!({
+                "now": 123,
+                "all": ["Relay-A", "Relay-B"]
+            }))
+            .is_none(),
+            "malformed non-string now MUST fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn r9_same_epoch_lb_verification_and_post_drain_carrier_drift_trigger_recheck() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r9_ctrl_reverify_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let r_a = mk_test_relay("r-a", "Relay-A", "203.0.113.21", 1, Some(22.0), Some(18.0), Some(18.0));
+        let r_b = mk_test_relay("r-b", "Relay-B", "203.0.113.22", 2, Some(24.0), Some(17.0), Some(17.0));
+        storage.upsert_preaccel_relay(&r_a).expect("insert a");
+        storage.upsert_preaccel_relay(&r_b).expect("insert b");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("jg"));
+        let mut raw_state = AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        raw_state.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-r9-ctrl",
+            )
+            .expect("adapter"),
+        );
+        let state = Arc::new(raw_state);
+        let enabled = vec![r_a.clone(), r_b.clone()];
+        let id_map = build_compiled_preaccel_relay_id_to_name(&enabled);
+        let name_a = id_map["r-a"].clone();
+        let name_b = id_map["r-b"].clone();
+
+        // 1. Both LB members clean under the SAME health publish epoch -> returns Some(ep).
+        assert!(verify_preaccel_carrier_set_still_clean_same_epoch(&state, &["r-a", "r-b"]).is_some());
+        verify_ctrl_landed_carriers_or_recheck(
+            &state,
+            &enabled,
+            &id_map,
+            &LivePreAccelSelection::FallbackLoadBalance(vec![name_a.clone(), name_b.clone()]),
+            None,
+            false,
+        );
+        assert!(state.take_preaccel_health_recheck().is_none());
+
+        // 2. Single live snapshot marks Relay-B hard-unhealthy -> whole-set same-epoch check rejects
+        //    LB `{A, B}` and schedules a controlled watchdog health recheck.
+        state.chain_runtime.set_test_live_relay_delays(vec![
+            (name_a.clone(), Some(25)),
+            (name_b.clone(), None),
+        ]);
+        state.bump_preaccel_health_publish_epoch();
+        assert!(verify_preaccel_carrier_set_still_clean_same_epoch(&state, &["r-a", "r-b"]).is_none());
+        verify_ctrl_landed_carriers_or_recheck(
+            &state,
+            &enabled,
+            &id_map,
+            &LivePreAccelSelection::FallbackLoadBalance(vec![name_a.clone(), name_b.clone()]),
+            None,
+            false,
+        );
+        assert!(
+            state.take_preaccel_health_recheck().is_some(),
+            "whole-set same-epoch check MUST request health recheck when any LB member is hard-unhealthy"
+        );
+
+        // 3. Post-drain controller readback detects Mihomo inner Fallback drifted from Relay-A to
+        //    Relay-B during drain -> immediately triggers controlled health recheck!
+        let nb_srv = name_b.clone();
+        let na_srv = name_a.clone();
+        let select_encoded: String = PREACCEL_SELECT_GROUP
+            .as_bytes()
+            .iter()
+            .map(|b| format!("%{b:02X}"))
+            .collect();
+        let select_encoded_lower = select_encoded.to_ascii_lowercase();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let na = na_srv.clone();
+                let nb = nb_srv.clone();
+                let sel_enc = select_encoded.clone();
+                let sel_enc_l = select_encoded_lower.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or_default();
+                    let body = if first.contains(PREACCEL_SELECT_GROUP)
+                        || first.contains(&sel_enc)
+                        || first.contains(&sel_enc_l)
+                    {
+                        serde_json::json!({
+                            "name": PREACCEL_SELECT_GROUP,
+                            "now": PREACCEL_FALLBACK_GROUP,
+                            "all": [PREACCEL_FALLBACK_GROUP, na, nb, "DIRECT"]
+                        })
+                        .to_string()
+                    } else {
+                        // Inner Fallback rotated its head to Relay-B while drain was in flight!
+                        serde_json::json!({
+                            "name": PREACCEL_FALLBACK_GROUP,
+                            "now": nb,
+                            "all": [na, nb]
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let before_drain = LivePreAccelSelection::FallbackSingleRelay(name_a.clone());
+        let drift_verdict =
+            reverify_live_ctrl_landed_carriers_after_drain(&state, &enabled, &id_map, &before_drain)
+                .await;
+        assert_eq!(
+            drift_verdict,
+            PostDrainCarrierVerification::DriftedOrUnreadable(
+                LivePreAccelSelection::FallbackSingleRelay(name_b.clone())
+            ),
+            "post-drain readback MUST return DriftedOrUnreadable(Relay-B) instead of unit ()"
+        );
+        assert!(
+            state.take_preaccel_health_recheck().is_some(),
+            "carrier drift during drain (Fallback A -> B) MUST trigger controlled health recheck"
+        );
+
+        // 4. Stable on Relay-B while Relay-B is hard-unhealthy MUST return StableUnhealthy,
+        //    and after Relay-B recovers MUST return StableClean.
+        let before_b = LivePreAccelSelection::FallbackSingleRelay(name_b.clone());
+        let unhealthy_verdict =
+            reverify_live_ctrl_landed_carriers_after_drain(&state, &enabled, &id_map, &before_b)
+                .await;
+        assert_eq!(
+            unhealthy_verdict,
+            PostDrainCarrierVerification::StableUnhealthy(before_b.clone()),
+            "stable yet hard-unhealthy carrier MUST return StableUnhealthy"
+        );
+        assert!(state.take_preaccel_health_recheck().is_some());
+
+        state.chain_runtime.set_test_live_relay_delays(vec![
+            (name_a.clone(), Some(25)),
+            (name_b.clone(), Some(28)),
+        ]);
+        state.bump_preaccel_health_publish_epoch();
+        let clean_verdict =
+            reverify_live_ctrl_landed_carriers_after_drain(&state, &enabled, &id_map, &before_b)
+                .await;
+        srv.abort();
+        assert_eq!(
+            clean_verdict,
+            PostDrainCarrierVerification::StableClean(before_b),
+            "stable clean carrier MUST return StableClean"
+        );
+        assert!(state.take_preaccel_health_recheck().is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r11_finalize_owned_soft_graces_handles_all_final_selection_transitions_and_manual_supersede() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r11_finalize_grace_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let job_guard = Arc::new(JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(paths, AppConfig::default(), storage, job_guard);
+        let ver = state.publish_test_routing_version();
+        let sid = ver.core_session_id;
+
+        let relay_a = mk_test_relay("r-a", "Relay-A", "203.0.113.10", 1, Some(20.0), Some(15.0), Some(15.0));
+        let relay_b = mk_test_relay("r-b", "Relay-B", "203.0.113.11", 2, Some(22.0), Some(16.0), Some(16.0));
+        let relay_c = mk_test_relay("r-c", "Relay-C", "203.0.113.12", 3, Some(24.0), Some(17.0), Some(17.0));
+        let enabled = vec![relay_a.clone(), relay_b.clone(), relay_c.clone()];
+        let id_map = build_compiled_preaccel_relay_id_to_name(&enabled);
+        let name_a = id_map.get(&relay_a.id).unwrap().clone();
+        let name_b = id_map.get(&relay_b.id).unwrap().clone();
+        let name_c = id_map.get(&relay_c.id).unwrap().clone();
+
+        // Plant an unrelated existing confirmed grace: MUST NEVER be wiped by any transition below.
+        let unrelated_gid = state
+            .record_preaccel_smooth_return_grace(sid, "Relay-Unrelated".to_string(), name_c.clone())
+            .expect("unrelated");
+        let origin_seq = state.current_preaccel_guard_ownership_seq();
+
+        // Case 1: Pre-drain read was A, final post-drain read drifted to B -> confirm A -> B!
+        let gid1 = state
+            .reserve_preaccel_soft_failover_grace(sid, name_a.clone(), name_b.clone())
+            .expect("reserve 1");
+        let (cnt1, prim1) = finalize_ctrl_owned_soft_graces_for_final_selection(
+            &state,
+            &LivePreAccelSelection::FallbackSingleRelay(name_b.clone()),
+            sid,
+            origin_seq,
+            &enabled,
+            &id_map,
+            &[(name_a.clone(), gid1)],
+            true,
+            Some(&name_a),
+            &name_b,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
+        assert_eq!((cnt1, prim1), (1, true));
+        let snap1 = state.snapshot_active_preaccel_smooth_return_graces(sid, std::time::Instant::now());
+        assert!(snap1.iter().any(|g| g.id == gid1 && g.new_relay_name == name_b));
+        assert!(snap1.iter().any(|g| g.id == unrelated_gid));
+        state.remove_preaccel_smooth_return_grace(gid1);
+
+        // Case 2: Pre-drain read was B, final post-drain read reverted to A -> revoke A's reservation!
+        let gid2 = state
+            .reserve_preaccel_soft_failover_grace(sid, name_a.clone(), name_b.clone())
+            .expect("reserve 2");
+        let (cnt2, prim2) = finalize_ctrl_owned_soft_graces_for_final_selection(
+            &state,
+            &LivePreAccelSelection::FallbackSingleRelay(name_a.clone()),
+            sid,
+            origin_seq,
+            &enabled,
+            &id_map,
+            &[(name_a.clone(), gid2)],
+            true,
+            Some(&name_a),
+            &name_b,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
+        assert_eq!((cnt2, prim2), (0, false));
+        let snap2 = state.snapshot_active_preaccel_smooth_return_graces(sid, std::time::Instant::now());
+        assert!(!snap2.iter().any(|g| g.id == gid2));
+        assert!(snap2.iter().any(|g| g.id == unrelated_gid));
+
+        // Case 3: Pre-drain read was B, final post-drain read landed on C -> confirm with updated label C!
+        let gid3 = state
+            .reserve_preaccel_soft_failover_grace(sid, name_a.clone(), name_b.clone())
+            .expect("reserve 3");
+        let (cnt3, prim3) = finalize_ctrl_owned_soft_graces_for_final_selection(
+            &state,
+            &LivePreAccelSelection::FallbackSingleRelay(name_c.clone()),
+            sid,
+            origin_seq,
+            &enabled,
+            &id_map,
+            &[(name_a.clone(), gid3)],
+            true,
+            Some(&name_a),
+            &name_b,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
+        assert_eq!((cnt3, prim3), (1, true));
+        let snap3 = state.snapshot_active_preaccel_smooth_return_graces(sid, std::time::Instant::now());
+        assert!(snap3.iter().any(|g| g.id == gid3 && g.new_relay_name == name_c));
+        state.remove_preaccel_smooth_return_grace(gid3);
+
+        // Case 4: Final post-drain read is ControllerUnavailable -> hand off owned grace in PendingSelectorPlan!
+        let gid4 = state
+            .reserve_preaccel_soft_failover_grace(sid, name_a.clone(), name_b.clone())
+            .expect("reserve 4");
+        let (cnt4, prim4) = finalize_ctrl_owned_soft_graces_for_final_selection(
+            &state,
+            &LivePreAccelSelection::ControllerUnavailable,
+            sid,
+            origin_seq,
+            &enabled,
+            &id_map,
+            &[(name_a.clone(), gid4)],
+            true,
+            Some(&name_a),
+            &name_b,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
+        assert_eq!((cnt4, prim4), (0, false));
+        assert_eq!(
+            state.chain_runtime.pending_selector(sid).as_deref(),
+            Some(PREACCEL_FALLBACK_GROUP)
+        );
+        let plan = state
+            .chain_runtime
+            .resolve_selector_with_plan(sid, PREACCEL_FALLBACK_GROUP)
+            .expect("pending plan");
+        assert_eq!(plan.origin_ownership_seq, origin_seq);
+        assert_eq!(plan.owned_graces.len(), 1);
+        assert_eq!(plan.owned_graces[0].grace_id, gid4);
+        assert_eq!(plan.owned_graces[0].departed_relay_name, name_a);
+        state.remove_preaccel_smooth_return_grace(gid4);
+
+        // Case 5: Concurrent newer manual selection during drain -> MUST revoke owned grace and
+        // NEVER re-create protection or enqueue PendingSelectorPlan!
+        let gid5 = state
+            .reserve_preaccel_soft_failover_grace(sid, name_a.clone(), name_b.clone())
+            .expect("reserve 5");
+        state.clear_preaccel_smooth_return_grace();
+        state.request_preaccel_guard_clear_pin();
+        let (cnt5, prim5) = finalize_ctrl_owned_soft_graces_for_final_selection(
+            &state,
+            &LivePreAccelSelection::FallbackSingleRelay(name_c.clone()),
+            sid,
+            origin_seq,
+            &enabled,
+            &id_map,
+            &[(name_a.clone(), gid5)],
+            true,
+            Some(&name_a),
+            &name_b,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+        );
+        assert_eq!((cnt5, prim5), (0, false));
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(sid, std::time::Instant::now())
+                .is_empty(),
+            "superseded finalize MUST NOT reconstruct grace cleared by newer manual selection"
+        );
+        assert!(state.chain_runtime.pending_selector(sid).is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r11_late_health_invalidation_and_smooth_return_rollback_unwedge_retry() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_r11_late_health_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("db");
+        let relay_a = mk_test_relay("r-a", "Relay-A", "203.0.113.10", 1, Some(20.0), Some(18.0), Some(18.0));
+        let relay_b = mk_test_relay("r-b", "Relay-B", "203.0.113.11", 2, Some(22.0), Some(16.0), Some(16.0));
+        storage.upsert_preaccel_relay(&relay_a).expect("upsert a");
+        storage.upsert_preaccel_relay(&relay_b).expect("upsert b");
+        let mut init_cfg = AppConfig::default();
+        init_cfg.preaccel.enabled = true;
+        init_cfg.preaccel.auto_failover = true;
+        init_cfg.preaccel.active_relay_id = Some(relay_b.id.clone());
+        let job_guard = Arc::new(JobGuard::new().expect("jg"));
+        let state = crate::commands::AppState::new(paths.clone(), init_cfg.clone(), storage, job_guard);
+        config::save(&state.paths, &init_cfg).expect("save init cfg");
+        let persisted_cfg = config::load_or_default(&state.paths).expect("load persisted cfg");
+        if let Ok(mut w) = state.config.write() {
+            *w = Arc::new(persisted_cfg.clone());
+        }
+        let init_cfg_arc = Arc::new(persisted_cfg.clone());
+
+        // 1. Late health invalidation between first clean check and second per-target verification.
+        let ep1 = verify_preaccel_target_still_clean_with_epoch(&state, &relay_b.id, None)
+            .expect("initially clean");
+        // Independent writer marks relay_b hard-unhealthy and bumps health publish epoch.
+        let mut enabled = state
+            .storage
+            .lock()
+            .unwrap()
+            .list_preaccel_relays(true)
+            .expect("list enabled");
+        enabled.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let id_map = build_compiled_preaccel_relay_id_to_name(&enabled);
+        let name_b = id_map.get(&relay_b.id).unwrap().clone();
+        state.chain_runtime.set_test_live_relay_delays(vec![
+            (id_map.get(&relay_a.id).unwrap().clone(), Some(20)),
+            (name_b.clone(), None),
+        ]);
+        state.bump_preaccel_health_publish_epoch();
+        assert_ne!(state.preaccel_health_publish_epoch(), ep1);
+        assert!(
+            verify_preaccel_target_still_clean_with_epoch(&state, &relay_b.id, None).is_none(),
+            "late hard-unhealthy publication MUST fail second verification and abort commit"
+        );
+
+        // 2. Smooth-return rollback on B -> A -> B revert restores `active_relay_id = r-b` so next
+        //    smooth-return cycle does NOT see a false config-vs-live override mismatch.
+        let snap = snapshot_enabled_relay_order_and_fps(&enabled);
+        let (_, written_rev, written_bytes, _) =
+            commit_preaccel_auto_selection_if_unmodified_verified(
+                &state,
+                &persisted_cfg,
+                &snap,
+                &relay_a,
+                true,
+            )
+            .expect("commit ok")
+            .expect("unmodified");
+        assert_eq!(
+            state.snapshot_config().preaccel.active_relay_id.as_deref(),
+            Some("r-a")
+        );
+        let rb = rollback_preaccel_config_if_unmodified(&state, &init_cfg_arc, written_rev, &written_bytes);
+        assert_eq!(rb, PreAccelRollbackOutcome::RolledBack);
+        assert_eq!(
+            state.snapshot_config().preaccel.active_relay_id.as_deref(),
+            Some("r-b"),
+            "rolling back drifted B->A->B smooth-return write restores retryable config"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

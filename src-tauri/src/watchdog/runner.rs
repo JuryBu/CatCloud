@@ -825,11 +825,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             has_pending_storms || has_pending_l1_stalls || has_pending_silent_drops;
                     } else {
                         // Unverified/unsettled non-retrying finish (e.g. `Untested`, `Incomplete`,
-                        // `SmoothRestored`): drop parked hits waiting on this target without
-                        // granting clearance so they never linger orphaned until TTL expiry.
+                        // `SmoothRestored`): drop parked hits waiting on this target, and only
+                        // retire other global-preaccel hits whose routing version actually changed
+                        // (never wiping valid unrelated hits on a non-mitigating smooth event).
                         cloud_review_parked_silent_drops.retain(|_, (cid, hit)| {
                             !(cid == &req.cloud_id && hit.node_id == req.node_id)
                                 && !(relay_guard_outcome == PreAccelGuardTickOutcome::SmoothRestored
+                                    && !st.is_routing_version(hit.routing_version)
                                     && hit.uses_domestic_preaccel
                                     && super::policy::route_fingerprint_is_global_preaccel(
                                         &hit.route_fingerprint,
@@ -847,8 +849,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             )
                     });
                 } else if relay_guard_outcome == PreAccelGuardTickOutcome::SmoothRestored {
+                    // Only retire parked hits whose routing version is genuinely invalidated by
+                    // the smooth route change; preserve unrelated valid-version parked hits.
                     cloud_review_parked_silent_drops.retain(|_, (_, hit)| {
-                        !(hit.uses_domestic_preaccel
+                        !( !st.is_routing_version(hit.routing_version)
+                            && hit.uses_domestic_preaccel
                             && super::policy::route_fingerprint_is_global_preaccel(
                                 &hit.route_fingerprint,
                             ))

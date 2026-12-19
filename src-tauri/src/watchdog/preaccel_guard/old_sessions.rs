@@ -22,10 +22,17 @@ pub(super) struct FrozenGlobal {
 /// ambiguities (e.g. domain exit with IP-only Mihomo record or unparseable start timestamp), or
 /// partial closes can NEVER be misconstrued as proof that zero stale tunnels remain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PostSwitchDrainResult {
+    pub closed: usize,
+    pub aborted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StaleDrainOutcome {
     ConfirmedNone,
     Closed(usize),
     PartialClosed { closed: usize },
+    GraceDeferred,
     UnavailableOrIncomplete,
 }
 
@@ -131,6 +138,82 @@ const DRAIN_CONFIRM_TIMEOUT: Duration = Duration::from_millis(250);
 const DRAIN_CLOSE_BUDGET: Duration = Duration::from_millis(1500);
 const SWITCH_SECOND_PASS_DELAY: Duration = Duration::from_millis(250);
 const SWITCH_CUTOFF_CLOCK_GRACE_MS: i64 = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleBarrierRecheckVerdict {
+    StillFrozenUnique,
+    AlreadyGone,
+    VerifiedDownloadProgress,
+    UploadOnlyOrChangedOrAmbiguous,
+}
+
+struct StrictSingleReverify<'a> {
+    captured_at: Instant,
+    before: &'a ActiveConnection,
+    host: &'a str,
+    port: u16,
+    reported_utc: DateTime<Utc>,
+}
+
+struct CloseIdsOutcome {
+    closed: usize,
+    settled: HashSet<String>,
+    grace_deferred: bool,
+    aborted_by_version_or_timeout: bool,
+    latest_snapshot: Option<Vec<ActiveConnection>>,
+    single_recheck_verdict: Option<SingleBarrierRecheckVerdict>,
+}
+
+/// Evaluates an in-barrier fresh connection snapshot for the strict single-connection stale-tunnel
+/// path, strictly separating:
+/// - `StillFrozenUnique`: same identity, same chain, exact peer, zero upload/download delta, and
+///   still the sole unexcluded pre-report peer connection in the fresh snapshot (authorized to close);
+/// - `AlreadyGone`: original connection ID is no longer present in the fresh snapshot (caller MUST
+///   still run `has_unexcluded_peer_connection` over the fresh snapshot before certifying None);
+/// - `VerifiedDownloadProgress`: same identity, same chain, exact peer, and positive download growth
+///   (never close; caller MUST still check `has_unexcluded_peer_connection` over the fresh snapshot);
+/// - `UploadOnlyOrChangedOrAmbiguous`: upload-only movement without download progress, route/identity
+///   mutation, or newly appeared ambiguous peer companion (never close AND never certify None).
+fn evaluate_single_barrier_recheck(
+    fresh_connections: &[ActiveConnection],
+    relay_name: &str,
+    before: &ActiveConnection,
+    host: &str,
+    port: u16,
+    reported_utc: DateTime<Utc>,
+) -> SingleBarrierRecheckVerdict {
+    let is_definite_newborn = |start: &str| {
+        DateTime::parse_from_rfc3339(start).is_ok_and(|ts| ts >= reported_utc)
+    };
+    let Some(live) = fresh_connections.iter().find(|c| c.id == before.id) else {
+        return SingleBarrierRecheckVerdict::AlreadyGone;
+    };
+    if !belongs(live, relay_name)
+        || live.start != before.start
+        || live.chains != before.chains
+        || !exact_peer(live, host, port)
+    {
+        return SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous;
+    }
+    if live.download > before.download {
+        return SingleBarrierRecheckVerdict::VerifiedDownloadProgress;
+    }
+    if live.upload != before.upload || live.download != before.download {
+        return SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous;
+    }
+    let fresh_peer_count = fresh_connections
+        .iter()
+        .filter(|c| {
+            belongs(c, relay_name)
+                && could_share_peer(c, host, port)
+                && !is_definite_newborn(&c.start)
+        })
+        .count();
+    if fresh_peer_count != 1 {
+        return SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous;
+    }
+    SingleBarrierRecheckVerdict::StillFrozenUnique
+}
 
 impl FrozenGlobal {
     pub(super) async fn capture(st: &AppState, relay: &str) -> Self {
@@ -304,37 +387,126 @@ impl FrozenGlobal {
     async fn close_ids(
         st: &AppState,
         version: TopologyVersion,
+        expected_transition_seq: u64,
         ids: &[String],
         smooth_grace_relay: Option<&str>,
-    ) -> (usize, HashSet<String>) {
-        if ids.is_empty() || !st.is_routing_version(version) {
-            return (0, HashSet::new());
+        strict_single_reverify: Option<StrictSingleReverify<'_>>,
+    ) -> CloseIdsOutcome {
+        if !st.is_routing_version_with_transition_seq(version, expected_transition_seq) {
+            return CloseIdsOutcome {
+                closed: 0,
+                settled: HashSet::new(),
+                grace_deferred: false,
+                aborted_by_version_or_timeout: true,
+                latest_snapshot: None,
+                single_recheck_verdict: None,
+            };
+        }
+        if ids.is_empty() {
+            return CloseIdsOutcome {
+                closed: 0,
+                settled: HashSet::new(),
+                grace_deferred: false,
+                aborted_by_version_or_timeout: false,
+                latest_snapshot: None,
+                single_recheck_verdict: None,
+            };
         }
         st.suppress_planned_closes();
         let mut closed = 0;
         let mut settled = HashSet::new();
-        let _ = timeout(DRAIN_CLOSE_BUDGET, async {
+        let mut grace_deferred = false;
+        let mut aborted_by_version_or_timeout = false;
+        let mut latest_snapshot: Option<Vec<ActiveConnection>> = None;
+        let mut single_recheck_verdict: Option<SingleBarrierRecheckVerdict> = None;
+        let budget_res = timeout(DRAIN_CLOSE_BUDGET, async {
             for chunk in ids.chunks(8) {
-                // When draining stale tunnels without holding `config_transition_lock`
-                // (`drain_stale_for_peer`), participate in `preaccel_hold_drain_barrier` and check
-                // active smooth-return grace right before every DELETE chunk so smooth returns
-                // strictly serialize ahead of late background closes.
+                // Participate in `preaccel_hold_drain_barrier` and check routing version + grace
+                // right before every DELETE chunk.
+                // - Multiplexed fallback (`strict_single_reverify == None`) NEVER bypasses active grace.
+                // - A strictly unique, bidirectionally-frozen single peer tunnel
+                //   (`Some(reverify)`) may bypass ONLY an earlier *confirmed* historical grace
+                //   predating `captured_at`, MUST re-verify inside the barrier read lock that the
+                //   exact connection is still frozen and unique, AND MUST re-check routing version
+                //   and grace AGAIN immediately after the async snapshot read right before DELETE!
                 let _barrier_guard = if smooth_grace_relay.is_some() {
                     Some(st.preaccel_hold_drain_barrier.read().await)
                 } else {
                     None
                 };
-                if !st.is_routing_version(version) {
+                if !st.is_routing_version_with_transition_seq(version, expected_transition_seq) {
+                    aborted_by_version_or_timeout = true;
                     break;
                 }
-                if let Some(relay_name) = smooth_grace_relay
-                    && st.is_relay_protected_by_smooth_return_grace(
-                        version.core_session_id,
-                        relay_name,
-                        Instant::now(),
-                    )
-                {
-                    break;
+                let check_grace_blocked = |relay_name: &str| {
+                    let now = Instant::now();
+                    match strict_single_reverify.as_ref() {
+                        Some(reverify) => st.has_concurrent_or_unconfirmed_grace_for_relay(
+                            version.core_session_id,
+                            relay_name,
+                            reverify.captured_at,
+                            now,
+                        ),
+                        None => st.is_relay_protected_by_smooth_return_grace(
+                            version.core_session_id,
+                            relay_name,
+                            now,
+                        ),
+                    }
+                };
+                if let Some(relay_name) = smooth_grace_relay {
+                    if check_grace_blocked(relay_name) {
+                        grace_deferred = true;
+                        break;
+                    }
+                    if let Some(reverify) = strict_single_reverify.as_ref() {
+                        let Ok(Ok(fresh_snap)) =
+                            timeout(Duration::from_millis(250), st.adapter.list_connections()).await
+                        else {
+                            // Fail closed on barrier recheck read failure rather than closing blind
+                            // or treating incomplete view as healthy evidence.
+                            single_recheck_verdict =
+                                Some(SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous);
+                            break;
+                        };
+                        let verdict = evaluate_single_barrier_recheck(
+                            &fresh_snap.connections,
+                            relay_name,
+                            reverify.before,
+                            reverify.host,
+                            reverify.port,
+                            reverify.reported_utc,
+                        );
+                        latest_snapshot = Some(fresh_snap.connections);
+                        if !st.is_routing_version_with_transition_seq(
+                            version,
+                            expected_transition_seq,
+                        ) {
+                            aborted_by_version_or_timeout = true;
+                            single_recheck_verdict =
+                                Some(SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous);
+                            break;
+                        }
+                        single_recheck_verdict = Some(verdict);
+                        match verdict {
+                            SingleBarrierRecheckVerdict::AlreadyGone => {
+                                settled.insert(reverify.before.id.clone());
+                                break;
+                            }
+                            SingleBarrierRecheckVerdict::VerifiedDownloadProgress
+                            | SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous => {
+                                break;
+                            }
+                            SingleBarrierRecheckVerdict::StillFrozenUnique => {
+                                // Re-verify grace immediately before DELETE because a concurrent
+                                // reservation could have landed during `list_connections()`.
+                                if check_grace_blocked(relay_name) {
+                                    grace_deferred = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut pending = tokio::task::JoinSet::new();
                 for id in chunk {
@@ -364,7 +536,17 @@ impl FrozenGlobal {
             }
         })
         .await;
-        (closed, settled)
+        if budget_res.is_err() {
+            aborted_by_version_or_timeout = true;
+        }
+        CloseIdsOutcome {
+            closed,
+            settled,
+            grace_deferred,
+            aborted_by_version_or_timeout,
+            latest_snapshot,
+            single_recheck_verdict,
+        }
     }
 
     pub(super) async fn drain_stale_for_peer_detailed(
@@ -376,7 +558,10 @@ impl FrozenGlobal {
         reported_at: Instant,
         allow_multiplexed_fallback: bool,
     ) -> StaleDrainOutcome {
-        if !self.capture_ok || !st.is_routing_version(version) {
+        let Some(start_transition_seq) = st.routing_transition_seq_if_current(version) else {
+            return StaleDrainOutcome::UnavailableOrIncomplete;
+        };
+        if !self.capture_ok {
             return StaleDrainOutcome::UnavailableOrIncomplete;
         }
         if self.old.len() >= STALE_CAPTURE_LIMIT {
@@ -392,7 +577,9 @@ impl FrozenGlobal {
         if elapsed < Duration::from_millis(500) {
             tokio::time::sleep(Duration::from_millis(500) - elapsed).await;
         }
-        if !st.is_routing_version(version) || st.shutting_down.load(Ordering::SeqCst) {
+        if !st.is_routing_version_with_transition_seq(version, start_transition_seq)
+            || st.shutting_down.load(Ordering::SeqCst)
+        {
             return StaleDrainOutcome::UnavailableOrIncomplete;
         }
         let Ok(age) = chrono::Duration::from_std(reported_at.elapsed()) else {
@@ -404,7 +591,13 @@ impl FrozenGlobal {
         else {
             return StaleDrainOutcome::UnavailableOrIncomplete;
         };
+        if !st.is_routing_version_with_transition_seq(version, start_transition_seq)
+            || st.shutting_down.load(Ordering::SeqCst)
+        {
+            return StaleDrainOutcome::UnavailableOrIncomplete;
+        }
         let mut truncated = false;
+        let mut used_multiplexed_fallback = false;
         let mut ids = self.candidates(
             &snapshot.connections,
             old_relay,
@@ -421,6 +614,7 @@ impl FrozenGlobal {
             );
             ids = mux_ids;
             truncated = mux_truncated;
+            used_multiplexed_fallback = !ids.is_empty();
         }
         let empty_settled = HashSet::new();
         if ids.is_empty() {
@@ -439,30 +633,96 @@ impl FrozenGlobal {
             ) {
                 return StaleDrainOutcome::UnavailableOrIncomplete;
             }
+            if !st.is_routing_version_with_transition_seq(version, start_transition_seq)
+                || st.shutting_down.load(Ordering::SeqCst)
+            {
+                return StaleDrainOutcome::UnavailableOrIncomplete;
+            }
             return StaleDrainOutcome::ConfirmedNone;
         }
-        let (closed, settled) = Self::close_ids(st, version, &ids, Some(old_relay)).await;
-        let all_settled = ids.iter().all(|id| settled.contains(id));
+        // Only a strictly unique, bidirectionally-frozen single tunnel (`!used_multiplexed_fallback
+        // && ids.len() == 1`) may narrow-bypass an *earlier confirmed* grace predating capture, AND
+        // must pass an in-barrier fresh progress/uniqueness/version/grace recheck right before DELETE;
+        // multiplexed tunnels ALWAYS defer to active grace windows.
+        let strict_single_reverify = if !used_multiplexed_fallback && ids.len() == 1 {
+            self.sampled_at.and_then(|captured_at| {
+                self.old.get(&ids[0]).map(|before| StrictSingleReverify {
+                    captured_at,
+                    before,
+                    host: node.server.as_str(),
+                    port: node.port,
+                    reported_utc,
+                })
+            })
+        } else {
+            None
+        };
+        let close_res = Self::close_ids(
+            st,
+            version,
+            start_transition_seq,
+            &ids,
+            Some(old_relay),
+            strict_single_reverify,
+        )
+        .await;
+        let eval_connections = close_res
+            .latest_snapshot
+            .as_deref()
+            .unwrap_or(&snapshot.connections);
+        let all_settled = ids.iter().all(|id| close_res.settled.contains(id));
         let has_remaining_unexcluded = has_unexcluded_peer_connection(
             &self.old,
-            &snapshot.connections,
-            &settled,
+            eval_connections,
+            &close_res.settled,
             old_relay,
             node.server.as_str(),
             node.port,
             reported_utc,
         );
-        if closed > 0 && all_settled && !truncated && !has_remaining_unexcluded {
-            StaleDrainOutcome::Closed(closed)
-        } else if closed > 0 {
+        if close_res.grace_deferred {
+            StaleDrainOutcome::GraceDeferred
+        } else if !st.is_routing_version_with_transition_seq(version, start_transition_seq)
+            || st.shutting_down.load(Ordering::SeqCst)
+        {
+            if close_res.closed > 0 {
+                StaleDrainOutcome::PartialClosed {
+                    closed: close_res.closed,
+                }
+            } else {
+                StaleDrainOutcome::UnavailableOrIncomplete
+            }
+        } else if close_res.closed > 0 && all_settled && !truncated && !has_remaining_unexcluded {
+            StaleDrainOutcome::Closed(close_res.closed)
+        } else if close_res.closed > 0 {
             // Some tunnels were closed, yet either at least one matched tunnel failed to settle,
             // the batch hit `STALE_MUX_MAX_CLOSE`, OR unexcluded ambiguous peer connections still
             // remain on `old_relay`: report partial progress so caller retries instead of claiming
             // complete global mitigation.
-            StaleDrainOutcome::PartialClosed { closed }
+            StaleDrainOutcome::PartialClosed {
+                closed: close_res.closed,
+            }
+        } else if matches!(
+            close_res.single_recheck_verdict,
+            Some(SingleBarrierRecheckVerdict::VerifiedDownloadProgress)
+        ) && !truncated
+            && !has_remaining_unexcluded
+        {
+            // Positive evidence of live download progress on the sole peer connection AND zero
+            // remaining unexcluded companions in the latest complete snapshot.
+            StaleDrainOutcome::ConfirmedNone
+        } else if matches!(
+            close_res.single_recheck_verdict,
+            Some(SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous)
+        ) {
+            // Upload-only movement (download still stalled), route/identity mutation, newly
+            // appeared companion, or recheck snapshot failure: refuse to close AND refuse to
+            // certify `ConfirmedNone` as healthy clearance evidence!
+            StaleDrainOutcome::UnavailableOrIncomplete
         } else if all_settled && !truncated && !has_remaining_unexcluded {
-            // Every matched candidate was already closed (`NotFound`) before our DELETE landed,
-            // and no remaining unsettled live ambiguous peer record exists.
+            // Every matched candidate was already closed (`AlreadyGone` / `NotFound`) before our
+            // DELETE landed, and no remaining unsettled live ambiguous peer record exists in the
+            // latest complete snapshot.
             StaleDrainOutcome::ConfirmedNone
         } else {
             StaleDrainOutcome::UnavailableOrIncomplete
@@ -470,26 +730,48 @@ impl FrozenGlobal {
     }
 
     /// Drains global connections lingering on `old_relay` after a confirmed switch to `new_relay`.
-    /// Re-verifies both `TopologyVersion` and live Mihomo controller selection before every pass
-    /// so external manual switches back to `old_relay` stop immediately with zero false kills.
+    /// Shares the caller's exact `expected_transition_seq` captured when the switch committed (or
+    /// atomically captures one if `None`), re-verifies BOTH `TopologyVersion` + `transition_seq`
+    /// and live Mihomo controller selection before every pass, and explicitly reports `aborted: true`
+    /// whenever ANY transition, shutdown, read error, budget timeout, OR unresolved second-pass
+    /// close failure (non-`NotFound` error leaving matched candidates unsettled) interrupts full
+    /// settlement so callers NEVER retire departed confirmed graces without complete clearance!
     pub(super) async fn drain_after_switch(
         self,
         st: &AppState,
         controller: Controller<'_>,
         version: TopologyVersion,
+        expected_transition_seq: Option<u64>,
         old_relay: &str,
         new_relay: &str,
         switch_confirmed_utc: DateTime<Utc>,
-    ) -> usize {
+    ) -> PostSwitchDrainResult {
+        let Some(start_transition_seq) = expected_transition_seq
+            .filter(|tseq| st.is_routing_version_with_transition_seq(version, *tseq))
+            .or_else(|| {
+                expected_transition_seq
+                    .is_none()
+                    .then(|| st.routing_transition_seq_if_current(version))
+                    .flatten()
+            })
+        else {
+            return PostSwitchDrainResult {
+                closed: 0,
+                aborted: true,
+            };
+        };
         let still_on_new = || async {
-            st.is_routing_version(version)
+            st.is_routing_version_with_transition_seq(version, start_transition_seq)
                 && !st.shutting_down.load(Ordering::SeqCst)
                 && timeout(DRAIN_CONFIRM_TIMEOUT, controller.confirms_selection(new_relay))
                     .await
                     .unwrap_or(false)
         };
         if !still_on_new().await {
-            return 0;
+            return PostSwitchDrainResult {
+                closed: 0,
+                aborted: true,
+            };
         }
         let cutoff =
             switch_confirmed_utc + chrono::Duration::milliseconds(SWITCH_CUTOFF_CLOCK_GRACE_MS);
@@ -497,6 +779,12 @@ impl FrozenGlobal {
         let (first_closed, actually_closed) =
             match timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await {
                 Ok(Ok(snapshot)) => {
+                    if !st.is_routing_version_with_transition_seq(version, start_transition_seq) {
+                        return PostSwitchDrainResult {
+                            closed: 0,
+                            aborted: true,
+                        };
+                    }
                     let first_ids = self.candidates_with_switch_cutoff(
                         &snapshot.connections,
                         old_relay,
@@ -505,22 +793,56 @@ impl FrozenGlobal {
                         Some(cutoff),
                     );
                     if self.sampled_at.is_some() && self.old.is_empty() && first_ids.is_empty() {
-                        return 0;
+                        let aborted = !st
+                            .is_routing_version_with_transition_seq(version, start_transition_seq);
+                        return PostSwitchDrainResult { closed: 0, aborted };
                     }
-                    Self::close_ids(st, version, &first_ids, None).await
+                    let close_res = Self::close_ids(
+                        st,
+                        version,
+                        start_transition_seq,
+                        &first_ids,
+                        None,
+                        None,
+                    )
+                    .await;
+                    if close_res.aborted_by_version_or_timeout {
+                        return PostSwitchDrainResult {
+                            closed: close_res.closed,
+                            aborted: true,
+                        };
+                    }
+                    (close_res.closed, close_res.settled)
                 }
-                _ => (0, HashSet::new()),
+                _ => {
+                    return PostSwitchDrainResult {
+                        closed: 0,
+                        aborted: true,
+                    };
+                }
             };
 
         tokio::time::sleep(SWITCH_SECOND_PASS_DELAY).await;
         if !still_on_new().await {
-            return first_closed;
+            return PostSwitchDrainResult {
+                closed: first_closed,
+                aborted: true,
+            };
         }
         let Ok(Ok(second_snapshot)) =
             timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await
         else {
-            return first_closed;
+            return PostSwitchDrainResult {
+                closed: first_closed,
+                aborted: true,
+            };
         };
+        if !st.is_routing_version_with_transition_seq(version, start_transition_seq) {
+            return PostSwitchDrainResult {
+                closed: first_closed,
+                aborted: true,
+            };
+        }
         let second_ids: Vec<String> = self
             .candidates_with_switch_cutoff(
                 &second_snapshot.connections,
@@ -532,7 +854,23 @@ impl FrozenGlobal {
             .into_iter()
             .filter(|id| !actually_closed.contains(id))
             .collect();
-        first_closed + Self::close_ids(st, version, &second_ids, None).await.0
+        let second_res = Self::close_ids(
+            st,
+            version,
+            start_transition_seq,
+            &second_ids,
+            None,
+            None,
+        )
+        .await;
+        let all_second_settled = second_ids.iter().all(|id| second_res.settled.contains(id));
+        let aborted = second_res.aborted_by_version_or_timeout
+            || !all_second_settled
+            || !st.is_routing_version_with_transition_seq(version, start_transition_seq);
+        PostSwitchDrainResult {
+            closed: first_closed + second_res.closed,
+            aborted,
+        }
     }
 }
 
@@ -896,6 +1234,94 @@ mod tests {
                 )
                 .is_empty(),
             "two unexcluded pre-report peers must still reject strict single-connection close"
+        );
+    }
+
+    #[test]
+    fn single_barrier_recheck_distinguishes_download_progress_from_upload_only_and_companion_ambiguity() {
+        let reported = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let before = ActiveConnection {
+            id: "c1".into(),
+            conn_type: "Inner".into(),
+            start: "2026-12-19T11:59:00Z".into(),
+            host: "exit.example".into(),
+            destination_port: "443".into(),
+            upload: 100,
+            download: 200,
+            chains: vec!["A".into(), PREACCEL_SELECT_GROUP.into()],
+            ..Default::default()
+        };
+        // 1. Upload-only movement without download progress -> NEVER VerifiedDownloadProgress or StillFrozenUnique.
+        let upload_only = ActiveConnection {
+            upload: 164,
+            ..before.clone()
+        };
+        assert_eq!(
+            evaluate_single_barrier_recheck(&[upload_only], "A", &before, "exit.example", 443, reported),
+            SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous
+        );
+        // 2. Real download growth -> VerifiedDownloadProgress.
+        let download_grew = ActiveConnection {
+            download: 320,
+            ..before.clone()
+        };
+        assert_eq!(
+            evaluate_single_barrier_recheck(&[download_grew], "A", &before, "exit.example", 443, reported),
+            SingleBarrierRecheckVerdict::VerifiedDownloadProgress
+        );
+        // 3. Route/chain changed -> UploadOnlyOrChangedOrAmbiguous (not healthy clearance).
+        let route_changed = ActiveConnection {
+            chains: vec!["B".into(), PREACCEL_SELECT_GROUP.into()],
+            ..before.clone()
+        };
+        assert_eq!(
+            evaluate_single_barrier_recheck(&[route_changed], "A", &before, "exit.example", 443, reported),
+            SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous
+        );
+        // 4. Frozen connection joined by a second unexcluded pre-report companion -> Ambiguous.
+        let second_old = ActiveConnection {
+            id: "c2".into(),
+            host: String::new(),
+            destination_ip: "198.51.100.77".into(),
+            start: "2026-12-19T11:59:30Z".into(),
+            ..before.clone()
+        };
+        assert_eq!(
+            evaluate_single_barrier_recheck(
+                &[before.clone(), second_old],
+                "A",
+                &before,
+                "exit.example",
+                443,
+                reported,
+            ),
+            SingleBarrierRecheckVerdict::UploadOnlyOrChangedOrAmbiguous
+        );
+        // 5. Frozen sole peer with a definite newborn companion -> StillFrozenUnique.
+        let newborn = ActiveConnection {
+            id: "c3".into(),
+            host: String::new(),
+            destination_ip: "198.51.100.88".into(),
+            start: "2026-12-19T12:00:05Z".into(),
+            ..before.clone()
+        };
+        assert_eq!(
+            evaluate_single_barrier_recheck(
+                &[before.clone(), newborn],
+                "A",
+                &before,
+                "exit.example",
+                443,
+                reported,
+            ),
+            SingleBarrierRecheckVerdict::StillFrozenUnique
+        );
+        // 6. Missing connection ID -> AlreadyGone (caller still checks remaining unexcluded companions).
+        assert_eq!(
+            evaluate_single_barrier_recheck(&[], "A", &before, "exit.example", 443, reported),
+            SingleBarrierRecheckVerdict::AlreadyGone
         );
     }
 }

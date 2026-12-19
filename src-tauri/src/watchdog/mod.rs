@@ -9,7 +9,7 @@ use std::time::Duration;
 
 mod chain_attribution;
 mod chain_probe;
-mod chain_runtime;
+pub(crate) mod chain_runtime;
 mod route_guard;
 mod policy;
 mod preaccel_guard;

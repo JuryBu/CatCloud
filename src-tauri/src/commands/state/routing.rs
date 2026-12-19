@@ -195,6 +195,16 @@ impl AppState {
                 .is_ok_and(|routing| routing.is_current(version))
     }
 
+    /// Return the latest non-zero `core_session_id` known to routing even while a live
+    /// `RoutingTransition` is temporarily masking `routing_snapshot().0` to `0`, so control-plane
+    /// callers never hand `0` into session-scoped debt/plan slots during unrelated concurrent reloads.
+    pub(crate) fn last_known_core_session_id(&self) -> u64 {
+        self.routing
+            .read()
+            .map(|routing| routing.version.core_session_id)
+            .unwrap_or(0)
+    }
+
     pub(crate) fn bump_route_selection(&self) {
         self.routing
             .write()
@@ -202,11 +212,67 @@ impl AppState {
             .bump_route_selection();
     }
 
+    /// Atomically verify BOTH `cached_runtime.running` AND `routing.is_current(version)` (including
+    /// `!routing.transitioning && routing.current.is_some() && routing.version == version`) inside
+    /// a single `routing.read()` critical section, returning the monotonic `routing_transition_seq`
+    /// snapshot (`Some(seq)`) iff valid or `None` if core stopped / already transitioning / mismatched.
+    pub(crate) fn routing_transition_seq_if_current(
+        &self,
+        version: TopologyVersion,
+    ) -> Option<u64> {
+        let running = self
+            .cached_runtime
+            .read()
+            .is_ok_and(|runtime| runtime.running);
+        if !running {
+            return None;
+        }
+        let routing = self.routing.read().ok()?;
+        if !routing.is_current(version) {
+            return None;
+        }
+        Some(
+            self.routing_transition_seq
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// Atomically verify BOTH `cached_runtime.running` AND `routing.is_current(version)` (non-
+    /// transitioning, live topology present, exact version match) AND that zero
+    /// `begin_routing_transition()` entries occurred since `expected_transition_seq` (catching
+    /// even a complete `begin_routing_transition() -> RoutingUpdate::Unchanged` cycle between
+    /// point checks without any lock-free gap).
+    pub(crate) fn is_routing_version_with_transition_seq(
+        &self,
+        version: TopologyVersion,
+        expected_transition_seq: u64,
+    ) -> bool {
+        let running = self
+            .cached_runtime
+            .read()
+            .is_ok_and(|runtime| runtime.running);
+        running
+            && self
+                .routing
+                .read()
+                .is_ok_and(|routing| {
+                    routing.is_current(version)
+                        && self
+                            .routing_transition_seq
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            == expected_transition_seq
+                })
+    }
+
     pub(in crate::commands) fn begin_routing_transition(&self) -> RoutingTransition<'_> {
-        self.routing
+        let mut routing = self
+            .routing
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .transitioning = true;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        routing.transitioning = true;
+        self.routing_transition_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(routing);
         RoutingTransition {
             state: self,
             finished: false,
@@ -221,11 +287,29 @@ impl AppState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if routing.finish(update) {
                 self.bump_core_session_generation();
+                self.advance_preaccel_smooth_return_grace_session_floor(
+                    routing.version.core_session_id,
+                );
+                self.chain_runtime
+                    .advance_core_session_floor(routing.version.core_session_id);
             }
             std::mem::take(&mut routing.planned_closes)
         };
         if suppress_tail {
             self.suppress_planned_closes();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_routing_transitioning(&self, active: bool) {
+        let mut routing = self
+            .routing
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        routing.transitioning = active;
+        if active {
+            self.routing_transition_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -243,7 +327,11 @@ impl AppState {
             relay_paths: CompiledRelayPaths::default(),
             file_hash: String::new(),
         })));
-        routing.snapshot().0
+        let ver = routing.snapshot().0;
+        self.advance_preaccel_smooth_return_grace_session_floor(ver.core_session_id);
+        self.chain_runtime
+            .advance_core_session_floor(ver.core_session_id);
+        ver
     }
 }
 

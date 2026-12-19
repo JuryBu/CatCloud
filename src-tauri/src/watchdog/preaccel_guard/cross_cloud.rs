@@ -152,7 +152,11 @@ enum ForcedEvidence {
         from_stale_hint: bool,
         sampled_identities: HashMap<
             String,
-            (String, catcloud_core::storage::PreAccelRelayDialIdentity),
+            (
+                String,
+                catcloud_core::storage::PreAccelRelayDialIdentity,
+                bool,
+            ),
         >,
     },
 }
@@ -750,13 +754,11 @@ fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayL
                     .find(|item| item.proxy_name == *fb_name)
                     .is_some_and(|item| super::is_live_sample_faulty(item) || item.low_down_debouncing)
             });
-        return super::is_sample_eligible_backup(
-            sample,
-            faulty_fb_head,
-            None,
-            Some(super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-            true,
-        );
+        // Never pre-exclude reachable >=60ms / degraded rescue candidates based solely on domestic
+        // samples: strict `<60ms` clean relays are strictly prioritized first in
+        // `check_switch_destination` (after real topology/IPv6 compatibility filtering), while
+        // rescue relays remain available in the same probe budget if strict relays fail IPv6 or E2E!
+        return super::is_sample_eligible_backup(sample, faulty_fb_head, None, None, false);
     }
     let current = snapshot
         .samples
@@ -778,31 +780,103 @@ fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayL
 }
 
 /// Select up to `max_slots` probe candidates from an already-sorted list (where uninhibited
-/// candidates precede inhibited ones). When `sorted_candidates.len() > max_slots` AND both
-/// uninhibited and inhibited candidates exist, reserve the final slot for the top inhibited
-/// fallback candidate (strictly AFTER all uninhibited slots) so an inhibited relay that is the
-/// ONLY end-to-end working recovery path out of `DIRECT` can never be starved behind 8+ broken
-/// uninhibited relays for the entire 20–180m inhibition window.
+/// strict `<60ms` clean relays precede uninhibited rescue relays, which precede inhibited relays).
+///
+/// Guarantees bounded fairness within fixed `max_slots` without ever degrading strict priority:
+/// - In `DIRECT` recovery (`is_direct_recovery == true`) when `sorted_candidates.len() > max_slots`:
+///   reserves 1 tail slot for the highest-priority uninhibited rescue candidate (if any exists
+///   beyond the strict prefix) AND 1 final tail slot for the top inhibited fallback candidate (if
+///   any exists and `max_slots >= 3`), while rotating overflow buckets by `rotation_cursor` across
+///   consecutive failed DIRECT-recovery ticks so every reachable relay in large pools gets E2E
+///   verification within bounded ticks!
+/// - Outside `DIRECT` recovery: preserves the existing final-slot reservation for the top
+///   inhibited fallback candidate.
+fn select_bounded_destination_candidates_with_rescue<'a>(
+    sorted_candidates: &'a [&'a super::RelayLiveSample],
+    inhibited_return_relay_names: &HashSet<String>,
+    max_slots: usize,
+    is_direct_recovery: bool,
+    rotation_cursor: usize,
+) -> Vec<&'a super::RelayLiveSample> {
+    if max_slots == 0 || sorted_candidates.len() <= max_slots {
+        return sorted_candidates.to_vec();
+    }
+    if !is_direct_recovery {
+        let first_inhibited_pos = sorted_candidates
+            .iter()
+            .position(|s| inhibited_return_relay_names.contains(&s.proxy_name));
+        return match first_inhibited_pos {
+            Some(pos) if pos >= max_slots && max_slots >= 2 => {
+                let mut picked: Vec<&super::RelayLiveSample> =
+                    sorted_candidates[..(max_slots - 1)].to_vec();
+                picked.push(sorted_candidates[pos]);
+                picked
+            }
+            _ => sorted_candidates[..max_slots].to_vec(),
+        };
+    }
+
+    let is_rescue = |s: &super::RelayLiveSample| -> bool {
+        super::sample_health_tier(s) > 0
+            || s.live_delay_ms
+                .is_none_or(|ms| ms >= super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS)
+    };
+    let mut strict_uninhibited: Vec<&super::RelayLiveSample> = Vec::new();
+    let mut rescue_uninhibited: Vec<&super::RelayLiveSample> = Vec::new();
+    let mut inhibited: Vec<&super::RelayLiveSample> = Vec::new();
+    for &cand in sorted_candidates {
+        if inhibited_return_relay_names.contains(&cand.proxy_name) {
+            inhibited.push(cand);
+        } else if is_rescue(cand) {
+            rescue_uninhibited.push(cand);
+        } else {
+            strict_uninhibited.push(cand);
+        }
+    }
+    let pick_rotated = |bucket: &[&'a super::RelayLiveSample], count: usize| -> Vec<&'a super::RelayLiveSample> {
+        if count == 0 || bucket.is_empty() {
+            return Vec::new();
+        }
+        let n = bucket.len();
+        let take = count.min(n);
+        let start = if n > take { rotation_cursor % n } else { 0 };
+        (0..take).map(|i| bucket[(start + i) % n]).collect()
+    };
+
+    let reserve_inhibited = usize::from(!inhibited.is_empty() && max_slots >= 2);
+    let reserve_rescue = usize::from(
+        !rescue_uninhibited.is_empty() && max_slots >= (2 + reserve_inhibited),
+    );
+    let strict_cap = max_slots.saturating_sub(reserve_rescue + reserve_inhibited);
+    let mut picked_strict = pick_rotated(&strict_uninhibited, strict_cap);
+    let remaining_after_strict = max_slots.saturating_sub(picked_strict.len());
+    let rescue_cap = remaining_after_strict.saturating_sub(reserve_inhibited);
+    let mut picked_rescue = pick_rotated(&rescue_uninhibited, rescue_cap);
+    let remaining_after_rescue = max_slots.saturating_sub(picked_strict.len() + picked_rescue.len());
+    let mut picked_inhibited = pick_rotated(&inhibited, remaining_after_rescue);
+
+    // If strict had fewer than `strict_cap` and rescue/inhibited still left spare capacity, fill
+    // any remaining slots from whichever unpicked elements remain (preserving tier ordering).
+    let mut picked = Vec::with_capacity(max_slots);
+    picked.append(&mut picked_strict);
+    picked.append(&mut picked_rescue);
+    picked.append(&mut picked_inhibited);
+    picked
+}
+
+#[cfg(test)]
 fn select_bounded_destination_candidates<'a>(
     sorted_candidates: &'a [&'a super::RelayLiveSample],
     inhibited_return_relay_names: &HashSet<String>,
     max_slots: usize,
 ) -> Vec<&'a super::RelayLiveSample> {
-    if max_slots == 0 || sorted_candidates.len() <= max_slots {
-        return sorted_candidates.to_vec();
-    }
-    let first_inhibited_pos = sorted_candidates
-        .iter()
-        .position(|s| inhibited_return_relay_names.contains(&s.proxy_name));
-    match first_inhibited_pos {
-        Some(pos) if pos >= max_slots && max_slots >= 2 => {
-            let mut picked: Vec<&super::RelayLiveSample> =
-                sorted_candidates[..(max_slots - 1)].to_vec();
-            picked.push(sorted_candidates[pos]);
-            picked
-        }
-        _ => sorted_candidates[..max_slots].to_vec(),
-    }
+    select_bounded_destination_candidates_with_rescue(
+        sorted_candidates,
+        inhibited_return_relay_names,
+        max_slots,
+        false,
+        0,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -830,14 +904,23 @@ pub(super) async fn check_switch_destination(
             .collect::<Vec<_>>();
         options.sort_by(|left, right| {
             // Two-tier candidate ordering: always prefer uninhibited relays for the active exit
-            // ahead of relays currently under per-exit return inhibition, while keeping inhibited
-            // relays as a last-resort fallback so DIRECT recovery never deadlocks.
+            // ahead of relays currently under per-exit return inhibition, then clean health tier,
+            // then strict `< 60ms` domestic delay tier before slower rescue relays, while keeping
+            // rescue relays in the candidate list so DIRECT escape never deadlocks when strict
+            // candidates fail IPv6 compatibility or E2E verification.
+            let left_slow = left
+                .live_delay_ms
+                .is_none_or(|ms| ms >= super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS);
+            let right_slow = right
+                .live_delay_ms
+                .is_none_or(|ms| ms >= super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS);
             inhibited_return_relay_names
                 .contains(&left.proxy_name)
                 .cmp(&inhibited_return_relay_names.contains(&right.proxy_name))
                 .then_with(|| {
                     super::sample_health_tier(left).cmp(&super::sample_health_tier(right))
                 })
+                .then_with(|| left_slow.cmp(&right_slow))
                 .then_with(|| (left.proxy_name != preferred).cmp(&(right.proxy_name != preferred)))
                 .then_with(|| {
                     compare_backup_relay_samples(
@@ -864,10 +947,14 @@ pub(super) async fn check_switch_destination(
                     && (!is_ipv6_only_node(&reference.node) || relay.supports_ipv6)
             })
             .collect();
-        let bounded = select_bounded_destination_candidates(
+        let is_direct_recovery = snapshot.select_target.eq_ignore_ascii_case("DIRECT")
+            || fallback_raw.is_some_and(|n| n.eq_ignore_ascii_case("DIRECT"));
+        let bounded = select_bounded_destination_candidates_with_rescue(
             &probeable_options,
             inhibited_return_relay_names,
             MAX_RELAYS_PROBED_PER_TICK,
+            is_direct_recovery,
+            previous.direct_recovery_e2e_cursor,
         );
         let paths = bounded
             .into_iter()
@@ -1161,13 +1248,18 @@ pub(super) async fn run_forced_tick(
         };
         let mut sampled_identities: HashMap<
             String,
-            (String, catcloud_core::storage::PreAccelRelayDialIdentity),
+            (
+                String,
+                catcloud_core::storage::PreAccelRelayDialIdentity,
+                bool,
+            ),
         > = HashMap::with_capacity(1 + alternatives.len());
         sampled_identities.insert(
             control.name.to_string(),
             (
                 control.relay.id.clone(),
                 catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(control.relay),
+                catcloud_core::preaccel::generator::is_relay_throughput_collapsed(control.relay),
             ),
         );
         for alt in &alternatives {
@@ -1176,6 +1268,7 @@ pub(super) async fn run_forced_tick(
                 (
                     alt.relay.id.clone(),
                     catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(alt.relay),
+                    catcloud_core::preaccel::generator::is_relay_throughput_collapsed(alt.relay),
                 ),
             );
         }
@@ -1326,6 +1419,9 @@ pub(super) async fn run_forced_tick(
                 return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
             }
             Some((reported, LiveControlProbeOutcome::DualFailed)) => {
+                // Keep relay-wide grace intact for other healthy streams on `current`; pass
+                // verified-stale-peer override narrowly into `old_sessions` so ONLY this exact
+                // DualFailed peer tunnel can close under the routing-version barrier fence.
                 let drain_outcome = frozen
                     .drain_stale_for_peer_detailed(
                         st,
@@ -1349,6 +1445,14 @@ pub(super) async fn run_forced_tick(
                                 Some(StaleDrainOutcome::ConfirmedNone),
                             ),
                         };
+                    }
+                    StaleDrainOutcome::GraceDeferred => {
+                        update_action("stale_inner_grace_deferred");
+                        // Arm the bounded, non-busy-loop `DeferredCrossCloudSlot` retry budget so
+                        // parked hits awaiting this target are re-checked after short backoff or
+                        // cleanly settled when the 15s deferral window expires.
+                        guard.cross_cloud_retry_pending = true;
+                        return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
                     }
                     StaleDrainOutcome::UnavailableOrIncomplete => {
                         guard.cross_cloud_retry_pending = true;
@@ -1397,8 +1501,9 @@ pub(super) async fn run_forced_tick(
                 Drifted,
                 Unavailable,
             }
-            let check_identity = |proxy_name: &str| -> SingleIdCheck {
-                let Some((id, expected)) = sampled_identities.get(proxy_name) else {
+            let check_identity = |proxy_name: &str, require_not_collapsed: bool| -> SingleIdCheck {
+                let Some((id, expected, sampled_was_collapsed)) = sampled_identities.get(proxy_name)
+                else {
                     return SingleIdCheck::Drifted;
                 };
                 match db.get_preaccel_relay(id) {
@@ -1408,6 +1513,9 @@ pub(super) async fn run_forced_tick(
                         if cur.enabled
                             && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
                                 == *expected
+                            && (!require_not_collapsed
+                                || *sampled_was_collapsed
+                                || !catcloud_core::preaccel::generator::is_relay_throughput_collapsed(&cur))
                         {
                             SingleIdCheck::Match(format!("{id}@{}", expected.fingerprint()))
                         } else {
@@ -1416,14 +1524,17 @@ pub(super) async fn run_forced_tick(
                     }
                 }
             };
-            match (check_identity(&current), check_identity(&verified.name)) {
+            match (
+                check_identity(&current, false),
+                check_identity(&verified.name, true),
+            ) {
                 (SingleIdCheck::Unavailable, _) | (_, SingleIdCheck::Unavailable) => {
                     IdentityCheck::Unavailable
                 }
                 (SingleIdCheck::Match(cur_key), SingleIdCheck::Match(_)) => {
                     let mut confirmed: Vec<(String, String)> = Vec::new();
                     for name in &verified.also_failed {
-                        if let SingleIdCheck::Match(key) = check_identity(name) {
+                        if let SingleIdCheck::Match(key) = check_identity(name, false) {
                             confirmed.push((name.clone(), key));
                         }
                     }
@@ -1471,6 +1582,9 @@ pub(super) async fn run_forced_tick(
             }
         }
         (!dks.is_empty()).then_some(super::super::chain_runtime::PendingSelectorInhibit {
+            attempt_id: 0,
+            expected_target: verified.name.clone(),
+            departed_relay_name: current.clone(),
             entry_key,
             relay_dial_keys: dks,
             recorded_at: now,
@@ -1478,11 +1592,16 @@ pub(super) async fn run_forced_tick(
     } else {
         None
     };
+    if st.has_pending_preaccel_guard_clear_pin_after(guard.ownership_seq) {
+        drop(config_guard);
+        return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
+    }
     let Ok(confirmed_inhibit) = super::select_guard_target_confirmed_with_inhibit(
         st,
         controller,
         &verified.name,
         forced_pending_inhibit,
+        guard.ownership_seq,
     )
     .await
     else {
@@ -1502,17 +1621,29 @@ pub(super) async fn run_forced_tick(
         return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::FaultyRelayObserved);
     };
     let switch_confirmed_utc = chrono::Utc::now();
+    let switch_observed_at = Instant::now();
 
     guard.pinned_backup_by_guard = Some(verified.name.clone());
     guard.degraded_to_direct_by_guard = false;
-    guard.last_switch_at = Some(Instant::now());
+    guard.last_switch_at = Some(switch_observed_at);
     guard.last_departed_relay = Some(current.clone());
     guard.last_switch_was_restore = false;
     guard.last_observed_actual_relay = Some(verified.name.clone());
+    guard.last_observed_active_carriers = [verified.name.clone()].into_iter().collect();
+    guard.direct_recovery_domestic_cursor = 0;
+    guard.direct_recovery_e2e_cursor = 0;
+    guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
+    guard.ownership_session_id = version.core_session_id;
     guard.consecutive_recovery_rounds = 0;
     guard.consecutive_high_latency_rounds = 0;
     st.record_preaccel_auto_switch_at();
-    st.clear_preaccel_smooth_return_grace();
+    // Retire stale confirmed grace ONLY on the active landing carrier up front; departed `current`
+    // retires AFTER `frozen.drain_after_switch` completes under the same routing version.
+    st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+        version.core_session_id,
+        std::slice::from_ref(&verified.name),
+        switch_observed_at,
+    );
     let mut inhibit_suffix = String::new();
     if let Some(inhibit) = confirmed_inhibit {
         for (idx, dk) in inhibit.relay_dial_keys.iter().enumerate() {
@@ -1549,23 +1680,43 @@ pub(super) async fn run_forced_tick(
     );
     st.request_active_relay_throughput_audit(Some(verified.name.clone()), true);
     let switched_version = st.routing_snapshot().0;
+    let switched_tseq = st.routing_transition_seq_if_current(switched_version);
     drop(config_guard);
     update_action("cloud_switched");
     // Refresh relay state & tray immediately so the user sees the new relay without waiting for
     // the post-switch drain follow-up pass.
     commands::emit_relays_updated(app);
     commands::refresh_tray(app, st);
-    let closed = frozen
-        .drain_after_switch(
-            st,
-            controller,
-            switched_version,
-            &current,
-            &verified.name,
-            switch_confirmed_utc,
-        )
-        .await;
-    if closed > 0 {
+    let drain_res = if let Some(tseq) = switched_tseq {
+        frozen
+            .drain_after_switch(
+                st,
+                controller,
+                switched_version,
+                Some(tseq),
+                &current,
+                &verified.name,
+                switch_confirmed_utc,
+            )
+            .await
+    } else {
+        super::old_sessions::PostSwitchDrainResult {
+            closed: 0,
+            aborted: true,
+        }
+    };
+    let closed = drain_res.closed;
+    if !drain_res.aborted
+        && switched_tseq
+            .is_some_and(|tseq| st.is_routing_version_with_transition_seq(switched_version, tseq))
+    {
+        st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+            switched_version.core_session_id,
+            std::slice::from_ref(&current),
+            switch_observed_at,
+        );
+    }
+    if closed > 0 && !drain_res.aborted {
         guard.drained_degraded_relays.insert(current.clone());
         guard.last_hold_drain_at = Some(Instant::now());
     }
@@ -1631,6 +1782,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: delay,
             throughput_degraded: degraded,
+            throughput_collapsed: degraded,
             low_down_debouncing: false,
             e2e_blackhole: false,
         };
@@ -1825,6 +1977,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: Some(delay),
             throughput_degraded: false,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole,
         };
@@ -2012,30 +2165,63 @@ mod tests {
         );
 
         // 2. Case 1 DIRECT recovery: when `fb_now` (P1) is faulty (150ms or throughput-degraded),
-        //    `eligible_replacement` MUST reject P1 and degraded/slow candidates while allowing
-        //    clean <60ms backups so `check_switch_destination` never pins onto the faulty head!
-        let sample = |name: &str, delay, degraded| RelayLiveSample {
+        //    `eligible_replacement` MUST reject faulty `fb_now` (P1) and dead/blackhole relays,
+        //    while allowing BOTH strict `<60ms` clean backups (P2) AND reachable rescue backups
+        //    (P3/P4) so `check_switch_destination` can try strict first (after topology/IPv6
+        //    filtering) and seamlessly fall back to rescue candidates within the same probe budget!
+        let sample = |name: &str, delay, degraded, blackhole| RelayLiveSample {
             proxy_name: name.into(),
             live_delay_ms: delay,
             throughput_degraded: degraded,
+            throughput_collapsed: degraded,
             low_down_debouncing: false,
-            e2e_blackhole: false,
+            e2e_blackhole: blackhole,
         };
         let direct_snap = PreAccelGuardSnapshot {
             select_target: "DIRECT".into(),
             effective_relay_name: None,
             fallback_group_now: Some("P1".into()),
             samples: vec![
-                sample("P1", Some(150), false),
-                sample("P2", Some(20), false),
-                sample("P3", Some(25), true),
-                sample("P4", Some(85), false),
+                sample("P1", Some(150), false, false),
+                sample("P2", Some(20), false, false),
+                sample("P3", Some(25), true, false),
+                sample("P4", Some(85), false, false),
+                sample("P5", Some(20), false, true),
+                sample("P6", None, false, false),
             ],
         };
         assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[0]));
         assert!(eligible_replacement(&direct_snap, &direct_snap.samples[1]));
-        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[2]));
-        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[3]));
+        assert!(eligible_replacement(&direct_snap, &direct_snap.samples[2]));
+        assert!(eligible_replacement(&direct_snap, &direct_snap.samples[3]));
+        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[4]));
+        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[5]));
+
+        // R8 regression (P1-3): DIRECT recovery bounded selection guarantees a rescue slot AND
+        // an inhibited fallback slot within fixed `max_slots = 8` while strictly preserving
+        // strict -> rescue -> inhibited priority order and rotating across ticks via cursor!
+        let mut big_pool: Vec<RelayLiveSample> = (1..=10)
+            .map(|i| sample(&format!("S{i}"), Some(20), false, false))
+            .collect();
+        big_pool.push(sample("R1", Some(95), false, false));
+        big_pool.push(sample("R2", Some(30), true, false));
+        big_pool.push(sample("I1", Some(15), false, false));
+        let refs: Vec<&RelayLiveSample> = big_pool.iter().collect();
+        let inhibited = HashSet::from(["I1".to_string()]);
+        let round1: Vec<&str> = select_bounded_destination_candidates_with_rescue(
+            &refs, &inhibited, 8, true, 0,
+        )
+        .into_iter()
+        .map(|s| s.proxy_name.as_str())
+        .collect();
+        assert_eq!(round1, vec!["S1", "S2", "S3", "S4", "S5", "S6", "R1", "I1"]);
+        let round2: Vec<&str> = select_bounded_destination_candidates_with_rescue(
+            &refs, &inhibited, 8, true, 1,
+        )
+        .into_iter()
+        .map(|s| s.proxy_name.as_str())
+        .collect();
+        assert_eq!(round2, vec!["S2", "S3", "S4", "S5", "S6", "S7", "R2", "I1"]);
     }
 
     #[test]
@@ -2095,6 +2281,7 @@ mod tests {
             proxy_name: "P2-Debouncing".into(),
             live_delay_ms: Some(15),
             throughput_degraded: false,
+            throughput_collapsed: false,
             low_down_debouncing: true,
             e2e_blackhole: false,
         };
@@ -2102,6 +2289,7 @@ mod tests {
             proxy_name: "P3-Clean".into(),
             live_delay_ms: Some(38),
             throughput_degraded: false,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole: false,
         };
@@ -2121,6 +2309,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: Some(delay),
             throughput_degraded: false,
+            throughput_collapsed: false,
             low_down_debouncing: false,
             e2e_blackhole: false,
         };
@@ -2397,6 +2586,48 @@ mod tests {
                 None,
             ),
             "missing live-control probe receipt must NEVER certify clearance"
+        );
+    }
+
+    #[test]
+    fn direct_escape_eligible_replacement_relaxes_when_no_sub60ms_clean_relay_exists() {
+        let warm_sample = super::super::RelayLiveSample {
+            proxy_name: "Ali-SH".into(),
+            live_delay_ms: Some(75),
+            throughput_degraded: true,
+            throughput_collapsed: false,
+            e2e_blackhole: false,
+            low_down_debouncing: false,
+        };
+        let snap_no_strict = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            fallback_group_now: None,
+            effective_relay_name: None,
+            samples: vec![warm_sample.clone()],
+        };
+        assert!(
+            eligible_replacement(&snap_no_strict, &warm_sample),
+            "when escaping DIRECT with zero <60ms clean relays, reachable non-blackhole relay must be eligible"
+        );
+
+        let fast_clean = super::super::RelayLiveSample {
+            proxy_name: "Ali-HZ".into(),
+            live_delay_ms: Some(32),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            e2e_blackhole: false,
+            low_down_debouncing: false,
+        };
+        let snap_with_strict = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            fallback_group_now: None,
+            effective_relay_name: None,
+            samples: vec![warm_sample.clone(), fast_clean.clone()],
+        };
+        assert!(eligible_replacement(&snap_with_strict, &fast_clean));
+        assert!(
+            eligible_replacement(&snap_with_strict, &warm_sample),
+            "DIRECT escape keeps reachable rescue relays eligible so strict-candidate IPv6/E2E failure never deadlocks"
         );
     }
 }

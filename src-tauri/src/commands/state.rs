@@ -141,8 +141,39 @@ pub struct ActiveRelayAuditRequest {
 /// blind-switch guard into stale unprobed DB caches.
 #[derive(Debug, Clone)]
 pub struct RelayBatchSoftHoldState {
+    pub version: u64,
     pub recorded_at: Instant,
-    pub moderate_non_collapsed_relay_ids: HashSet<String>,
+    /// `relay_id -> endpoint_fp` (empty fp means legacy/unscoped membership).
+    pub moderate_non_collapsed_relays: HashMap<String, String>,
+}
+
+/// Versioned slot wrapping `Option<RelayBatchSoftHoldState>` so even empty-slot transitions carry a
+/// monotonic CAS token (`version`), guaranteeing concurrent clears/evictions/updates can NEVER be
+/// silently clobbered by a stale batch's final confirm, clear, or rollback.
+#[derive(Debug, Clone, Default)]
+pub struct RelayBatchSoftHoldSlot {
+    pub version: u64,
+    pub state: Option<RelayBatchSoftHoldState>,
+}
+
+/// Per-relay consecutive moderate one-way low-speed debounce streak bound to endpoint fingerprint,
+/// monotonic maintenance batch sequence, and monotonic tombstone generation (eliminating
+/// `0 -> 1 -> 0` ABA even across lightweight same-endpoint saves).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayModerateDipStreakEntry {
+    pub streak: u32,
+    pub endpoint_fp: String,
+    pub batch_seq: u64,
+    pub generation: u64,
+}
+
+/// Outcome of an atomic `(streak-CAS + SQLite write + health-epoch bump)` transaction executed
+/// while the caller holds `storage.lock()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayStreakTxOutcome {
+    Committed,
+    StreakConflict,
+    EndpointRejected,
 }
 
 /// Physical-pixel anchor tracked during custom Win32 floating capsule dragging (zero HTCAPTION / Aero Snap).
@@ -270,9 +301,20 @@ pub struct AppState {
     /// Real-time Mihomo dial-error burst tracker that wakes the group watchdog on session storms.
     pub session_storm_tracker: Mutex<crate::watchdog::SessionStormTracker>,
     pub(crate) chain_runtime: crate::watchdog::ChainRuntime,
-    /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
-    /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
-    pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
+    /// Consecutive moderate one-way low-speed streak per domestic pre-accel relay ID
+    /// (`1.0 <= weak < 3.0 Mbps` while `strong >= 3.0 Mbps`), bound to endpoint fingerprint,
+    /// batch seq, and monotonic tombstone generation.
+    pub relay_low_down_streaks: Mutex<HashMap<String, RelayModerateDipStreakEntry>>,
+    pub relay_low_down_streak_gen: AtomicU64,
+    /// Monotonic publication epoch incremented on every substantive domestic relay health,
+    /// throughput, debounce, or runtime hard-fault publication (shared with `ChainRuntime` so
+    /// runtime `relay.write()` updates bump it inside the same lock) so local selection commits and
+    /// controller dispatches share a linearizable health version with background maintenance.
+    pub preaccel_health_publish_epoch: Arc<AtomicU64>,
+    /// Per-relay monotonic in-process metric generation `(throughput_ver, rtt_ver)` updated inside
+    /// `storage.lock()` on every domestic relay DB write so background maintenance catches same-value
+    /// ABA observations in addition to value-signature comparison.
+    pub relay_health_row_versions: Mutex<HashMap<String, (u64, u64)>>,
     /// Timestamp of the last automatic domestic pre-acceleration relay switch or smooth return,
     /// enforcing a cooldown window so smooth higher-priority return never ping-pongs.
     pub preaccel_auto_switch_cooldown_at: Mutex<Option<Instant>>,
@@ -289,14 +331,31 @@ pub struct AppState {
     /// benchmark streak per domestic pre-acceleration relay ID, bound to endpoint fingerprint,
     /// timestamp, and batch sequence to gate smooth P1 recovery return.
     pub preaccel_high_priority_healthy_streaks: Mutex<HashMap<String, PreAccelHealthyStreakEntry>>,
+    /// Monotonic ownership sequence shared between manual user/CLI pin-clear requests and
+    /// `preaccel_guard` automatic DIRECT/pin commitments so delayed clear signals from an earlier
+    /// operation can NEVER erase newer automatic recovery ownership, while a newer manual selection
+    /// always overrides older guard decisions.
+    pub preaccel_guard_ownership_seq: AtomicU64,
+    /// Monotonic high-water sequence of the latest explicit user/CLI `request_preaccel_guard_clear_pin()`
+    /// call (allocated INSIDE `preaccel_guard_clear_pin_requested.lock()` so sequence assignment and
+    /// slot publication can never reorder). All guard ownership commit & deferred handoff gates
+    /// compare against this atomic floor using the guard's own single-threaded `ownership_seq`
+    /// baseline — never a shared counter that a concurrent manual choice could pre-elevate.
+    pub preaccel_guard_last_manual_clear_seq: AtomicU64,
+    /// Monotonic counter incremented INSIDE `routing.write()` on every `begin_routing_transition()`
+    /// so drain fences atomically detect even a complete `begin_routing_transition() -> RoutingUpdate::Unchanged`
+    /// cycle occurring strictly between two point-in-time checks.
+    pub routing_transition_seq: AtomicU64,
     /// One-shot signal telling `preaccel_guard` to clear its in-memory single-relay emergency pin
-    /// and E2E blackhole map after an explicit user/CLI domestic relay selection.
-    pub preaccel_guard_clear_pin_requested: AtomicBool,
+    /// and E2E blackhole map after an explicit user/CLI domestic relay selection, carrying BOTH
+    /// `(req_ownership_seq, req_core_session_id)` captured at request time.
+    pub preaccel_guard_clear_pin_requested: Mutex<Option<(u64, u64)>>,
     /// Active grace records after zero-disruption smooth returns (`P2 -> P1`) scoped by
     /// `core_session_id` so concurrent/chained smooth returns never overwrite an earlier active
     /// grace record and `preaccel_guard`'s `Hold` ticks preserve healthy draining streams.
     pub preaccel_smooth_return_grace: Mutex<Vec<PreAccelSmoothReturnGrace>>,
     pub preaccel_smooth_return_grace_next_id: AtomicU64,
+    pub preaccel_smooth_return_grace_max_session_id: AtomicU64,
     /// Per-`(exit_entry_host:port, relay_id@7-col-fp)` exponential-backoff return inhibition table
     /// populated when cross-cloud A/B E2E confirms a relay blackholes a specific physical entry
     /// target while another relay succeeds. Prevents `RestoreAutoFallback` (after 10m TTL) and
@@ -314,7 +373,8 @@ pub struct AppState {
     /// `>= 2` comparable two-hop relays with ZERO bidirectional `>= 3.0 Mbps` results: prevents
     /// `preaccel_guard` Subcase 3c from bypassing `ctrl.rs`'s blind-switch guard onto an unprobed
     /// stale-healthy backup while the active relay remains non-collapsed (`>= 1.0 Mbps` both ways).
-    pub relay_batch_soft_hold: Mutex<Option<RelayBatchSoftHoldState>>,
+    pub relay_batch_soft_hold: Mutex<RelayBatchSoftHoldSlot>,
+    pub relay_batch_soft_hold_seq: AtomicU64,
     /// Coalesced flag signaling `pool_maintenance` to accelerate a real domestic relay speed
     /// re-probe (e.g. when every enabled relay is currently flagged throughput-degraded or an
     /// E2E blackhole failover left no non-degraded relays, breaking the 30-minute deadlock).
@@ -385,8 +445,9 @@ pub struct PreAccelHealthyStreakEntry {
     pub skipped_ref_fault_batches: u8,
 }
 
-/// Active grace window recorded after a zero-disruption smooth return (`departed -> new`) so
-/// `preaccel_guard` `Hold` ticks preserve live streams still draining on `departed_relay_name`.
+/// Active grace window recorded after a zero-disruption smooth return or graceful mild-degradation
+/// failover (`departed -> new`) so `preaccel_guard` `Hold` ticks preserve live streams still
+/// draining on `departed_relay_name`.
 #[derive(Debug, Clone)]
 pub struct PreAccelSmoothReturnGrace {
     pub id: u64,
@@ -395,6 +456,18 @@ pub struct PreAccelSmoothReturnGrace {
     pub new_relay_name: String,
     pub started_at: Instant,
     pub grace_duration: Duration,
+    /// Absolute expiry deadline (`started_at + grace_duration`) kept explicit so overlapping
+    /// reservations never silently extend an earlier confirmed 30-minute window's absolute deadline.
+    pub expires_at: Instant,
+    /// True when this grace window protects a moderately degraded relay departed via graceful
+    /// failover (bounded 5 min window; sustained `>= 120ms` or extreme `>= 500ms` latency also
+    /// breaks through immediately in addition to timeout / blackhole / `< 1.0 Mbps` collapse).
+    pub is_soft_degraded_failover: bool,
+    /// `false` while pre-reserved ahead of an in-flight route switch (`L2 reload` / `PUT`);
+    /// transitions to `true` once the departure is confirmed on the live controller.
+    /// Asynchronous `Hold` ticks observing the pre-switch active route MUST NOT retire
+    /// `is_confirmed == false` reservations before the switch finishes.
+    pub is_confirmed: bool,
 }
 
 /// Per-`(exit_entry_host:port, relay_id@7-col-fp)` cross-cloud E2E failure backoff entry.
@@ -583,10 +656,16 @@ pub struct PendingPreAccelSuspectE2e {
 pub const PREACCEL_HEALTHY_STREAK_MAX_AGE: Duration = Duration::from_secs(5400);
 /// Maximum number of consecutive reference-node-exempt batches a healthy streak may bridge.
 pub const PREACCEL_HEALTHY_STREAK_MAX_REF_FAULT_SKIPS: u8 = 2;
-/// Grace window preserving existing streams on a smoothly departed lower-priority relay (30 min).
+/// Grace window preserving existing streams on a smoothly departed healthy lower-priority relay (30 min).
 pub const PREACCEL_SMOOTH_RETURN_GRACE_DURATION: Duration = Duration::from_secs(1800);
-/// Maximum number of concurrent active smooth-return grace records retained in memory.
-pub const PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES: usize = 8;
+/// Bounded grace window preserving live streams on a mildly throughput-degraded (non-collapsed,
+/// low-latency) relay during graceful failover (5 min).
+pub const PREACCEL_SOFT_FAILOVER_GRACE_DURATION: Duration = Duration::from_secs(300);
+/// Soft capacity threshold for active smooth-return / graceful-failover grace records before
+/// strictly-dominated same-key deduplication kicks in (never evicting unrelated live windows).
+pub const PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES: usize = 32;
+/// Hard anti-OOM ceiling for concurrent active grace records.
+pub const PREACCEL_SMOOTH_RETURN_GRACE_HARD_CAP: usize = 256;
 /// Maximum TTL for a queued suspect-E2E domestic relay verification request (4 minutes, comfortably
 /// spanning the 180s independent suspect-E2E throttle plus watchdog scheduling cadence).
 pub const PREACCEL_SUSPECT_E2E_PENDING_TTL: Duration = Duration::from_secs(240);
@@ -822,6 +901,7 @@ impl AppState {
             .map(|s| s.group_selection_origins.clone())
             .unwrap_or_default();
         let started_now = Instant::now();
+        let preaccel_health_publish_epoch = Arc::new(AtomicU64::new(1));
         Self {
             paths,
             config: RwLock::new(Arc::new(cfg)),
@@ -890,18 +970,28 @@ impl AppState {
             tun_service_snapshot_cache: Mutex::new(None),
             tun_service_op_in_progress: AtomicBool::new(false),
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
-            chain_runtime: crate::watchdog::ChainRuntime::default(),
+            chain_runtime: crate::watchdog::ChainRuntime::with_health_epoch(Arc::clone(
+                &preaccel_health_publish_epoch,
+            )),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
+            relay_low_down_streak_gen: AtomicU64::new(0),
+            preaccel_health_publish_epoch,
+            relay_health_row_versions: Mutex::new(HashMap::new()),
             preaccel_auto_switch_cooldown_at: Mutex::new(None),
             preaccel_active_relay_is_auto_failover: AtomicBool::new(false),
             preaccel_maint_batch_seq: AtomicU64::new(0),
             preaccel_high_priority_healthy_streaks: Mutex::new(HashMap::new()),
-            preaccel_guard_clear_pin_requested: AtomicBool::new(false),
+            preaccel_guard_ownership_seq: AtomicU64::new(0),
+            preaccel_guard_last_manual_clear_seq: AtomicU64::new(0),
+            routing_transition_seq: AtomicU64::new(0),
+            preaccel_guard_clear_pin_requested: Mutex::new(None),
             preaccel_smooth_return_grace: Mutex::new(Vec::new()),
             preaccel_smooth_return_grace_next_id: AtomicU64::new(1),
+            preaccel_smooth_return_grace_max_session_id: AtomicU64::new(0),
             preaccel_exit_relay_inhibit: Mutex::new(HashMap::new()),
             preaccel_hold_drain_barrier: tokio::sync::RwLock::new(()),
-            relay_batch_soft_hold: Mutex::new(None),
+            relay_batch_soft_hold: Mutex::new(RelayBatchSoftHoldSlot::default()),
+            relay_batch_soft_hold_seq: AtomicU64::new(0),
             fast_relay_recovery_requested: AtomicBool::new(false),
             preaccel_suspect_e2e_pending: Mutex::new(None),
             preaccel_health_recheck: Mutex::new(PreAccelHealthRecheckState::default()),
@@ -1419,13 +1509,56 @@ impl AppState {
             .load(Ordering::SeqCst)
     }
 
+    /// Read the current monotonic guard ownership sequence without advancing it.
+    pub fn current_preaccel_guard_ownership_seq(&self) -> u64 {
+        self.preaccel_guard_ownership_seq.load(Ordering::SeqCst)
+    }
+
+    /// Allocate the next monotonic guard ownership sequence (`>= 1`).
+    pub fn next_preaccel_guard_ownership_seq(&self) -> u64 {
+        self.preaccel_guard_ownership_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Return the monotonic ownership sequence of the latest explicit user/CLI pin-clear request.
+    pub fn last_manual_clear_pin_seq(&self) -> u64 {
+        self.preaccel_guard_last_manual_clear_seq
+            .load(Ordering::SeqCst)
+    }
+
+    /// Return `true` when an explicit user/CLI pin-clear request (either still pending in the slot
+    /// OR already published) carries an ownership sequence strictly newer than `min_seq`.
+    pub fn has_pending_preaccel_guard_clear_pin_after(&self, min_seq: u64) -> bool {
+        if self.last_manual_clear_pin_seq() > min_seq {
+            return true;
+        }
+        self.preaccel_guard_clear_pin_requested
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(req_seq, _)| req_seq > min_seq)
+    }
+
     /// Signal `preaccel_guard` to clear its in-memory single-relay emergency pin and E2E
     /// blackhole set on its next tick (e.g. after explicit user/CLI relay selection), and clear
     /// automatic cross-cloud exit-relay return inhibitions so explicit selections take effect immediately.
+    /// Allocates the monotonic ownership sequence INSIDE `preaccel_guard_clear_pin_requested.lock()`
+    /// alongside `preaccel_guard_last_manual_clear_seq` so sequence assignment and slot insertion
+    /// are strictly linearized against concurrent guard commit gates.
     pub fn request_preaccel_guard_clear_pin(&self) {
         self.clear_all_preaccel_exit_relay_inhibits();
-        self.preaccel_guard_clear_pin_requested
-            .store(true, Ordering::SeqCst);
+        let req_session_id = self.last_known_core_session_id();
+        let mut slot = self
+            .preaccel_guard_clear_pin_requested
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let req_seq = self.next_preaccel_guard_ownership_seq();
+        self.preaccel_guard_last_manual_clear_seq
+            .fetch_max(req_seq, Ordering::SeqCst);
+        self.chain_runtime.advance_manual_clear_seq(req_seq);
+        *slot = Some(slot.map_or((req_seq, req_session_id), |(prev_seq, prev_sid)| {
+            (prev_seq.max(req_seq), prev_sid.max(req_session_id))
+        }));
     }
 
     /// Record a confirmed cross-cloud E2E failure for `(exit_entry_key, relay_dial_key)` with
@@ -1541,65 +1674,293 @@ impl AppState {
         guard.retain(|(_, relay_dial_key), _| !relay_dial_key.starts_with(&prefix));
     }
 
-    /// Consume the one-shot `preaccel_guard` pin/blackhole clear request.
-    pub fn take_preaccel_guard_clear_pin(&self) -> bool {
+    /// Consume the one-shot `preaccel_guard` pin/blackhole clear request, returning
+    /// `Some((req_ownership_seq, req_session_id))`.
+    pub fn take_preaccel_guard_clear_pin(&self) -> Option<(u64, u64)> {
         self.preaccel_guard_clear_pin_requested
-            .swap(false, Ordering::SeqCst)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
-    /// Record a smooth-return grace window scoped to `core_session_id` so `preaccel_guard`
-    /// preserves live streams still draining on `departed_relay_name` across subsequent `Hold`
-    /// ticks without clobbering any earlier still-active grace window from a prior smooth return.
-    /// Returns the unique grace ID owned by this smooth-return attempt.
-    pub fn record_preaccel_smooth_return_grace(
-        &self,
-        core_session_id: u64,
-        departed_relay_name: String,
-        new_relay_name: String,
-    ) -> u64 {
-        let now = Instant::now();
-        let id = self
-            .preaccel_smooth_return_grace_next_id
+    /// Advance the process-wide monotonic domestic relay health publication epoch so any in-flight
+    /// selection commit or controller dispatch holding an older health snapshot detects staleness.
+    pub fn bump_preaccel_health_publish_epoch(&self) -> u64 {
+        self.preaccel_health_publish_epoch
             .fetch_add(1, Ordering::SeqCst)
-            .max(1);
+            .saturating_add(1)
+    }
+
+    /// Read the current monotonic domestic relay health publication epoch.
+    pub fn preaccel_health_publish_epoch(&self) -> u64 {
+        self.preaccel_health_publish_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot per-relay in-process monotonic metric versions `(throughput_ver, rtt_ver)`.
+    pub fn snapshot_relay_health_row_version(&self, relay_id: &str) -> (u64, u64) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return (0, 0);
+        }
+        let guard = self
+            .relay_health_row_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(rid).copied().unwrap_or((0, 0))
+    }
+
+    /// Advance per-relay monotonic in-process metric versions (`throughput_ver` and/or `rtt_ver`)
+    /// AND the process-wide `preaccel_health_publish_epoch` on every committed DB health write.
+    pub fn bump_relay_health_row_version(
+        &self,
+        relay_id: &str,
+        touched_throughput: bool,
+        touched_rtt: bool,
+    ) {
+        let rid = relay_id.trim();
+        if !rid.is_empty() && (touched_throughput || touched_rtt) {
+            let mut guard = self
+                .relay_health_row_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(rid.to_string()).or_insert((0, 0));
+            if touched_throughput {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            if touched_rtt {
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+        self.bump_preaccel_health_publish_epoch();
+    }
+
+    /// Advance the monotonic `core_session_id` high-water floor for smooth-return/soft-failover
+    /// graces immediately upon every real core session transition (even when the grace table is
+    /// empty) so late writes from superseded sessions are always rejected.
+    pub fn advance_preaccel_smooth_return_grace_session_floor(&self, core_session_id: u64) {
         let mut guard = self
             .preaccel_smooth_return_grace
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|g| {
-            g.core_session_id == core_session_id
-                && now.saturating_duration_since(g.started_at) <= g.grace_duration
-        });
-        if guard.len() >= PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES {
-            let overflow = guard.len() + 1 - PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES;
-            guard.drain(0..overflow);
+        let now = Instant::now();
+        let floor = self
+            .preaccel_smooth_return_grace_max_session_id
+            .fetch_max(core_session_id, Ordering::SeqCst)
+            .max(core_session_id);
+        guard.retain(|g| g.core_session_id >= floor && now <= g.expires_at);
+    }
+
+    fn record_preaccel_grace_internal(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+        grace_duration: Duration,
+        is_soft_degraded_failover: bool,
+        is_confirmed: bool,
+    ) -> Option<u64> {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        // Monotonic session high-water mark (atomic `fetch_max` inside table lock so the floor can
+        // NEVER regress even under concurrent callers!): reject late writes from an older session
+        // EVEN WHEN the active grace table is currently empty!
+        let max_seen = self
+            .preaccel_smooth_return_grace_max_session_id
+            .load(Ordering::SeqCst);
+        if core_session_id < max_seen {
+            return None;
         }
+        let floor = self
+            .preaccel_smooth_return_grace_max_session_id
+            .fetch_max(core_session_id, Ordering::SeqCst)
+            .max(core_session_id);
+        if core_session_id < floor {
+            return None;
+        }
+        // Only prune expired entries (`now > expires_at`) and strictly superseded older-session records.
+        guard.retain(|g| g.core_session_id >= floor && now <= g.expires_at);
+        let new_expires_at = now + grace_duration;
+        // When at or above soft capacity, ONLY deduplicate a strictly dominated confirmed duplicate
+        // for the same `(session, departed_relay_name)` whose absolute deadline `g.expires_at` is
+        // <= `new_expires_at` and whose protection class is not stronger — NEVER evict unrelated
+        // active relays, NEVER replace a confirmed longer window with an unconfirmed reservation,
+        // and NEVER silently extend an older 30m window's absolute expiry deadline!
+        if guard.len() >= PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES && is_confirmed {
+            if let Some(dup_idx) = guard.iter().position(|g| {
+                g.core_session_id == core_session_id
+                    && g.departed_relay_name == departed_relay_name
+                    && g.is_confirmed
+                    && (!is_soft_degraded_failover || g.is_soft_degraded_failover)
+                    && g.expires_at <= new_expires_at
+            }) {
+                guard.remove(dup_idx);
+            }
+        }
+        if guard.len() >= PREACCEL_SMOOTH_RETURN_GRACE_HARD_CAP {
+            // Hard anti-OOM ceiling: refuse to evict unrelated live windows; return `None` so
+            // callers explicitly defer or compensate instead of pretending protection exists!
+            return None;
+        }
+        let id = self
+            .preaccel_smooth_return_grace_next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .max(1);
         guard.push(PreAccelSmoothReturnGrace {
             id,
             core_session_id,
             departed_relay_name,
             new_relay_name,
             started_at: now,
-            grace_duration: PREACCEL_SMOOTH_RETURN_GRACE_DURATION,
+            grace_duration,
+            expires_at: new_expires_at,
+            is_soft_degraded_failover,
+            is_confirmed,
         });
-        id
+        Some(id)
     }
 
-    /// Refresh the start timestamp of an owned smooth-return grace record upon confirmed landing.
-    pub fn refresh_preaccel_smooth_return_grace(&self, grace_id: u64) {
-        let now = Instant::now();
+    /// Record a confirmed 30-minute smooth-return grace window scoped to `core_session_id`.
+    /// Returns `None` if rejected by the monotonic session watermark or hard anti-OOM cap.
+    pub fn record_preaccel_smooth_return_grace(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+    ) -> Option<u64> {
+        self.record_preaccel_grace_internal(
+            core_session_id,
+            departed_relay_name,
+            new_relay_name,
+            PREACCEL_SMOOTH_RETURN_GRACE_DURATION,
+            false,
+            true,
+        )
+    }
+
+    /// Pre-reserve a 30-minute smooth-return grace window (`is_confirmed = false`) before
+    /// dispatching an L2 reload so concurrent `Hold` ticks neither sever streams nor prematurely
+    /// retire the reservation while the pre-switch carrier is still active.
+    pub fn reserve_preaccel_smooth_return_grace(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+    ) -> Option<u64> {
+        self.record_preaccel_grace_internal(
+            core_session_id,
+            departed_relay_name,
+            new_relay_name,
+            PREACCEL_SMOOTH_RETURN_GRACE_DURATION,
+            false,
+            false,
+        )
+    }
+
+    /// Record a confirmed bounded 5-minute graceful-failover grace window scoped to
+    /// `core_session_id` for a mildly throughput-degraded (non-collapsed, low-latency) relay.
+    pub fn record_preaccel_soft_failover_grace(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+    ) -> Option<u64> {
+        self.record_preaccel_grace_internal(
+            core_session_id,
+            departed_relay_name,
+            new_relay_name,
+            PREACCEL_SOFT_FAILOVER_GRACE_DURATION,
+            true,
+            true,
+        )
+    }
+
+    /// Pre-reserve a bounded 5-minute soft-failover grace window (`is_confirmed = false`) before
+    /// dispatching an L2 reload or selector PUT. Must be promoted via
+    /// [`confirm_preaccel_smooth_return_grace`] once the departure is confirmed, or revoked via
+    /// [`remove_preaccel_smooth_return_grace`] if the switch definitively did not depart.
+    pub fn reserve_preaccel_soft_failover_grace(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+    ) -> Option<u64> {
+        self.record_preaccel_grace_internal(
+            core_session_id,
+            departed_relay_name,
+            new_relay_name,
+            PREACCEL_SOFT_FAILOVER_GRACE_DURATION,
+            true,
+            false,
+        )
+    }
+
+    /// Promote an owned reserved grace entry (`id`) to `is_confirmed = true`, setting its own
+    /// confirmation start & absolute expiry (`now + entry.grace_duration`) and optionally updating
+    /// `new_relay_name`, while leaving any earlier confirmed longer window's absolute deadline
+    /// untouched in the table.
+    /// - Rejects (and prunes) entries that have ALREADY EXPIRED (`now > entry.expires_at`) or
+    ///   belong to a superseded `core_session_id` (`< max_seen`) — NEVER revives expired graces!
+    /// - Idempotent on an already-confirmed non-expired entry: returns `true` WITHOUT extending
+    ///   its existing `started_at` / `expires_at` deadline.
+    pub fn confirm_preaccel_smooth_return_grace(
+        &self,
+        grace_id: u64,
+        actual_new_relay_name: Option<&str>,
+    ) -> bool {
+        if grace_id == 0 {
+            return false;
+        }
         let mut guard = self
             .preaccel_smooth_return_grace
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.iter_mut().find(|g| g.id == grace_id) {
-            entry.started_at = now;
+        let now = Instant::now();
+        let max_seen = self
+            .preaccel_smooth_return_grace_max_session_id
+            .load(Ordering::SeqCst);
+        let Some(pos) = guard.iter().position(|g| g.id == grace_id) else {
+            return false;
+        };
+        if guard[pos].core_session_id < max_seen || now > guard[pos].expires_at {
+            guard.remove(pos);
+            return false;
         }
+        let entry = &mut guard[pos];
+        if !entry.is_confirmed {
+            entry.started_at = now;
+            entry.expires_at = now + entry.grace_duration;
+            entry.is_confirmed = true;
+        }
+        if let Some(new_name) = actual_new_relay_name.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.new_relay_name = new_name.to_string();
+        }
+        true
+    }
+
+    /// Refresh the start timestamp (and optionally updated actual landing relay name) of an owned
+    /// smooth-return / graceful-failover grace record upon confirmed landing.
+    pub fn refresh_preaccel_smooth_return_grace_with_new_relay(
+        &self,
+        grace_id: u64,
+        actual_new_relay_name: Option<&str>,
+    ) {
+        let _ = self.confirm_preaccel_smooth_return_grace(grace_id, actual_new_relay_name);
+    }
+
+    /// Refresh the start timestamp of an owned smooth-return grace record upon confirmed landing.
+    pub fn refresh_preaccel_smooth_return_grace(&self, grace_id: u64) {
+        let _ = self.confirm_preaccel_smooth_return_grace(grace_id, None);
     }
 
     /// Remove ONLY the grace record created by a failed smooth-return attempt, keeping all other
     /// still-valid grace windows intact.
     pub fn remove_preaccel_smooth_return_grace(&self, grace_id: u64) {
+        if grace_id == 0 {
+            return;
+        }
         let mut guard = self
             .preaccel_smooth_return_grace
             .lock()
@@ -1607,7 +1968,111 @@ impl AppState {
         guard.retain(|g| g.id != grace_id);
     }
 
-    /// Clear all active smooth-return grace windows (e.g. on manual relay change or forced failover).
+    /// Remove active grace records for `core_session_id` whose `departed_relay_name` matches any
+    /// name in `relay_names`, preserving unrelated relays and records from other sessions.
+    pub fn remove_preaccel_smooth_return_graces_for_relays_in_session(
+        &self,
+        core_session_id: u64,
+        relay_names: &[String],
+    ) {
+        let targets: HashSet<&str> = relay_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            !(g.core_session_id == core_session_id
+                && targets.contains(g.departed_relay_name.as_str()))
+        });
+    }
+
+    /// Remove ONLY **confirmed** (`is_confirmed == true`) grace records for `core_session_id`
+    /// matching `relay_names` whose `started_at < observed_at`, strictly preserving both in-flight
+    /// pre-switch reservations (`is_confirmed == false`) AND newer confirmed graces created after
+    /// the caller's carrier observation (`started_at >= observed_at`).
+    pub fn remove_confirmed_preaccel_graces_for_relays_in_session_before(
+        &self,
+        core_session_id: u64,
+        relay_names: &[String],
+        observed_at: Instant,
+    ) {
+        let targets: HashSet<&str> = relay_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            !(g.core_session_id == core_session_id
+                && g.is_confirmed
+                && g.started_at < observed_at
+                && targets.contains(g.departed_relay_name.as_str()))
+        });
+    }
+
+    /// Remove ONLY **confirmed** (`is_confirmed == true`) grace records for `core_session_id`
+    /// matching `relay_names`, strictly preserving in-flight pre-switch reservations
+    /// (`is_confirmed == false`).
+    pub fn remove_confirmed_preaccel_graces_for_relays_in_session(
+        &self,
+        core_session_id: u64,
+        relay_names: &[String],
+    ) {
+        let targets: HashSet<&str> = relay_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            !(g.core_session_id == core_session_id
+                && g.is_confirmed
+                && targets.contains(g.departed_relay_name.as_str()))
+        });
+    }
+
+    /// Return `true` when `relay_name` has either an in-flight unconfirmed reservation OR a grace
+    /// window created at or after `not_before`, so narrow stale-peer cleanup NEVER bypasses a
+    /// concurrent smooth switch or failover reservation.
+    pub fn has_concurrent_or_unconfirmed_grace_for_relay(
+        &self,
+        core_session_id: u64,
+        relay_name: &str,
+        not_before: Instant,
+        now: Instant,
+    ) -> bool {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| now <= g.expires_at);
+        guard.iter().any(|g| {
+            g.core_session_id == core_session_id
+                && g.departed_relay_name == relay_name
+                && (!g.is_confirmed || g.started_at >= not_before)
+        })
+    }
+
+    /// Clear all active smooth-return grace windows (e.g. on manual relay change or full pool reset).
     pub fn clear_preaccel_smooth_return_grace(&self) {
         let mut guard = self
             .preaccel_smooth_return_grace
@@ -1616,7 +2081,8 @@ impl AppState {
         guard.clear();
     }
 
-    /// Snapshot all active smooth-return grace windows matching `core_session_id` within TTL.
+    /// Snapshot all active grace windows matching `core_session_id` within TTL (read-only across
+    /// sessions: only prunes truly expired entries and NEVER deletes records of another session).
     pub fn snapshot_active_preaccel_smooth_return_graces(
         &self,
         core_session_id: u64,
@@ -1626,15 +2092,16 @@ impl AppState {
             .preaccel_smooth_return_grace
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|g| {
-            g.core_session_id == core_session_id
-                && now.saturating_duration_since(g.started_at) <= g.grace_duration
-        });
-        guard.clone()
+        guard.retain(|g| now <= g.expires_at);
+        guard
+            .iter()
+            .filter(|g| g.core_session_id == core_session_id)
+            .cloned()
+            .collect()
     }
 
-    /// Return `true` when `relay_name` is currently protected by any active smooth-return grace
-    /// window for `core_session_id`.
+    /// Return `true` when `relay_name` is currently protected by any active grace window for
+    /// `core_session_id` (only prunes truly expired entries, never destroying other sessions).
     pub fn is_relay_protected_by_smooth_return_grace(
         &self,
         core_session_id: u64,
@@ -1645,11 +2112,10 @@ impl AppState {
             .preaccel_smooth_return_grace
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|g| {
-            g.core_session_id == core_session_id
-                && now.saturating_duration_since(g.started_at) <= g.grace_duration
-        });
-        guard.iter().any(|g| g.departed_relay_name == relay_name)
+        guard.retain(|g| now <= g.expires_at);
+        guard
+            .iter()
+            .any(|g| g.core_session_id == core_session_id && g.departed_relay_name == relay_name)
     }
 
     /// Allocate the next monotonic batch sequence number for background domestic relay checks.
@@ -1764,6 +2230,30 @@ impl AppState {
         guard.remove(rid);
     }
 
+    /// Reset the consecutive bidirectional healthy streak for `relay_id` ONLY when its recorded
+    /// endpoint fingerprint still matches `expected_fp` (or is legacy-unscoped), so a stale batch
+    /// rejected on endpoint mismatch never wipes a newer healthy streak for an edited endpoint.
+    pub fn reset_preaccel_high_priority_healthy_streak_if_endpoint_matches(
+        &self,
+        relay_id: &str,
+        expected_fp: &str,
+    ) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = guard.get(rid).is_some_and(|e| {
+            e.endpoint_fingerprint.is_empty() || e.endpoint_fingerprint == expected_fp
+        });
+        if matches {
+            guard.remove(rid);
+        }
+    }
+
     /// Snapshot per-relay consecutive bidirectional healthy streaks validated against current
     /// relay endpoint fingerprints and `PREACCEL_HEALTHY_STREAK_MAX_AGE`.
     pub fn snapshot_preaccel_high_priority_healthy_streaks_for_relays(
@@ -1810,7 +2300,192 @@ impl AppState {
             .collect()
     }
 
-    /// Increment and return the consecutive moderate download-only low-speed streak for `relay_id`.
+    /// Read `(streak, endpoint_fp, batch_seq, generation)` for `relay_id` without mutating state.
+    pub fn peek_relay_low_down_streak_entry(&self, relay_id: &str) -> (u32, String, u64, u64) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return (0, String::new(), 0, 0);
+        }
+        let guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(rid)
+            .map(|e| (e.streak, e.endpoint_fp.clone(), e.batch_seq, e.generation))
+            .unwrap_or((0, String::new(), 0, 0))
+    }
+
+    /// Read the current consecutive moderate one-way low-speed streak for `relay_id` without
+    /// mutating shared state.
+    pub fn peek_relay_low_down_streak(&self, relay_id: &str) -> u32 {
+        self.peek_relay_low_down_streak_entry(relay_id).0
+    }
+
+    fn next_relay_low_down_streak_gen(&self) -> u64 {
+        self.relay_low_down_streak_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Atomically verify `(expected_prev, expected_fp, expected_batch_seq, expected_gen)` under
+    /// `relay_low_down_streaks.lock()` BEFORE executing `db_op` (called while holding
+    /// `storage.lock()`, maintaining the strict `storage -> relay_low_down_streaks` lock order),
+    /// then commit `next_streak` with a monotonic tombstone generation AND bump
+    /// `preaccel_health_publish_epoch` on `Ok(true)`.
+    ///
+    /// If the streak was concurrently reset (e.g. lightweight same-endpoint save) or advanced by
+    /// another batch, returns `Ok(RelayStreakTxOutcome::StreakConflict)` WITHOUT executing `db_op`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_commit_relay_streak_transaction<F, E>(
+        &self,
+        relay_id: &str,
+        expected_prev: u32,
+        expected_fp: &str,
+        expected_batch_seq: u64,
+        expected_gen: u64,
+        next_streak: u32,
+        new_fp: &str,
+        new_batch_seq: u64,
+        db_op: F,
+    ) -> Result<RelayStreakTxOutcome, E>
+    where
+        F: FnOnce() -> Result<bool, E>,
+    {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return Ok(RelayStreakTxOutcome::EndpointRejected);
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cur_streak, cur_fp, cur_seq, cur_gen) = guard
+            .get(rid)
+            .map(|e| (e.streak, e.endpoint_fp.as_str(), e.batch_seq, e.generation))
+            .unwrap_or((0, "", 0, 0));
+        if cur_streak != expected_prev
+            || cur_fp != expected_fp
+            || cur_seq != expected_batch_seq
+            || cur_gen != expected_gen
+        {
+            return Ok(RelayStreakTxOutcome::StreakConflict);
+        }
+        if !db_op()? {
+            return Ok(RelayStreakTxOutcome::EndpointRejected);
+        }
+        let next_gen = self.next_relay_low_down_streak_gen();
+        guard.insert(
+            rid.to_string(),
+            RelayModerateDipStreakEntry {
+                streak: next_streak,
+                endpoint_fp: if next_streak == 0 {
+                    String::new()
+                } else {
+                    new_fp.to_string()
+                },
+                batch_seq: if next_streak == 0 { 0 } else { new_batch_seq },
+                generation: next_gen,
+            },
+        );
+        self.bump_preaccel_health_publish_epoch();
+        Ok(RelayStreakTxOutcome::Committed)
+    }
+
+    /// Conditionally commit `next_streak` (bound to `new_fp`, `new_batch_seq`, and a fresh
+    /// monotonic tombstone `generation`) ONLY when the stored entry still matches
+    /// `(expected_prev, expected_fp, expected_batch_seq, expected_gen)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_relay_low_down_streak_if_expected_with_meta(
+        &self,
+        relay_id: &str,
+        expected_prev: u32,
+        expected_fp: &str,
+        expected_batch_seq: u64,
+        expected_gen: u64,
+        next_streak: u32,
+        new_fp: &str,
+        new_batch_seq: u64,
+    ) -> bool {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cur_streak, cur_fp, cur_seq, cur_gen) = guard
+            .get(rid)
+            .map(|e| (e.streak, e.endpoint_fp.as_str(), e.batch_seq, e.generation))
+            .unwrap_or((0, "", 0, 0));
+        if cur_streak != expected_prev
+            || cur_fp != expected_fp
+            || cur_seq != expected_batch_seq
+            || cur_gen != expected_gen
+        {
+            return false;
+        }
+        let next_gen = self.next_relay_low_down_streak_gen();
+        guard.insert(
+            rid.to_string(),
+            RelayModerateDipStreakEntry {
+                streak: next_streak,
+                endpoint_fp: if next_streak == 0 {
+                    String::new()
+                } else {
+                    new_fp.to_string()
+                },
+                batch_seq: if next_streak == 0 { 0 } else { new_batch_seq },
+                generation: next_gen,
+            },
+        );
+        self.bump_preaccel_health_publish_epoch();
+        true
+    }
+
+    /// Conditionally commit `next_streak` for `relay_id` ONLY if the current stored value still
+    /// equals `expected_prev`.
+    #[allow(dead_code)]
+    pub fn set_relay_low_down_streak_if_expected(
+        &self,
+        relay_id: &str,
+        expected_prev: u32,
+        next_streak: u32,
+    ) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur = guard.get(rid).map(|e| e.streak).unwrap_or(0);
+        if cur != expected_prev {
+            return;
+        }
+        let next_gen = self.next_relay_low_down_streak_gen();
+        let entry = guard.entry(rid.to_string()).or_insert_with(|| {
+            RelayModerateDipStreakEntry {
+                streak: 0,
+                endpoint_fp: String::new(),
+                batch_seq: 0,
+                generation: 0,
+            }
+        });
+        entry.streak = next_streak;
+        if next_streak == 0 {
+            entry.endpoint_fp.clear();
+            entry.batch_seq = 0;
+        }
+        entry.generation = next_gen;
+        self.bump_preaccel_health_publish_epoch();
+    }
+
+    /// Increment and return the consecutive moderate one-way low-speed streak (either download-only
+    /// or upload-only `1.0 <= weak < 3.0 && strong >= 3.0`) for `relay_id`.
+    #[allow(dead_code)]
     pub fn increment_relay_low_down_streak(&self, relay_id: &str) -> u32 {
         let rid = relay_id.trim();
         if rid.is_empty() {
@@ -1820,12 +2495,24 @@ impl AppState {
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let count = guard.entry(rid.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
-        *count
+        let next_gen = self.next_relay_low_down_streak_gen();
+        let entry = guard.entry(rid.to_string()).or_insert_with(|| {
+            RelayModerateDipStreakEntry {
+                streak: 0,
+                endpoint_fp: String::new(),
+                batch_seq: 0,
+                generation: 0,
+            }
+        });
+        entry.streak = entry.streak.saturating_add(1);
+        entry.generation = next_gen;
+        self.bump_preaccel_health_publish_epoch();
+        entry.streak
     }
 
-    /// Reset the consecutive moderate download-only low-speed streak for `relay_id`.
+    /// Reset the consecutive moderate one-way low-speed streak for `relay_id`, writing a monotonic
+    /// tombstone generation so an in-flight batch that sampled `(0, "", 0, g0)` before a save/reset
+    /// can NEVER mistake the reset slot for an unchanged pre-save state.
     pub fn reset_relay_low_down_streak(&self, relay_id: &str) {
         let rid = relay_id.trim();
         if rid.is_empty() {
@@ -1835,22 +2522,74 @@ impl AppState {
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.remove(rid);
+        let next_gen = self.next_relay_low_down_streak_gen();
+        guard.insert(
+            rid.to_string(),
+            RelayModerateDipStreakEntry {
+                streak: 0,
+                endpoint_fp: String::new(),
+                batch_seq: 0,
+                generation: next_gen,
+            },
+        );
+        self.bump_preaccel_health_publish_epoch();
     }
 
-    /// Clear all per-relay moderate download-only low-speed streaks.
+    /// Reset the moderate one-way low-speed streak for `relay_id` ONLY when its recorded endpoint
+    /// fingerprint matches `expected_fp` (or is legacy-unscoped), writing a monotonic tombstone
+    /// generation while leaving newer edited-endpoint streaks untouched.
+    pub fn reset_relay_low_down_streak_if_endpoint_matches(
+        &self,
+        relay_id: &str,
+        expected_fp: &str,
+    ) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = guard
+            .get(rid)
+            .is_some_and(|e| e.streak > 0 && (e.endpoint_fp.is_empty() || e.endpoint_fp == expected_fp));
+        if matches {
+            let next_gen = self.next_relay_low_down_streak_gen();
+            guard.insert(
+                rid.to_string(),
+                RelayModerateDipStreakEntry {
+                    streak: 0,
+                    endpoint_fp: String::new(),
+                    batch_seq: 0,
+                    generation: next_gen,
+                },
+            );
+            self.bump_preaccel_health_publish_epoch();
+        }
+    }
+
+    /// Clear all per-relay moderate download-only low-speed streaks (advancing tombstones).
     #[allow(dead_code)]
     pub fn clear_all_relay_low_down_streaks(&self) {
         let mut guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        for entry in guard.values_mut() {
+            if entry.streak > 0 {
+                entry.streak = 0;
+                entry.endpoint_fp.clear();
+                entry.batch_seq = 0;
+                entry.generation = self.next_relay_low_down_streak_gen();
+            }
+        }
+        self.bump_preaccel_health_publish_epoch();
     }
 
-    /// Snapshot relay IDs currently held under first-round moderate download-only debounce
-    /// (`streak > 0`), so failover selectors never promote a debounced backup using its stale
-    /// pre-dip DB baseline to preempt an actively running relay.
+    /// Snapshot relay IDs currently held under first-round moderate one-way low-speed debounce
+    /// (`streak > 0`, either upload-only or download-only), so failover selectors never promote a
+    /// debounced backup using its stale pre-dip DB baseline to preempt an actively running relay.
     pub fn snapshot_active_low_down_debounce_relay_ids(&self) -> HashSet<String> {
         let guard = self
             .relay_low_down_streaks
@@ -1858,18 +2597,155 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .filter_map(|(id, &count)| (count > 0).then(|| id.clone()))
+            .filter_map(|(id, entry)| (entry.streak > 0).then(|| id.clone()))
             .collect()
     }
 
-    /// Record a short-TTL cross-module soft-hold for non-collapsed relays (`>= 1.0 Mbps` both
-    /// ways) from a batch where `>= 2` comparable two-hop relays all missed `>= 3.0 Mbps`.
-    pub fn record_relay_batch_soft_hold(&self, moderate_non_collapsed_relay_ids: HashSet<String>) {
+    fn next_relay_batch_soft_hold_version(&self) -> u64 {
+        self.relay_batch_soft_hold_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Return the current monotonic CAS version token of the batch soft-hold slot (including empty
+    /// slots so concurrent clears/updates are observable even when starting from `None`).
+    pub fn relay_batch_soft_hold_version(&self) -> u64 {
+        self.relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .version
+    }
+
+    /// Conditionally snapshot any existing batch soft-hold AND publish a provisional
+    /// fingerprint-bound hold ONLY when the slot's version still matches `expected_version`
+    /// (taken BEFORE network probing began), preventing a stale batch from transiently reviving
+    /// members cleared or evicted during probing!
+    pub fn swap_provisional_relay_batch_soft_hold_if_version(
+        &self,
+        expected_version: u64,
+        moderate_non_collapsed_relays: HashMap<String, String>,
+    ) -> Option<(Option<RelayBatchSoftHoldState>, u64)> {
         let mut guard = self
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        record_relay_batch_soft_hold_into(&mut guard, moderate_non_collapsed_relay_ids, Instant::now());
+        if guard.version != expected_version {
+            return None;
+        }
+        let prev = guard.state.clone();
+        if moderate_non_collapsed_relays.is_empty() {
+            return Some((prev, guard.version));
+        }
+        let version = self.next_relay_batch_soft_hold_version();
+        record_relay_batch_soft_hold_into(
+            &mut guard.state,
+            moderate_non_collapsed_relays,
+            version,
+            Instant::now(),
+        );
+        guard.version = version;
+        Some((prev, version))
+    }
+
+    /// Atomically snapshot any existing batch soft-hold AND publish a provisional fingerprint-bound
+    /// hold under a single lock acquisition, returning `(prev_snapshot, new_version)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn swap_provisional_relay_batch_soft_hold(
+        &self,
+        moderate_non_collapsed_relays: HashMap<String, String>,
+    ) -> (Option<RelayBatchSoftHoldState>, u64) {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = guard.state.clone();
+        if moderate_non_collapsed_relays.is_empty() {
+            return (prev, guard.version);
+        }
+        let version = self.next_relay_batch_soft_hold_version();
+        record_relay_batch_soft_hold_into(
+            &mut guard.state,
+            moderate_non_collapsed_relays,
+            version,
+            Instant::now(),
+        );
+        guard.version = version;
+        (prev, version)
+    }
+
+    /// Conditionally publish a final fingerprint-bound batch soft-hold ONLY when the slot's
+    /// monotonic version still equals `expected_version`, preventing a slower maintenance batch from
+    /// resurrecting members concurrently evicted or cleared by watchdog/bench!
+    pub fn commit_relay_batch_soft_hold_if_version(
+        &self,
+        expected_version: u64,
+        moderate_non_collapsed_relays: HashMap<String, String>,
+    ) -> bool {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.version != expected_version {
+            return false;
+        }
+        let version = self.next_relay_batch_soft_hold_version();
+        record_relay_batch_soft_hold_into(
+            &mut guard.state,
+            moderate_non_collapsed_relays,
+            version,
+            Instant::now(),
+        );
+        guard.version = version;
+        true
+    }
+
+    /// Conditionally clear the active batch soft-hold ONLY when the slot's monotonic version still
+    /// equals `expected_version`.
+    pub fn clear_relay_batch_soft_hold_if_version(&self, expected_version: u64) -> bool {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.version != expected_version {
+            return false;
+        }
+        let version = self.next_relay_batch_soft_hold_version();
+        clear_relay_batch_soft_hold_into(&mut guard.state);
+        guard.version = version;
+        true
+    }
+
+    /// Record a short-TTL cross-module soft-hold bound to per-relay endpoint fingerprints.
+    pub fn record_relay_batch_soft_hold_with_fps(
+        &self,
+        moderate_non_collapsed_relays: HashMap<String, String>,
+    ) -> u64 {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let version = self.next_relay_batch_soft_hold_version();
+        record_relay_batch_soft_hold_into(
+            &mut guard.state,
+            moderate_non_collapsed_relays,
+            version,
+            Instant::now(),
+        );
+        guard.version = version;
+        version
+    }
+
+    /// Record a short-TTL cross-module soft-hold for non-collapsed relays (unscoped fingerprint
+    /// convenience wrapper used by manual benchmarks and tests).
+    pub fn record_relay_batch_soft_hold(
+        &self,
+        moderate_non_collapsed_relay_ids: HashSet<String>,
+    ) -> u64 {
+        let map = moderate_non_collapsed_relay_ids
+            .into_iter()
+            .map(|id| (id, String::new()))
+            .collect();
+        self.record_relay_batch_soft_hold_with_fps(map)
     }
 
     /// Clear any active batch soft-hold (e.g. once a fresh bidirectionally healthy relay is proved).
@@ -1878,50 +2754,141 @@ impl AppState {
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        clear_relay_batch_soft_hold_into(&mut guard);
+        let version = self.next_relay_batch_soft_hold_version();
+        clear_relay_batch_soft_hold_into(&mut guard.state);
+        guard.version = version;
     }
 
-    /// Evict a single relay from the active batch soft-hold (e.g. after hard `0.0/0.0` failure).
+    /// Evict a single relay from the active batch soft-hold (e.g. after hard `0.0/0.0` failure or
+    /// live blackhole), advancing `version` whenever an entry is removed OR whenever an active
+    /// provisional/live hold is present (preventing an in-flight batch rollback from resurrecting a
+    /// freshly evicted out-of-batch member from `prev_soft_hold`!).
     pub fn remove_relay_from_batch_soft_hold(&self, relay_id: &str) {
         let mut guard = self
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        remove_relay_from_batch_soft_hold_into(&mut guard, relay_id);
+        let had_active = guard.state.is_some();
+        let removed = remove_relay_from_batch_soft_hold_into(&mut guard.state, relay_id, None);
+        if removed || had_active {
+            let next_ver = self.next_relay_batch_soft_hold_version();
+            if let Some(state) = guard.state.as_mut() {
+                state.version = next_ver;
+            }
+            guard.version = next_ver;
+        }
     }
 
-    /// Snapshot the full active batch soft-hold state (used for transactional rollback if a
-    /// pre-published provisional hold is invalidated after conditional SQL writes).
+    /// Evict a single relay from the active batch soft-hold ONLY when its recorded endpoint
+    /// fingerprint matches `expected_fp` (or is legacy-unscoped), advancing `version` on removal
+    /// or when an active hold exists so concurrent rollbacks cannot resurrect evicted members.
+    pub fn remove_relay_from_batch_soft_hold_if_endpoint_matches(
+        &self,
+        relay_id: &str,
+        expected_fp: &str,
+    ) {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let had_active = guard.state.is_some();
+        let removed =
+            remove_relay_from_batch_soft_hold_into(&mut guard.state, relay_id, Some(expected_fp));
+        if removed || had_active {
+            let next_ver = self.next_relay_batch_soft_hold_version();
+            if let Some(state) = guard.state.as_mut() {
+                state.version = next_ver;
+            }
+            guard.version = next_ver;
+        }
+    }
+
+    /// Snapshot the full active batch soft-hold state.
+    #[allow(dead_code)]
     pub fn snapshot_relay_batch_soft_hold_state(&self) -> Option<RelayBatchSoftHoldState> {
         let guard = self
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.clone()
+        guard.state.clone()
     }
 
-    /// Restore a previously snapshotted batch soft-hold state (filtering out any already-expired
-    /// hold) when a provisional pre-publish must be rolled back without clobbering prior holds.
-    pub fn restore_relay_batch_soft_hold_state(
+    /// Conditionally restore a previously snapshotted batch soft-hold state ONLY when the current
+    /// slot still holds `expected_version` (our untouched provisional publication), preventing a
+    /// stale batch rollback from clobbering a concurrent writer OR resurrecting a member evicted by
+    /// the watchdog during our batch!
+    pub fn restore_relay_batch_soft_hold_state_if_version(
         &self,
+        expected_version: u64,
         prev: Option<RelayBatchSoftHoldState>,
         max_age: Duration,
-    ) {
+    ) -> bool {
         let now = Instant::now();
         let mut guard = self
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *guard = prev.filter(|s| now.saturating_duration_since(s.recorded_at) <= max_age);
+        if guard.version != expected_version {
+            return false;
+        }
+        let next_ver = self.next_relay_batch_soft_hold_version();
+        guard.state = prev
+            .filter(|s| {
+                now.saturating_duration_since(s.recorded_at) <= max_age
+                    && !s.moderate_non_collapsed_relays.is_empty()
+            })
+            .map(|mut s| {
+                s.version = next_ver;
+                s
+            });
+        guard.version = next_ver;
+        true
     }
 
     /// Snapshot relay IDs protected by a fresh (`<= max_age`) batch soft-hold.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn snapshot_relay_batch_soft_hold_ids(&self, max_age: Duration) -> HashSet<String> {
         let guard = self
             .relay_batch_soft_hold
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        snapshot_relay_batch_soft_hold_ids_from(&guard, max_age, Instant::now())
+        snapshot_relay_batch_soft_hold_ids_from(&guard.state, max_age, Instant::now())
+    }
+
+    /// Snapshot relay IDs protected by a fresh (`<= max_age`) batch soft-hold whose stored endpoint
+    /// fingerprint still matches the live `relays` slice (or is legacy-unscoped), ensuring edited
+    /// relay endpoints never inherit stale soft-hold protection from an older generation!
+    pub fn snapshot_relay_batch_soft_hold_ids_for_relays(
+        &self,
+        relays: &[catcloud_core::models::PreAccelRelay],
+        max_age: Duration,
+    ) -> HashSet<String> {
+        let guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let Some(state) = guard.state.as_ref() else {
+            return HashSet::new();
+        };
+        if now.saturating_duration_since(state.recorded_at) > max_age {
+            return HashSet::new();
+        }
+        let live_fps: HashMap<&str, String> = relays
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (r.id.as_str(), preaccel_relay_endpoint_fingerprint(r)))
+            .collect();
+        state
+            .moderate_non_collapsed_relays
+            .iter()
+            .filter(|(rid, stored_fp)| {
+                live_fps
+                    .get(rid.as_str())
+                    .is_some_and(|live_fp| stored_fp.is_empty() || stored_fp.as_str() == live_fp.as_str())
+            })
+            .map(|(rid, _)| rid.clone())
+            .collect()
     }
 
     /// Signal `pool_maintenance` to run an expedited real domestic relay speed recovery check
@@ -2706,13 +3673,15 @@ impl AppState {
             .filter(|&v| v > 0)
     }
 
+    /// Attach background telemetry streams (`/traffic`, `/memory`, `/logs`), returning `true`
+    /// ONLY when `MihomoStreamClient` was constructed and the spawned handle was stored.
     pub fn attach_streams(
         &self,
         controller_host: &str,
         controller_port: u16,
         secret: &str,
         log_level: CoreLogLevel,
-    ) {
+    ) -> bool {
         self.stop_streams();
         if let Ok(mut guard) = self.last_log_level.write() {
             *guard = log_level.clone();
@@ -2724,8 +3693,11 @@ impl AppState {
                 .spawn_background_streams(log_level, Arc::clone(&self.telemetry));
             if let Ok(mut guard) = self.stream_session.lock() {
                 *guard = Some(session);
+                return true;
             }
+            session.stop();
         }
+        false
     }
 
     pub fn set_resource_dir(&self, dir: Option<PathBuf>) {
@@ -2817,6 +3789,13 @@ impl AppState {
                 handle.stop();
             }
         }
+    }
+
+    pub fn has_attached_streams(&self) -> bool {
+        self.stream_session
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
     }
 
     pub fn record_node_health_probe(
@@ -4029,15 +5008,17 @@ pub(in crate::commands) fn percent_encode_query_value(raw: &str) -> String {
 
 fn record_relay_batch_soft_hold_into(
     slot: &mut Option<RelayBatchSoftHoldState>,
-    moderate_non_collapsed_relay_ids: HashSet<String>,
+    moderate_non_collapsed_relays: HashMap<String, String>,
+    version: u64,
     now: Instant,
 ) {
-    if moderate_non_collapsed_relay_ids.is_empty() {
+    if moderate_non_collapsed_relays.is_empty() {
         *slot = None;
     } else {
         *slot = Some(RelayBatchSoftHoldState {
+            version,
             recorded_at: now,
-            moderate_non_collapsed_relay_ids,
+            moderate_non_collapsed_relays,
         });
     }
 }
@@ -4046,20 +5027,33 @@ fn clear_relay_batch_soft_hold_into(slot: &mut Option<RelayBatchSoftHoldState>) 
     *slot = None;
 }
 
+/// Remove `relay_id` (optionally scoped to `expected_fp`). Returns `true` when an entry was
+/// actually removed so callers advance `version` monotonically.
 fn remove_relay_from_batch_soft_hold_into(
     slot: &mut Option<RelayBatchSoftHoldState>,
     relay_id: &str,
-) {
+    expected_fp: Option<&str>,
+) -> bool {
     let rid = relay_id.trim();
     if rid.is_empty() {
-        return;
+        return false;
     }
-    if let Some(state) = slot.as_mut() {
-        state.moderate_non_collapsed_relay_ids.remove(rid);
-        if state.moderate_non_collapsed_relay_ids.is_empty() {
-            *slot = None;
-        }
+    let Some(state) = slot.as_mut() else {
+        return false;
+    };
+    let should_remove = match (state.moderate_non_collapsed_relays.get(rid), expected_fp) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(stored_fp), Some(exp_fp)) => stored_fp.is_empty() || stored_fp == exp_fp,
+    };
+    if !should_remove {
+        return false;
     }
+    state.moderate_non_collapsed_relays.remove(rid);
+    if state.moderate_non_collapsed_relays.is_empty() {
+        *slot = None;
+    }
+    true
 }
 
 fn snapshot_relay_batch_soft_hold_ids_from(
@@ -4069,7 +5063,7 @@ fn snapshot_relay_batch_soft_hold_ids_from(
 ) -> HashSet<String> {
     match slot.as_ref() {
         Some(state) if now.saturating_duration_since(state.recorded_at) <= max_age => {
-            state.moderate_non_collapsed_relay_ids.clone()
+            state.moderate_non_collapsed_relays.keys().cloned().collect()
         }
         _ => HashSet::new(),
     }
@@ -4244,14 +5238,17 @@ mod tests {
         let t0 = Instant::now();
         let mut slot: Option<RelayBatchSoftHoldState> = None;
 
-        // Recording an empty set leaves slot as None.
-        record_relay_batch_soft_hold_into(&mut slot, HashSet::new(), t0);
+        // Recording an empty map leaves slot as None.
+        record_relay_batch_soft_hold_into(&mut slot, HashMap::new(), 0, t0);
         assert!(slot.is_none());
 
-        // Recording non-empty set stores state and snapshots cleanly within TTL (inclusive boundary).
+        // Recording non-empty map stores state and snapshots cleanly within TTL (inclusive boundary).
         record_relay_batch_soft_hold_into(
             &mut slot,
-            ["r1", "r2"].into_iter().map(str::to_string).collect(),
+            [("r1".to_string(), "fp1".to_string()), ("r2".to_string(), "fp2".to_string())]
+                .into_iter()
+                .collect(),
+            1,
             t0,
         );
         let at_exact_ttl = snapshot_relay_batch_soft_hold_ids_from(
@@ -4269,21 +5266,27 @@ mod tests {
         );
         assert!(expired.is_empty());
 
-        // Blank/whitespace removal is a no-op; removing "r1" retains "r2"; removing last clears to None.
-        remove_relay_from_batch_soft_hold_into(&mut slot, "   ");
-        assert_eq!(slot.as_ref().unwrap().moderate_non_collapsed_relay_ids.len(), 2);
-        remove_relay_from_batch_soft_hold_into(&mut slot, "r1");
+        // Blank/whitespace or wrong-fp removal is a no-op; removing "r1" retains "r2"; removing last clears to None.
+        assert!(!remove_relay_from_batch_soft_hold_into(&mut slot, "   ", None));
+        assert!(!remove_relay_from_batch_soft_hold_into(&mut slot, "r1", Some("fp-wrong")));
+        assert_eq!(slot.as_ref().unwrap().moderate_non_collapsed_relays.len(), 2);
+        assert!(remove_relay_from_batch_soft_hold_into(&mut slot, "r1", Some("fp1")));
         let after_evict = snapshot_relay_batch_soft_hold_ids_from(
             &slot,
             RELAY_BATCH_SOFT_HOLD_TTL,
             t0 + Duration::from_secs(10),
         );
         assert!(!after_evict.contains("r1") && after_evict.contains("r2"));
-        remove_relay_from_batch_soft_hold_into(&mut slot, "r2");
+        assert!(remove_relay_from_batch_soft_hold_into(&mut slot, "r2", None));
         assert!(slot.is_none(), "evicting final relay must reset slot to None");
 
         // Explicit clear wipes populated slot.
-        record_relay_batch_soft_hold_into(&mut slot, ["r3".to_string()].into_iter().collect(), t0);
+        record_relay_batch_soft_hold_into(
+            &mut slot,
+            [("r3".to_string(), "fp3".to_string())].into_iter().collect(),
+            2,
+            t0,
+        );
         assert!(slot.is_some());
         clear_relay_batch_soft_hold_into(&mut slot);
         assert!(slot.is_none());
@@ -4422,6 +5425,410 @@ mod tests {
         assert_eq!(
             preaccel_exit_entry_host_key(&fqdn_node).as_deref(),
             Some("hk-ip4.example.com:14000")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preaccel_grace_reads_never_delete_other_sessions_and_dedup_before_eviction() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-grace-session-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        let id_s2 = state
+            .record_preaccel_soft_failover_grace(
+                2,
+                "Relay-SH".to_string(),
+                "Relay-HZ".to_string(),
+            )
+            .expect("session 2 soft grace");
+        // Reading with an older session_id MUST NOT destroy session 2's live grace!
+        assert!(state
+            .snapshot_active_preaccel_smooth_return_graces(1, Instant::now())
+            .is_empty());
+        assert!(!state.is_relay_protected_by_smooth_return_grace(1, "Relay-SH", Instant::now()));
+        let s2_live = state.snapshot_active_preaccel_smooth_return_graces(2, Instant::now());
+        assert_eq!(s2_live.len(), 1);
+        assert_eq!(s2_live[0].id, id_s2);
+        assert!(s2_live[0].is_soft_degraded_failover);
+        assert_eq!(s2_live[0].grace_duration, PREACCEL_SOFT_FAILOVER_GRACE_DURATION);
+
+        // Session-scoped relay removal MUST NOT remove other sessions or unrelated relays.
+        state.remove_preaccel_smooth_return_graces_for_relays_in_session(
+            1,
+            &["Relay-SH".to_string()],
+        );
+        assert!(state.is_relay_protected_by_smooth_return_grace(2, "Relay-SH", Instant::now()));
+
+        // Fill up to capacity and repeat the same departed relay: must evict duplicate first,
+        // preserving unrelated relays' active grace windows.
+        for idx in 1..PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES {
+            let _ = state.record_preaccel_soft_failover_grace(
+                2,
+                format!("Relay-Other-{idx}"),
+                "Relay-HZ".to_string(),
+            );
+        }
+        let id_dup = state
+            .record_preaccel_soft_failover_grace(
+                2,
+                "Relay-SH".to_string(),
+                "Relay-TX".to_string(),
+            )
+            .expect("dedup slot");
+        let after_dup = state.snapshot_active_preaccel_smooth_return_graces(2, Instant::now());
+        assert_eq!(after_dup.len(), PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES);
+        assert!(after_dup.iter().any(|g| g.id == id_dup && g.new_relay_name == "Relay-TX"));
+        assert!(
+            after_dup.iter().any(|g| g.departed_relay_name == "Relay-Other-1"),
+            "repeating an already-graced relay must replace its own slot instead of evicting unrelated relays"
+        );
+
+        // Reserved (unconfirmed) grace MUST survive `remove_confirmed_preaccel_graces_for_relays_in_session`
+        // (Hold observing pre-switch active carrier) and block narrow stale-peer bypass!
+        let t_before = Instant::now();
+        let res_id = state
+            .reserve_preaccel_soft_failover_grace(
+                3,
+                "Relay-PreSwitch".to_string(),
+                "Relay-Backup".to_string(),
+            )
+            .expect("session 3 reserve");
+        // Late write from older session 2 MUST NOT wipe session 3's reservation or enter the table,
+        // EVEN AFTER session 3 clears its table (monotonic session watermark)!
+        assert!(
+            state
+                .record_preaccel_soft_failover_grace(
+                    2,
+                    "Relay-Old".to_string(),
+                    "Relay-HZ".to_string(),
+                )
+                .is_none(),
+            "stale older session write must be rejected"
+        );
+        state.remove_confirmed_preaccel_graces_for_relays_in_session(
+            3,
+            &["Relay-PreSwitch".to_string()],
+        );
+        assert!(
+            state.is_relay_protected_by_smooth_return_grace(3, "Relay-PreSwitch", Instant::now()),
+            "Hold retiring confirmed graces MUST NOT delete an in-flight unconfirmed reservation"
+        );
+        assert!(state.has_concurrent_or_unconfirmed_grace_for_relay(
+            3,
+            "Relay-PreSwitch",
+            t_before,
+            Instant::now()
+        ));
+        assert!(state.confirm_preaccel_smooth_return_grace(res_id, Some("Relay-Confirmed")));
+        // P1-2 regression: retiring confirmed graces with an earlier `observed_at` MUST NOT delete
+        // a newly confirmed grace whose `started_at >= observed_at`!
+        state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+            3,
+            &["Relay-PreSwitch".to_string()],
+            t_before,
+        );
+        assert!(
+            state.is_relay_protected_by_smooth_return_grace(3, "Relay-PreSwitch", Instant::now()),
+            "Hold with stale pre-switch observation timestamp must NOT delete a newer confirmed grace"
+        );
+        state.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+            3,
+            &["Relay-PreSwitch".to_string()],
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(
+            !state.is_relay_protected_by_smooth_return_grace(3, "Relay-PreSwitch", Instant::now()),
+            "fresh observation strictly after confirmed grace cleanly retires departed grace"
+        );
+        // Empty table STILL rejects older session 2 via monotonic watermark!
+        assert!(
+            state
+                .record_preaccel_soft_failover_grace(
+                    2,
+                    "Relay-Old-Empty".to_string(),
+                    "Relay-HZ".to_string(),
+                )
+                .is_none(),
+            "monotonic session watermark must still reject older session even when table is empty"
+        );
+
+        // P2-G regression: reserving & confirming a 5m soft grace on top of an existing confirmed
+        // 30m window MUST preserve the original 30m window AND MUST NOT silently extend its
+        // absolute `expires_at` deadline!
+        let long_id = state
+            .record_preaccel_smooth_return_grace(
+                4,
+                "Relay-Long30m".to_string(),
+                "Relay-P1".to_string(),
+            )
+            .expect("long 30m grace");
+        let orig_long_expires = state
+            .snapshot_active_preaccel_smooth_return_graces(4, Instant::now())
+            .into_iter()
+            .find(|g| g.id == long_id)
+            .unwrap()
+            .expires_at;
+        for idx in 0..PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES {
+            let _ = state.record_preaccel_soft_failover_grace(
+                4,
+                format!("Relay-Unrelated-{idx}"),
+                "Relay-P1".to_string(),
+            );
+        }
+        let temp_res_id = state
+            .reserve_preaccel_soft_failover_grace(
+                4,
+                "Relay-Long30m".to_string(),
+                "Relay-P2".to_string(),
+            )
+            .expect("overlapping reserve");
+        assert!(state.confirm_preaccel_smooth_return_grace(temp_res_id, Some("Relay-P2")));
+        let s4_after_confirm = state.snapshot_active_preaccel_smooth_return_graces(4, Instant::now());
+        let long_entry = s4_after_confirm.iter().find(|g| g.id == long_id).unwrap();
+        assert_eq!(long_entry.expires_at, orig_long_expires);
+        let short_entry = s4_after_confirm.iter().find(|g| g.id == temp_res_id).unwrap();
+        assert!(short_entry.is_soft_degraded_failover);
+        assert_eq!(short_entry.grace_duration, PREACCEL_SOFT_FAILOVER_GRACE_DURATION);
+        state.remove_preaccel_smooth_return_grace(temp_res_id);
+        let s4_after = state.snapshot_active_preaccel_smooth_return_graces(4, Instant::now());
+        assert!(
+            s4_after.iter().any(|g| g.id == long_id && !g.is_soft_degraded_failover),
+            "revoking an overlapping reservation must NEVER destroy an earlier confirmed 30m window"
+        );
+        assert!(
+            s4_after.iter().any(|g| g.departed_relay_name == "Relay-Unrelated-0"),
+            "exceeding soft capacity must NEVER evict unrelated active grace windows"
+        );
+
+        // P2-I regression: single-member soft-hold eviction MUST advance `version` so a stale
+        // batch rollback can NEVER resurrect an evicted collapsed member, and endpoint-scoped
+        // eviction must spare a new endpoint reusing the same relay ID.
+        let (prev_none, v1) = state.swap_provisional_relay_batch_soft_hold(HashMap::from([
+            ("r1".to_string(), "fp-a".to_string()),
+            ("r2".to_string(), "fp-b".to_string()),
+        ]));
+        assert!(prev_none.is_none() && v1 > 0);
+        // Watchdog evicts collapsed r1 while r2 remains: version MUST advance!
+        state.remove_relay_from_batch_soft_hold("r1");
+        assert!(
+            !state.restore_relay_batch_soft_hold_state_if_version(
+                v1,
+                Some(RelayBatchSoftHoldState {
+                    version: 99,
+                    recorded_at: Instant::now(),
+                    moderate_non_collapsed_relays: HashMap::from([("r1".to_string(), "fp-a".to_string())]),
+                }),
+                RELAY_BATCH_SOFT_HOLD_TTL,
+            ),
+            "single-member eviction must advance version so stale rollback cannot resurrect evicted relay"
+        );
+        state.remove_relay_from_batch_soft_hold_if_endpoint_matches("r2", "fp-old");
+        assert!(
+            state
+                .snapshot_relay_batch_soft_hold_ids(RELAY_BATCH_SOFT_HOLD_TTL)
+                .contains("r2"),
+            "mismatched old endpoint fingerprint must NOT evict fresh soft-hold member"
+        );
+        state.remove_relay_from_batch_soft_hold_if_endpoint_matches("r2", "fp-b");
+        assert!(
+            state
+                .snapshot_relay_batch_soft_hold_ids(RELAY_BATCH_SOFT_HOLD_TTL)
+                .is_empty()
+        );
+
+        // P2-H regression: monotonic tombstone generation catches `0 -> 1 -> 0` ABA and lightweight
+        // same-endpoint resets before DB write via `try_commit_relay_streak_transaction`.
+        let (s0, fp0, seq0, gen0) = state.peek_relay_low_down_streak_entry("r-aba");
+        assert_eq!((s0, fp0.as_str(), seq0, gen0), (0, "", 0, 0));
+        // Concurrent lightweight save resets streak even though streak was already 0 -> tombstone gen advances!
+        state.reset_relay_low_down_streak("r-aba");
+        let tx_conflict = state
+            .try_commit_relay_streak_transaction(
+                "r-aba",
+                s0,
+                &fp0,
+                seq0,
+                gen0,
+                1,
+                "fp-v1",
+                10,
+                || Ok::<bool, ()>(true),
+            )
+            .unwrap();
+        assert_eq!(
+            tx_conflict,
+            RelayStreakTxOutcome::StreakConflict,
+            "tombstone generation must reject stale batch before executing DB write"
+        );
+        let (s1, fp1, seq1, gen1) = state.peek_relay_low_down_streak_entry("r-aba");
+        assert!(gen1 > gen0 && s1 == 0);
+        let epoch_before = state.preaccel_health_publish_epoch();
+        let tx_ok = state
+            .try_commit_relay_streak_transaction(
+                "r-aba",
+                s1,
+                &fp1,
+                seq1,
+                gen1,
+                1,
+                "fp-v1",
+                10,
+                || Ok::<bool, ()>(true),
+            )
+            .unwrap();
+        assert_eq!(tx_ok, RelayStreakTxOutcome::Committed);
+        assert!(state.preaccel_health_publish_epoch() > epoch_before);
+        state.reset_relay_low_down_streak_if_endpoint_matches("r-aba", "fp-old");
+        assert_eq!(
+            state.peek_relay_low_down_streak("r-aba"),
+            1,
+            "mismatched old endpoint fingerprint must NOT clear fresh streak"
+        );
+        state.reset_relay_low_down_streak_if_endpoint_matches("r-aba", "fp-v1");
+        assert_eq!(state.peek_relay_low_down_streak("r-aba"), 0);
+        assert!(
+            state.peek_relay_low_down_streak_entry("r-aba").3 > gen1,
+            "reset must preserve monotonic tombstone generation"
+        );
+
+        // R6 regressions:
+        // 1. `advance_preaccel_smooth_return_grace_session_floor` rejects late older-session writes
+        //    even when the grace table is empty; `confirm_preaccel_smooth_return_grace` rejects
+        //    already-expired reservations and stays idempotent on already-confirmed entries.
+        state.clear_preaccel_smooth_return_grace();
+        state.advance_preaccel_smooth_return_grace_session_floor(20);
+        assert!(
+            state
+                .reserve_preaccel_soft_failover_grace(19, "Old-Relay".into(), "New-Relay".into())
+                .is_none(),
+            "superseded session write must fail immediately after empty-table session floor advance"
+        );
+        let live_gid = state
+            .reserve_preaccel_soft_failover_grace(20, "Live-Relay".into(), "Target-Relay".into())
+            .expect("current session reservation must succeed");
+        assert!(state.confirm_preaccel_smooth_return_grace(live_gid, Some("Target-Relay")));
+        let first_deadline = state
+            .snapshot_active_preaccel_smooth_return_graces(20, Instant::now())
+            .into_iter()
+            .find(|g| g.id == live_gid)
+            .expect("confirmed grace present")
+            .expires_at;
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(state.confirm_preaccel_smooth_return_grace(live_gid, Some("Target-Relay")));
+        let second_deadline = state
+            .snapshot_active_preaccel_smooth_return_graces(20, Instant::now())
+            .into_iter()
+            .find(|g| g.id == live_gid)
+            .expect("confirmed grace still present")
+            .expires_at;
+        assert_eq!(
+            first_deadline, second_deadline,
+            "re-confirming an already-confirmed grace must stay idempotent without extending deadline"
+        );
+        let expired_gid = state
+            .reserve_preaccel_soft_failover_grace(20, "Exp-Relay".into(), "Target-Relay".into())
+            .expect("reserve exp grace");
+        {
+            let mut guard = state.preaccel_smooth_return_grace.lock().unwrap();
+            let e = guard.iter_mut().find(|g| g.id == expired_gid).unwrap();
+            e.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(
+            !state.confirm_preaccel_smooth_return_grace(expired_gid, Some("Target-Relay")),
+            "confirm_preaccel_smooth_return_grace MUST reject & prune an already-expired reservation"
+        );
+
+        // 2. Versioned soft-hold CAS (including empty-slot token!) & live fingerprint consumption:
+        state.clear_relay_batch_soft_hold();
+        let empty_tok = state.relay_batch_soft_hold_version();
+        let mut r_live = catcloud_core::models::PreAccelRelay {
+            id: "r-fp".into(),
+            name: "FP-Relay".into(),
+            server: "fp-test.example.invalid".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let fp_v1 = preaccel_relay_endpoint_fingerprint(&r_live);
+        assert!(state.commit_relay_batch_soft_hold_if_version(
+            empty_tok,
+            HashMap::from([("r-fp".to_string(), fp_v1.clone())]),
+        ));
+        // Concurrent update invalidates old empty token so stale clear/commit cannot clobber it!
+        assert!(!state.clear_relay_batch_soft_hold_if_version(empty_tok));
+        assert!(
+            state
+                .snapshot_relay_batch_soft_hold_ids_for_relays(&[r_live.clone()], RELAY_BATCH_SOFT_HOLD_TTL)
+                .contains("r-fp")
+        );
+        // Editing the relay endpoint changes its live fingerprint -> old soft-hold no longer matches!
+        r_live.port = 8443;
+        assert!(
+            !state
+                .snapshot_relay_batch_soft_hold_ids_for_relays(&[r_live], RELAY_BATCH_SOFT_HOLD_TTL)
+                .contains("r-fp"),
+            "edited relay endpoint MUST NOT inherit soft-hold protection from previous fingerprint"
+        );
+
+        // 3. Per-relay monotonic metric row versions `(throughput_ver, rtt_ver)` + shared ChainRuntime epoch:
+        let rv0 = state.snapshot_relay_health_row_version("r-ver");
+        let ep0 = state.preaccel_health_publish_epoch();
+        state.bump_relay_health_row_version("r-ver", false, true);
+        let rv1 = state.snapshot_relay_health_row_version("r-ver");
+        assert_eq!(rv1.0, rv0.0);
+        assert!(rv1.1 > rv0.1);
+        assert!(state.preaccel_health_publish_epoch() > ep0);
+        let ep1 = state.preaccel_health_publish_epoch();
+        state.chain_runtime.update_relay_selection(
+            Some("Relay-X".into()),
+            false,
+            true,
+            &["Relay-Dead".into()],
+            Duration::from_secs(180),
+        );
+        assert!(
+            state.preaccel_health_publish_epoch() > ep1,
+            "ChainRuntime::update_relay_selection must atomically advance AppState health epoch"
+        );
+
+        // R7 regressions (P2-I & P2-2):
+        // 4. Pre-probe provisional soft-hold CAS rejects stale provisional publication after a
+        //    concurrent clear/eviction, and evicting an out-of-batch relay still advances version!
+        state.clear_relay_batch_soft_hold();
+        let pre_probe_ver = state.relay_batch_soft_hold_version();
+        state.clear_relay_batch_soft_hold();
+        assert!(
+            state
+                .swap_provisional_relay_batch_soft_hold_if_version(
+                    pre_probe_ver,
+                    HashMap::from([("r-stale".to_string(), "fp-stale".to_string())]),
+                )
+                .is_none(),
+            "stale pre-probe version MUST NOT transiently publish provisional soft-hold"
+        );
+        let live_ver = state.relay_batch_soft_hold_version();
+        let (_, prov_ver) = state
+            .swap_provisional_relay_batch_soft_hold_if_version(
+                live_ver,
+                HashMap::from([("r-in-batch".to_string(), "fp-in".to_string())]),
+            )
+            .expect("current version provisional swap succeeds");
+        state.remove_relay_from_batch_soft_hold("r-out-of-batch");
+        assert!(
+            !state.restore_relay_batch_soft_hold_state_if_version(
+                prov_ver,
+                None,
+                RELAY_BATCH_SOFT_HOLD_TTL,
+            ),
+            "evicting an out-of-batch relay while a hold is active must bump version so stale rollback cannot resurrect it"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

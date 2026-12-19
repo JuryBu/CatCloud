@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use catcloud_core::paths::AppPaths;
@@ -51,6 +52,8 @@ pub(crate) struct LivePreAccelRelayGuidance {
     pub(crate) active_relay_name: Option<String>,
     /// Relays confirmed hard-broken (`delay_ms == None` or `e2e_blackhole`).
     pub(crate) hard_unhealthy_relay_names: HashSet<String>,
+    /// Relays currently showing live high latency (`>= PREACCEL_GUARD_HIGH_LATENCY_MS`).
+    pub(crate) high_latency_relay_names: HashSet<String>,
     /// Relays flagged throughput-degraded only (still live on 204 and not E2E-blackholed).
     pub(crate) soft_degraded_relay_names: HashSet<String>,
 }
@@ -60,6 +63,8 @@ struct RelaySample {
     name: String,
     delay_ms: Option<u64>,
     throughput_degraded: bool,
+    #[serde(default)]
+    throughput_collapsed: bool,
     e2e_blackhole: bool,
     #[serde(default)]
     probe_unknown: bool,
@@ -499,22 +504,179 @@ impl Incidents {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct PendingSelectorInhibit {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSelectorInhibit {
+    pub attempt_id: u64,
+    pub expected_target: String,
+    pub departed_relay_name: String,
     pub entry_key: String,
     pub relay_dial_keys: Vec<String>,
     pub recorded_at: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PendingSelectorOrigin {
+    #[default]
+    GuardSwitch,
+    GuardRestore,
+    CtrlReload,
+    /// Control-plane settlement for an unowned external landing (e.g. `EmergencyPinReadback::LandedOther`):
+    /// reconciles ONLY caller-owned soft graces and hard-drain entries; NEVER claims automatic
+    /// `degraded_to_direct_by_guard` or `pinned_backup_by_guard`, NEVER mints a new ownership seq,
+    /// and NEVER performs global grace clearing.
+    CtrlUnownedSettlement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnedPendingGrace {
+    pub departed_relay_name: String,
+    pub grace_id: u64,
+    pub is_soft_degraded_failover: bool,
+    /// Optional 7-column endpoint fingerprint at reservation time so overlapping soft/hard
+    /// classifications reconcile by endpoint identity rather than bare display name.
+    pub dial_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingHardDrainEntry {
+    pub relay_name: String,
+    /// True ONLY when this relay was positively confirmed carrying active global traffic BEFORE
+    /// this switch/reload attempt (so it is eligible to count as a departed global egress in
+    /// storm attribution). Inactive configured hard candidates stay `false`.
+    pub was_active_before: bool,
+    pub observed_at: Instant,
+    pub dial_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RestorePriorDirectKind {
+    #[default]
+    None,
+    GuardOuterDirect,
+    ManualOuterDirect,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingSelectorPlan {
+    pub attempt_id: u64,
+    pub origin: PendingSelectorOrigin,
+    /// Monotonic guard ownership sequence captured when this selector write was initiated so
+    /// `reconcile_selector` NEVER lets a stale pre-manual plan claim automatic DIRECT/pin
+    /// ownership or reconstruct revoked graces after a newer explicit user/CLI selection.
+    pub origin_ownership_seq: u64,
+    /// Per-attempt return inhibitions strictly bound to their original `(attempt_id,
+    /// expected_target, departed_relay_name)` — NEVER rebound onto a newer overlapping target!
+    pub inhibitions: Vec<PendingSelectorInhibit>,
+    pub owned_graces: Vec<OwnedPendingGrace>,
+    /// Deferred hard-drain entries carrying explicit pre-switch active carrier provenance,
+    /// freshness timestamp, and dial fingerprint; re-authorized against live DB/runtime/affinity
+    /// during reconciliation and settled via the independent bounded drain debt slot on retry.
+    pub hard_drain_entries: Vec<PendingHardDrainEntry>,
+    /// Pre-switch DIRECT provenance so immediate and delayed `GuardRestore` settlement share the
+    /// exact same four-state inner carrier commit and degraded-DIRECT teardown semantics.
+    pub restore_prior_direct: RestorePriorDirectKind,
+    /// True when ANY origin (`GuardSwitch`, `GuardRestore`, or `CtrlReload`) is departing from a
+    /// degraded DIRECT carrier and therefore owes narrow degraded-DIRECT tunnel cleanup once a
+    /// live non-DIRECT carrier is confirmed.
+    pub owed_direct_teardown: bool,
+    /// Bounded retry count for deferred unreadable outer/inner selector readbacks.
+    pub drain_retry_count: u8,
+    /// Monotonic creation instant populated on enqueue so pending selector verification is strictly
+    /// bounded in wall-clock time (`<= 180s`) and can NEVER monopolize guard progress indefinitely.
+    pub created_at: Option<Instant>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ChainRuntime {
     incidents: Mutex<Incidents>,
-    unconfirmed_selection: Mutex<Option<(u64, String, Option<PendingSelectorInhibit>)>>,
-    emergency_pinned_backup: Mutex<Option<(u64, String, String)>>,
+    unconfirmed_selection: Mutex<Option<(u64, String, PendingSelectorPlan)>>,
+    /// Independent bounded deferred hard-drain retry debt `(core_session_id, entries, retry_count)`
+    /// decoupled from `unconfirmed_selection` so transient controller/DB errors during deferred
+    /// hard drain NEVER block normal watchdog health checks or DIRECT recovery!
+    deferred_hard_drain_debt: Mutex<Option<(u64, Vec<PendingHardDrainEntry>, u8)>>,
+    /// Session-scoped owed degraded-DIRECT teardown debt `Some((core_session_id, ownership_seq))`
+    /// shared across BOTH control-plane (`ctrl.rs`) and runtime watchdog (`preaccel_guard.rs`) so
+    /// immediate control-plane reloads that remain on DIRECT or fail teardown NEVER lose the
+    /// DIRECT debt AND a delayed earlier same-session `clear_pin` can NEVER wipe debt written
+    /// after that `clear_pin`!
+    owed_degraded_direct_teardown: Mutex<Option<(u64, u64)>>,
+    /// Monotonic high-water floor of the active `core_session_id` published under `routing.write()`
+    /// so late async callbacks from a superseded core session can NEVER overwrite or clear a newer
+    /// session's pending selector plan, deferred hard-drain debt, owed DIRECT teardown, or
+    /// emergency backup-pin handoff.
+    active_core_session_floor: AtomicU64,
+    /// Monotonic manual-selection watermark synchronized lock-free from
+    /// `AppState::request_preaccel_guard_clear_pin()` so same-session `mark_selector_write_with_plan`
+    /// NEVER merges pre-manual stale plans/graces/debts into post-manual plans!
+    manual_clear_seq: AtomicU64,
+    next_selector_attempt_id: AtomicU64,
+    next_emergency_handoff_id: AtomicU64,
+    /// Emergency backup-pin handoff written when control-plane L2 failover falls back to a runtime
+    /// controller PUT while `config.json` is rolled back: `(core_session_id, handoff_id,
+    /// origin_ownership_seq, backup_proxy, departed_proxy)`.
+    emergency_pinned_backup: Mutex<Option<(u64, u64, u64, String, String)>>,
     resets: Mutex<HashMap<String, Instant>>,
     pairs: Mutex<HashMap<(String, String), Instant>>,
     relay: RwLock<Option<PreAccelLiveHealthSnapshot>>,
+    /// Shared process-wide monotonic domestic relay health publication epoch advanced INSIDE
+    /// `self.relay.write()` so every live runtime health/blackhole/selection transition is
+    /// atomically linearizable with local selection commits and controller dispatches.
+    health_publish_epoch: Arc<AtomicU64>,
     records: Mutex<Option<VecDeque<ChainAttributionRecord>>>,
+}
+
+impl Default for ChainRuntime {
+    fn default() -> Self {
+        Self::with_health_epoch(Arc::new(AtomicU64::new(1)))
+    }
+}
+
+impl ChainRuntime {
+    pub(crate) fn with_health_epoch(health_publish_epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            incidents: Mutex::new(Incidents::default()),
+            unconfirmed_selection: Mutex::new(None),
+            deferred_hard_drain_debt: Mutex::new(None),
+            owed_degraded_direct_teardown: Mutex::new(None),
+            active_core_session_floor: AtomicU64::new(0),
+            manual_clear_seq: AtomicU64::new(0),
+            next_selector_attempt_id: AtomicU64::new(0),
+            next_emergency_handoff_id: AtomicU64::new(0),
+            emergency_pinned_backup: Mutex::new(None),
+            resets: Mutex::new(HashMap::new()),
+            pairs: Mutex::new(HashMap::new()),
+            relay: RwLock::new(None),
+            health_publish_epoch,
+            records: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn bump_health_epoch_locked(&self) {
+        self.health_publish_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Monotonically advance the authoritative `core_session_id` floor when routing publishes a
+    /// new core session, blocking late callbacks from older sessions from mutating newer slots.
+    pub(crate) fn advance_core_session_floor(&self, core_session_id: u64) {
+        if core_session_id > 0 {
+            self.active_core_session_floor
+                .fetch_max(core_session_id, Ordering::SeqCst);
+        }
+    }
+
+    /// Lock-free monotonic synchronization of the explicit user/CLI pin-clear watermark so
+    /// same-session plan merges strictly stop at manual-selection boundaries.
+    pub(crate) fn advance_manual_clear_seq(&self, seq: u64) {
+        if seq > 0 {
+            self.manual_clear_seq.fetch_max(seq, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn is_session_stale_or_transitional(&self, session: u64) -> bool {
+        session == 0 || session < self.active_core_session_floor.load(Ordering::SeqCst)
+    }
 }
 
 fn read_records(path: &Path) -> VecDeque<ChainAttributionRecord> {
@@ -864,38 +1026,562 @@ impl ChainRuntime {
         self.mark_selector_write_with_inhibit(session, target, None);
     }
 
+    #[allow(dead_code)]
     pub(super) fn mark_selector_write_with_inhibit(
         &self,
         session: u64,
         target: &str,
         pending_inhibit: Option<PendingSelectorInhibit>,
     ) {
-        *self
-            .unconfirmed_selection
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) =
-            Some((session, target.to_owned(), pending_inhibit));
+        let _ = self.mark_selector_write_with_plan(
+            session,
+            target,
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 0,
+                inhibitions: pending_inhibit.into_iter().collect(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
     }
 
-    pub(super) fn pending_selector(&self, session: u64) -> Option<String> {
+    /// Record a pending selector write plan for `(session, target)`.
+    /// Returns `(attempt_id, superseded_grace_ids)` where `superseded_grace_ids` are older
+    /// same-session provisional grace IDs overridden by a newer hard-drain classification for the
+    /// same relay (caller MUST revoke them immediately via `remove_preaccel_smooth_return_grace`).
+    pub(crate) fn mark_selector_write_with_plan(
+        &self,
+        session: u64,
+        target: &str,
+        mut plan: PendingSelectorPlan,
+    ) -> (u64, Vec<u64>) {
+        // Reject transitional `session == 0` or stale superseded sessions before touching the slot;
+        // return all incoming provisional grace IDs so the caller revokes them without leaking.
+        if self.is_session_stale_or_transitional(session) {
+            let rejected_graces: Vec<u64> = plan
+                .owned_graces
+                .into_iter()
+                .filter_map(|g| (g.grace_id != 0).then_some(g.grace_id))
+                .collect();
+            return (0, rejected_graces);
+        }
+        let attempt_id = if plan.attempt_id != 0 {
+            plan.attempt_id
+        } else {
+            self.next_selector_attempt_id
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1)
+        };
+        plan.attempt_id = attempt_id;
+        if plan.created_at.is_none() {
+            plan.created_at = Some(Instant::now());
+        }
+        if matches!(plan.restore_prior_direct, RestorePriorDirectKind::GuardOuterDirect) {
+            plan.owed_direct_teardown = true;
+        }
+        for inh in &mut plan.inhibitions {
+            if inh.attempt_id == 0 {
+                inh.attempt_id = attempt_id;
+            }
+            if inh.expected_target.trim().is_empty() {
+                inh.expected_target = target.to_owned();
+            }
+        }
+        let mut superseded_grace_ids: Vec<u64> = Vec::new();
         let mut slot = self
             .unconfirmed_selection
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|(previous, _, _)| *previous != session)
+        // Re-verify monotonic floor INSIDE the slot lock so a concurrent `advance_core_session_floor`
+        // racing between the pre-check and lock acquisition can never let a stale session write.
+        if self.is_session_stale_or_transitional(session)
+            || slot
+                .as_ref()
+                .is_some_and(|(prev_session, _, _)| *prev_session > session)
         {
+            let rejected_graces: Vec<u64> = plan
+                .owned_graces
+                .into_iter()
+                .filter_map(|g| (g.grace_id != 0).then_some(g.grace_id))
+                .collect();
+            return (0, rejected_graces);
+        }
+        // Strict identity matching for cross-attempt soft/hard superseding and `was_active_before`
+        // inheritance: requires BOTH sides to carry the exact same non-empty 7-column dial
+        // fingerprint — missing fingerprints (`None`/empty) are NEVER treated as proof of endpoint
+        // identity!
+        let exact_nonempty_same_endpoint =
+            |name_a: &str, fp_a: Option<&str>, name_b: &str, fp_b: Option<&str>| -> bool {
+                name_a == name_b
+                    && matches!(
+                        (fp_a, fp_b),
+                        (Some(fa), Some(fb)) if !fa.is_empty() && fa == fb
+                    )
+            };
+        // Preserve unresolved same-session obligations while strictly enforcing:
+        // 1. Prior inhibitions keep their ORIGINAL `(attempt_id, expected_target, departed_relay_name)`
+        //    and are NEVER rebound onto a newer overlapping target;
+        // 2. Latest per-relay-endpoint classification wins ONLY when both carry matching non-empty
+        //    dial fingerprints: missing identity never cancels prior protection or inherits prior
+        //    `was_active_before`;
+        // 3. `was_active_before` merges ONLY across identical non-empty endpoint fingerprints and
+        //    fresh (`<= 180s`) observations WITHOUT refreshing the older observation's timestamp!
+        let manual_wm = self.manual_clear_seq.load(Ordering::SeqCst);
+        if let Some((prev_session, _, prev_plan)) = slot.take() {
+            // Merge prior obligations ONLY when in the SAME core session AND strictly NOT across
+            // an explicit manual-selection boundary (`prev_plan.origin_ownership_seq >= manual_wm`)!
+            // Any pre-manual superseded plan MUST be discarded and its owned grace IDs returned
+            // for revocation so stale pre-manual graces/debts can NEVER inherit a newer plan's
+            // post-manual `origin_ownership_seq`!
+            if prev_session == session && prev_plan.origin_ownership_seq >= manual_wm {
+                plan.origin_ownership_seq = plan
+                    .origin_ownership_seq
+                    .min(prev_plan.origin_ownership_seq);
+                for old_inh in prev_plan.inhibitions {
+                    if old_inh.recorded_at.elapsed() <= Duration::from_secs(120)
+                        && !plan.inhibitions.iter().any(|cur| {
+                            cur.attempt_id == old_inh.attempt_id
+                                && cur.expected_target == old_inh.expected_target
+                                && cur.entry_key == old_inh.entry_key
+                        })
+                    {
+                        plan.inhibitions.push(old_inh);
+                    }
+                }
+                for old_grace in prev_plan.owned_graces {
+                    let overridden_by_new_hard = plan.hard_drain_entries.iter().any(|h| {
+                        exact_nonempty_same_endpoint(
+                            &h.relay_name,
+                            h.dial_fingerprint.as_deref(),
+                            &old_grace.departed_relay_name,
+                            old_grace.dial_fingerprint.as_deref(),
+                        )
+                    });
+                    if overridden_by_new_hard {
+                        if old_grace.grace_id != 0 {
+                            superseded_grace_ids.push(old_grace.grace_id);
+                        }
+                        continue;
+                    }
+                    if !plan
+                        .owned_graces
+                        .iter()
+                        .any(|g| g.grace_id == old_grace.grace_id)
+                    {
+                        plan.owned_graces.push(old_grace);
+                    }
+                }
+                for old_hard in prev_plan.hard_drain_entries {
+                    if old_hard.observed_at.elapsed() > Duration::from_secs(180) {
+                        continue;
+                    }
+                    let overridden_by_new_grace = plan.owned_graces.iter().any(|g| {
+                        exact_nonempty_same_endpoint(
+                            &g.departed_relay_name,
+                            g.dial_fingerprint.as_deref(),
+                            &old_hard.relay_name,
+                            old_hard.dial_fingerprint.as_deref(),
+                        )
+                    });
+                    if overridden_by_new_grace {
+                        // Newer attempt explicitly granted soft/smooth grace to this exact endpoint
+                        // identity — drop the superseded stale hard candidate!
+                        continue;
+                    }
+                    if let Some(existing) = plan
+                        .hard_drain_entries
+                        .iter_mut()
+                        .find(|h| h.relay_name == old_hard.relay_name)
+                    {
+                        // Merge `was_active_before` ONLY when BOTH entries prove the exact same
+                        // non-empty dial endpoint (`Some(fa) == Some(fb)`), preserving the earlier
+                        // `observed_at` so new timestamps never refresh old provenance!
+                        if exact_nonempty_same_endpoint(
+                            &existing.relay_name,
+                            existing.dial_fingerprint.as_deref(),
+                            &old_hard.relay_name,
+                            old_hard.dial_fingerprint.as_deref(),
+                        ) && old_hard.was_active_before
+                            && !existing.was_active_before
+                        {
+                            existing.was_active_before = true;
+                            if old_hard.observed_at < existing.observed_at {
+                                existing.observed_at = old_hard.observed_at;
+                            }
+                        }
+                    } else {
+                        plan.hard_drain_entries.push(old_hard);
+                    }
+                }
+                if plan.restore_prior_direct == RestorePriorDirectKind::None
+                    && prev_plan.restore_prior_direct != RestorePriorDirectKind::None
+                {
+                    plan.restore_prior_direct = prev_plan.restore_prior_direct;
+                }
+                plan.owed_direct_teardown |= prev_plan.owed_direct_teardown;
+            } else {
+                // Legitimate newer session superseding an older session's lingering plan: hand
+                // back any superseded grace IDs for immediate cleanup.
+                for old_grace in prev_plan.owned_graces {
+                    if old_grace.grace_id != 0 {
+                        superseded_grace_ids.push(old_grace.grace_id);
+                    }
+                }
+            }
+        }
+        *slot = Some((session, target.to_owned(), plan));
+        (attempt_id, superseded_grace_ids)
+    }
+
+    /// Re-queue an unsettled portion of a selector plan (e.g. unreadable inner fallback state)
+    /// ONLY if `session` is still current (`!= 0` and `>= active_core_session_floor`) AND the slot
+    /// is currently empty so a newer concurrent selector write is never overwritten.
+    pub(crate) fn requeue_selector_plan_if_empty(
+        &self,
+        session: u64,
+        target: &str,
+        mut plan: PendingSelectorPlan,
+    ) -> bool {
+        if self.is_session_stale_or_transitional(session) {
+            return false;
+        }
+        if plan.created_at.is_none() {
+            plan.created_at = Some(Instant::now());
+        }
+        let mut slot = self
+            .unconfirmed_selection
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if self.is_session_stale_or_transitional(session) || slot.is_some() {
+            return false;
+        }
+        *slot = Some((session, target.to_owned(), plan));
+        true
+    }
+
+    /// Advance the retry counter for the currently pending `(session, target)` selector plan when
+    /// outer or inner controller readback is unreadable. If the plan has reached `max_attempts` or
+    /// exceeded `max_age`, removes and returns `Some(expired_plan)` so the main selector slot is
+    /// released (preventing indefinite starvation of normal health checks / DIRECT escape);
+    /// otherwise keeps it queued with incremented `drain_retry_count` and returns `None`.
+    pub(crate) fn advance_unreadable_pending_selector_attempt(
+        &self,
+        session: u64,
+        target: &str,
+        max_attempts: u8,
+        max_age: Duration,
+    ) -> Option<PendingSelectorPlan> {
+        let mut slot = self
+            .unconfirmed_selection
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(s, t, _)| *s == session && t == target);
+        if !matches {
+            return None;
+        }
+        let should_release = slot.as_mut().is_some_and(|(_, _, plan)| {
+            plan.drain_retry_count = plan.drain_retry_count.saturating_add(1);
+            let expired = plan
+                .created_at
+                .is_some_and(|ts| ts.elapsed() > max_age);
+            plan.drain_retry_count >= max_attempts || expired
+        });
+        if should_release {
+            slot.take().map(|(_, _, plan)| plan)
+        } else {
+            None
+        }
+    }
+
+    /// Record bounded deferred hard-drain retry debt in an independent slot (decoupled from
+    /// `unconfirmed_selection`) so unsettled hard drains NEVER block normal guard ticks.
+    /// Ignores `session == 0` (live routing transition in progress) so debts are never overwritten.
+    pub(crate) fn enqueue_deferred_hard_drain_debt(
+        &self,
+        session: u64,
+        entries: Vec<PendingHardDrainEntry>,
+        retry_count: u8,
+    ) {
+        if self.is_session_stale_or_transitional(session) {
+            return;
+        }
+        let fresh: Vec<PendingHardDrainEntry> = entries
+            .into_iter()
+            .filter(|e| e.observed_at.elapsed() <= Duration::from_secs(180))
+            .collect();
+        if fresh.is_empty() || retry_count >= 3 {
+            return;
+        }
+        let mut debt = self
+            .deferred_hard_drain_debt
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if self.is_session_stale_or_transitional(session) {
+            return;
+        }
+        match debt.as_mut() {
+            Some((prev_session, _, _)) if *prev_session > session => {
+                // Late callback from an older core session MUST NEVER overwrite a newer session's debt!
+                return;
+            }
+            Some((prev_session, existing_entries, prev_retry)) if *prev_session == session => {
+                existing_entries.retain(|e| e.observed_at.elapsed() <= Duration::from_secs(180));
+                for incoming in fresh {
+                    if let Some(ex) = existing_entries
+                        .iter_mut()
+                        .find(|e| e.relay_name == incoming.relay_name)
+                    {
+                        let same_nonempty_fp = matches!(
+                            (ex.dial_fingerprint.as_deref(), incoming.dial_fingerprint.as_deref()),
+                            (Some(a), Some(b)) if !a.is_empty() && a == b
+                        );
+                        if same_nonempty_fp {
+                            ex.was_active_before |= incoming.was_active_before;
+                            if incoming.observed_at < ex.observed_at {
+                                ex.observed_at = incoming.observed_at;
+                            }
+                        } else {
+                            *ex = incoming;
+                        }
+                    } else {
+                        existing_entries.push(incoming);
+                    }
+                }
+                *prev_retry = (*prev_retry).max(retry_count);
+            }
+            _ => {
+                *debt = Some((session, fresh, retry_count));
+            }
+        }
+    }
+
+    /// Take pending deferred hard-drain retry debt for `session`, clearing ONLY strictly older
+    /// sessions (`prev_session < session`). Stale or transitional (`0`) callers NEVER touch a newer
+    /// session's debt slot.
+    pub(crate) fn take_deferred_hard_drain_debt(
+        &self,
+        session: u64,
+    ) -> Option<(Vec<PendingHardDrainEntry>, u8)> {
+        if self.is_session_stale_or_transitional(session) {
+            return None;
+        }
+        let mut debt = self
+            .deferred_hard_drain_debt
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((prev_session, _, _)) = debt.as_ref() {
+            if *prev_session > session {
+                return None;
+            }
+            if *prev_session < session {
+                *debt = None;
+                return None;
+            }
+        }
+        let (_, mut entries, retry_count) = debt.take()?;
+        entries.retain(|e| e.observed_at.elapsed() <= Duration::from_secs(180));
+        if entries.is_empty() || retry_count >= 3 {
+            None
+        } else {
+            Some((entries, retry_count))
+        }
+    }
+
+    /// Record session-scoped owed degraded-DIRECT teardown debt (shared between control plane and
+    /// runtime watchdog) stamped with `ownership_seq`. Ignores transitional `session == 0`, stale
+    /// sessions below the active floor, and never overwrites a newer session's debt!
+    pub(crate) fn mark_owed_degraded_direct_teardown_with_seq(
+        &self,
+        session: u64,
+        ownership_seq: u64,
+    ) {
+        if self.is_session_stale_or_transitional(session) {
+            return;
+        }
+        let mut slot = self
+            .owed_degraded_direct_teardown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if self.is_session_stale_or_transitional(session) {
+            return;
+        }
+        match *slot {
+            Some((prev_s, _)) if prev_s > session => return,
+            Some((prev_s, prev_seq)) if prev_s == session => {
+                *slot = Some((session, prev_seq.max(ownership_seq)));
+            }
+            _ => {
+                *slot = Some((session, ownership_seq));
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_owed_degraded_direct_teardown(&self, session: u64) {
+        let seq = self.manual_clear_seq.load(Ordering::SeqCst);
+        self.mark_owed_degraded_direct_teardown_with_seq(session, seq);
+    }
+
+    /// Return `Some(debt_seq)` when `session` currently has unresolved owed degraded-DIRECT
+    /// teardown debt, or `None` when none exists (discarding older-session residue without
+    /// touching a newer session's slot).
+    pub(crate) fn peek_owed_degraded_direct_teardown_seq(&self, session: u64) -> Option<u64> {
+        if self.is_session_stale_or_transitional(session) {
+            return None;
+        }
+        let mut slot = self
+            .owed_degraded_direct_teardown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match *slot {
+            Some((s, seq)) if s == session => Some(seq),
+            Some((s, _)) if s < session => {
+                *slot = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Return `true` when `session` currently has unresolved owed degraded-DIRECT teardown debt.
+    /// Transitional (`0`) or stale sessions return `false` without clearing a newer session's slot!
+    pub(crate) fn has_owed_degraded_direct_teardown(&self, session: u64) -> bool {
+        self.peek_owed_degraded_direct_teardown_seq(session)
+            .is_some()
+    }
+
+    /// Clear owed degraded-DIRECT teardown debt strictly for matching `session` ONLY when the
+    /// stored debt sequence is `<= max_debt_seq` (so a concurrent newer control-plane DIRECT debt
+    /// recorded AFTER a Hold drain observed/cleared an earlier debt is NEVER wiped!).
+    pub(crate) fn clear_owed_degraded_direct_teardown_if_at_most(
+        &self,
+        session: u64,
+        max_debt_seq: u64,
+    ) {
+        if session == 0 {
+            return;
+        }
+        let mut slot = self
+            .owed_degraded_direct_teardown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if slot.is_some_and(|(s, stored_seq)| s == session && stored_seq <= max_debt_seq) {
             *slot = None;
+        }
+    }
+
+    /// Clear owed degraded-DIRECT teardown debt strictly for matching `session`.
+    /// Ignores transitional `session == 0` (use `clear_all_owed_degraded_direct_teardown` for
+    /// explicit pin/reset clearing so `0` is never overloaded).
+    pub(crate) fn clear_owed_degraded_direct_teardown(&self, session: u64) {
+        self.clear_owed_degraded_direct_teardown_if_at_most(session, u64::MAX);
+    }
+
+    /// Clear owed degraded-DIRECT teardown debt ONLY when the stored debt belongs to an older
+    /// session (`stored_s < max_session`) OR the same session with `stored_seq <= max_ownership_seq`.
+    /// Strictly ignores `max_session == 0` so a pre-session or delayed user pin-clear signal from
+    /// an earlier session OR earlier in the same session can NEVER wipe debt newly written after
+    /// that pin-clear!
+    pub(crate) fn clear_owed_degraded_direct_teardown_up_to_seq(
+        &self,
+        max_session: u64,
+        max_ownership_seq: u64,
+    ) {
+        if max_session == 0 {
+            return;
+        }
+        let mut slot = self
+            .owed_degraded_direct_teardown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if slot.is_some_and(|(stored_s, stored_seq)| {
+            stored_s < max_session || (stored_s == max_session && stored_seq <= max_ownership_seq)
+        }) {
+            *slot = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_owed_degraded_direct_teardown_up_to(&self, max_session: u64) {
+        self.clear_owed_degraded_direct_teardown_up_to_seq(max_session, u64::MAX);
+    }
+
+    /// Explicitly clear any owed degraded-DIRECT teardown debt across all sessions (for explicit
+    /// full admin/test reset only — never for routine delayed pin-clear signals).
+    #[cfg(test)]
+    pub(crate) fn clear_all_owed_degraded_direct_teardown(&self) {
+        let mut slot = self
+            .owed_degraded_direct_teardown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = None;
+    }
+
+    pub(crate) fn pending_selector(&self, session: u64) -> Option<String> {
+        // Stale or transitional (`0`) callers MUST NEVER clear or overwrite a newer active slot!
+        if self.is_session_stale_or_transitional(session) {
+            return None;
+        }
+        let mut slot = self
+            .unconfirmed_selection
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((previous, _, _)) = slot.as_ref() {
+            if *previous > session {
+                return None;
+            }
+            if *previous < session {
+                *slot = None;
+            }
         }
         slot.as_ref().map(|(_, name, _)| name.clone())
     }
 
+    #[allow(dead_code)]
     pub(super) fn resolve_selector(
         &self,
         session: u64,
         target: &str,
     ) -> Option<PendingSelectorInhibit> {
+        self.resolve_selector_with_plan(session, target)
+            .and_then(|plan| {
+                plan.inhibitions
+                    .into_iter()
+                    .find(|inh| inh.expected_target == target)
+            })
+    }
+
+    pub(crate) fn resolve_selector_attempt(
+        &self,
+        session: u64,
+        target: &str,
+        attempt_id: u64,
+    ) -> Option<PendingSelectorPlan> {
+        let mut slot = self
+            .unconfirmed_selection
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if slot.as_ref().is_some_and(|(previous, name, plan)| {
+            *previous == session && name == target && plan.attempt_id == attempt_id
+        }) {
+            return slot.take().map(|(_, _, plan)| plan);
+        }
+        None
+    }
+
+    pub(crate) fn resolve_selector_with_plan(
+        &self,
+        session: u64,
+        target: &str,
+    ) -> Option<PendingSelectorPlan> {
         let mut slot = self
             .unconfirmed_selection
             .lock()
@@ -904,49 +1590,112 @@ impl ChainRuntime {
             .as_ref()
             .is_some_and(|(previous, name, _)| *previous == session && name == target)
         {
-            return slot.take().and_then(|(_, _, inhibit)| inhibit);
+            return slot.take().map(|(_, _, plan)| plan);
         }
         None
     }
 
+    #[allow(dead_code)]
     pub(crate) fn record_emergency_pinned_backup(
         &self,
         core_session_id: u64,
         backup_proxy: String,
         departed_proxy: String,
     ) {
+        self.record_emergency_pinned_backup_with_seq(
+            core_session_id,
+            0,
+            backup_proxy,
+            departed_proxy,
+        );
+    }
+
+    pub(crate) fn record_emergency_pinned_backup_with_seq(
+        &self,
+        core_session_id: u64,
+        origin_ownership_seq: u64,
+        backup_proxy: String,
+        departed_proxy: String,
+    ) {
+        if self.is_session_stale_or_transitional(core_session_id) {
+            return;
+        }
         if let Ok(mut slot) = self.emergency_pinned_backup.lock() {
-            *slot = Some((core_session_id, backup_proxy, departed_proxy));
+            if self.is_session_stale_or_transitional(core_session_id)
+                || slot
+                    .as_ref()
+                    .is_some_and(|(prev_session, _, _, _, _)| *prev_session > core_session_id)
+            {
+                return;
+            }
+            let handoff_id = self
+                .next_emergency_handoff_id
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            *slot = Some((
+                core_session_id,
+                handoff_id,
+                origin_ownership_seq,
+                backup_proxy,
+                departed_proxy,
+            ));
         }
     }
 
-    /// Non-destructively inspect a pending emergency backup-pin handoff for `core_session_id`.
-    /// - When `core_session_id == 0` (live routing transition in progress), returns `None`
-    ///   without clearing the slot so concurrent reloads never drop an in-flight handoff.
-    /// - When a newer non-zero core session has started (`session != core_session_id`), discards
+    /// Non-destructively inspect a pending emergency backup-pin handoff for `core_session_id`,
+    /// returning `(handoff_id, origin_ownership_seq, backup_proxy, departed_proxy)`.
+    /// - Stale or transitional (`0`) callers NEVER clear or overwrite a newer session's handoff.
+    /// - When a newer non-zero core session inspects the slot (`prev < core_session_id`), discards
     ///   the stale handoff from the superseded core session.
-    pub(super) fn peek_emergency_pinned_backup(
+    pub(super) fn peek_emergency_pinned_backup_with_seq(
         &self,
         core_session_id: u64,
-    ) -> Option<(String, String)> {
-        if core_session_id == 0 {
+    ) -> Option<(u64, u64, String, String)> {
+        if self.is_session_stale_or_transitional(core_session_id) {
             return None;
         }
         let mut slot = self.emergency_pinned_backup.lock().ok()?;
         match slot.as_ref() {
-            Some((session, backup, departed)) if *session == core_session_id => {
-                Some((backup.clone(), departed.clone()))
+            Some((session, handoff_id, origin_seq, backup, departed))
+                if *session == core_session_id =>
+            {
+                Some((*handoff_id, *origin_seq, backup.clone(), departed.clone()))
             }
-            Some(_) => {
+            Some((session, _, _, _, _)) if *session < core_session_id => {
                 *slot = None;
                 None
             }
-            None => None,
+            _ => None,
         }
     }
 
-    /// Clear a consumed or confirmed-obsolete emergency backup-pin handoff only when it still
-    /// matches the exact `(core_session_id, expected_backup)` pair we inspected.
+    #[cfg(test)]
+    pub(super) fn peek_emergency_pinned_backup(
+        &self,
+        core_session_id: u64,
+    ) -> Option<(String, String)> {
+        self.peek_emergency_pinned_backup_with_seq(core_session_id)
+            .map(|(_, _, backup, departed)| (backup, departed))
+    }
+
+    /// Clear a consumed or confirmed-obsolete emergency backup-pin handoff ONLY when it still
+    /// matches the exact non-repeatable `(core_session_id, expected_handoff_id)` instance token
+    /// we inspected, so a newer same-name replacement handoff can NEVER be accidentally deleted!
+    pub(super) fn clear_emergency_pinned_backup_by_id(
+        &self,
+        core_session_id: u64,
+        expected_handoff_id: u64,
+    ) {
+        if let Ok(mut slot) = self.emergency_pinned_backup.lock() {
+            if slot.as_ref().is_some_and(|(session, handoff_id, _, _, _)| {
+                *session == core_session_id && *handoff_id == expected_handoff_id
+            }) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn clear_emergency_pinned_backup(
         &self,
         core_session_id: u64,
@@ -955,7 +1704,7 @@ impl ChainRuntime {
         if let Ok(mut slot) = self.emergency_pinned_backup.lock() {
             if slot
                 .as_ref()
-                .is_some_and(|(session, backup, _)| {
+                .is_some_and(|(session, _, _, backup, _)| {
                     *session == core_session_id && backup == expected_backup
                 })
             {
@@ -967,7 +1716,31 @@ impl ChainRuntime {
     pub(crate) fn clear_relay_health(&self) {
         if let Ok(mut health) = self.relay.write() {
             *health = None;
+            self.bump_health_epoch_locked();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_live_relay_delays(&self, samples: Vec<(String, Option<u64>)>) {
+        let snap = PreAccelGuardSnapshot {
+            select_target: catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME.into(),
+            effective_relay_name: samples.first().map(|(n, _)| n.clone()),
+            fallback_group_now: samples.first().map(|(n, _)| n.clone()),
+            samples: samples
+                .into_iter()
+                .map(|(proxy_name, live_delay_ms)| {
+                    crate::watchdog::preaccel_guard::RelayLiveSample {
+                        proxy_name,
+                        live_delay_ms,
+                        e2e_blackhole: false,
+                        throughput_degraded: false,
+                        throughput_collapsed: false,
+                        low_down_debouncing: false,
+                    }
+                })
+                .collect(),
+        };
+        self.update_relay_health_with_unknown_and_direct(&snap, &HashSet::new(), false);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -975,10 +1748,27 @@ impl ChainRuntime {
         self.update_relay_health_with_unknown(snapshot, &HashSet::new());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn update_relay_health_with_unknown(
         &self,
         snapshot: &PreAccelGuardSnapshot,
         unknown_relays: &HashSet<String>,
+    ) {
+        self.update_relay_health_with_unknown_and_direct(
+            snapshot,
+            unknown_relays,
+            snapshot.select_target.eq_ignore_ascii_case("DIRECT"),
+        );
+    }
+
+    /// Publish live pre-accel relay samples while preserving effective `DIRECT` truth even when
+    /// outer `PREACCEL_SELECT_GROUP` is pointed at `PREACCEL_FALLBACK_GROUP` whose inner carrier
+    /// is still `DIRECT` (preventing `degraded_direct` from being whitewashed to `false`).
+    pub(crate) fn update_relay_health_with_unknown_and_direct(
+        &self,
+        snapshot: &PreAccelGuardSnapshot,
+        unknown_relays: &HashSet<String>,
+        effective_direct: bool,
     ) {
         let now = Instant::now();
         let samples = snapshot
@@ -988,13 +1778,14 @@ impl ChainRuntime {
                 name: sample.proxy_name.clone(),
                 delay_ms: sample.live_delay_ms,
                 throughput_degraded: sample.throughput_degraded,
+                throughput_collapsed: sample.throughput_collapsed,
                 e2e_blackhole: sample.e2e_blackhole,
                 probe_unknown: sample.live_delay_ms.is_none()
                     && !sample.e2e_blackhole
                     && unknown_relays.contains(&sample.proxy_name),
             })
             .collect();
-        let pinned_single_relay = snapshot.select_target != "DIRECT"
+        let pinned_single_relay = !snapshot.select_target.eq_ignore_ascii_case("DIRECT")
             && !catcloud_core::preaccel::generator::is_preaccel_dialer_target(
                 snapshot.select_target.trim(),
             );
@@ -1005,9 +1796,10 @@ impl ChainRuntime {
                 samples_sampled_at: Some(now),
                 pinned_single_relay,
                 active_relay: snapshot.effective_relay_name.clone(),
-                degraded_direct: snapshot.select_target == "DIRECT",
+                degraded_direct: effective_direct,
                 samples,
             });
+            self.bump_health_epoch_locked();
         }
     }
 
@@ -1053,6 +1845,7 @@ impl ChainRuntime {
                         name: trimmed.to_string(),
                         delay_ms: None,
                         throughput_degraded: false,
+                        throughput_collapsed: false,
                         e2e_blackhole: true,
                         probe_unknown: false,
                     });
@@ -1075,6 +1868,7 @@ impl ChainRuntime {
                             name: trimmed.to_string(),
                             delay_ms: Some(1),
                             throughput_degraded: false,
+                            throughput_collapsed: false,
                             e2e_blackhole: false,
                             probe_unknown: false,
                         });
@@ -1090,6 +1884,7 @@ impl ChainRuntime {
                 degraded_direct,
                 samples,
             });
+            self.bump_health_epoch_locked();
         }
     }
 
@@ -1120,6 +1915,7 @@ impl ChainRuntime {
                 degraded_direct: false,
                 samples,
             });
+            self.bump_health_epoch_locked();
         }
     }
 
@@ -1141,6 +1937,7 @@ impl ChainRuntime {
                 degraded_direct,
                 samples,
             });
+            self.bump_health_epoch_locked();
         }
     }
 
@@ -1156,8 +1953,10 @@ impl ChainRuntime {
             && let Some(snap) = health.as_mut()
         {
             snap.samples.retain(|s| {
-                !(s.name == trimmed && (s.e2e_blackhole || s.delay_ms.is_none()))
+                !(s.name == trimmed
+                    && (s.e2e_blackhole || s.throughput_collapsed || s.delay_ms.is_none()))
             });
+            self.bump_health_epoch_locked();
         }
     }
 
@@ -1189,13 +1988,24 @@ impl ChainRuntime {
             .samples_sampled_at
             .is_some_and(|ts| ts.elapsed() <= max_age);
         let mut hard_unhealthy_relay_names = HashSet::new();
+        let mut high_latency_relay_names = HashSet::new();
         let mut soft_degraded_relay_names = HashSet::new();
         if samples_fresh {
             for s in &snap.samples {
-                if s.e2e_blackhole || (s.delay_ms.is_none() && !s.probe_unknown) {
+                if s.e2e_blackhole
+                    || s.throughput_collapsed
+                    || (s.delay_ms.is_none() && !s.probe_unknown)
+                {
                     hard_unhealthy_relay_names.insert(s.name.clone());
-                } else if s.throughput_degraded {
-                    soft_degraded_relay_names.insert(s.name.clone());
+                } else {
+                    if s.delay_ms
+                        .is_some_and(|ms| ms >= super::preaccel_guard::PREACCEL_GUARD_HIGH_LATENCY_MS)
+                    {
+                        high_latency_relay_names.insert(s.name.clone());
+                    }
+                    if s.throughput_degraded {
+                        soft_degraded_relay_names.insert(s.name.clone());
+                    }
                 }
             }
         }
@@ -1204,6 +2014,7 @@ impl ChainRuntime {
             pinned_single_relay: snap.pinned_single_relay,
             active_relay_name: snap.active_relay.clone(),
             hard_unhealthy_relay_names,
+            high_latency_relay_names,
             soft_degraded_relay_names,
         })
     }
@@ -1866,6 +2677,459 @@ mod tests {
         assert!(
             !runtime.cloud_review_blocking_target(ver, "cloud-y", "exit-other", true),
             "sibling exit released after pure-shared concern settles"
+        );
+    }
+
+    #[test]
+    fn clear_relay_blackhole_sample_clears_throughput_collapsed_and_pending_plan_merges_same_session() {
+        let runtime = ChainRuntime::default();
+        // 1. Seed a low-RTT throughput_collapsed sample alongside another relay's collapsed sample.
+        {
+            let mut health = runtime.relay.write().unwrap();
+            *health = Some(PreAccelLiveHealthSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                selection_updated_at: Some(Instant::now()),
+                samples_sampled_at: Some(Instant::now()),
+                pinned_single_relay: false,
+                active_relay: Some("Relay-A".to_string()),
+                degraded_direct: false,
+                samples: vec![
+                    RelaySample {
+                        name: "Relay-A".to_string(),
+                        delay_ms: Some(20),
+                        throughput_degraded: true,
+                        throughput_collapsed: true,
+                        e2e_blackhole: false,
+                        probe_unknown: false,
+                    },
+                    RelaySample {
+                        name: "Relay-B".to_string(),
+                        delay_ms: Some(25),
+                        throughput_degraded: true,
+                        throughput_collapsed: true,
+                        e2e_blackhole: false,
+                        probe_unknown: false,
+                    },
+                ],
+            });
+        }
+        runtime.clear_relay_blackhole_sample("Relay-A");
+        let guidance = runtime
+            .live_preaccel_relay_guidance(Duration::from_secs(600))
+            .expect("guidance");
+        assert!(
+            !guidance.hard_unhealthy_relay_names.contains("Relay-A"),
+            "clear_relay_blackhole_sample must clear throughput_collapsed for the edited relay"
+        );
+        assert!(
+            guidance.hard_unhealthy_relay_names.contains("Relay-B"),
+            "clear_relay_blackhole_sample must preserve other relays' collapsed samples"
+        );
+
+        // 2. Overlapping same-session PendingSelectorPlan preserves each inhibition's ORIGINAL
+        //    expected_target (never rebinding it to the newer target) AND resolves same-relay
+        //    hard-vs-grace conflicts in favor of the latest attempt!
+        let (a1, sup1) = runtime.mark_selector_write_with_plan(
+            7,
+            "Relay-B",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 0,
+                inhibitions: vec![PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Relay-B".into(),
+                    departed_relay_name: "Relay-A".into(),
+                    entry_key: "exit:443".into(),
+                    relay_dial_keys: vec!["rA@fp1".into()],
+                    recorded_at: Instant::now(),
+                }],
+                owned_graces: vec![
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-A".into(),
+                        grace_id: 101,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-a".into()),
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-TurnedHard".into(),
+                        grace_id: 109,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-th".into()),
+                    },
+                ],
+                hard_drain_entries: vec![
+                    PendingHardDrainEntry {
+                        relay_name: "Relay-OldHard".into(),
+                        was_active_before: true,
+                        observed_at: Instant::now(),
+                        dial_fingerprint: Some("fp-old".into()),
+                    },
+                    PendingHardDrainEntry {
+                        relay_name: "Relay-NowSmooth".into(),
+                        was_active_before: false,
+                        observed_at: Instant::now(),
+                        dial_fingerprint: Some("fp-sm".into()),
+                    },
+                ],
+                restore_prior_direct: RestorePriorDirectKind::GuardOuterDirect,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(sup1.is_empty());
+        let (a2, sup2) = runtime.mark_selector_write_with_plan(
+            7,
+            "PREACCEL_FALLBACK",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 0,
+                inhibitions: Vec::new(),
+                owned_graces: vec![OwnedPendingGrace {
+                    departed_relay_name: "Relay-NowSmooth".into(),
+                    grace_id: 202,
+                    is_soft_degraded_failover: false,
+                    dial_fingerprint: Some("fp-sm".into()),
+                }],
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-TurnedHard".into(),
+                    was_active_before: true,
+                    observed_at: Instant::now(),
+                    dial_fingerprint: Some("fp-th".into()),
+                }],
+                restore_prior_direct: RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(Instant::now()),
+            },
+        );
+        assert!(a2 > a1);
+        assert_eq!(
+            sup2,
+            vec![109],
+            "newer hard classification must return superseded prior grace_id for immediate revocation"
+        );
+        assert!(
+            runtime
+                .resolve_selector_attempt(7, "PREACCEL_FALLBACK", a1)
+                .is_none(),
+            "stale attempt_id must not consume newer attempt's plan"
+        );
+        let merged = runtime
+            .resolve_selector_attempt(7, "PREACCEL_FALLBACK", a2)
+            .expect("exact attempt_id consumes merged plan");
+        assert_eq!(merged.origin, PendingSelectorOrigin::CtrlReload);
+        assert_eq!(merged.restore_prior_direct, RestorePriorDirectKind::GuardOuterDirect);
+        assert_eq!(merged.inhibitions.len(), 1);
+        assert_eq!(
+            merged.inhibitions[0].expected_target, "Relay-B",
+            "prior inhibition MUST stay bound to its original target, never rebound to PREACCEL_FALLBACK"
+        );
+        assert_eq!(merged.inhibitions[0].departed_relay_name, "Relay-A");
+        assert_eq!(merged.owned_graces.len(), 2);
+        assert!(merged.owned_graces.iter().any(|g| g.grace_id == 101 && g.is_soft_degraded_failover));
+        assert!(merged.owned_graces.iter().any(|g| g.grace_id == 202 && !g.is_soft_degraded_failover));
+        assert!(
+            !merged.owned_graces.iter().any(|g| g.grace_id == 109),
+            "superseded grace must be stripped from merged plan"
+        );
+        assert!(merged.hard_drain_entries.iter().any(|h| h.relay_name == "Relay-OldHard" && h.was_active_before));
+        assert!(merged.hard_drain_entries.iter().any(|h| h.relay_name == "Relay-TurnedHard" && h.was_active_before));
+        assert!(
+            !merged.hard_drain_entries.iter().any(|h| h.relay_name == "Relay-NowSmooth"),
+            "newer smooth grace classification must strip stale older hard candidate for the same relay"
+        );
+        // 3. Requeue preserves unsettled plan ONLY when slot is empty.
+        assert!(merged.owed_direct_teardown, "GuardOuterDirect debt MUST survive CtrlReload merge");
+        assert!(runtime.requeue_selector_plan_if_empty(7, "PREACCEL_FALLBACK", merged.clone()));
+        assert!(!runtime.requeue_selector_plan_if_empty(7, "PREACCEL_FALLBACK", merged));
+
+        // 4. Unreadable pending selector hits 3-attempt bound and frees slot without losing debt!
+        assert!(runtime
+            .advance_unreadable_pending_selector_attempt(
+                7,
+                "PREACCEL_FALLBACK",
+                3,
+                Duration::from_secs(180),
+            )
+            .is_none());
+        assert!(runtime
+            .advance_unreadable_pending_selector_attempt(
+                7,
+                "PREACCEL_FALLBACK",
+                3,
+                Duration::from_secs(180),
+            )
+            .is_none());
+        let released = runtime
+            .advance_unreadable_pending_selector_attempt(
+                7,
+                "PREACCEL_FALLBACK",
+                3,
+                Duration::from_secs(180),
+            )
+            .expect("3rd unreadable attempt must release pending_selector slot");
+        assert!(runtime.pending_selector(7).is_none());
+        assert!(released.owed_direct_teardown);
+
+        // 5. Independent deferred hard-drain debt slot does NOT occupy `pending_selector`.
+        runtime.enqueue_deferred_hard_drain_debt(7, released.hard_drain_entries, 1);
+        assert!(runtime.pending_selector(7).is_none());
+        let (debt_entries, debt_retry) = runtime
+            .take_deferred_hard_drain_debt(7)
+            .expect("independent debt slot must yield queued entries");
+        assert_eq!(debt_retry, 1);
+        assert_eq!(debt_entries.len(), 2);
+
+        // 6. Cross-fingerprint same-name hard merge MUST NOT inherit `was_active_before` across
+        //    endpoint generations!
+        let _ = runtime.mark_selector_write_with_plan(
+            8,
+            "Relay-New",
+            PendingSelectorPlan {
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-SharedName".into(),
+                    was_active_before: true,
+                    observed_at: Instant::now() - Duration::from_secs(5),
+                    dial_fingerprint: Some("fp-gen1".into()),
+                }],
+                ..Default::default()
+            },
+        );
+        let (a_gen2, _) = runtime.mark_selector_write_with_plan(
+            8,
+            "Relay-New",
+            PendingSelectorPlan {
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-SharedName".into(),
+                    was_active_before: false,
+                    observed_at: Instant::now(),
+                    dial_fingerprint: Some("fp-gen2".into()),
+                }],
+                ..Default::default()
+            },
+        );
+        let gen2_plan = runtime
+            .resolve_selector_attempt(8, "Relay-New", a_gen2)
+            .expect("resolve gen2 plan");
+        assert!(
+            !gen2_plan.hard_drain_entries[0].was_active_before,
+            "old endpoint generation's `was_active_before` MUST NOT leak into new fingerprint"
+        );
+
+        // 7. Shared `health_publish_epoch` advances atomically inside `relay.write()` on runtime
+        //    selection/blackhole updates AND `high_latency_relay_names` captures `>= 120ms` samples.
+        let shared_ep = Arc::new(AtomicU64::new(1));
+        let rt_ep = ChainRuntime::with_health_epoch(Arc::clone(&shared_ep));
+        let ep0 = shared_ep.load(Ordering::SeqCst);
+        rt_ep.update_relay_selection(
+            Some("Relay-B".into()),
+            false,
+            true,
+            &["Relay-A".into()],
+            Duration::from_secs(180),
+        );
+        assert!(shared_ep.load(Ordering::SeqCst) > ep0);
+        let ep1 = shared_ep.load(Ordering::SeqCst);
+        rt_ep.clear_relay_blackhole_sample("Relay-A");
+        assert!(shared_ep.load(Ordering::SeqCst) > ep1);
+        // 4. Inner fallback DIRECT must NOT whitewash degraded_direct to false.
+        let snap = PreAccelGuardSnapshot {
+            select_target: catcloud_core::preaccel::generator::PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: Vec::new(),
+        };
+        runtime.update_relay_health_with_unknown_and_direct(&snap, &HashSet::new(), true);
+        assert!(runtime.last_known_degraded_direct());
+
+        // R7 regressions (P1-2, B1, P2-E):
+        // 8. Transitional `session == 0` queries MUST NOT evaporate active session's pending
+        //    selector, deferred hard-drain debt, or persistent owed degraded-DIRECT teardown!
+        let rt_r7 = ChainRuntime::default();
+        rt_r7.mark_owed_degraded_direct_teardown(12);
+        assert!(rt_r7.has_owed_degraded_direct_teardown(12));
+        assert!(
+            !rt_r7.has_owed_degraded_direct_teardown(0),
+            "transitional session 0 must return false without clearing session 12's DIRECT debt"
+        );
+        assert!(
+            rt_r7.has_owed_degraded_direct_teardown(12),
+            "session 12's persistent DIRECT debt must survive transitional session 0 read"
+        );
+        let _ = rt_r7.mark_selector_write_with_plan(
+            12,
+            "Relay-Target",
+            PendingSelectorPlan {
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-NoFp".into(),
+                    was_active_before: true,
+                    observed_at: Instant::now() - Duration::from_secs(3),
+                    dial_fingerprint: None,
+                }],
+                ..Default::default()
+            },
+        );
+        rt_r7.enqueue_deferred_hard_drain_debt(
+            12,
+            vec![PendingHardDrainEntry {
+                relay_name: "Relay-Debt".into(),
+                was_active_before: true,
+                observed_at: Instant::now(),
+                dial_fingerprint: Some("fp-debt".into()),
+            }],
+            0,
+        );
+        assert!(rt_r7.pending_selector(0).is_none());
+        assert!(rt_r7.take_deferred_hard_drain_debt(0).is_none());
+        assert_eq!(
+            rt_r7.pending_selector(12).as_deref(),
+            Some("Relay-Target"),
+            "session 0 peek must NEVER wipe session 12's pending_selector"
+        );
+        assert!(
+            rt_r7.take_deferred_hard_drain_debt(12).is_some(),
+            "session 0 take must NEVER wipe session 12's deferred_hard_drain_debt"
+        );
+
+        // 9. Missing (`None`) dial fingerprints MUST NOT merge or inherit `was_active_before`!
+        let (a_nofp, _) = rt_r7.mark_selector_write_with_plan(
+            12,
+            "Relay-Target",
+            PendingSelectorPlan {
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-NoFp".into(),
+                    was_active_before: false,
+                    observed_at: Instant::now(),
+                    dial_fingerprint: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let nofp_plan = rt_r7
+            .resolve_selector_attempt(12, "Relay-Target", a_nofp)
+            .expect("resolve nofp plan");
+        assert!(
+            !nofp_plan.hard_drain_entries[0].was_active_before,
+            "None/None fingerprints MUST NOT inherit prior `was_active_before` without non-empty identity proof"
+        );
+        rt_r7.clear_owed_degraded_direct_teardown(12);
+        assert!(!rt_r7.has_owed_degraded_direct_teardown(12));
+
+        // R8 regressions (P1-2 + P1-3):
+        // 10. Monotonic `active_core_session_floor` blocks late callbacks from older sessions AND
+        //     transitional `session == 0` writes from overwriting or clearing newer session slots;
+        //     `clear_owed_degraded_direct_teardown(0)` is strictly a no-op!
+        let rt_r8 = ChainRuntime::default();
+        rt_r8.advance_core_session_floor(20);
+        rt_r8.mark_owed_degraded_direct_teardown(20);
+        rt_r8.clear_owed_degraded_direct_teardown(0);
+        assert!(
+            rt_r8.has_owed_degraded_direct_teardown(20),
+            "clear_owed_degraded_direct_teardown(0) must be a no-op, never wiping active session 20"
+        );
+        rt_r8.enqueue_deferred_hard_drain_debt(
+            20,
+            vec![PendingHardDrainEntry {
+                relay_name: "Relay-NewSession".into(),
+                was_active_before: true,
+                observed_at: Instant::now(),
+                dial_fingerprint: Some("fp-20".into()),
+            }],
+            0,
+        );
+        let (a20, _) = rt_r8.mark_selector_write_with_plan(
+            20,
+            "Relay-S20",
+            PendingSelectorPlan::default(),
+        );
+        assert!(a20 > 0);
+        rt_r8.record_emergency_pinned_backup(20, "Pin-S20".into(), "Old-S20".into());
+
+        // Late callbacks from superseded session 19 or transitional session 0 MUST fail closed
+        // without touching session 20's pending_selector, deferred debt, DIRECT debt, or pin!
+        rt_r8.enqueue_deferred_hard_drain_debt(
+            19,
+            vec![PendingHardDrainEntry {
+                relay_name: "Relay-Stale19".into(),
+                was_active_before: true,
+                observed_at: Instant::now(),
+                dial_fingerprint: Some("fp-19".into()),
+            }],
+            0,
+        );
+        let (a0, rej0) = rt_r8.mark_selector_write_with_plan(
+            0,
+            "Relay-Zero",
+            PendingSelectorPlan {
+                owned_graces: vec![OwnedPendingGrace {
+                    departed_relay_name: "R".into(),
+                    grace_id: 777,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(a0, 0);
+        assert_eq!(rej0, vec![777]);
+        let (a19, rej19) = rt_r8.mark_selector_write_with_plan(
+            19,
+            "Relay-Stale19",
+            PendingSelectorPlan {
+                owned_graces: vec![OwnedPendingGrace {
+                    departed_relay_name: "R".into(),
+                    grace_id: 888,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: None,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(a19, 0);
+        assert_eq!(rej19, vec![888]);
+        assert!(rt_r8.pending_selector(19).is_none());
+        assert!(rt_r8.take_deferred_hard_drain_debt(19).is_none());
+        assert!(!rt_r8.has_owed_degraded_direct_teardown(19));
+        rt_r8.record_emergency_pinned_backup(19, "Pin-Stale19".into(), "Old".into());
+        assert!(rt_r8.peek_emergency_pinned_backup(19).is_none());
+
+        // Session 20's state remains 100% intact!
+        assert_eq!(rt_r8.pending_selector(20).as_deref(), Some("Relay-S20"));
+        assert!(rt_r8.has_owed_degraded_direct_teardown(20));
+        assert_eq!(
+            rt_r8.peek_emergency_pinned_backup(20),
+            Some(("Pin-S20".into(), "Old-S20".into()))
+        );
+        let (d20, _) = rt_r8
+            .take_deferred_hard_drain_debt(20)
+            .expect("session 20 debt preserved");
+        assert_eq!(d20.len(), 1);
+        assert_eq!(d20[0].relay_name, "Relay-NewSession");
+        rt_r8.clear_all_owed_degraded_direct_teardown();
+        assert!(!rt_r8.has_owed_degraded_direct_teardown(20));
+
+        // R9: Delayed pin-clear carrying an earlier session (or 0) MUST NOT clear debt recorded
+        // by a newer core session (`stored > max_session`), while `max_session >= stored` clears it.
+        rt_r8.advance_core_session_floor(21);
+        rt_r8.mark_owed_degraded_direct_teardown(21);
+        rt_r8.clear_owed_degraded_direct_teardown_up_to(0);
+        rt_r8.clear_owed_degraded_direct_teardown_up_to(20);
+        assert!(
+            rt_r8.has_owed_degraded_direct_teardown(21),
+            "delayed clear_pin from session 0 or 20 MUST NOT wipe session 21's DIRECT teardown debt"
+        );
+        rt_r8.clear_owed_degraded_direct_teardown_up_to(21);
+        assert!(
+            !rt_r8.has_owed_degraded_direct_teardown(21),
+            "clear_pin from session 21 MUST clear session 21's DIRECT teardown debt"
+        );
+        // `requeue_selector_plan_if_empty` rejects stale session inside lock even when slot is empty.
+        assert!(
+            !rt_r8.requeue_selector_plan_if_empty(20, "Relay-Stale20", PendingSelectorPlan::default()),
+            "stale session 20 MUST NOT requeue into empty slot once floor advanced to 21"
         );
     }
 }

@@ -410,6 +410,14 @@ pub const RELAY_E2E_MIN_MBPS: f64 = 3.0;
 /// Severe directional collapse floor (Mbps) used by shared batch reference-node anomaly guards.
 pub const RELAY_BATCH_COLLAPSE_FLOOR_MBPS: f64 = 1.0;
 
+/// End-to-end throughput floor (Mbps) below which a domestic relay is considered hard-collapsed
+/// (including explicit `0.0` failed speed sentinels) and must immediately drain stale tunnels.
+pub const RELAY_E2E_COLLAPSE_MBPS: f64 = RELAY_BATCH_COLLAPSE_FLOOR_MBPS;
+
+/// Single-hop direct throughput floor (Mbps) below which a domestic relay without E2E metrics is
+/// considered hard-collapsed.
+pub const RELAY_DIRECT_COLLAPSE_MBPS: f64 = RELAY_BATCH_COLLAPSE_FLOOR_MBPS;
+
 /// Single-relay observation fed into [`evaluate_relay_batch_reference_health`] so CLI speed tests,
 /// desktop manual benchmarks, and background staggered maintenance share one authoritative guard
 /// against condemning healthy domestic relays when the shared overseas reference node is broken,
@@ -605,10 +613,29 @@ fn valid_measured_throughput(val: Option<f64>) -> Option<f64> {
 ///   single-hop Cloudflare throttling (e.g. `0.7 Mbps`) will NOT trigger a false positive.
 /// - End-to-end `last_up_mbps < 3.0` or `last_down_mbps < 3.0` => degraded.
 /// - Without end-to-end records, `last_direct_up_mbps < 3.0` or `last_direct_down_mbps < 2.0` => degraded.
+/// Resolve effective E2E `(up, down)` speeds without allowing legacy single-hop `last_mbps`
+/// compatibility writes (when both explicit E2E columns are absent while direct-hop metrics exist)
+/// to masquerade as E2E upload and mask degraded single-hop direct metrics.
+fn resolve_effective_e2e_speeds(relay: &PreAccelRelay) -> (Option<f64>, Option<f64>) {
+    let explicit_up = valid_measured_throughput(relay.last_up_mbps);
+    let explicit_down = valid_measured_throughput(relay.last_down_mbps);
+    let has_direct = valid_measured_throughput(relay.last_direct_up_mbps).is_some()
+        || valid_measured_throughput(relay.last_direct_down_mbps).is_some();
+    let has_e2e_ref = relay
+        .last_speed_ref_node
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let legacy_up =
+        if explicit_up.is_some() || explicit_down.is_some() || has_e2e_ref || !has_direct {
+            valid_measured_throughput(relay.last_mbps)
+        } else {
+            None
+        };
+    (explicit_up.or(legacy_up), explicit_down)
+}
+
 pub fn is_relay_throughput_degraded(relay: &PreAccelRelay) -> bool {
-    let e2e_up = valid_measured_throughput(relay.last_up_mbps)
-        .or_else(|| valid_measured_throughput(relay.last_mbps));
-    let e2e_down = valid_measured_throughput(relay.last_down_mbps);
+    let (e2e_up, e2e_down) = resolve_effective_e2e_speeds(relay);
 
     if e2e_up.is_some() || e2e_down.is_some() {
         return e2e_up.is_some_and(|v| v < RELAY_E2E_MIN_MBPS)
@@ -619,6 +646,67 @@ pub fn is_relay_throughput_degraded(relay: &PreAccelRelay) -> bool {
     let direct_down = valid_measured_throughput(relay.last_direct_down_mbps);
     direct_up.is_some_and(|v| v < RELAY_DIRECT_MIN_UP_MBPS)
         || direct_down.is_some_and(|v| v < RELAY_DIRECT_MIN_DOWN_MBPS)
+}
+
+/// Determine whether a domestic pre-acceleration relay exhibits severe throughput collapse
+/// (`< 1.0 Mbps`, including explicit `0.0` failed speed sentinels) that requires immediate zombie
+/// connection teardown rather than graceful draining.
+///
+/// Mirrors [`is_relay_throughput_degraded`]: actual two-hop E2E metrics strictly supersede
+/// single-hop direct measurements, and untested (`None`/invalid) relays never trigger collapse.
+pub fn is_relay_throughput_collapsed(relay: &PreAccelRelay) -> bool {
+    let (e2e_up, e2e_down) = resolve_effective_e2e_speeds(relay);
+
+    if e2e_up.is_some() || e2e_down.is_some() {
+        return e2e_up.is_some_and(|v| v < RELAY_E2E_COLLAPSE_MBPS)
+            || e2e_down.is_some_and(|v| v < RELAY_E2E_COLLAPSE_MBPS);
+    }
+
+    let direct_up = valid_measured_throughput(relay.last_direct_up_mbps);
+    let direct_down = valid_measured_throughput(relay.last_direct_down_mbps);
+    direct_up.is_some_and(|v| v < RELAY_DIRECT_COLLAPSE_MBPS)
+        || direct_down.is_some_and(|v| v < RELAY_DIRECT_COLLAPSE_MBPS)
+}
+
+/// Pool-aware hard-degradation predicate combining throughput collapse (`< 1.0 Mbps` / `0.0`
+/// sentinel) and relative high-latency anomaly (`>= 100 ms` vs `< 60 ms` healthy peer).
+pub fn is_relay_hard_degraded_in_pool(relay: &PreAccelRelay, relays: &[PreAccelRelay]) -> bool {
+    is_relay_throughput_collapsed(relay) || is_relay_high_latency_degraded(relay, relays)
+}
+
+/// Return `true` ONLY when `relay` is degraded solely by moderate, non-collapsed throughput
+/// with positive evidence of BOTH:
+/// 1. Valid low domestic latency (`last_probe_ms` present and `< RELAY_HIGH_LATENCY_DEGRADED_MS`
+///    = `100 ms`), never failing open when RTT is missing or high without a `< 60 ms` peer;
+/// 2. Explicit bidirectional non-collapsed coverage (`>= 1.0 Mbps` on BOTH upload and download in
+///    the active metric tier, explicit E2E `last_up_mbps` + `last_down_mbps` if present else
+///    direct-hop), preventing a missing direction or legacy `last_mbps` from masquerading as
+///    non-collapsed.
+///
+/// Switching away from such a relay can route new dials to a healthier backup while letting
+/// existing healthy streams drain gracefully instead of force-closing them with unexpected EOF.
+pub fn is_relay_soft_throughput_degraded_only(
+    relay: &PreAccelRelay,
+    relays: &[PreAccelRelay],
+) -> bool {
+    if !is_relay_throughput_degraded(relay) || is_relay_hard_degraded_in_pool(relay, relays) {
+        return false;
+    }
+    let has_low_latency =
+        valid_positive_metric(relay.last_probe_ms).is_some_and(|ms| ms < RELAY_HIGH_LATENCY_DEGRADED_MS);
+    if !has_low_latency {
+        return false;
+    }
+    let explicit_e2e_up = valid_measured_throughput(relay.last_up_mbps);
+    let explicit_e2e_down = valid_measured_throughput(relay.last_down_mbps);
+    if explicit_e2e_up.is_some() || explicit_e2e_down.is_some() {
+        return explicit_e2e_up.is_some_and(|v| v >= RELAY_E2E_COLLAPSE_MBPS)
+            && explicit_e2e_down.is_some_and(|v| v >= RELAY_E2E_COLLAPSE_MBPS);
+    }
+    let direct_up = valid_measured_throughput(relay.last_direct_up_mbps);
+    let direct_down = valid_measured_throughput(relay.last_direct_down_mbps);
+    direct_up.is_some_and(|v| v >= RELAY_DIRECT_COLLAPSE_MBPS)
+        && direct_down.is_some_and(|v| v >= RELAY_DIRECT_COLLAPSE_MBPS)
 }
 
 /// Determine whether `relay` suffers severe high latency (`>= 100.0 ms`) compared against at least
@@ -650,9 +738,7 @@ pub fn describe_relay_degradation_reason(
     relays: &[PreAccelRelay],
 ) -> Option<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let e2e_up = valid_measured_throughput(relay.last_up_mbps)
-        .or_else(|| valid_measured_throughput(relay.last_mbps));
-    let e2e_down = valid_measured_throughput(relay.last_down_mbps);
+    let (e2e_up, e2e_down) = resolve_effective_e2e_speeds(relay);
 
     if e2e_up.is_some() || e2e_down.is_some() {
         if let Some(u) = e2e_up.filter(|&v| v < RELAY_E2E_MIN_MBPS) {
@@ -723,9 +809,9 @@ pub fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Ord
     }
 
     fn classify(r: &PreAccelRelay) -> (u8, f64, f64) {
-        let e2e_up = valid_positive_metric(r.last_up_mbps)
-            .or_else(|| valid_positive_metric(r.last_mbps));
-        let e2e_down = valid_positive_metric(r.last_down_mbps);
+        let (raw_e2e_up, raw_e2e_down) = resolve_effective_e2e_speeds(r);
+        let e2e_up = raw_e2e_up.filter(|&v| v > 0.0);
+        let e2e_down = raw_e2e_down.filter(|&v| v > 0.0);
         let rtt = valid_positive_metric(r.last_probe_ms);
         let rtt_penalty = rtt.unwrap_or(30.0) * 0.15;
 
@@ -2290,6 +2376,106 @@ mod degradation_tests {
     }
 
     #[test]
+    fn relay_soft_throughput_degradation_distinguished_from_collapse_and_high_latency() {
+        let mut healthy_peer = mk_relay("r-hz", "Ali-HZ", "198.51.100.20", "anytls", 20);
+        healthy_peer.last_probe_ms = Some(20.0);
+        healthy_peer.last_up_mbps = Some(18.4);
+        healthy_peer.last_down_mbps = Some(13.6);
+
+        // 1. Untested and bidirectionally healthy relays are neither soft-degraded nor collapsed.
+        let untested = mk_relay("r-untested", "Untested", "203.0.113.10", "anytls", 10);
+        let pool_untested = [untested.clone(), healthy_peer.clone()];
+        assert!(!is_relay_throughput_collapsed(&untested));
+        assert!(!is_relay_soft_throughput_degraded_only(&untested, &pool_untested));
+        assert!(!is_relay_soft_throughput_degraded_only(&healthy_peer, &pool_untested));
+
+        // 2. Moderate upload-only dip (2.35M / 17.5M, 20ms) -> soft-only (graceful drain eligible).
+        let mut soft_up = mk_relay("r-sh", "Ali-SH", "203.0.113.11", "anytls", 10);
+        soft_up.last_probe_ms = Some(20.0);
+        soft_up.last_up_mbps = Some(2.35);
+        soft_up.last_down_mbps = Some(17.5);
+        let pool_soft_up = [soft_up.clone(), healthy_peer.clone()];
+        assert!(is_relay_throughput_degraded(&soft_up));
+        assert!(!is_relay_throughput_collapsed(&soft_up));
+        assert!(!is_relay_hard_degraded_in_pool(&soft_up, &pool_soft_up));
+        assert!(is_relay_soft_throughput_degraded_only(&soft_up, &pool_soft_up));
+
+        // 3. Moderate download-only dip (19.8M / 2.6M, 21ms) -> soft-only.
+        let mut soft_down = soft_up.clone();
+        soft_down.last_up_mbps = Some(19.8);
+        soft_down.last_down_mbps = Some(2.6);
+        let pool_soft_down = [soft_down.clone(), healthy_peer.clone()];
+        assert!(is_relay_soft_throughput_degraded_only(&soft_down, &pool_soft_down));
+
+        // 4. Severe upload or download collapse (< 1.0 Mbps or 0.0 sentinel) -> hard-degraded.
+        let mut collapsed_up = soft_up.clone();
+        collapsed_up.last_up_mbps = Some(0.8);
+        let pool_col_up = [collapsed_up.clone(), healthy_peer.clone()];
+        assert!(is_relay_throughput_collapsed(&collapsed_up));
+        assert!(is_relay_hard_degraded_in_pool(&collapsed_up, &pool_col_up));
+        assert!(!is_relay_soft_throughput_degraded_only(&collapsed_up, &pool_col_up));
+
+        let mut collapsed_down = soft_up.clone();
+        collapsed_down.last_up_mbps = Some(15.0);
+        collapsed_down.last_down_mbps = Some(0.0);
+        let pool_col_down = [collapsed_down.clone(), healthy_peer.clone()];
+        assert!(is_relay_throughput_collapsed(&collapsed_down));
+        assert!(!is_relay_soft_throughput_degraded_only(&collapsed_down, &pool_col_down));
+
+        // 5. Moderate throughput dip combined with relative high latency (>= 100ms) -> hard-degraded.
+        let mut high_lat_soft = soft_up.clone();
+        high_lat_soft.last_probe_ms = Some(135.0);
+        let pool_high_lat = [high_lat_soft.clone(), healthy_peer.clone()];
+        assert!(!is_relay_throughput_collapsed(&high_lat_soft));
+        assert!(is_relay_hard_degraded_in_pool(&high_lat_soft, &pool_high_lat));
+        assert!(!is_relay_soft_throughput_degraded_only(&high_lat_soft, &pool_high_lat));
+
+        // 6. Healthy E2E metrics still override collapsed direct-only readings.
+        let mut e2e_overrides = healthy_peer.clone();
+        e2e_overrides.last_direct_down_mbps = Some(0.3);
+        assert!(!is_relay_throughput_collapsed(&e2e_overrides));
+
+        // 7. Direct-only fallback without E2E records distinguishes soft (1.5M) vs collapse (0.5M).
+        let mut direct_soft = mk_relay("r-dir-s", "Direct-Soft", "203.0.113.12", "anytls", 10);
+        direct_soft.last_probe_ms = Some(25.0);
+        direct_soft.last_direct_up_mbps = Some(2.1);
+        direct_soft.last_direct_down_mbps = Some(12.0);
+        let pool_dir_soft = [direct_soft.clone(), healthy_peer.clone()];
+        assert!(is_relay_soft_throughput_degraded_only(&direct_soft, &pool_dir_soft));
+
+        let mut direct_col = direct_soft.clone();
+        direct_col.last_direct_down_mbps = Some(0.5);
+        let pool_dir_col = [direct_col.clone(), healthy_peer.clone()];
+        assert!(is_relay_throughput_collapsed(&direct_col));
+        assert!(!is_relay_soft_throughput_degraded_only(&direct_col, &pool_dir_col));
+
+        // 8. Fail-closed on missing RTT, absolute high RTT (>= 100ms) even without < 60ms peer,
+        //    or incomplete single-direction E2E coverage (`up=2.0, down=None`).
+        let mut no_rtt = soft_up.clone();
+        no_rtt.last_probe_ms = None;
+        assert!(!is_relay_soft_throughput_degraded_only(
+            &no_rtt,
+            &[no_rtt.clone(), healthy_peer.clone()]
+        ));
+
+        let mut high_rtt_no_fast_peer = soft_up.clone();
+        high_rtt_no_fast_peer.last_probe_ms = Some(130.0);
+        let mut slow_peer = healthy_peer.clone();
+        slow_peer.last_probe_ms = Some(75.0);
+        assert!(!is_relay_soft_throughput_degraded_only(
+            &high_rtt_no_fast_peer,
+            &[high_rtt_no_fast_peer.clone(), slow_peer]
+        ));
+
+        let mut partial_e2e = soft_up;
+        partial_e2e.last_down_mbps = None;
+        assert!(!is_relay_soft_throughput_degraded_only(
+            &partial_e2e,
+            &[partial_e2e.clone(), healthy_peer]
+        ));
+    }
+
+    #[test]
     fn healthy_fallback_order_strictly_follows_priority_over_stale_speed_and_demotes_degraded() {
         let mut hz_any = mk_relay("r-hz-any", "杭州 AnyTLS", "203.0.113.10", "anytls", 1);
         hz_any.last_probe_ms = Some(19.0); // healthy, no historical speed test yet
@@ -2788,5 +2974,61 @@ mod degradation_tests {
         assert!(is_relay_observation_individually_dead(&two_moderate_one_dead[2]));
         assert!(!is_relay_observation_individually_dead(&two_moderate_one_dead[0]));
         assert!(!is_relay_observation_individually_dead(&all_403[0]));
+    }
+
+    #[test]
+    fn legacy_direct_last_mbps_never_masks_degraded_direct_download() {
+        // Older single-hop writer populated `last_mbps` from direct upload while explicit E2E
+        // columns (`last_up_mbps`, `last_down_mbps`) remained `None` and `last_direct_down_mbps`
+        // was degraded (`1.2 Mbps < 2.0`). Must remain degraded and never whitewashed as E2E.
+        let legacy_direct_row = PreAccelRelay {
+            id: "r-leg".into(),
+            name: "Legacy-Direct".into(),
+            protocol: "anytls".into(),
+            server: "203.0.113.80".into(),
+            port: 443,
+            password: "pw".into(),
+            enabled: true,
+            priority: 1,
+            last_probe_ms: Some(20.0),
+            last_mbps: Some(18.0),
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: Some(18.0),
+            last_direct_down_mbps: Some(1.2),
+            ..Default::default()
+        };
+        assert!(
+            is_relay_throughput_degraded(&legacy_direct_row),
+            "legacy single-hop last_mbps must NOT mask degraded direct download"
+        );
+        assert!(!is_relay_throughput_collapsed(&legacy_direct_row));
+        assert!(is_relay_soft_throughput_degraded_only(
+            &legacy_direct_row,
+            &[legacy_direct_row.clone()]
+        ));
+        let reason = describe_relay_degradation_reason(
+            &legacy_direct_row,
+            &[legacy_direct_row.clone()],
+        );
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("单跳直连下行")),
+            "describe_relay_degradation_reason must share resolve_effective_e2e_speeds and report direct-hop dip"
+        );
+        // Comparing equal-priority E2E-measured peer vs legacy-direct row must NOT place the
+        // legacy-direct row in tier-0 E2E.
+        let mut e2e_peer = legacy_direct_row.clone();
+        e2e_peer.id = "r-e2e".into();
+        e2e_peer.last_up_mbps = Some(10.0);
+        e2e_peer.last_down_mbps = Some(10.0);
+        assert_eq!(
+            cmp_healthy_relays(&e2e_peer, &legacy_direct_row),
+            std::cmp::Ordering::Less,
+            "genuine E2E relay must outrank legacy direct-only row in cmp_healthy_relays"
+        );
+        // When `last_speed_ref_node` is populated, legacy `last_mbps` IS acknowledged as E2E.
+        let mut legacy_e2e_ref = legacy_direct_row.clone();
+        legacy_e2e_ref.last_speed_ref_node = Some("TW-05".into());
+        assert!(!is_relay_throughput_degraded(&legacy_e2e_ref));
     }
 }

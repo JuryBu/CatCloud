@@ -208,28 +208,176 @@ pub(crate) fn spawn_core_crash_supervisor(app: &tauri::AppHandle) {
                 continue;
             }
 
-            let crash_evidence = st.adapter.take_unexpected_core_exit().await;
-            let alive = if crash_evidence.is_some() {
+            let mut crash_evidence = st.adapter.take_unexpected_core_exit().await;
+            let mut alive = if crash_evidence.is_some() {
                 false
             } else {
                 st.adapter.has_live_controller().await
             };
 
-            if alive {
-                policy.observe_healthy(Instant::now());
-                continue;
-            }
+            // Guard against transient single-shot service IPC timeouts (e.g. 600ms named-pipe
+            // jitter while `mihomo.exe` is still completely healthy): when NO crash evidence was
+            // captured, release locks, pause briefly, and re-verify before tearing down telemetry
+            // streams or entering restart backoff.
+            if !alive && crash_evidence.is_none() {
+                drop(_life_guard);
+                drop(_cfg_guard);
+                if !sleep_interruptible_for_supervisor(&app_h, Duration::from_millis(800)).await {
+                    continue;
+                }
+                let Some(st_recheck) = app_h.try_state::<AppState>() else {
+                    break;
+                };
+                if !should_supervise_now(&st_recheck) {
+                    continue;
+                }
+                let Ok(_cfg_recheck) = Arc::clone(&st_recheck.config_transition_lock).try_lock_owned()
+                else {
+                    continue;
+                };
+                let Ok(_life_recheck) = Arc::clone(&st_recheck.core_lifecycle_lock).try_lock_owned()
+                else {
+                    continue;
+                };
+                if !should_supervise_now(&st_recheck) {
+                    continue;
+                }
+                crash_evidence = st_recheck.adapter.take_unexpected_core_exit().await;
+                alive = if crash_evidence.is_some() {
+                    false
+                } else {
+                    st_recheck.adapter.has_live_controller().await
+                };
+                let mut recheck_dead_status = None;
+                if alive {
+                    let live_status = st_recheck.adapter.runtime_status().await;
+                    if !live_status.running {
+                        recheck_dead_status = Some(live_status);
+                        alive = false;
+                    } else {
+                        tracing::debug!(
+                            "core supervisor transient liveness probe miss recovered on 800ms recheck"
+                        );
+                        if !should_supervise_now(&st_recheck) {
+                            continue;
+                        }
+                        if !st_recheck.has_attached_streams() {
+                            let secret = st_recheck.adapter.controller_secret().await;
+                            let cfg_snap = st_recheck.snapshot_config();
+                            if !should_supervise_now(&st_recheck) {
+                                continue;
+                            }
+                            let already_attached = st_recheck.has_attached_streams();
+                            let attached_now = if already_attached {
+                                true
+                            } else {
+                                st_recheck.attach_streams(
+                                    &live_status.controller_host,
+                                    live_status.controller_port,
+                                    &secret,
+                                    cfg_snap.log_level.clone(),
+                                )
+                            };
+                            st_recheck.update_cached_runtime(live_status);
+                            commands::emit_runtime_snapshot(&app_h, &st_recheck);
+                            if attached_now {
+                                policy.observe_healthy(Instant::now());
+                            } else {
+                                st_recheck.log_app_event(
+                                    "warning",
+                                    "核心守护",
+                                    "代理核心在 800ms 复核中保持在线，但重接日志与状态流未就绪，将在下轮继续复核",
+                                );
+                            }
+                        } else {
+                            policy.observe_healthy(Instant::now());
+                        }
+                        continue;
+                    }
+                }
+                if !alive {
+                    // Still dead after confirmation: stop streams, refresh runtime snapshot
+                    // (reusing any already-fetched non-running status instead of double-querying),
+                    // release locks, and proceed into bounded restart backoff below.
+                    let live_status = match recheck_dead_status {
+                        Some(status) => status,
+                        None => st_recheck.adapter.runtime_status().await,
+                    };
+                    st_recheck.stop_streams();
+                    st_recheck.update_cached_runtime(live_status);
+                    commands::emit_runtime_snapshot(&app_h, &st_recheck);
+                    let cfg_snap = st_recheck.snapshot_config();
+                    commands::sync_tray_and_window_side_effects(&app_h, &st_recheck, &cfg_snap);
+                    drop(_life_recheck);
+                    drop(_cfg_recheck);
+                }
+            } else {
+                let mut dead_status = None;
+                if alive {
+                    if !st.has_attached_streams() {
+                        let live_status = st.adapter.runtime_status().await;
+                        if !live_status.running {
+                            dead_status = Some(live_status);
+                            alive = false;
+                        } else if should_supervise_now(&st) {
+                            let secret = st.adapter.controller_secret().await;
+                            let cfg_snap = st.snapshot_config();
+                            if !should_supervise_now(&st) {
+                                continue;
+                            }
+                            let already_attached = st.has_attached_streams();
+                            let attached_now = if already_attached {
+                                true
+                            } else {
+                                st.attach_streams(
+                                    &live_status.controller_host,
+                                    live_status.controller_port,
+                                    &secret,
+                                    cfg_snap.log_level.clone(),
+                                )
+                            };
+                            st.update_cached_runtime(live_status);
+                            commands::emit_runtime_snapshot(&app_h, &st);
+                            if attached_now {
+                                policy.observe_healthy(Instant::now());
+                            } else {
+                                st.log_app_event(
+                                    "warning",
+                                    "核心守护",
+                                    "代理核心保持在线但重接日志与状态流未就绪，将在下轮继续复核",
+                                );
+                            }
+                            continue;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        // Fast steady-state heartbeat path: streams already attached and controller
+                        // responded live; avoid extra Named Pipe `runtime_status()` RPCs every 5s.
+                        if should_supervise_now(&st) {
+                            policy.observe_healthy(Instant::now());
+                        }
+                        continue;
+                    }
+                }
+                if alive {
+                    continue;
+                }
 
-            // Confirmed unexpected exit while `desired_core_running == true`:
-            // Release locks before waiting on backoff so user UI actions remain instant.
-            let live_status = st.adapter.runtime_status().await;
-            st.stop_streams();
-            st.update_cached_runtime(live_status);
-            commands::emit_runtime_snapshot(&app_h, &st);
-            let cfg_snap = st.snapshot_config();
-            commands::sync_tray_and_window_side_effects(&app_h, &st, &cfg_snap);
-            drop(_life_guard);
-            drop(_cfg_guard);
+                // Confirmed unexpected exit while `desired_core_running == true`:
+                // Release locks before waiting on backoff so user UI actions remain instant.
+                let live_status = match dead_status {
+                    Some(status) => status,
+                    None => st.adapter.runtime_status().await,
+                };
+                st.stop_streams();
+                st.update_cached_runtime(live_status);
+                commands::emit_runtime_snapshot(&app_h, &st);
+                let cfg_snap = st.snapshot_config();
+                commands::sync_tray_and_window_side_effects(&app_h, &st, &cfg_snap);
+                drop(_life_guard);
+                drop(_cfg_guard);
+            }
 
             let crash_msg = format_unexpected_exit_log_message(crash_evidence.as_ref());
             let decision = policy.record_unexpected_exit(Instant::now());
@@ -260,8 +408,89 @@ pub(crate) fn spawn_core_crash_supervisor(app: &tauri::AppHandle) {
                     if !should_supervise_now(&st_retry) {
                         continue;
                     }
-                    if st_retry.adapter.has_live_controller().await {
-                        policy.observe_healthy(Instant::now());
+                    let recovered_online = {
+                        // Acquire `core_lifecycle_lock` (strict lock order:
+                        // `config_transition_lock -> core_lifecycle_lock`) while verifying live
+                        // recovery and re-attaching streams so concurrent L3 reloads cannot race
+                        // with stale port/secret overwrites; release before falling through to
+                        // `start_core_internal` when the core is NOT genuinely running.
+                        let _life_guard_retry = Arc::clone(&st_retry.core_lifecycle_lock)
+                            .lock_owned()
+                            .await;
+                        if !should_supervise_now(&st_retry) {
+                            true
+                        } else if st_retry.adapter.has_live_controller().await {
+                            let live_status = st_retry.adapter.runtime_status().await;
+                            if live_status.running {
+                                if !should_supervise_now(&st_retry) {
+                                    true
+                                } else {
+                                    let secret = st_retry.adapter.controller_secret().await;
+                                    if !should_supervise_now(&st_retry) {
+                                        true
+                                    } else {
+                                        let cfg_snap = st_retry.snapshot_config();
+                                        let already_attached = st_retry.has_attached_streams();
+                                        let attached_now = if already_attached {
+                                            true
+                                        } else {
+                                            st_retry.attach_streams(
+                                                &live_status.controller_host,
+                                                live_status.controller_port,
+                                                &secret,
+                                                cfg_snap.log_level.clone(),
+                                            )
+                                        };
+                                        let pid_desc = live_status
+                                            .pid
+                                            .map(|p| format!("PID {p}"))
+                                            .unwrap_or_else(|| "PID 未知".to_string());
+                                        let mixed_port = live_status.mixed_port;
+                                        st_retry.update_cached_runtime(live_status);
+                                        commands::emit_runtime_snapshot(&app_h, &st_retry);
+                                        commands::sync_tray_and_window_side_effects(
+                                            &app_h, &st_retry, &cfg_snap,
+                                        );
+                                        if already_attached {
+                                            st_retry.log_app_event(
+                                                "info",
+                                                "核心守护",
+                                                &format!(
+                                                    "代理核心在退避复核时已恢复在线（{pid_desc}，混合端口 {mixed_port}），原有日志与状态流订阅句柄仍在挂载，无需重复拉起"
+                                                ),
+                                            );
+                                            policy.observe_healthy(Instant::now());
+                                        } else if attached_now {
+                                            st_retry.log_app_event(
+                                                "info",
+                                                "核心守护",
+                                                &format!(
+                                                    "代理核心在退避复核时已恢复在线（{pid_desc}，混合端口 {mixed_port}），已重新启动日志与状态流订阅，无需重复拉起"
+                                                ),
+                                            );
+                                            policy.observe_healthy(Instant::now());
+                                        } else {
+                                            st_retry.log_app_event(
+                                                "warning",
+                                                "核心守护",
+                                                &format!(
+                                                    "代理核心在退避复核时已恢复在线（{pid_desc}，混合端口 {mixed_port}），但重接日志与状态流未就绪，将在下轮继续复核"
+                                                ),
+                                            );
+                                        }
+                                        true
+                                    }
+                                }
+                            } else {
+                                // `has_live_controller` returned true briefly, yet `runtime_status`
+                                // reports not running: do NOT log false recovery or skip relaunch!
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if recovered_online || !should_supervise_now(&st_retry) {
                         continue;
                     }
 
