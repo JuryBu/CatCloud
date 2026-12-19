@@ -5,13 +5,388 @@ use super::{
 };
 use crate::error::{CatError, CatResult};
 use crate::models::ProxyNode;
+use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fmt;
 
-/// Parse YAML text using `serde_yaml_ng` two-stage parsing (`from_str` + `apply_merge`)
-/// so YAML anchors and `<<: *anchor` merges are fully expanded before inspection.
+const MAX_YAML_VALUE_NODES: usize = 250_000;
+const MAX_YAML_ALLOC_BYTES: usize = 32 * 1024 * 1024;
+const MAX_YAML_NESTING_DEPTH: usize = 64;
+const YAML_VALUE_NODE_OVERHEAD_BYTES: usize = std::mem::size_of::<serde_yaml_ng::Value>();
+const YAML_MAP_ENTRY_OVERHEAD_BYTES: usize = std::mem::size_of::<serde_yaml_ng::Value>() * 2;
+
+/// Streaming allocation & depth budget enforced mid-deserialization so YAML billion-laughs /
+/// exponential alias bombs abort immediately before unbounded memory expansion occurs.
+struct YamlParseBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+    breach_reason: Option<String>,
+}
+
+impl YamlParseBudget {
+    fn new() -> Self {
+        Self {
+            remaining_nodes: MAX_YAML_VALUE_NODES,
+            remaining_bytes: MAX_YAML_ALLOC_BYTES,
+            breach_reason: None,
+        }
+    }
+
+    fn record_breach(&mut self, msg: String) -> String {
+        if self.breach_reason.is_none() {
+            self.breach_reason = Some(msg.clone());
+        }
+        msg
+    }
+
+    fn check_depth(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_YAML_NESTING_DEPTH {
+            return Err(self.record_breach(format!(
+                "订阅或分享包 YAML 嵌套层级超过 {MAX_YAML_NESTING_DEPTH} 层安全上限，已拒绝解析以防栈溢出或内存溢出"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_node(&mut self, extra_bytes: usize) -> Result<(), String> {
+        if self.remaining_nodes == 0 {
+            return Err(self.record_breach(format!(
+                "订阅或分享包 YAML 展开后节点数超过 {MAX_YAML_VALUE_NODES} 安全上限，已中止解析以防内存溢出"
+            )));
+        }
+        self.remaining_nodes -= 1;
+        self.charge_bytes(YAML_VALUE_NODE_OVERHEAD_BYTES.saturating_add(extra_bytes))
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > self.remaining_bytes {
+            self.remaining_bytes = 0;
+            return Err(self.record_breach(format!(
+                "订阅或分享包 YAML 展开后内存占用超过 {} MiB 安全上限，已中止解析以防内存溢出",
+                MAX_YAML_ALLOC_BYTES / (1024 * 1024)
+            )));
+        }
+        self.remaining_bytes -= bytes;
+        Ok(())
+    }
+}
+
+struct BudgetedTagSeed<'a> {
+    budget: &'a mut YamlParseBudget,
+}
+
+impl<'de, 'a> Visitor<'de> for BudgetedTagSeed<'a> {
+    type Value = serde_yaml_ng::value::Tag;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a YAML tag string")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_string(v.to_owned())
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if v.is_empty() {
+            return Err(E::custom("empty YAML tag is not allowed"));
+        }
+        self.budget.charge_bytes(v.len()).map_err(E::custom)?;
+        Ok(serde_yaml_ng::value::Tag::new(v))
+    }
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for BudgetedTagSeed<'a> {
+    type Value = serde_yaml_ng::value::Tag;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_string(self)
+    }
+}
+
+struct BudgetedYamlSeed<'a> {
+    budget: &'a mut YamlParseBudget,
+    depth: usize,
+}
+
+struct BudgetedYamlVisitor<'a> {
+    budget: &'a mut YamlParseBudget,
+    depth: usize,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for BudgetedYamlSeed<'a> {
+    type Value = serde_yaml_ng::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        self.budget
+            .check_depth(self.depth)
+            .map_err(serde::de::Error::custom)?;
+        deserializer.deserialize_any(BudgetedYamlVisitor {
+            budget: self.budget,
+            depth: self.depth,
+        })
+    }
+}
+
+impl<'de, 'a> Visitor<'de> for BudgetedYamlVisitor<'a> {
+    type Value = serde_yaml_ng::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Bool(b))
+    }
+
+    fn visit_i64<E>(self, i: i64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Number(i.into()))
+    }
+
+    fn visit_u64<E>(self, u: u64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Number(u.into()))
+    }
+
+    fn visit_f64<E>(self, f: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Number(f.into()))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(s.len()).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::String(s.to_owned()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(s.len()).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::String(s))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.budget.charge_node(0).map_err(E::custom)?;
+        Ok(serde_yaml_ng::Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        let next_depth = self.depth.saturating_add(1);
+        BudgetedYamlSeed {
+            budget: self.budget,
+            depth: next_depth,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        self.budget
+            .charge_node(0)
+            .map_err(serde::de::Error::custom)?;
+        let next_depth = self.depth.saturating_add(1);
+        BudgetedYamlSeed {
+            budget: self.budget,
+            depth: next_depth,
+        }
+        .deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq_access: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.budget
+            .charge_node(0)
+            .map_err(serde::de::Error::custom)?;
+        let next_depth = self.depth.saturating_add(1);
+        let mut seq = serde_yaml_ng::Sequence::new();
+        while let Some(elem) = seq_access.next_element_seed(BudgetedYamlSeed {
+            budget: &mut *self.budget,
+            depth: next_depth,
+        })? {
+            seq.push(elem);
+        }
+        Ok(serde_yaml_ng::Value::Sequence(seq))
+    }
+
+    fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.budget
+            .charge_node(0)
+            .map_err(serde::de::Error::custom)?;
+        let next_depth = self.depth.saturating_add(1);
+        let mut map = serde_yaml_ng::Mapping::new();
+        while let Some(key) = map_access.next_key_seed(BudgetedYamlSeed {
+            budget: &mut *self.budget,
+            depth: next_depth,
+        })? {
+            let val = map_access.next_value_seed(BudgetedYamlSeed {
+                budget: &mut *self.budget,
+                depth: next_depth,
+            })?;
+            self.budget
+                .charge_bytes(YAML_MAP_ENTRY_OVERHEAD_BYTES)
+                .map_err(serde::de::Error::custom)?;
+            map.insert(key, val);
+        }
+        Ok(serde_yaml_ng::Value::Mapping(map))
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: EnumAccess<'de>,
+    {
+        self.budget
+            .charge_node(0)
+            .map_err(serde::de::Error::custom)?;
+        let (tag, variant) = data.variant_seed(BudgetedTagSeed {
+            budget: &mut *self.budget,
+        })?;
+        let next_depth = self.depth.saturating_add(1);
+        let value = variant.newtype_variant_seed(BudgetedYamlSeed {
+            budget: &mut *self.budget,
+            depth: next_depth,
+        })?;
+        Ok(serde_yaml_ng::Value::Tagged(Box::new(
+            serde_yaml_ng::value::TaggedValue { tag, value },
+        )))
+    }
+}
+
+/// Iteratively verify YAML AST node count, byte budget, and nesting depth after `apply_merge()`.
+fn validate_yaml_value_budget(root: &serde_yaml_ng::Value) -> CatResult<()> {
+    let mut stack: Vec<(&serde_yaml_ng::Value, usize)> = vec![(root, 0)];
+    let mut visited_nodes: usize = 0;
+    let mut total_bytes: usize = 0;
+
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_YAML_NESTING_DEPTH {
+            return Err(CatError::Security(format!(
+                "订阅或分享包 YAML 合并后嵌套层级超过 {MAX_YAML_NESTING_DEPTH} 层安全上限，已拒绝解析以防内存溢出"
+            )));
+        }
+        visited_nodes += 1;
+        if visited_nodes > MAX_YAML_VALUE_NODES {
+            return Err(CatError::Security(format!(
+                "订阅或分享包 YAML 展开后节点数超过 {MAX_YAML_VALUE_NODES} 安全上限，已拒绝解析以防内存溢出"
+            )));
+        }
+        let node_bytes = match node {
+            serde_yaml_ng::Value::String(s) => {
+                YAML_VALUE_NODE_OVERHEAD_BYTES.saturating_add(s.len())
+            }
+            serde_yaml_ng::Value::Mapping(map) => YAML_VALUE_NODE_OVERHEAD_BYTES
+                .saturating_add(map.len().saturating_mul(YAML_MAP_ENTRY_OVERHEAD_BYTES)),
+            serde_yaml_ng::Value::Tagged(tagged) => {
+                YAML_VALUE_NODE_OVERHEAD_BYTES.saturating_add(tagged.tag.to_string().len())
+            }
+            _ => YAML_VALUE_NODE_OVERHEAD_BYTES,
+        };
+        total_bytes = total_bytes.saturating_add(node_bytes);
+        if total_bytes > MAX_YAML_ALLOC_BYTES {
+            return Err(CatError::Security(format!(
+                "订阅或分享包 YAML 展开后内存占用超过 {} MiB 安全上限，已拒绝解析以防内存溢出",
+                MAX_YAML_ALLOC_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let next_depth = depth.saturating_add(1);
+        match node {
+            serde_yaml_ng::Value::Sequence(seq) => {
+                for item in seq {
+                    stack.push((item, next_depth));
+                }
+            }
+            serde_yaml_ng::Value::Mapping(map) => {
+                for (k, v) in map {
+                    stack.push((k, next_depth));
+                    stack.push((v, next_depth));
+                }
+            }
+            serde_yaml_ng::Value::Tagged(tagged) => {
+                stack.push((&tagged.value, next_depth));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Parse YAML text using a streaming budgeted `serde_yaml_ng::Deserializer` + `apply_merge()`
+/// so YAML anchors and `<<: *anchor` merges are fully expanded before inspection, while
+/// enforcing live node, byte, and nesting depth budgets against billion-laughs OOM bombs.
 pub(crate) fn parse_clash_yaml_value(text: &str) -> CatResult<serde_yaml_ng::Value> {
-    let mut val: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|e| {
+    let mut budget = YamlParseBudget::new();
+    let de = serde_yaml_ng::Deserializer::from_str(text);
+    let parsed = BudgetedYamlSeed {
+        budget: &mut budget,
+        depth: 0,
+    }
+    .deserialize(de);
+    let mut val = parsed.map_err(|e| {
+        if let Some(reason) = budget.breach_reason.take() {
+            tracing::warn!(error = %e, "subscription YAML rejected by streaming budget guard");
+            return CatError::Security(reason);
+        }
+        let err_text = e.to_string();
+        if err_text.contains("recursion limit exceeded")
+            || err_text.contains("repetition limit exceeded")
+        {
+            tracing::warn!(error = %e, "subscription YAML rejected by parser safety limit");
+            return CatError::Security(
+                "订阅或分享包 YAML 触发解析安全上限（疑似锚点炸弹或过深嵌套），已拒绝解析以防内存溢出"
+                    .to_string(),
+            );
+        }
         tracing::debug!(error = %e, "subscription YAML parse failed");
         CatError::Validation(
             "订阅 YAML 格式有误，无法解析（请确认内容为完整的 Clash/Mihomo 配置文件）"
@@ -24,6 +399,7 @@ pub(crate) fn parse_clash_yaml_value(text: &str) -> CatResult<serde_yaml_ng::Val
             "订阅 YAML 锚点合并失败，配置中可能存在无效的引用定义".to_string(),
         )
     })?;
+    validate_yaml_value_budget(&val)?;
     Ok(val)
 }
 
@@ -968,3 +1344,134 @@ pub(crate) fn stable_node_id(
 // ============================================================================
 // Multi-protocol URI parser (vless / vmess / trojan / ss / hy2 / tuic / anytls)
 // ============================================================================
+
+#[cfg(test)]
+mod yaml_bomb_tests {
+    use super::{extract_nodes_from_clash_yaml, parse_clash_yaml_value};
+    use crate::error::CatError;
+
+    #[test]
+    fn parse_clash_yaml_rejects_excessive_alias_merge_bomb_while_allowing_quoted_wildcards() {
+        // Construct a small (< 3 KiB) billion-laughs style YAML anchor merge chain.
+        let mut bomb = String::from("x-0: &a0 { k0: \"x\", k1: \"x\", k2: \"x\", k3: \"x\" }\n");
+        for i in 1..=20 {
+            bomb.push_str(&format!(
+                "x-{i}: &a{i} {{ a: *a{}, b: *a{}, c: *a{}, d: *a{}, e: *a{}, f: *a{}, g: *a{} }}\n",
+                i - 1, i - 1, i - 1, i - 1, i - 1, i - 1, i - 1
+            ));
+        }
+        bomb.push_str("proxies: []\n");
+        let err = parse_clash_yaml_value(&bomb)
+            .expect_err("YAML alias bomb must be rejected before exponential OOM");
+        assert!(
+            matches!(err, CatError::Security(_)),
+            "expected CatError::Security, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("锚点") || err.to_string().contains("上限"),
+            "unexpected error: {err}"
+        );
+
+        // Quoted wildcard patterns (`*.example.com`, `"*foo"`) must NOT trigger alias guard.
+        let legit = r#"
+proxies:
+  - name: "Wildcard *Safe Node"
+    type: vless
+    server: 198.51.100.5
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000005
+    servername: "*.example.com"
+"#;
+        assert!(parse_clash_yaml_value(legit).is_ok());
+    }
+
+    #[test]
+    fn parse_clash_yaml_blocks_30_alias_binary_exponential_bomb_mid_stream() {
+        // Only 30 alias references (2 per layer across 15 layers) over a 1,000-element leaf array
+        // would expand to 32,768,000 nodes without live streaming budget enforcement.
+        let leaf_items = vec!["1"; 1000].join(", ");
+        let mut bomb = format!("x0: &a0 [{leaf_items}]\n");
+        for i in 1..=15 {
+            bomb.push_str(&format!("x{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+        }
+        bomb.push_str("proxies: []\n");
+
+        let err = parse_clash_yaml_value(&bomb)
+            .expect_err("30-alias binary exponential YAML bomb must be stopped mid-deserialization");
+        assert!(
+            matches!(err, CatError::Security(_)),
+            "expected CatError::Security, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("上限"),
+            "unexpected security message: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_clash_yaml_blocks_single_line_flow_bomb_with_apostrophe_scalar() {
+        // Single-line flow YAML containing an unquoted apostrophe (`don't`) before a 30-alias
+        // exponential expansion bomb — defeated naive line-quote scanners, caught by streaming seed.
+        let leaf_items = vec!["1"; 1000].join(", ");
+        let mut bomb = format!("{{ dummy: don't, x0: &a0 [{leaf_items}]");
+        for i in 1..=15 {
+            bomb.push_str(&format!(", x{i}: &a{i} [*a{}, *a{}]", i - 1, i - 1));
+        }
+        bomb.push_str(", proxies: [] }");
+        assert!(!bomb.contains('\n'), "test payload must stay on a single line");
+
+        let err = parse_clash_yaml_value(&bomb)
+            .expect_err("single-line flow YAML bomb with `don't` must be blocked");
+        assert!(
+            matches!(err, CatError::Security(_)),
+            "expected CatError::Security, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("上限"),
+            "unexpected security message: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_clash_yaml_allows_150_unquoted_multiplier_asterisk_node_names() {
+        let mut yaml = String::from("proxies:\n");
+        for i in 1..=150 {
+            yaml.push_str(&format!(
+                "  - name: 香港 {i:02} *2.0\n    type: vless\n    server: 198.51.100.{}\n    port: 443\n    uuid: 00000000-0000-4000-8000-{i:012}\n",
+                (i % 200) + 1
+            ));
+        }
+        let val = parse_clash_yaml_value(&yaml)
+            .expect("150 unquoted `HK *2.0` names must parse cleanly");
+        let (nodes, warnings) =
+            extract_nodes_from_clash_yaml("sub-asterisk", &val).expect("extract nodes");
+        assert_eq!(nodes.len(), 150);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(nodes[0].name, "香港 01 *2.0");
+        assert_eq!(nodes[149].name, "香港 150 *2.0");
+    }
+
+    #[test]
+    fn parse_clash_yaml_allows_100_anchor_merge_template_nodes() {
+        let mut yaml = String::from(
+            "x-base: &base\n  type: vless\n  server: 198.51.100.20\n  port: 443\n  tls: true\n  servername: edge.example.invalid\nproxies:\n",
+        );
+        for i in 1..=100 {
+            yaml.push_str(&format!(
+                "  - <<: *base\n    name: HK-Template-{i:03}\n    uuid: 00000000-0000-4000-8000-{i:012}\n"
+            ));
+        }
+        let val = parse_clash_yaml_value(&yaml)
+            .expect("100 `<<: *base` template nodes must parse and merge cleanly");
+        let (nodes, warnings) =
+            extract_nodes_from_clash_yaml("sub-template", &val).expect("extract nodes");
+        assert_eq!(nodes.len(), 100);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(nodes[0].name, "HK-Template-001");
+        assert_eq!(nodes[0].protocol, "vless");
+        assert_eq!(nodes[0].server, "198.51.100.20");
+        assert_eq!(nodes[0].port, 443);
+        assert_eq!(nodes[99].name, "HK-Template-100");
+        assert_eq!(nodes[99].server, "198.51.100.20");
+    }
+}

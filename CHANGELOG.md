@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.22] - 2026-12-20
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.22-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.22-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.22-windows-arm64-setup.exe` 或 `CatCloud-0.3.22-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.22-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.22-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 补齐国内高延迟切备回切抑制、重构切备故障域与高分锚定、增强跨设备链式同步协议并全面加固图安全事务边界
+- **国内 443 预加速高延迟切备回切抑制与手选优先权闭环**：
+  - 将连续高延迟触发的国内中转切备正式纳入全局 `20 → 60 → 180 分钟` 阶梯式回切抑制窗口，消除切备 120 秒后过早弹回高延迟拥塞中转、引发二次断流与长连震荡的问题。
+  - 统一待交接自动选择器的 240 秒收敛窗、有效观测瞬时冻结与四元组去重机制，并在记录与重放队列全路径严格拒收低于当前手选高水位的陈旧切备计划。
+- **优化切备前 6 探活排序与晚高峰风暴避险防踩雷**：
+  - 切备候选探测前按综合评分优先锚定前 2 名高分候选，并在 6 席上限全被同入口域或未知域占满时保留末尾独立故障域保底席位，避免高分健康节点因排序靠后被探活上限截断。
+  - 升级风暴避险故障域判定为物理入口主机集合三态模型，综合 24 小时持久化失稳历史收敛健康基准并对异常数值执行对称保守降级，防止晚高峰避险时盲目跨入近期频繁失稳的低分链式线路。
+- **精细化 Gemini 网页重定向日志归类（严格维持纯净门禁）**：
+  - 对 Gemini Web 探测返回 `302` 重定向新增 `cn_hk_redirect`、`sorry_captcha`、`region_unsupported` 静态重定向归类与诊断日志透出，零放宽 AI 账号纯净度放行门禁。
+- **扩展跨设备链式加密同步协议与全链路图安全原子事务**：
+  - 向后兼容扩展 `.ccsync` / 局域网加密同步载荷（`catcloud-node-meta/v1`、`catcloud-sync-prefs/v1` 与显式分组 `member_sync_keys` / `active_node_sync_key`），支持跨端（桌面与移动端）无损还原落地链式副本、前置接力关系与白名单网络偏好，并基于不可变逻辑身份实现 A→B→A 双向原地复用且彻底防克隆吞并。
+  - 订阅 YAML 解析切换为流式节点/字节/深度三重预算构造器（上限 250,000 节点 / 32 MiB / 64 层深度）杜绝异常载荷 OOM；全导入、合并、重映射与删组/删副本补偿统一收口至嵌套 SQLite `SAVEPOINT` 原子事务，严守普通锁定订阅行 0 覆写与终态全图无环校验。
+
 ## [0.3.21] - 2026-12-19
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

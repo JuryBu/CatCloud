@@ -15,6 +15,7 @@ use catcloud_core::models::SwitchMode;
 #[cfg(test)]
 use catcloud_core::models::node_instability_tier;
 use catcloud_core::models::validate_group_chain_safety;
+use catcloud_core::storage::ChainDialerRollbackSnapshot;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
@@ -52,17 +53,33 @@ mod chain_switch;
 
 /// Auto-create or refill a default "默认路线" multi-group when enabled nodes exist and either no
 /// group exists yet or there are no dynamic groups and all existing static groups have 0 valid
-/// enabled members (delegating to `Storage::ensure_default_group_if_empty`, strictly preserving
-/// dynamic groups, independent-routing groups, and custom groups with non-blank `match_rules`).
+/// enabled members (delegating to `Storage::ensure_default_group_with_route_context_and_backfill_scope`,
+/// strictly preserving dynamic groups, independent-routing groups, custom groups with non-blank
+/// `match_rules`, and unselected legacy nodes).
 /// Returns `true` when a default group was created or refilled and persisted as active.
 pub(in crate::commands) fn ensure_default_group_if_empty(state: &AppState) -> bool {
+    let empty_scope = HashSet::new();
+    ensure_default_group_if_empty_with_backfill_scope(state, Some(&empty_scope))
+}
+
+/// Scoped variant of [`ensure_default_group_if_empty`] that restricts legacy
+/// `raw_config["dialer-proxy"]` backfill strictly to `backfill_scope` (typically the authoritative
+/// written local node IDs of an import batch, or an empty set for zero backfill).
+pub(in crate::commands) fn ensure_default_group_if_empty_with_backfill_scope(
+    state: &AppState,
+    backfill_scope: Option<&HashSet<String>>,
+) -> bool {
     let mut cfg = state.clone_config();
     let (_, topology) = state.routing_snapshot();
     let target_group_id = {
         let Ok(db) = state.storage.lock() else {
             return false;
         };
-        match db.ensure_default_group_with_route_context(Some(&cfg), &topology.chain_only_group_ids) {
+        match db.ensure_default_group_with_route_context_and_backfill_scope(
+            Some(&cfg),
+            &topology.chain_only_group_ids,
+            backfill_scope,
+        ) {
             Ok(Some(id)) => id,
             _ => return false,
         }
@@ -845,6 +862,17 @@ async fn select_group_node_core(
     .await
 }
 
+/// Validate a candidate multi-group mutation (updated `active_node_id` and any auto-appended
+/// static member) against the full live chain/fallback graph inside the same SQLite savepoint
+/// before persisting it.
+fn validate_and_persist_group_selection_in_storage(
+    db: &catcloud_core::storage::Storage,
+    group: &MultiGroup,
+) -> Result<(), String> {
+    db.upsert_multi_group_checked_with_backfill_scope(group, Some(&HashSet::new()))
+        .map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn select_group_node_locked(
     app: &AppHandle,
@@ -1041,6 +1069,12 @@ async fn select_group_node_locked(
         close_old.unwrap_or_else(|| matches!(group.switch_mode, SwitchMode::ForceCloseOld));
     let mut closed_connections = 0usize;
     if chain_live {
+        {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+            validate_group_chain_safety(&all_nodes, &all_groups, &group)?;
+        }
         let scope = (should_close && clear_runtime_cooldown)
             .then_some(ChainRelayTeardownScope::AllDependents);
         let expected = if let Some(version) = expected_version {
@@ -1060,7 +1094,7 @@ async fn select_group_node_locked(
             return Err("ROUTING_VERSION_CHANGED: 路由已变更，已放弃自动切换".to_string());
         }
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
+        validate_and_persist_group_selection_in_storage(&db, &group)?;
     }
 
     let mut cfg = (*prev_cfg).clone();
@@ -1073,7 +1107,16 @@ async fn select_group_node_locked(
         if let Err(error) = state.persist_non_preaccel_config(&cfg) {
             if !chain_live {
                 if let Ok(db) = state.storage.lock() {
-                    let _ = db.upsert_multi_group(&prev_group);
+                    if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                        &prev_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        tracing::warn!(
+                            group_id = %prev_group.id,
+                            error = %rb_err,
+                            "持久化路由配置失败后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                        );
+                    }
                 }
             }
             return Err(error.to_string());
@@ -1092,7 +1135,16 @@ async fn select_group_node_locked(
                 if outcome.rejected {
                     if !chain_live {
                         if let Ok(db) = state.storage.lock() {
-                            let _ = db.upsert_multi_group(&prev_group);
+                            if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                                &prev_group,
+                                Some(&HashSet::new()),
+                            ) {
+                                tracing::warn!(
+                                    group_id = %prev_group.id,
+                                    error = %rb_err,
+                                    "核心重载被拒后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                                );
+                            }
                         }
                     }
                     if route_cfg_changed {
@@ -1122,7 +1174,16 @@ async fn select_group_node_locked(
         if !chain_live {
             if expected_version.is_some_and(|expected| !state.is_routing_version(expected)) {
                 if let Ok(db) = state.storage.lock() {
-                    let _ = db.upsert_multi_group(&prev_group);
+                    if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                        &prev_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        tracing::warn!(
+                            group_id = %prev_group.id,
+                            error = %rb_err,
+                            "路由版本变更后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                        );
+                    }
                 }
                 return Err("ROUTING_VERSION_CHANGED: 路由已变更，已放弃自动切换".to_string());
             }
@@ -1132,7 +1193,16 @@ async fn select_group_node_locked(
                 .await
             {
                 if let Ok(db) = state.storage.lock() {
-                    let _ = db.upsert_multi_group(&prev_group);
+                    if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                        &prev_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        tracing::warn!(
+                            group_id = %prev_group.id,
+                            error = %rb_err,
+                            "核心切换节点失败后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                        );
+                    }
                 }
                 if route_cfg_changed {
                     let _ = state.persist_non_preaccel_config(&prev_cfg);
@@ -1433,6 +1503,18 @@ pub(crate) async fn switch_chain_front_verified(
     }
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
+    {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        if let Some(mut candidate_group) = db
+            .get_multi_group(group_id)
+            .map_err(|e| e.to_string())?
+        {
+            let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+            candidate_group.active_node_id = Some(new_id.to_string());
+            validate_group_chain_safety(&all_nodes, &all_groups, &candidate_group)?;
+        }
+    }
     chain_switch::switch_chain_group_locked(
         app, state, group_id, new_id, Some((old_id, version)), Some(&scope), true,
     )
@@ -1480,7 +1562,8 @@ pub async fn circuit_break_group_to_reject_internal(
         );
         group.state = catcloud_core::models::MultiGroupState::CircuitOpen;
         group.active_node_id = None;
-        db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
+        db.upsert_multi_group_with_backfill_scope(&group, Some(&HashSet::new()))
+            .map_err(|e| e.to_string())?;
         let cname = resolve_compiled_group_name(&group);
         (prev_group, cname, is_lb)
     };
@@ -1493,7 +1576,16 @@ pub async fn circuit_break_group_to_reject_internal(
             if let Some(outcome) = trigger_reload_if_running(app, state, false).await {
                 if outcome.rejected {
                     if let Ok(db) = state.storage.lock() {
-                        let _ = db.upsert_multi_group(&prev_group);
+                        if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                            &prev_group,
+                            Some(&HashSet::new()),
+                        ) {
+                            tracing::warn!(
+                                group_id = %prev_group.id,
+                                error = %rb_err,
+                                "负载均衡熔断重载失败后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                            );
+                        }
                     }
                     return Err(format!(
                         "负载均衡分组「{compiled_group_name}」严格熔断重载失败：{}",
@@ -1507,7 +1599,16 @@ pub async fn circuit_break_group_to_reject_internal(
             .await
         {
             if let Ok(db) = state.storage.lock() {
-                let _ = db.upsert_multi_group(&prev_group);
+                if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                    &prev_group,
+                    Some(&HashSet::new()),
+                ) {
+                    tracing::warn!(
+                        group_id = %prev_group.id,
+                        error = %rb_err,
+                        "严格熔断切换失败后补偿回滚分组快照未通过图安全校验，已保留较新合法配置"
+                    );
+                }
             }
             return Err(format!(
                 "分组「{compiled_group_name}」严格熔断切换为 REJECT 失败：{e}"
@@ -2082,6 +2183,8 @@ async fn reconcile_group_best_node_locked(
             now,
         );
         if !live && group.active_node_id != prev_active {
+            let full_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            validate_group_chain_safety(&full_nodes, &groups, &group)?;
             db.update_multi_group_runtime(
                 group_id,
                 group.active_node_id.as_deref(),
@@ -2511,8 +2614,9 @@ pub async fn upsert_multi_group(
         );
 
         // Guard upstream chain relay groups against becoming empty, losing static enabled
-        // members, or forming direct/indirect cycles with landing nodes.
-        validate_group_chain_safety(&nodes, &all_groups, &group)?;
+        // members, or forming direct/indirect cycles with landing nodes inside the same savepoint.
+        db.upsert_multi_group_checked_with_backfill_scope(&group, None)
+            .map_err(|e| e.to_string())?;
 
         let next_name = group
             .active_node_id
@@ -2535,7 +2639,6 @@ pub async fn upsert_multi_group(
                 ),
             );
         }
-        db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
         (existing_group, existing_prev, prev_name, next_name)
     };
     let prev_cfg_before_rename = state.snapshot_config();
@@ -2646,7 +2749,15 @@ fn rollback_upsert_multi_group_in_storage(
 ) {
     match prev_group {
         Some(old_group) => {
-            let _ = db.upsert_multi_group(old_group);
+            if let Err(rb_err) =
+                db.upsert_multi_group_checked_with_backfill_scope(old_group, Some(&HashSet::new()))
+            {
+                tracing::warn!(
+                    group_id = %old_group.id,
+                    error = %rb_err,
+                    "保存分组失败后补偿回滚旧快照未通过图安全校验，已保留较新合法配置"
+                );
+            }
         }
         None => {
             let _ = db.delete_multi_group(group_id);
@@ -2658,20 +2769,20 @@ fn rollback_delete_multi_group_in_storage(
     db: &catcloud_core::storage::Storage,
     group_id: &str,
     prev_group: Option<&MultiGroup>,
-    affected_chain_refs: &[(String, Option<ChainDialerTarget>)],
+    affected_chain_snapshots: &[ChainDialerRollbackSnapshot],
     affected_fallback_group_ids: &[String],
 ) {
-    if let Some(old_group) = prev_group {
-        let _ = db.upsert_multi_group(old_group);
-    }
-    for fid in affected_fallback_group_ids {
-        if let Ok(Some(mut other_group)) = db.get_multi_group(fid) {
-            other_group.fallback_pool_id = Some(group_id.to_string());
-            let _ = db.upsert_multi_group(&other_group);
-        }
-    }
-    if !affected_chain_refs.is_empty() {
-        let _ = db.set_nodes_chain_dialer_batch(affected_chain_refs);
+    if let Err(rb_err) = db.rollback_delete_multi_group_checked(
+        group_id,
+        prev_group,
+        affected_chain_snapshots,
+        affected_fallback_group_ids,
+    ) {
+        tracing::warn!(
+            group_id = %group_id,
+            error = %rb_err,
+            "删除分组失败后原子补偿回滚未通过终态图安全校验，已保留当前合法配置"
+        );
     }
 }
 
@@ -2686,16 +2797,13 @@ pub async fn delete_multi_group(
     let (_, topology) = state.routing_snapshot();
     let (
         prev_group,
-        affected_chain_refs,
+        affected_chain_snapshots,
         affected_fallback_group_ids,
         deleted,
         next_fallback_group_id,
     ) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let prev_group = db.get_multi_group(&group_id).map_err(|e| e.to_string())?;
-        let affected_chain_refs = db
-            .list_chain_referencers_for_group(&group_id)
-            .map_err(|e| e.to_string())?;
         let affected_fallback_group_ids: Vec<String> = db
             .list_multi_groups()
             .map_err(|e| e.to_string())?
@@ -2705,7 +2813,9 @@ pub async fn delete_multi_group(
             })
             .map(|g| g.id)
             .collect();
-        let deleted = db.delete_multi_group(&group_id).map_err(|e| e.to_string())?;
+        let (deleted, affected_chain_snapshots) = db
+            .delete_multi_group_with_rollback_snapshots(&group_id)
+            .map_err(|e| e.to_string())?;
         let next_id = if deleted && prev_cfg.active_group_id.as_deref() == Some(group_id.as_str()) {
             db.list_multi_groups().ok().zip(db.list_nodes().ok()).and_then(|(groups, nodes)| {
                 let stored_chain_only = catcloud_core::storage::Storage::chain_only_group_ids(
@@ -2720,7 +2830,7 @@ pub async fn delete_multi_group(
         };
         (
             prev_group,
-            affected_chain_refs,
+            affected_chain_snapshots,
             affected_fallback_group_ids,
             deleted,
             next_id,
@@ -2747,7 +2857,7 @@ pub async fn delete_multi_group(
                         &db,
                         &group_id,
                         prev_group.as_ref(),
-                        &affected_chain_refs,
+                        &affected_chain_snapshots,
                         &affected_fallback_group_ids,
                     );
                 }
@@ -2761,7 +2871,7 @@ pub async fn delete_multi_group(
                         &db,
                         &group_id,
                         prev_group.as_ref(),
-                        &affected_chain_refs,
+                        &affected_chain_snapshots,
                         &affected_fallback_group_ids,
                     );
                 }
@@ -2785,7 +2895,7 @@ pub async fn delete_multi_group(
         let latest_cfg = state.snapshot_config();
         emit_config_updated(&app, &latest_cfg);
         emit_groups_updated(&app);
-        if !affected_chain_refs.is_empty() {
+        if !affected_chain_snapshots.is_empty() {
             emit_nodes_updated(&app);
         }
         sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
@@ -2929,8 +3039,9 @@ pub async fn update_multi_group_members(
         );
 
         // Guard upstream chain relay groups against losing all static enabled members or forming
-        // direct/indirect cycles before persisting to SQLite.
-        validate_group_chain_safety(&nodes, &all_groups, &group)?;
+        // direct/indirect cycles inside the same SQLite savepoint as persisting the group.
+        db.upsert_multi_group_checked_with_backfill_scope(&group, None)
+            .map_err(|e| e.to_string())?;
         let is_running_group = should_reload_core_for_group_member_update_with_chain(
             &cfg_before_reload,
             &group,
@@ -2958,7 +3069,6 @@ pub async fn update_multi_group_members(
                 ),
             );
         }
-        db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
         (
             group,
             prev_group,
@@ -2982,7 +3092,16 @@ pub async fn update_multi_group_members(
         if let Some(outcome) = reload_outcome {
             if outcome.rejected {
                 if let Ok(db) = state.storage.lock() {
-                    let _ = db.upsert_multi_group(&prev_group);
+                    if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                        &prev_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        tracing::warn!(
+                            group_id = %prev_group.id,
+                            error = %rb_err,
+                            "更新分组成员重载被拒后补偿回滚旧快照未通过图安全校验，已保留较新合法配置"
+                        );
+                    }
                 }
                 let cfg = state.snapshot_config();
                 sync_tray_and_window_side_effects(&app, &state, &cfg);
@@ -3555,7 +3674,6 @@ mod tests {
         storage.upsert_multi_group(&caller_group).unwrap();
 
         let prev_group = storage.get_multi_group("g-target").unwrap();
-        let affected_chain_refs = storage.list_chain_referencers_for_group("g-target").unwrap();
         let affected_fallback_ids: Vec<String> = storage
             .list_multi_groups()
             .unwrap()
@@ -3564,9 +3682,12 @@ mod tests {
             .map(|g| g.id)
             .collect();
         assert_eq!(affected_fallback_ids, vec!["g-caller".to_string()]);
-        assert_eq!(affected_chain_refs.len(), 1);
 
-        assert!(storage.delete_multi_group("g-target").unwrap());
+        let (deleted, affected_chain_snapshots) = storage
+            .delete_multi_group_with_rollback_snapshots("g-target")
+            .unwrap();
+        assert!(deleted);
+        assert_eq!(affected_chain_snapshots.len(), 1);
         assert!(storage.get_multi_group("g-target").unwrap().is_none());
         assert_eq!(
             storage
@@ -3582,7 +3703,7 @@ mod tests {
             &storage,
             "g-target",
             prev_group.as_ref(),
-            &affected_chain_refs,
+            &affected_chain_snapshots,
             &affected_fallback_ids,
         );
         assert!(storage.get_multi_group("g-target").unwrap().is_some());
@@ -3791,6 +3912,98 @@ mod tests {
         assert_eq!(
             ranked2[0].id, "node-live-l0",
             "L0-offline node (ok=false) must never outrank a live reachable candidate even with purity_tier=1"
+        );
+    }
+
+    #[test]
+    fn select_group_node_storage_guard_blocks_dynamic_pool_fallback_cycle() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let front = ProxyNode {
+            id: "front-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Front-1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let landing = ProxyNode {
+            id: "landing-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Landing-1".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "front-pool".to_string(),
+            }),
+            ..Default::default()
+        };
+        let safe = ProxyNode {
+            id: "safe-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Safe-1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_node(&front).unwrap();
+        storage.upsert_node(&landing).unwrap();
+        storage.upsert_node(&safe).unwrap();
+
+        let front_pool = MultiGroup {
+            id: "front-pool".to_string(),
+            name: "Front-Pool".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["front-1".to_string()],
+            active_node_id: Some("front-1".to_string()),
+            fallback_pool_id: Some("dyn-pool".to_string()),
+            ..Default::default()
+        };
+        let mut dyn_pool = MultiGroup {
+            id: "dyn-pool".to_string(),
+            name: "Dyn-Pool".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            active_node_id: Some("front-1".to_string()),
+            ..Default::default()
+        };
+        storage.upsert_multi_group(&front_pool).unwrap();
+        storage.upsert_multi_group(&dyn_pool).unwrap();
+
+        // Attempting to switch dynamic pool `active_node_id` to `landing-1` closes
+        // `landing-1 -> front-pool -fallback-> dyn-pool -> landing-1` and MUST be rejected.
+        let mut cyclic_dyn = dyn_pool.clone();
+        cyclic_dyn.active_node_id = Some("landing-1".to_string());
+        let err = validate_and_persist_group_selection_in_storage(&storage, &cyclic_dyn)
+            .expect_err("dynamic pool active_node_id closing fallback cycle must fail");
+        assert!(err.contains("循环依赖"), "unexpected error: {err}");
+        assert_eq!(
+            storage
+                .get_multi_group("dyn-pool")
+                .unwrap()
+                .unwrap()
+                .active_node_id
+                .as_deref(),
+            Some("front-1"),
+            "rejected selection must not persist cyclic active_node_id"
+        );
+
+        // Switching to acyclic `safe-1` succeeds and persists cleanly.
+        dyn_pool.active_node_id = Some("safe-1".to_string());
+        validate_and_persist_group_selection_in_storage(&storage, &dyn_pool)
+            .expect("acyclic dynamic pool selection should persist");
+        assert_eq!(
+            storage
+                .get_multi_group("dyn-pool")
+                .unwrap()
+                .unwrap()
+                .active_node_id
+                .as_deref(),
+            Some("safe-1")
         );
     }
 }

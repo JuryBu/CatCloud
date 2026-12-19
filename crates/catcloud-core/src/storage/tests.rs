@@ -5233,14 +5233,13 @@ fn delayed_cross_sub_and_group_creation_backfill_and_preexisting_broken_chain_no
         )
         .unwrap();
 
-    // Cross-sub landing MUST now be backfilled automatically despite pre-existing BadA<->BadB cycle!
+    // Scoped backfill on `sub-front` refresh MUST NOT cross-mutate unselected `sub-land` nodes.
     assert_eq!(
         storage.get_node("land-cross").unwrap().unwrap().chain_dialer,
-        Some(ChainDialerTarget::Node {
-            node_id: "delayed-f".into(),
-        })
+        None,
+        "refreshing sub-front must not mutate legacy nodes in unrelated sub-land"
     );
-    // Valid 2-hop chain C->B->A backfills cleanly; 3-hop D is rejected (stays None).
+    // Valid 2-hop chain C->B->A inside `sub-front` backfills cleanly; 3-hop D is rejected (stays None).
     assert_eq!(
         storage.get_node("hop-b").unwrap().unwrap().chain_dialer,
         Some(ChainDialerTarget::Node {
@@ -5254,6 +5253,16 @@ fn delayed_cross_sub_and_group_creation_backfill_and_preexisting_broken_chain_no
         })
     );
     assert_eq!(storage.get_node("hop-d").unwrap().unwrap().chain_dialer, None);
+
+    // Explicit global backfill (or refreshing `sub-land` itself) now promotes `land-cross`
+    // automatically despite the pre-existing BadA<->BadB cycle!
+    storage.backfill_legacy_chain_dialers(None).unwrap();
+    assert_eq!(
+        storage.get_node("land-cross").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "delayed-f".into(),
+        })
+    );
 
     // (b) Creating `DelayedGroup` afterwards triggers transactional backfill for `land-gdelay`.
     let grp = MultiGroup {

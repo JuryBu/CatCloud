@@ -17,6 +17,11 @@ const MAX_RECORDS: usize = 20;
 const INCIDENT_WINDOW: Duration = Duration::from_secs(90);
 const SINGLE_EXIT_REPEAT_MIN_GAP: Duration = Duration::from_secs(10);
 const PATH_COOLDOWN: Duration = Duration::from_secs(120);
+/// Unified validity window for pending selector return inhibitions shared across both
+/// same-session plan handoff (`mark_selector_write_with_plan`) and immediate/delayed settlement
+/// (`preaccel_guard::commit_pending_selector_inhibitions`), covering the 180s unreadable
+/// pending-selector retry budget plus scheduling/drain margin.
+pub(super) const PENDING_SELECTOR_INHIBIT_WINDOW: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChainAttributionRecord {
@@ -1052,24 +1057,37 @@ impl ChainRuntime {
     }
 
     /// Record a pending selector write plan for `(session, target)`.
-    /// Returns `(attempt_id, superseded_grace_ids)` where `superseded_grace_ids` are older
-    /// same-session provisional grace IDs overridden by a newer hard-drain classification for the
-    /// same relay (caller MUST revoke them immediately via `remove_preaccel_smooth_return_grace`).
+    /// Returns `(attempt_id, superseded_grace_ids)` where:
+    /// - When `session` is transitional/stale, older than the slotted session, OR
+    ///   `plan.origin_ownership_seq < manual_clear_seq`, the incoming plan is rejected WITHOUT
+    ///   touching or mutating the slot and `(0, rejected_graces)` is returned (deduplicated
+    ///   non-zero grace IDs from `plan.owned_graces`) so the caller revokes them immediately.
+    /// - Otherwise returns `(attempt_id > 0, superseded_grace_ids)` where `superseded_grace_ids`
+    ///   are older provisional grace IDs overridden by a newer hard-drain classification, older
+    ///   session, or pre-manual plan (caller MUST revoke them immediately via
+    ///   `remove_preaccel_smooth_return_grace`).
     pub(crate) fn mark_selector_write_with_plan(
         &self,
         session: u64,
         target: &str,
         mut plan: PendingSelectorPlan,
     ) -> (u64, Vec<u64>) {
-        // Reject transitional `session == 0` or stale superseded sessions before touching the slot;
-        // return all incoming provisional grace IDs so the caller revokes them without leaking.
-        if self.is_session_stale_or_transitional(session) {
-            let rejected_graces: Vec<u64> = plan
-                .owned_graces
-                .into_iter()
-                .filter_map(|g| (g.grace_id != 0).then_some(g.grace_id))
-                .collect();
-            return (0, rejected_graces);
+        let collect_nonzero_graces = |graces: Vec<OwnedPendingGrace>| -> Vec<u64> {
+            let mut ids: Vec<u64> = Vec::with_capacity(graces.len());
+            for g in graces {
+                if g.grace_id != 0 && !ids.contains(&g.grace_id) {
+                    ids.push(g.grace_id);
+                }
+            }
+            ids
+        };
+        // Reject transitional `session == 0`, stale superseded sessions, or stale pre-manual plans
+        // (`origin_ownership_seq < manual_clear_seq`) before touching the slot; return all
+        // deduplicated non-zero incoming provisional grace IDs so the caller revokes them cleanly.
+        if self.is_session_stale_or_transitional(session)
+            || plan.origin_ownership_seq < self.manual_clear_seq.load(Ordering::SeqCst)
+        {
+            return (0, collect_nonzero_graces(plan.owned_graces));
         }
         let attempt_id = if plan.attempt_id != 0 {
             plan.attempt_id
@@ -1098,19 +1116,18 @@ impl ChainRuntime {
             .unconfirmed_selection
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        // Re-verify monotonic floor INSIDE the slot lock so a concurrent `advance_core_session_floor`
-        // racing between the pre-check and lock acquisition can never let a stale session write.
+        // Re-verify monotonic session floor AND manual-selection watermark INSIDE the slot lock so
+        // a concurrent `advance_core_session_floor` or `advance_manual_clear_seq` racing between
+        // the pre-check and lock acquisition can NEVER corrupt an active slot or pollute an empty
+        // slot with a stale pre-manual plan!
+        let manual_wm = self.manual_clear_seq.load(Ordering::SeqCst);
         if self.is_session_stale_or_transitional(session)
+            || plan.origin_ownership_seq < manual_wm
             || slot
                 .as_ref()
                 .is_some_and(|(prev_session, _, _)| *prev_session > session)
         {
-            let rejected_graces: Vec<u64> = plan
-                .owned_graces
-                .into_iter()
-                .filter_map(|g| (g.grace_id != 0).then_some(g.grace_id))
-                .collect();
-            return (0, rejected_graces);
+            return (0, collect_nonzero_graces(plan.owned_graces));
         }
         // Strict identity matching for cross-attempt soft/hard superseding and `was_active_before`
         // inheritance: requires BOTH sides to carry the exact same non-empty 7-column dial
@@ -1125,14 +1142,16 @@ impl ChainRuntime {
                     )
             };
         // Preserve unresolved same-session obligations while strictly enforcing:
-        // 1. Prior inhibitions keep their ORIGINAL `(attempt_id, expected_target, departed_relay_name)`
-        //    and are NEVER rebound onto a newer overlapping target;
+        // 1. Prior inhibitions keep their ORIGINAL `(attempt_id, expected_target,
+        //    departed_relay_name, entry_key, recorded_at, relay_dial_keys)` without refreshing
+        //    timestamps, survive across the unified `PENDING_SELECTOR_INHIBIT_WINDOW` (240s),
+        //    deduplicate on `(attempt_id, expected_target, entry_key, relay_dial_keys)`, and are
+        //    NEVER rebound onto a newer overlapping target;
         // 2. Latest per-relay-endpoint classification wins ONLY when both carry matching non-empty
         //    dial fingerprints: missing identity never cancels prior protection or inherits prior
         //    `was_active_before`;
         // 3. `was_active_before` merges ONLY across identical non-empty endpoint fingerprints and
         //    fresh (`<= 180s`) observations WITHOUT refreshing the older observation's timestamp!
-        let manual_wm = self.manual_clear_seq.load(Ordering::SeqCst);
         if let Some((prev_session, _, prev_plan)) = slot.take() {
             // Merge prior obligations ONLY when in the SAME core session AND strictly NOT across
             // an explicit manual-selection boundary (`prev_plan.origin_ownership_seq >= manual_wm`)!
@@ -1144,11 +1163,12 @@ impl ChainRuntime {
                     .origin_ownership_seq
                     .min(prev_plan.origin_ownership_seq);
                 for old_inh in prev_plan.inhibitions {
-                    if old_inh.recorded_at.elapsed() <= Duration::from_secs(120)
+                    if old_inh.recorded_at.elapsed() <= PENDING_SELECTOR_INHIBIT_WINDOW
                         && !plan.inhibitions.iter().any(|cur| {
                             cur.attempt_id == old_inh.attempt_id
                                 && cur.expected_target == old_inh.expected_target
                                 && cur.entry_key == old_inh.entry_key
+                                && cur.relay_dial_keys == old_inh.relay_dial_keys
                         })
                     {
                         plan.inhibitions.push(old_inh);
@@ -1240,15 +1260,18 @@ impl ChainRuntime {
     }
 
     /// Re-queue an unsettled portion of a selector plan (e.g. unreadable inner fallback state)
-    /// ONLY if `session` is still current (`!= 0` and `>= active_core_session_floor`) AND the slot
-    /// is currently empty so a newer concurrent selector write is never overwritten.
+    /// ONLY if `session` is still current (`!= 0` and `>= active_core_session_floor`),
+    /// `plan.origin_ownership_seq >= manual_clear_seq`, AND the slot is currently empty so a newer
+    /// concurrent selector write or manual selection is never overwritten.
     pub(crate) fn requeue_selector_plan_if_empty(
         &self,
         session: u64,
         target: &str,
         mut plan: PendingSelectorPlan,
     ) -> bool {
-        if self.is_session_stale_or_transitional(session) {
+        if self.is_session_stale_or_transitional(session)
+            || plan.origin_ownership_seq < self.manual_clear_seq.load(Ordering::SeqCst)
+        {
             return false;
         }
         if plan.created_at.is_none() {
@@ -1258,7 +1281,10 @@ impl ChainRuntime {
             .unconfirmed_selection
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if self.is_session_stale_or_transitional(session) || slot.is_some() {
+        if self.is_session_stale_or_transitional(session)
+            || plan.origin_ownership_seq < self.manual_clear_seq.load(Ordering::SeqCst)
+            || slot.is_some()
+        {
             return false;
         }
         *slot = Some((session, target.to_owned(), plan));
@@ -3131,5 +3157,380 @@ mod tests {
             !rt_r8.requeue_selector_plan_if_empty(20, "Relay-Stale20", PendingSelectorPlan::default()),
             "stale session 20 MUST NOT requeue into empty slot once floor advanced to 21"
         );
+    }
+
+    #[test]
+    fn pending_selector_inhibit_handoff_uses_unified_240s_window_and_dedups_by_dial_keys() {
+        assert_eq!(PENDING_SELECTOR_INHIBIT_WINDOW, Duration::from_secs(240));
+        let now = Instant::now();
+        let t_150s = now
+            .checked_sub(Duration::from_secs(150))
+            .expect("monotonic clock uptime >= 150s");
+        let t_245s = now
+            .checked_sub(PENDING_SELECTOR_INHIBIT_WINDOW + Duration::from_secs(5))
+            .expect("monotonic clock uptime >= 245s");
+
+        let runtime = ChainRuntime::default();
+        let (a1, _) = runtime.mark_selector_write_with_plan(
+            15,
+            "Ali-HZ-443",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 4,
+                inhibitions: vec![
+                    PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                            .to_string(),
+                        relay_dial_keys: vec!["relay-sh@fp1".into()],
+                        recorded_at: t_150s,
+                    },
+                    // Same attempt/target/entry_key with distinct relay_dial_keys MUST be preserved.
+                    PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-BJ-443".into(),
+                        entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                            .to_string(),
+                        relay_dial_keys: vec!["relay-bj@fp2".into()],
+                        recorded_at: t_150s,
+                    },
+                    // Exact 4-tuple duplicate MUST deduplicate cleanly during handoff.
+                    PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                            .to_string(),
+                        relay_dial_keys: vec!["relay-sh@fp1".into()],
+                        recorded_at: t_150s,
+                    },
+                    // Expired beyond 240s MUST be dropped.
+                    PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-Old-443".into(),
+                        entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                            .to_string(),
+                        relay_dial_keys: vec!["relay-old@fp3".into()],
+                        recorded_at: t_245s,
+                    },
+                ],
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(t_150s),
+            },
+        );
+        let (a2, _) = runtime.mark_selector_write_with_plan(
+            15,
+            "PREACCEL_FALLBACK",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 4,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        let merged = runtime
+            .resolve_selector_attempt(15, "PREACCEL_FALLBACK", a2)
+            .expect("same-session handoff must yield merged plan");
+        assert_eq!(
+            merged.inhibitions.len(),
+            2,
+            "150s inhibitions with distinct relay_dial_keys must survive 240s handoff while exact duplicates and >240s entries are dropped"
+        );
+        assert_eq!(merged.inhibitions[0].attempt_id, a1);
+        assert_eq!(merged.inhibitions[0].expected_target, "Ali-HZ-443");
+        assert_eq!(merged.inhibitions[0].departed_relay_name, "Ali-SH-443");
+        assert_eq!(
+            merged.inhibitions[0].entry_key,
+            crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+        );
+        assert_eq!(merged.inhibitions[0].relay_dial_keys, vec!["relay-sh@fp1"]);
+        assert_eq!(
+            merged.inhibitions[0].recorded_at, t_150s,
+            "handoff MUST preserve original recorded_at without refreshing timestamps"
+        );
+        assert_eq!(merged.inhibitions[1].attempt_id, a1);
+        assert_eq!(merged.inhibitions[1].expected_target, "Ali-HZ-443");
+        assert_eq!(merged.inhibitions[1].departed_relay_name, "Ali-BJ-443");
+        assert_eq!(merged.inhibitions[1].relay_dial_keys, vec!["relay-bj@fp2"]);
+        assert_eq!(merged.inhibitions[1].recorded_at, t_150s);
+
+        // Crossing a newer manual high-watermark MUST still discard pre-manual inhibitions.
+        let _ = runtime.mark_selector_write_with_plan(
+            15,
+            "Ali-HZ-443",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 4,
+                inhibitions: vec![PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Ali-HZ-443".into(),
+                    departed_relay_name: "Ali-SH-443".into(),
+                    entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec!["relay-sh@fp1".into()],
+                    recorded_at: t_150s,
+                }],
+                ..Default::default()
+            },
+        );
+        runtime.advance_manual_clear_seq(5);
+        let (a_post_manual, _) = runtime.mark_selector_write_with_plan(
+            15,
+            "PREACCEL_FALLBACK",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 5,
+                inhibitions: Vec::new(),
+                ..Default::default()
+            },
+        );
+        let post_manual = runtime
+            .resolve_selector_attempt(15, "PREACCEL_FALLBACK", a_post_manual)
+            .expect("resolve post-manual plan");
+        assert!(
+            post_manual.inhibitions.is_empty(),
+            "inhibitions predating manual_clear_seq watermark MUST be discarded on handoff"
+        );
+    }
+
+    #[test]
+    fn stale_pre_manual_plan_rejected_without_corrupting_post_manual_slot() {
+        let runtime = ChainRuntime::default();
+        runtime.advance_manual_clear_seq(5);
+        let now = Instant::now();
+
+        let (post_attempt, post_sup) = runtime.mark_selector_write_with_plan(
+            15,
+            "Relay-PostManual",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 6,
+                inhibitions: vec![PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Relay-PostManual".into(),
+                    departed_relay_name: "Relay-Old".into(),
+                    entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec!["relay-old@fp-old".into()],
+                    recorded_at: now,
+                }],
+                owned_graces: vec![OwnedPendingGrace {
+                    departed_relay_name: "Relay-Old".into(),
+                    grace_id: 601,
+                    is_soft_degraded_failover: true,
+                    dial_fingerprint: Some("fp-old".into()),
+                }],
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-Hard".into(),
+                    was_active_before: true,
+                    observed_at: now,
+                    dial_fingerprint: Some("fp-hard".into()),
+                }],
+                restore_prior_direct: RestorePriorDirectKind::GuardOuterDirect,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        assert!(post_attempt > 0);
+        assert!(post_sup.is_empty());
+
+        // Late task carrying pre-manual `origin_ownership_seq = 3 < manual_wm = 5` MUST be
+        // rejected with `attempt_id == 0`, return its own deduplicated non-zero grace IDs for
+        // immediate revocation, and leave the post-manual `seq = 6` slot 100% untouched.
+        let (stale_attempt, revoked_graces) = runtime.mark_selector_write_with_plan(
+            15,
+            "Relay-Stale",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 3,
+                inhibitions: vec![PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Relay-Stale".into(),
+                    departed_relay_name: "Relay-PreManual".into(),
+                    entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec!["relay-pre@fp-pre".into()],
+                    recorded_at: now,
+                }],
+                owned_graces: vec![
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-PreA".into(),
+                        grace_id: 301,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-pre-a".into()),
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-PreZero".into(),
+                        grace_id: 0,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: None,
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-PreA-Dup".into(),
+                        grace_id: 301,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-pre-a".into()),
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-PreB".into(),
+                        grace_id: 302,
+                        is_soft_degraded_failover: false,
+                        dial_fingerprint: Some("fp-pre-b".into()),
+                    },
+                ],
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-Old".into(),
+                    was_active_before: true,
+                    observed_at: now,
+                    dial_fingerprint: Some("fp-old".into()),
+                }],
+                restore_prior_direct: RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        assert_eq!(stale_attempt, 0);
+        assert_eq!(
+            revoked_graces,
+            vec![301, 302],
+            "rejected stale plan must return its own deduplicated non-zero grace IDs only"
+        );
+        assert_eq!(
+            runtime.pending_selector(15).as_deref(),
+            Some("Relay-PostManual"),
+            "rejected stale plan must NEVER overwrite slot target"
+        );
+
+        let intact = runtime
+            .resolve_selector_attempt(15, "Relay-PostManual", post_attempt)
+            .expect("post-manual slot must remain completely intact");
+        assert_eq!(
+            intact.origin_ownership_seq, 6,
+            "post-manual origin_ownership_seq MUST stay 6 and NEVER be pulled down to 3"
+        );
+        assert_eq!(intact.attempt_id, post_attempt);
+        assert_eq!(intact.origin, PendingSelectorOrigin::GuardSwitch);
+        assert_eq!(intact.inhibitions.len(), 1);
+        assert_eq!(intact.inhibitions[0].attempt_id, post_attempt);
+        assert_eq!(intact.inhibitions[0].expected_target, "Relay-PostManual");
+        assert_eq!(intact.inhibitions[0].departed_relay_name, "Relay-Old");
+        assert_eq!(intact.inhibitions[0].relay_dial_keys, vec!["relay-old@fp-old"]);
+        assert_eq!(intact.owned_graces.len(), 1);
+        assert_eq!(intact.owned_graces[0].grace_id, 601);
+        assert_eq!(intact.owned_graces[0].departed_relay_name, "Relay-Old");
+        assert_eq!(intact.hard_drain_entries.len(), 1);
+        assert_eq!(intact.hard_drain_entries[0].relay_name, "Relay-Hard");
+        assert!(intact.hard_drain_entries[0].was_active_before);
+        assert_eq!(
+            intact.restore_prior_direct,
+            RestorePriorDirectKind::GuardOuterDirect
+        );
+        assert!(intact.owed_direct_teardown);
+    }
+
+    #[test]
+    fn stale_pre_manual_plan_rejected_on_empty_slot_without_writing() {
+        let runtime = ChainRuntime::default();
+        runtime.advance_manual_clear_seq(5);
+        let now = Instant::now();
+
+        let (attempt_id, revoked_graces) = runtime.mark_selector_write_with_plan(
+            15,
+            "Relay-StaleEmpty",
+            PendingSelectorPlan {
+                attempt_id: 0,
+                origin: PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 3,
+                inhibitions: vec![PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Relay-StaleEmpty".into(),
+                    departed_relay_name: "Relay-Old".into(),
+                    entry_key: crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec!["relay-old@fp1".into()],
+                    recorded_at: now,
+                }],
+                owned_graces: vec![
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-OldA".into(),
+                        grace_id: 401,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-a".into()),
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-Zero".into(),
+                        grace_id: 0,
+                        is_soft_degraded_failover: false,
+                        dial_fingerprint: None,
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-OldB".into(),
+                        grace_id: 402,
+                        is_soft_degraded_failover: false,
+                        dial_fingerprint: Some("fp-b".into()),
+                    },
+                    OwnedPendingGrace {
+                        departed_relay_name: "Relay-OldA-Dup".into(),
+                        grace_id: 401,
+                        is_soft_degraded_failover: true,
+                        dial_fingerprint: Some("fp-a".into()),
+                    },
+                ],
+                hard_drain_entries: vec![PendingHardDrainEntry {
+                    relay_name: "Relay-OldHard".into(),
+                    was_active_before: true,
+                    observed_at: now,
+                    dial_fingerprint: Some("fp-h".into()),
+                }],
+                restore_prior_direct: RestorePriorDirectKind::GuardOuterDirect,
+                owed_direct_teardown: true,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        assert_eq!(attempt_id, 0);
+        assert_eq!(
+            revoked_graces,
+            vec![401, 402],
+            "stale pre-manual plan on empty slot must return its own deduplicated non-zero graces"
+        );
+        assert!(
+            runtime.pending_selector(15).is_none(),
+            "empty slot MUST remain empty when stale pre-manual plan is rejected"
+        );
+        assert!(
+            runtime
+                .resolve_selector_with_plan(15, "Relay-StaleEmpty")
+                .is_none()
+        );
+        assert!(
+            !runtime.requeue_selector_plan_if_empty(
+                15,
+                "Relay-StaleEmpty",
+                PendingSelectorPlan {
+                    origin_ownership_seq: 3,
+                    ..Default::default()
+                },
+            ),
+            "requeue_selector_plan_if_empty must also reject pre-manual plans on an empty slot"
+        );
+        assert!(runtime.pending_selector(15).is_none());
     }
 }

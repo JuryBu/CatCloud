@@ -727,22 +727,26 @@ pub fn is_google_cn_or_hk_redirect_location(raw: &str) -> bool {
         || lower == "google.com.hk"
 }
 
+/// Check whether a redirect `Location` or URL points to Google's `/sorry/` captcha gate.
+fn is_google_sorry_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("/sorry/") || lower.ends_with("/sorry") || lower.contains("/sorry?")
+}
+
 /// Check whether a redirect `Location` or URL points to `google.cn`, `google.com.hk`
 /// (`pref=hkredirect`), or Google's `/sorry/` captcha gate.
 pub fn is_google_sorry_or_cn_location(raw: &str) -> bool {
-    if is_google_cn_or_hk_redirect_location(raw) {
-        return true;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("/sorry/") || lower.ends_with("/sorry") || lower.contains("/sorry?")
+    is_google_cn_or_hk_redirect_location(raw) || is_google_sorry_path(raw)
 }
 
 /// Check whether an AI Studio redirect `Location` or final URL indicates regional restriction or `/sorry/`.
 pub fn is_ai_studio_restricted_location(raw: &str) -> bool {
+    if is_google_sorry_path(raw) {
+        return true;
+    }
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
@@ -750,9 +754,33 @@ pub fn is_ai_studio_restricted_location(raw: &str) -> bool {
     lower.contains("available_regions")
         || lower.contains("available-regions")
         || lower.contains("unsupported")
-        || lower.contains("/sorry/")
-        || lower.ends_with("/sorry")
-        || lower.contains("/sorry?")
+}
+
+/// Classify a restricted Gemini redirect `Location` or final URL into a safe static category tag
+/// (never echoing raw URLs or query tokens).
+///
+/// Strict precedence prevents `/sorry/` captcha gates from being misclassified as regional
+/// unsupport, and preserves 100% set equivalence with
+/// `is_ai_studio_restricted_location(raw) || is_google_sorry_or_cn_location(raw) || raw.to_ascii_lowercase().contains("/faq")`.
+pub(crate) fn classify_gemini_restricted_redirect_kind(raw: &str) -> Option<&'static str> {
+    if is_google_cn_or_hk_redirect_location(raw) {
+        return Some("cn_hk_redirect");
+    }
+    if is_google_sorry_path(raw) {
+        return Some("sorry_captcha");
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("available_regions")
+        || lower.contains("available-regions")
+        || lower.contains("unsupported")
+        || lower.contains("/faq")
+    {
+        return Some("region_unsupported");
+    }
+    None
 }
 
 /// Extract the two-letter `loc` country code from a Cloudflare `/cdn-cgi/trace` text response.
@@ -1827,15 +1855,14 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
             .is_some_and(is_ai_trace_country_blocked);
     let geo_blocked = google_dirty || yt_blocked || (norm_yt.is_none() && cf_or_ip_blocked);
 
-    let (app_ok, app_reason) = match gemini_app_status {
+    let (app_ok, app_reason, app_redirect_kind) = match gemini_app_status {
         Some(status) => {
             let final_url = gemini_app_final_url.unwrap_or("");
             let body = gemini_app_body.unwrap_or("");
             let body_lower = body.to_ascii_lowercase();
             let final_lower = final_url.to_ascii_lowercase();
-            let url_restricted = is_ai_studio_restricted_location(final_url)
-                || is_google_sorry_or_cn_location(final_url)
-                || final_lower.contains("/faq");
+            let redirect_kind = classify_gemini_restricted_redirect_kind(final_url);
+            let url_restricted = redirect_kind.is_some();
             let is_auth_or_consent_wall = !url_restricted
                 && (final_lower.contains("://accounts.google.com")
                     || final_lower.contains("://consent.google.com")
@@ -1851,15 +1878,19 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
                 || (body.contains("WIZ_global_data") && body.contains("gemini.google.com"));
 
             if matches!(status, 403 | 429 | 451) || url_restricted || body_restricted {
-                (false, format!("blocked(status={status},url={url_restricted},body={body_restricted})"))
+                (
+                    false,
+                    format!("blocked(status={status},url={url_restricted},body={body_restricted})"),
+                    redirect_kind,
+                )
             } else if is_auth_or_consent_wall {
-                (false, format!("auth_or_consent_wall(status={status})"))
+                (false, format!("auth_or_consent_wall(status={status})"), None)
             } else if status == 200 && has_eligibility_marker {
-                (true, "ok(status=200,eligible)".to_string())
+                (true, "ok(status=200,eligible)".to_string(), None)
             } else if status == 200 {
-                (false, "missing_gemini_eligibility_marker".to_string())
+                (false, "missing_gemini_eligibility_marker".to_string(), None)
             } else {
-                (false, format!("unexpected(status={status})"))
+                (false, format!("unexpected(status={status})"), None)
             }
         }
         None => {
@@ -1867,8 +1898,8 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match err_tag {
-                Some(tag) => (false, format!("request_failed({tag})")),
-                None => (false, "request_failed".to_string()),
+                Some(tag) => (false, format!("request_failed({tag})"), None),
+                None => (false, "request_failed".to_string(), None),
             }
         }
     };
@@ -1923,8 +1954,11 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
         "ok_ip_risk_unavailable"
     };
 
+    let app_redirect_kind_segment = app_redirect_kind
+        .map(|kind| format!(", app_redirect_kind={kind}"))
+        .unwrap_or_default();
     let detail = format!(
-        "semantic_gemini: unlocked={unlocked}, reason={reason}, app={app_reason}, cloudcode={cc_reason}, google_clean={}, yt_gl={}, cf_loc={}, ip_risk={risk_level}, flags=[{}], asn={}",
+        "semantic_gemini: unlocked={unlocked}, reason={reason}, app={app_reason}{app_redirect_kind_segment}, cloudcode={cc_reason}, google_clean={}, yt_gl={}, cf_loc={}, ip_risk={risk_level}, flags=[{}], asn={}",
         google_clean.map(|b| b.to_string()).unwrap_or_else(|| "NONE".to_string()),
         norm_yt.as_deref().unwrap_or("NONE"),
         norm_cf.as_deref().unwrap_or("NONE"),
@@ -3828,9 +3862,8 @@ async fn fetch_gemini_app_status(
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
                     if let Some(ref loc_str) = loc_header {
                         let loc_lower = loc_str.to_ascii_lowercase();
-                        let loc_restricted = is_ai_studio_restricted_location(loc_str)
-                            || is_google_sorry_or_cn_location(loc_str)
-                            || loc_lower.contains("/faq");
+                        let loc_restricted =
+                            classify_gemini_restricted_redirect_kind(loc_str).is_some();
                         let loc_auth_wall = !loc_restricted
                             && (loc_lower.contains("://accounts.google.com")
                                 || loc_lower.contains("://consent.google.com")
@@ -3869,16 +3902,11 @@ async fn fetch_gemini_app_status(
                 }
 
                 let effective_url = loc_header
-                    .filter(|loc| {
-                        is_ai_studio_restricted_location(loc)
-                            || is_google_sorry_or_cn_location(loc)
-                            || loc.to_ascii_lowercase().contains("/faq")
-                    })
+                    .filter(|loc| classify_gemini_restricted_redirect_kind(loc).is_some())
                     .unwrap_or(final_url);
                 let effective_lower = effective_url.to_ascii_lowercase();
-                let url_restricted = is_ai_studio_restricted_location(&effective_url)
-                    || is_google_sorry_or_cn_location(&effective_url)
-                    || effective_lower.contains("/faq");
+                let url_restricted =
+                    classify_gemini_restricted_redirect_kind(&effective_url).is_some();
                 let is_auth_wall = !url_restricted
                     && (effective_lower.contains("://accounts.google.com")
                         || effective_lower.contains("://consent.google.com")
@@ -6407,5 +6435,227 @@ mod tests {
         assert!(matches!(v8, AccountGuardVerdict::Inconclusive { .. }), "v8={v8:?}");
 
         server.abort();
+    }
+
+    #[test]
+    fn gemini_restricted_redirect_kind_logs_safe_classification_without_relaxing_gate() {
+        let clean_ip = IpPuritySignals {
+            country_code: Some("TW".to_string()),
+            ip_clean: Some(true),
+            ip_risk_level: "clean".to_string(),
+            ip_asn: Some("AS3462 HiNet".to_string()),
+            ..Default::default()
+        };
+        let valid_cc = Some(r#"{"error":{"status":"UNAUTHENTICATED"}}"#);
+
+        // 1. 302 -> /faq, available_regions, available-regions, unsupported => region_unsupported (sanitized)
+        for url in [
+            "https://gemini.google.com/faq?hl=en&secret_token=abc123",
+            "https://ai.google.dev/available_regions?secret_token=abc123",
+            "https://aistudio.google.com/available-regions?secret_token=abc123",
+            "https://gemini.google.com/unsupported?secret_token=abc123",
+        ] {
+            let (ok, detail) = evaluate_gemini_antigravity_semantic_unlock(
+                Some(302),
+                Some(url),
+                None,
+                Some(401),
+                valid_cc,
+                Some(true),
+                Some("TW"),
+                Some("TW"),
+                &clean_ip,
+            );
+            assert!(!ok, "restricted redirect {url} must fail unlock: {detail}");
+            assert!(
+                detail.contains(
+                    "app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401)"
+                ),
+                "expected preserved app_reason and region_unsupported tag for {url}, got {detail}"
+            );
+            assert!(
+                !detail.contains("secret_token")
+                    && !detail.contains("abc123")
+                    && !detail.contains("https://"),
+                "detail must never leak raw redirect URL or query token: {detail}"
+            );
+        }
+
+        // 2. 302 -> /sorry/index => sorry_captcha (even when continue URL contains /faq), never leaking tokens
+        for url in [
+            "https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=tok999",
+            "https://www.google.com/sorry/index?continue=https://gemini.google.com/faq&q=tok999",
+        ] {
+            let (ok, detail) = evaluate_gemini_antigravity_semantic_unlock(
+                Some(302),
+                Some(url),
+                None,
+                Some(401),
+                valid_cc,
+                Some(true),
+                Some("TW"),
+                Some("TW"),
+                &clean_ip,
+            );
+            assert!(!ok, "/sorry/ redirect {url} must fail unlock: {detail}");
+            assert!(
+                detail.contains(
+                    "app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401)"
+                ),
+                "expected sorry_captcha classification for {url}, got {detail}"
+            );
+            assert!(
+                !detail.contains("region_unsupported"),
+                "/sorry/ must not be misclassified as region_unsupported: {detail}"
+            );
+            assert!(
+                !detail.contains("tok999") && !detail.contains("https://"),
+                "detail must never leak /sorry/ query token or raw URL: {detail}"
+            );
+        }
+
+        // 3. 302 -> google.com.hk (hkredirect) or google.cn => cn_hk_redirect (highest precedence)
+        for url in [
+            "https://www.google.com.hk/?gws_rd=cr&pref=hkredirect&secret_q=hk123",
+            "https://www.google.cn/sorry/index?continue=https://gemini.google.com/faq&secret_q=cn456",
+        ] {
+            let (ok, detail) = evaluate_gemini_antigravity_semantic_unlock(
+                Some(302),
+                Some(url),
+                None,
+                Some(401),
+                valid_cc,
+                Some(true),
+                Some("TW"),
+                Some("TW"),
+                &clean_ip,
+            );
+            assert!(!ok, "CN/HK redirect {url} must fail unlock: {detail}");
+            assert!(
+                detail.contains(
+                    "app=blocked(status=302,url=true,body=false), app_redirect_kind=cn_hk_redirect, cloudcode=ok(status=401)"
+                ),
+                "expected cn_hk_redirect classification for {url}, got {detail}"
+            );
+            assert!(
+                !detail.contains("secret_q")
+                    && !detail.contains("hk123")
+                    && !detail.contains("cn456")
+                    && !detail.contains("https://"),
+                "detail must never leak raw CN/HK URL or query token: {detail}"
+            );
+        }
+
+        // 4. Normal 200 eligible (and non-redirect 403) must omit app_redirect_kind=
+        let (ok_200, detail_200) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            Some("<html><script>window.WIZ_global_data={'45631641':true};</script></html>"),
+            Some(401),
+            valid_cc,
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(ok_200, "eligible 200 must unlock: {detail_200}");
+        assert!(
+            detail_200.contains("app=ok(status=200,eligible), cloudcode=ok(status=401)"),
+            "normal 200 detail format must remain unchanged: {detail_200}"
+        );
+        assert!(
+            !detail_200.contains("app_redirect_kind="),
+            "normal 200 must not include app_redirect_kind=: {detail_200}"
+        );
+
+        let (ok_403, detail_403) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(403),
+            Some("https://gemini.google.com/app"),
+            Some(""),
+            Some(401),
+            valid_cc,
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok_403);
+        assert!(
+            detail_403.contains("app=blocked(status=403,url=false,body=false), cloudcode=ok(status=401)"),
+            "non-redirect 403 format must remain unchanged: {detail_403}"
+        );
+        assert!(
+            !detail_403.contains("app_redirect_kind="),
+            "non-redirect 403 must not include app_redirect_kind=: {detail_403}"
+        );
+    }
+
+    #[test]
+    fn classify_gemini_restricted_redirect_kind_is_set_equivalent_to_legacy_predicates() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("", None),
+            ("   ", None),
+            ("\t\n", None),
+            ("https://gemini.google.com/app", None),
+            ("https://www.google.com/", None),
+            ("https://www.google.co.jp/", None),
+            ("https://www.google.com.tw/", None),
+            (
+                "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app",
+                None,
+            ),
+            ("https://consent.google.com/m", None),
+            ("https://gemini.google.com/sorry_not_captcha", None),
+            ("https://www.google.cn/", Some("cn_hk_redirect")),
+            ("google.cn", Some("cn_hk_redirect")),
+            ("//www.google.cn/search", Some("cn_hk_redirect")),
+            ("https://www.google.com.hk/?gws_rd=cr&pref=hkredirect", Some("cn_hk_redirect")),
+            ("/url?sa=p&pref=hkredirect", Some("cn_hk_redirect")),
+            (
+                "https://www.google.com/url?pref%3Dhkredirect&q=https%3A%2F%2Fwww.google.com.hk%2F",
+                Some("cn_hk_redirect"),
+            ),
+            (
+                "https://WWW.GOOGLE.COM.HK/sorry/index?continue=https://gemini.google.com/faq",
+                Some("cn_hk_redirect"),
+            ),
+            (
+                "https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=tok999",
+                Some("sorry_captcha"),
+            ),
+            (
+                "https://www.google.com/sorry?continue=https://gemini.google.com/app",
+                Some("sorry_captcha"),
+            ),
+            ("https://www.google.com/sorry", Some("sorry_captcha")),
+            ("  https://www.google.com/SORRY  ", Some("sorry_captcha")),
+            (
+                "https://www.google.com/sorry/index?continue=https://gemini.google.com/faq&unsupported=1",
+                Some("sorry_captcha"),
+            ),
+            (
+                "https://gemini.google.com/faq?hl=en&secret_token=abc123",
+                Some("region_unsupported"),
+            ),
+            ("https://gemini.google.com/FAQ?hl=en", Some("region_unsupported")),
+            ("  /faq  ", Some("region_unsupported")),
+            ("https://ai.google.dev/available_regions", Some("region_unsupported")),
+            ("https://ai.google.dev/available-regions", Some("region_unsupported")),
+            ("https://gemini.google.com/unsupported?hl=zh-CN", Some("region_unsupported")),
+            ("  https://gemini.google.com/UNSUPPORTED  ", Some("region_unsupported")),
+        ];
+
+        for &(u, expected) in cases {
+            let actual = classify_gemini_restricted_redirect_kind(u);
+            assert_eq!(actual, expected, "classification mismatch for {u:?}");
+            let legacy = is_ai_studio_restricted_location(u)
+                || is_google_sorry_or_cn_location(u)
+                || u.to_ascii_lowercase().contains("/faq");
+            assert_eq!(
+                actual.is_some(),
+                legacy,
+                "set equivalence mismatch for {u:?}: actual={actual:?}, legacy={legacy}"
+            );
+        }
     }
 }

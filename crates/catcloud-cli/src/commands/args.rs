@@ -368,6 +368,9 @@ pub struct ShareReceiveArgs {
     /// Skip merging portable smart multi-groups (groups.json)
     #[arg(long)]
     pub no_groups: bool,
+    /// Skip applying portable network preferences (sync_prefs.json)
+    #[arg(long)]
+    pub no_prefs: bool,
 }
 
 #[derive(Args, Debug)]

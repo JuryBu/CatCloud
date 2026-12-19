@@ -10,8 +10,9 @@ use catcloud_core::core_adapter::config_compiler::{CompiledDialerBinding, Compil
 use catcloud_core::probe::account_guard::AccountGuardService;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::{
-    NodeHealthPool, RuntimeDualHealth, WatchdogCandidateTrace, WatchdogCooldownNodeEntry,
-    WatchdogDecisionEvent, WatchdogGroupBackoffEntry,
+    NodeHealthPool, RuntimeDualHealth, SESSION_STORM_ESCALATION_WINDOW_SECS,
+    WatchdogCandidateTrace, WatchdogCooldownNodeEntry, WatchdogDecisionEvent,
+    WatchdogGroupBackoffEntry,
 };
 #[cfg(test)]
 use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, write_watchdog_state_snapshot};
@@ -602,36 +603,138 @@ pub(super) fn resolve_effective_watchdog_switch_close_policy(
 ///    `3: gate_rejected_ok` < `4: gate_rejected_other` < `5: enabled_fallback`) — NEVER violated.
 /// 2. Google/AI purity tier (`Tier 0 > Tier 1 > Tier 2`) — NEVER violated.
 /// 3. Non-UDP-only transport priority (`false > true`) — NEVER violated.
-/// 4. Persisted 24-hour runtime instability tier (`Tier 0 stable` > `Tier 1 recent 6h session
-///    storm or >= 2 confirmed instability events in 24h`) — NEVER violated.
-/// 5. Exact rank bucket within the stratum (`0: healthy_ok < 1: gate_passed_ok`).
-/// 6. When domestic 443 pre-acceleration is active (`preaccel_active == true`), prefer nodes that
+/// 4. Persisted 24-hour / 2-hour runtime instability tier (`Tier 0 stable` > `Tier 1 recent storm
+///    or >= 2 confirmed instability events in 24h`) — NEVER violated.
+/// 5. Runtime soft-observation tier (`false: healthy full-strength` > `true: probation / residual
+///    penalty / Degraded / recovery_pending`), preventing freshly recovered nodes from overtaking
+///    healthy full-strength peers inside the same safety stratum.
+/// 6. Sustained upload verification tier (`0: fresh >= 5 Mbps` < `1: untested or stale` <
+///    `2: fresh failed / < 5 Mbps`).
+/// 7. Exact rank bucket within the stratum (`0: healthy_ok < 1: gate_passed_ok`).
+/// 8. When domestic 443 pre-acceleration is active (`preaccel_active == true`), prefer nodes that
 ///    use global pre-acceleration, per-host effective affinity relays, or true domestic IEPL entry
 ///    ahead of forced bare-direct nodes (`entry_direct_verified == true` without explicit
 ///    force-preaccel override and without any effective enabled affinity relay), keeping bare-direct
 ///    as fallback when all accelerated candidates fail.
-/// 7. On `TotalOutage` or `RepeatedSessionStorm`, diversify away from the failing node's
-///    subscription and entry host first (`0: different sub & host < 1: same sub, different host <
-///    2: same sub & same host`) to avoid colliding with a provider-wide outage cluster.
+/// 9. On `TotalOutage` / `RepeatedSessionStorm` / `SilentDropStorm` / `L1StallBlackhole`,
+///    diversify away from the failing node's subscription and resolved first-route fault domain
+///    (`0: different sub & verified independent physical entry domain < 1: same sub or unverified
+///    entry domain < 2: overlapping physical entry hosts / shared front group / same business host
+///    < 3: diversify-demoted low-score / under-provisioned chain / recently unstable peer kept as
+///    last-resort escape fallback`). Before truncating to `max_candidates` (`>= 3`), up to 2
+///    top-score healthy full-strength anchors from the highest available stratum (without crossing
+///    upload tier or persisted instability) are preserved in the tail seats, and if every
+///    shortlisted candidate still shares the failing fault domain or lacks a verified independent
+///    entry domain, the trailing seat is reserved for the best truncated verified-independent
+///    candidate.
 /// Minimum sustained upload throughput (Mbps) required for a backup candidate to be treated as
 /// a verified fast standby during failover prioritization and first-strike storm escalation.
 pub(super) const WATCHDOG_FAST_STANDBY_MIN_UP_MBPS: f64 = 5.0;
 /// Maximum age (seconds) of a verified `builtin_upload` snapshot to qualify a standby for
 /// immediate first-strike storm failover without waiting through the 15-minute observation window.
 const WATCHDOG_FAST_STANDBY_L2_FRESH_SECS: i64 = 2 * 60 * 60;
+/// Maximum age (seconds) for throughput probes (`builtin_upload` / `builtin_download` and
+/// `up_mbps` / `down_mbps`) to remain authoritative for failover upload-tier ranking, stratum
+/// healthy-peer benchmarks, and chain diversification gates. Stale passes degrade to untested
+/// rather than boosting a node to verified Tier 0, and stale failures degrade to untested rather
+/// than hard-demoting chained standbys.
+pub(super) const WATCHDOG_UPLOAD_THROUGHPUT_MAX_AGE_SECS: i64 = 6 * 60 * 60;
+/// Maximum allowed future clock skew (seconds) before a throughput timestamp is treated as stale.
+const WATCHDOG_THROUGHPUT_FUTURE_SKEW_SECS: i64 = 5 * 60;
+
+fn is_fresh_throughput_timestamp(raw: &str, now_utc: DateTime<Utc>) -> bool {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) else {
+        return false;
+    };
+    let age_secs = now_utc
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs <= WATCHDOG_UPLOAD_THROUGHPUT_MAX_AGE_SECS
+        && age_secs >= -WATCHDOG_THROUGHPUT_FUTURE_SKEW_SECS
+}
+
+fn is_throughput_probe_fresh_at(
+    snap: &ProbeSnapshot,
+    primary_probe_id: &str,
+    fallback_rate_map: &HashMap<String, f64>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if let Some(raw) = snap
+        .per_probe_tested_at
+        .get(primary_probe_id)
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return is_fresh_throughput_timestamp(raw, now_utc);
+    }
+    let mut matched_custom = false;
+    for pid in fallback_rate_map.keys() {
+        if let Some(raw) = snap
+            .per_probe_tested_at
+            .get(pid)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            matched_custom = true;
+            if is_fresh_throughput_timestamp(raw, now_utc) {
+                return true;
+            }
+        }
+    }
+    if matched_custom {
+        return false;
+    }
+    let fallback_ts = snap.tested_at.trim();
+    if fallback_ts.is_empty() {
+        // Synthetic / legacy snapshot without timestamp metadata: preserve existing behavior.
+        true
+    } else {
+        is_fresh_throughput_timestamp(fallback_ts, now_utc)
+    }
+}
+
+fn fresh_upload_observation_at(
+    snap: Option<&ProbeSnapshot>,
+    now_utc: DateTime<Utc>,
+) -> (Option<bool>, Option<f64>) {
+    let Some(s) = snap else {
+        return (None, None);
+    };
+    if !is_throughput_probe_fresh_at(s, "builtin_upload", &s.per_probe_up_mbps, now_utc) {
+        return (None, None);
+    }
+    let ok = s.per_probe_ok.get("builtin_upload").copied();
+    let up = s.up_mbps.filter(|v| v.is_finite());
+    (ok, up)
+}
+
+fn fresh_download_observation_at(
+    snap: Option<&ProbeSnapshot>,
+    now_utc: DateTime<Utc>,
+) -> (Option<bool>, Option<f64>) {
+    let Some(s) = snap else {
+        return (None, None);
+    };
+    if !is_throughput_probe_fresh_at(s, "builtin_download", &s.per_probe_down_mbps, now_utc) {
+        return (None, None);
+    }
+    let ok = s.per_probe_ok.get("builtin_download").copied();
+    let down = s.down_mbps.filter(|v| v.is_finite());
+    (ok, down)
+}
 
 /// Classify a candidate's recent sustained upload verification (`builtin_upload`) so failover
-/// strictly prefers proven high-upload standbys (`0`), over untested nodes (`1`), over nodes
-/// whose recent sustained upload explicitly failed or stalled below 5 Mbps (`2`).
-pub(super) fn sustained_upload_tier(snap: Option<&ProbeSnapshot>) -> u8 {
-    let Some(s) = snap else {
-        return 1;
-    };
-    match s.per_probe_ok.get("builtin_upload").copied() {
+/// strictly prefers proven fresh high-upload standbys (`0`), over untested or stale-throughput
+/// nodes (`1`), over nodes whose fresh sustained upload explicitly failed or stalled below 5 Mbps
+/// (`2`).
+pub(super) fn sustained_upload_tier_at(
+    snap: Option<&ProbeSnapshot>,
+    now_utc: DateTime<Utc>,
+) -> u8 {
+    let (builtin_upload_ok, up_mbps) = fresh_upload_observation_at(snap, now_utc);
+    match builtin_upload_ok {
         Some(true) => {
-            if s.up_mbps
-                .is_some_and(|v| v.is_finite() && v >= WATCHDOG_FAST_STANDBY_MIN_UP_MBPS)
-            {
+            if up_mbps.is_some_and(|v| v >= WATCHDOG_FAST_STANDBY_MIN_UP_MBPS) {
                 0
             } else {
                 2
@@ -640,6 +743,11 @@ pub(super) fn sustained_upload_tier(snap: Option<&ProbeSnapshot>) -> u8 {
         Some(false) => 2,
         None => 1,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn sustained_upload_tier(snap: Option<&ProbeSnapshot>) -> u8 {
+    sustained_upload_tier_at(snap, Utc::now())
 }
 
 /// Returns true when `group` already holds at least one enabled, non-cooled backup candidate
@@ -697,7 +805,7 @@ pub(super) fn has_verified_fast_clean_standby(
             || snap.recent_instability_count > 0
             || node_instability_tier(Some(snap)) != 0
             || health_pool.runtime_instability_tier(&cid, now_inst) != 0
-            || sustained_upload_tier(Some(snap)) != 0
+            || sustained_upload_tier_at(Some(snap), now_utc) != 0
         {
             continue;
         }
@@ -729,6 +837,7 @@ pub(super) fn has_verified_fast_clean_standby(
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -771,6 +880,213 @@ pub(crate) fn first_route_entry<'a>(
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RouteEntryFaultDomain {
+    /// All possible normalized ASCII lowercase physical entry hosts reachable at the first-route
+    /// entry of this node/chain (a single resolved entry host, an active `select` member's host,
+    /// or the union across all enabled static members of a non-select / unresolved-active group).
+    entry_hosts: HashSet<String>,
+    /// All possible effective provider subscription IDs of those entry nodes (excluding empty
+    /// strings and `LOCAL_CHAIN_CLONES_SUB_ID`).
+    entry_subs: HashSet<String>,
+    /// Front group IDs encountered while resolving this route's entry fault domain.
+    front_group_ids: HashSet<String>,
+    /// True ONLY when every possible physical entry path conclusively resolved to a non-empty
+    /// physical host (no empty/dynamic group without static members, no unresolved/missing member,
+    /// and no hop cycle or hop-limit overflow).
+    domain_known: bool,
+}
+
+fn effective_provider_sub_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_ID {
+        ""
+    } else {
+        trimmed
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_route_entry_domain<'a>(
+    node: &'a ProxyNode,
+    nodes: &HashMap<&str, &'a ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    depth: usize,
+    visiting_nodes: &mut HashSet<&'a str>,
+    visiting_groups: &mut HashSet<String>,
+    domain: &mut RouteEntryFaultDomain,
+) -> (Option<&'a ProxyNode>, bool) {
+    if depth > catcloud_core::models::MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+        return (None, false);
+    }
+    if !visiting_nodes.insert(node.id.as_str()) {
+        return (None, false);
+    }
+
+    let record_leaf = |leaf: &'a ProxyNode, dom: &mut RouteEntryFaultDomain| {
+        let sub = effective_provider_sub_id(&leaf.sub_id);
+        if !sub.is_empty() {
+            dom.entry_subs.insert(sub.to_string());
+        }
+        let host = leaf.server.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            (Some(leaf), false)
+        } else {
+            dom.entry_hosts.insert(host);
+            (Some(leaf), true)
+        }
+    };
+
+    let result = match topology.bindings.get(&node.id) {
+        Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
+            if let Some(next) = nodes.get(node_id.as_str()).copied().filter(|n| n.enabled) {
+                collect_route_entry_domain(
+                    next,
+                    nodes,
+                    topology,
+                    groups,
+                    depth + 1,
+                    visiting_nodes,
+                    visiting_groups,
+                    domain,
+                )
+            } else {
+                (None, false)
+            }
+        }
+        Some(CompiledDialerBinding::ChainGroup {
+            group_id,
+            is_select_group,
+            ..
+        }) => {
+            let gid = group_id.trim();
+            if gid.is_empty() {
+                (None, false)
+            } else {
+                domain.front_group_ids.insert(gid.to_string());
+                if !visiting_groups.insert(gid.to_string()) {
+                    (None, false)
+                } else {
+                    let group_opt = groups.iter().find(|g| g.id == *group_id);
+                    let static_members: Option<&[String]> = topology
+                        .group_members
+                        .get(group_id)
+                        .map(Vec::as_slice)
+                        .or_else(|| {
+                            group_opt
+                                .filter(|g| !g.member_node_ids.is_empty())
+                                .map(|g| g.member_node_ids.as_slice())
+                        });
+
+                    let active_member = if *is_select_group {
+                        static_members.and_then(|members| {
+                            let active_id = group_opt
+                                .and_then(|g| g.active_node_id.as_deref())
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())?;
+                            if !members.iter().any(|m| m.as_str() == active_id) {
+                                return None;
+                            }
+                            nodes.get(active_id).copied().filter(|n| n.enabled)
+                        })
+                    } else {
+                        None
+                    };
+
+                    let group_result = if let Some(active) = active_member {
+                        collect_route_entry_domain(
+                            active,
+                            nodes,
+                            topology,
+                            groups,
+                            depth + 1,
+                            visiting_nodes,
+                            visiting_groups,
+                            domain,
+                        )
+                    } else if let Some(members) = static_members.filter(|m| !m.is_empty()) {
+                        let mut enabled_member_count = 0usize;
+                        let mut all_members_known = true;
+                        for mid in members {
+                            match nodes.get(mid.as_str()).copied() {
+                                Some(member) if !member.enabled => {}
+                                Some(member) => {
+                                    enabled_member_count += 1;
+                                    let (_, member_known) = collect_route_entry_domain(
+                                        member,
+                                        nodes,
+                                        topology,
+                                        groups,
+                                        depth + 1,
+                                        visiting_nodes,
+                                        visiting_groups,
+                                        domain,
+                                    );
+                                    if !member_known {
+                                        all_members_known = false;
+                                    }
+                                }
+                                None => {
+                                    all_members_known = false;
+                                }
+                            }
+                        }
+                        let ok = enabled_member_count > 0
+                            && all_members_known
+                            && !domain.entry_hosts.is_empty();
+                        (None, ok)
+                    } else {
+                        (None, false)
+                    };
+
+                    visiting_groups.remove(gid);
+                    group_result
+                }
+            }
+        }
+        Some(CompiledDialerBinding::Unresolved { .. }) => (None, false),
+        Some(
+            CompiledDialerBinding::Direct
+            | CompiledDialerBinding::GlobalPreAccel
+            | CompiledDialerBinding::AffinityPreAccel(_),
+        ) => record_leaf(node, domain),
+        None => {
+            if node.has_effective_chain_dialer() {
+                (None, false)
+            } else {
+                record_leaf(node, domain)
+            }
+        }
+    };
+
+    visiting_nodes.remove(node.id.as_str());
+    result
+}
+
+fn resolve_route_entry_identity<'a>(
+    candidate: &'a ProxyNode,
+    nodes: &HashMap<&str, &'a ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> (Option<&'a ProxyNode>, RouteEntryFaultDomain) {
+    let mut domain = RouteEntryFaultDomain::default();
+    let mut visiting_nodes: HashSet<&'a str> = HashSet::new();
+    let mut visiting_groups: HashSet<String> = HashSet::new();
+    let (single_entry, resolved_ok) = collect_route_entry_domain(
+        candidate,
+        nodes,
+        topology,
+        groups,
+        0,
+        &mut visiting_nodes,
+        &mut visiting_groups,
+        &mut domain,
+    );
+    domain.domain_known = resolved_ok && !domain.entry_hosts.is_empty();
+    (single_entry, domain)
 }
 
 /// Topology-aware attribution path for the silent-drop detector on a given active business node.
@@ -1302,16 +1618,99 @@ pub(crate) fn is_unaccelerated_fallback_active(
     !is_native_cn_443_iepl
 }
 
+/// Minimum sustained upload throughput (Mbps) required for a chained candidate to jump ahead of
+/// healthy same-host nodes via storm/outage provider diversification.
+const WATCHDOG_DIVERSIFY_CHAIN_MIN_UP_MBPS: f64 = 10.0;
+/// Minimum download throughput (Mbps) required when a download sample is present on a chained
+/// candidate attempting storm/outage provider diversification.
+const WATCHDOG_DIVERSIFY_CHAIN_MIN_DOWN_MBPS: f64 = 10.0;
+/// Minimum score ratio relative to the best positive score in the same outer safety stratum
+/// required for a chained candidate to diversify ahead of healthy same-host peers.
+const WATCHDOG_DIVERSIFY_CHAIN_MIN_SCORE_RATIO: f64 = 0.70;
+/// Minimum score ratio relative to the best positive score in the same outer safety stratum
+/// required for a non-chained cross-subscription candidate to diversify ahead of healthy
+/// same-host peers.
+const WATCHDOG_DIVERSIFY_NON_CHAIN_MIN_SCORE_RATIO: f64 = 0.55;
+/// Number of top-score healthy full-strength anchor seats preserved inside the probe shortlist
+/// when `ordered.len() > max_candidates` and `max_candidates >= 3`.
+const WATCHDOG_TOP_SCORE_ANCHOR_SLOTS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct OuterSafetyStratum {
+    gate_stratum: u8,
+    purity_tier: u8,
+    udp_only: bool,
+    instability_tier: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StratumBenchmark {
+    best_healthy_score: Option<f64>,
+    best_score: Option<f64>,
+    best_healthy_ping_ms: Option<f64>,
+    has_tested_healthy_non_chain: bool,
+}
+
+impl StratumBenchmark {
+    fn effective_best_score(self) -> Option<f64> {
+        self.best_healthy_score.or(self.best_score)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiversifyDemotionReason {
+    RecentInstabilityOrObservation,
+    ChainThroughputInsufficient,
+    ChainScoreTooLow,
+    CrossSubScoreTooLow,
+}
+
+struct ActiveEntryIdentity {
+    node_sub: String,
+    node_host: String,
+    entry_domain: RouteEntryFaultDomain,
+}
+
+impl ActiveEntryIdentity {
+    fn from_node(
+        active_node: &ProxyNode,
+        node_by_id: &HashMap<&str, &ProxyNode>,
+        topology: &CompiledRoutingTopology,
+        groups: &[MultiGroup],
+    ) -> Self {
+        let (_, entry_domain) =
+            resolve_route_entry_identity(active_node, node_by_id, topology, groups);
+        Self {
+            node_sub: effective_provider_sub_id(&active_node.sub_id).to_string(),
+            node_host: active_node.server.trim().to_ascii_lowercase(),
+            entry_domain,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidatePriorityKey {
     gate_stratum: u8,
     purity_tier: u8,
     udp_only: bool,
     instability_tier: u8,
+    soft_observation: bool,
     upload_tier: u8,
     rank_bucket: u8,
     forced_bare_direct: bool,
     provider_penalty: u8,
+    unverified_or_same_sub_tiebreak: bool,
+}
+
+impl CandidatePriorityKey {
+    fn outer_stratum(self) -> OuterSafetyStratum {
+        OuterSafetyStratum {
+            gate_stratum: self.gate_stratum,
+            purity_tier: self.purity_tier,
+            udp_only: self.udp_only,
+            instability_tier: self.instability_tier,
+        }
+    }
 }
 
 fn trigger_diversifies_provider(trigger: WatchdogFailoverTrigger) -> bool {
@@ -1324,12 +1723,252 @@ fn trigger_diversifies_provider(trigger: WatchdogFailoverTrigger) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_candidate_priority_key(
+/// Returns `true` when `cid` is currently in runtime soft-observation / recovery / degraded state
+/// (e.g. freshly recovered probation, residual penalty score, active backoff stage, or latest
+/// dual-probe health Degraded/Failed) so freshly recovered nodes yield to fully healthy peers in
+/// the same outer safety stratum.
+fn is_runtime_soft_observation(
+    health_pool: Option<&NodeHealthPool>,
+    cid: &str,
+    now: Instant,
+) -> bool {
+    let Some(entry) = health_pool.and_then(|pool| pool.get(cid)) else {
+        return false;
+    };
+    entry.probation_remaining > 0
+        || entry.backoff_stage > 0
+        || entry.effective_penalty_score(now) > 1e-6
+        || matches!(
+            entry.last_health,
+            Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+        )
+}
+
+fn has_recent_4h_runtime_storm(
+    health_pool: Option<&NodeHealthPool>,
+    cid: &str,
+    now: Instant,
+) -> bool {
+    health_pool.and_then(|pool| pool.get(cid)).is_some_and(|entry| {
+        entry.recent_storm_count(
+            now,
+            Duration::from_secs(SESSION_STORM_ESCALATION_WINDOW_SECS),
+        ) > 0
+    })
+}
+
+fn is_chain_candidate(cand: &ProxyNode, topology: &CompiledRoutingTopology) -> bool {
+    cand.has_effective_chain_dialer()
+        || matches!(
+            topology.bindings.get(&cand.id),
+            Some(
+                CompiledDialerBinding::ChainNode { .. }
+                    | CompiledDialerBinding::ChainGroup { .. }
+            )
+        )
+}
+
+fn compute_outer_safety_stratum(
     cid: &str,
     rank_bucket: u8,
-    active_sub: &str,
-    active_host: &str,
+    cand: Option<&ProxyNode>,
+    snap: Option<&ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+) -> OuterSafetyStratum {
+    let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
+    let purity_tier = commands::google_purity_tier(snap);
+    let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
+    let runtime_instability =
+        health_pool.map_or(0, |pool| pool.runtime_instability_tier(cid, now));
+    let instability_tier = node_instability_tier(snap).max(runtime_instability);
+    OuterSafetyStratum {
+        gate_stratum,
+        purity_tier,
+        udp_only,
+        instability_tier,
+    }
+}
+
+fn has_persisted_recent_instability(snap: Option<&ProbeSnapshot>) -> bool {
+    snap.is_some_and(|s| {
+        s.recent_instability_count > 0
+            || s.recent_storm_count > 0
+            || s.recent_6h_storm_count > 0
+    })
+}
+
+fn has_recent_instability_or_observation(
+    health_pool: Option<&NodeHealthPool>,
+    cid: &str,
+    snap: Option<&ProbeSnapshot>,
+    now: Instant,
+) -> bool {
+    is_runtime_soft_observation(health_pool, cid, now)
+        || has_recent_4h_runtime_storm(health_pool, cid, now)
+        || has_persisted_recent_instability(snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stratum_benchmarks<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, u8)>,
+    node_by_id: &HashMap<&str, &ProxyNode>,
+    snaps: &HashMap<String, ProbeSnapshot>,
+    topology: &CompiledRoutingTopology,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    now_utc: DateTime<Utc>,
+    score_map: Option<&HashMap<String, f64>>,
+) -> HashMap<OuterSafetyStratum, StratumBenchmark> {
+    let mut benchmarks: HashMap<OuterSafetyStratum, StratumBenchmark> = HashMap::new();
+    for (cid, rank_bucket) in candidates {
+        let cand = node_by_id.get(cid).copied();
+        let snap = snaps.get(cid);
+        let stratum =
+            compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
+        let entry = benchmarks.entry(stratum).or_default();
+        let recent_instability =
+            has_recent_instability_or_observation(health_pool, cid, snap, now);
+        let upload_tier = sustained_upload_tier_at(snap, now_utc);
+        let healthy_benchmark_peer = !recent_instability && upload_tier < 2;
+        if let Some(score) = score_map
+            .and_then(|m| m.get(cid).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            entry.best_score = Some(entry.best_score.map_or(score, |prev| prev.max(score)));
+            if healthy_benchmark_peer {
+                entry.best_healthy_score =
+                    Some(entry.best_healthy_score.map_or(score, |prev| prev.max(score)));
+            }
+        }
+        if healthy_benchmark_peer {
+            if let Some(ping) = snap
+                .filter(|s| s.ok)
+                .and_then(|s| s.latency_ms)
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                entry.best_healthy_ping_ms = Some(
+                    entry
+                        .best_healthy_ping_ms
+                        .map_or(ping, |prev| prev.min(ping)),
+                );
+            }
+        }
+        let is_chain = cand.is_some_and(|n| is_chain_candidate(n, topology));
+        if !is_chain && !recent_instability && upload_tier == 0 {
+            entry.has_tested_healthy_non_chain = true;
+        }
+    }
+    benchmarks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_diversify_demotion(
+    cid: &str,
+    cand: Option<&ProxyNode>,
+    snap: Option<&ProbeSnapshot>,
+    topology: &CompiledRoutingTopology,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    now_utc: DateTime<Utc>,
+    has_score_map: bool,
+    cand_score: Option<f64>,
+    stratum_bench: StratumBenchmark,
+) -> Option<DiversifyDemotionReason> {
+    if has_recent_instability_or_observation(health_pool, cid, snap, now) {
+        return Some(DiversifyDemotionReason::RecentInstabilityOrObservation);
+    }
+
+    let is_chain = cand.is_some_and(|n| is_chain_candidate(n, topology));
+    let finite_score = cand_score.filter(|v| v.is_finite());
+    let best_pos_score = stratum_bench
+        .effective_best_score()
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let latency_severely_worse = || -> bool {
+        let Some(best_ping) = stratum_bench
+            .best_healthy_ping_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            return false;
+        };
+        let Some(cand_ping) = snap
+            .and_then(|s| s.latency_ms)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            return false;
+        };
+        cand_ping > best_ping * 2.5 + 80.0
+    };
+
+    if is_chain {
+        let (builtin_upload_ok, up_mbps) = fresh_upload_observation_at(snap, now_utc);
+        let (builtin_download_ok, down_mbps) = fresh_download_observation_at(snap, now_utc);
+        let down_ok = match builtin_download_ok {
+            Some(false) => false,
+            _ => down_mbps.is_none_or(|d| d >= WATCHDOG_DIVERSIFY_CHAIN_MIN_DOWN_MBPS),
+        };
+        let throughput_ok = match builtin_upload_ok {
+            Some(true) => {
+                up_mbps.is_some_and(|u| u >= WATCHDOG_DIVERSIFY_CHAIN_MIN_UP_MBPS) && down_ok
+            }
+            Some(false) => false,
+            None => {
+                let sample_too_slow = up_mbps
+                    .is_some_and(|u| u < WATCHDOG_DIVERSIFY_CHAIN_MIN_UP_MBPS)
+                    || !down_ok;
+                !sample_too_slow && !stratum_bench.has_tested_healthy_non_chain
+            }
+        };
+        if !throughput_ok {
+            return Some(DiversifyDemotionReason::ChainThroughputInsufficient);
+        }
+        if has_score_map && finite_score.is_none() {
+            // Fail-closed across both positive and all-negative score strata: if a candidate's
+            // formula yielded NaN/non-finite (or was omitted from score_map), never grant it a
+            // diversify fast-pass over healthy finite-scored standbys.
+            return Some(DiversifyDemotionReason::ChainScoreTooLow);
+        }
+        if let Some(best) = best_pos_score {
+            if finite_score
+                .is_some_and(|score| score + 1e-9 < best * WATCHDOG_DIVERSIFY_CHAIN_MIN_SCORE_RATIO)
+            {
+                return Some(DiversifyDemotionReason::ChainScoreTooLow);
+            }
+        } else if latency_severely_worse() {
+            return Some(DiversifyDemotionReason::ChainScoreTooLow);
+        }
+    } else {
+        if has_score_map && finite_score.is_none() {
+            return Some(DiversifyDemotionReason::CrossSubScoreTooLow);
+        }
+        if let Some(best) = best_pos_score {
+            if finite_score.is_some_and(|score| {
+                score + 1e-9 < best * WATCHDOG_DIVERSIFY_NON_CHAIN_MIN_SCORE_RATIO
+            }) {
+                return Some(DiversifyDemotionReason::CrossSubScoreTooLow);
+            }
+        } else if latency_severely_worse() {
+            return Some(DiversifyDemotionReason::CrossSubScoreTooLow);
+        }
+    }
+
+    None
+}
+
+struct CandidatePriorityEvaluation {
+    key: CandidatePriorityKey,
+    base_provider_penalty: u8,
+    entry_domain_known: bool,
+    same_front_group: bool,
+    entry_unknown: bool,
+    demotion_reason: Option<DiversifyDemotionReason>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_candidate_priority_key_with_detail(
+    cid: &str,
+    rank_bucket: u8,
+    active_identity: &ActiveEntryIdentity,
     node_by_id: &HashMap<&str, &ProxyNode>,
     snaps: &HashMap<String, ProbeSnapshot>,
     enabled_relays: &[PreAccelRelay],
@@ -1339,19 +1978,23 @@ fn compute_candidate_priority_key(
     groups: &[MultiGroup],
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
-) -> CandidatePriorityKey {
+    now_utc: DateTime<Utc>,
+    score_map: Option<&HashMap<String, f64>>,
+    stratum_benchmarks: &HashMap<OuterSafetyStratum, StratumBenchmark>,
+) -> CandidatePriorityEvaluation {
     let cand = node_by_id.get(cid).copied();
     let snap = snaps.get(cid);
-    let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
-    let purity_tier = commands::google_purity_tier(snap);
-    let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
-    let runtime_instability =
-        health_pool.map_or(0, |pool| pool.runtime_instability_tier(cid, now));
-    let instability_tier = node_instability_tier(snap).max(runtime_instability);
-    let upload_tier = sustained_upload_tier(snap);
-    let entry = cand.and_then(|node| first_route_entry(node, node_by_id, topology, groups));
+    let stratum = compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
+    let soft_observation = is_runtime_soft_observation(health_pool, cid, now);
+    let upload_tier = sustained_upload_tier_at(snap, now_utc);
+    let (cand_entry, cand_entry_domain) = cand
+        .map(|node| resolve_route_entry_identity(node, node_by_id, topology, groups))
+        .unwrap_or_else(|| (None, RouteEntryFaultDomain::default()));
+    let both_domains_known =
+        active_identity.entry_domain.domain_known && cand_entry_domain.domain_known;
+    let entry_domain_known = both_domains_known;
     let has_effective_affinity = preaccel_active
-        && entry.is_some_and(|n| {
+        && cand_entry.is_some_and(|n| {
             n.preaccel_override != Some(false)
                 && n.preaccel_eligible
                 && !n.is_udp_only_transport()
@@ -1359,7 +2002,7 @@ fn compute_candidate_priority_key(
         });
     let forced_bare_direct = preaccel_active
         && !has_effective_affinity
-        && entry.is_some_and(|node| {
+        && cand_entry.is_some_and(|node| {
             node.entry_direct_verified
                 && node.preaccel_override != Some(true)
                 && !matches!(
@@ -1370,34 +2013,112 @@ fn compute_candidate_priority_key(
                     )
                 )
         });
-    let provider_penalty: u8 = if !diversify_provider {
+    let mut same_front_group = false;
+    let mut entry_unknown = false;
+    let mut same_sub_flag = false;
+    let base_provider_penalty: u8 = if !diversify_provider {
         0
     } else if let Some(n) = cand {
-        let same_sub = !active_sub.is_empty() && n.sub_id.trim() == active_sub;
-        let same_host =
-            !active_host.is_empty() && n.server.trim().to_ascii_lowercase() == active_host;
-        if !same_sub && !same_host {
-            0
-        } else if !same_host {
+        let cand_sub = effective_provider_sub_id(&n.sub_id);
+        let cand_host = n.server.trim().to_ascii_lowercase();
+        let same_sub = (!active_identity.node_sub.is_empty()
+            && ((!cand_sub.is_empty() && cand_sub == active_identity.node_sub.as_str())
+                || cand_entry_domain
+                    .entry_subs
+                    .contains(active_identity.node_sub.as_str())))
+            || (!cand_sub.is_empty()
+                && active_identity.entry_domain.entry_subs.contains(cand_sub))
+            || (!active_identity.entry_domain.entry_subs.is_empty()
+                && !active_identity
+                    .entry_domain
+                    .entry_subs
+                    .is_disjoint(&cand_entry_domain.entry_subs));
+        same_sub_flag = same_sub;
+        let same_node_host = !active_identity.node_host.is_empty()
+            && !cand_host.is_empty()
+            && cand_host == active_identity.node_host.as_str();
+        let same_entry_host = (!active_identity.entry_domain.entry_hosts.is_empty()
+            && !active_identity
+                .entry_domain
+                .entry_hosts
+                .is_disjoint(&cand_entry_domain.entry_hosts))
+            || (!active_identity.node_host.is_empty()
+                && cand_entry_domain
+                    .entry_hosts
+                    .contains(active_identity.node_host.as_str()))
+            || (!cand_host.is_empty()
+                && active_identity
+                    .entry_domain
+                    .entry_hosts
+                    .contains(cand_host.as_str()));
+        same_front_group = !active_identity.entry_domain.front_group_ids.is_empty()
+            && !active_identity
+                .entry_domain
+                .front_group_ids
+                .is_disjoint(&cand_entry_domain.front_group_ids);
+        entry_unknown = !both_domains_known;
+        let same_fault_domain = same_node_host || same_entry_host || same_front_group;
+        if same_fault_domain {
+            2
+        } else if same_sub || entry_unknown {
             1
         } else {
-            2
+            0
         }
     } else {
+        entry_unknown = true;
         1
     };
-    CandidatePriorityKey {
-        gate_stratum,
-        purity_tier,
-        udp_only,
-        instability_tier,
-        upload_tier,
-        rank_bucket,
-        forced_bare_direct,
-        provider_penalty,
+
+    let mut demotion_reason = None;
+    let provider_penalty = if diversify_provider && base_provider_penalty < 2 {
+        let cand_score = score_map.and_then(|m| m.get(cid).copied());
+        let stratum_bench = stratum_benchmarks.get(&stratum).copied().unwrap_or_default();
+        if let Some(reason) = evaluate_diversify_demotion(
+            cid,
+            cand,
+            snap,
+            topology,
+            health_pool,
+            now,
+            now_utc,
+            score_map.is_some(),
+            cand_score,
+            stratum_bench,
+        ) {
+            demotion_reason = Some(reason);
+            3
+        } else {
+            base_provider_penalty
+        }
+    } else {
+        base_provider_penalty
+    };
+    let unverified_or_same_sub_tiebreak =
+        diversify_provider && provider_penalty == 1 && (same_sub_flag || !cand_entry_domain.domain_known);
+
+    CandidatePriorityEvaluation {
+        key: CandidatePriorityKey {
+            gate_stratum: stratum.gate_stratum,
+            purity_tier: stratum.purity_tier,
+            udp_only: stratum.udp_only,
+            instability_tier: stratum.instability_tier,
+            soft_observation,
+            upload_tier,
+            rank_bucket,
+            forced_bare_direct,
+            provider_penalty,
+            unverified_or_same_sub_tiebreak,
+        },
+        base_provider_penalty,
+        entry_domain_known,
+        same_front_group,
+        entry_unknown,
+        demotion_reason,
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_with_topology(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -1427,6 +2148,7 @@ pub(super) fn prioritize_with_topology(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_with_topology_and_pool(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -1442,34 +2164,266 @@ pub(super) fn prioritize_with_topology_and_pool(
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
 ) -> Vec<String> {
+    prioritize_with_topology_and_pool_and_scores(
+        ranked_bucketed_ids,
+        active_node,
+        nodes,
+        snaps,
+        enabled_relays,
+        trigger,
+        preaccel_active,
+        max_candidates,
+        topology,
+        groups,
+        health_pool,
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_with_topology_and_pool_and_scores(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    score_map: Option<&HashMap<String, f64>>,
+) -> Vec<String> {
     if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
         return Vec::new();
     }
+    let now_utc = Utc::now();
     let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let active_sub = active_node.sub_id.trim();
-    let active_host = active_node.server.trim().to_ascii_lowercase();
+    let active_identity =
+        ActiveEntryIdentity::from_node(active_node, &node_by_id, topology, groups);
     let diversify_provider = trigger_diversifies_provider(trigger);
+    let stratum_benchmarks = build_stratum_benchmarks(
+        ranked_bucketed_ids
+            .iter()
+            .map(|(cid, bucket)| (cid.as_str(), *bucket)),
+        &node_by_id,
+        snaps,
+        topology,
+        health_pool,
+        now,
+        now_utc,
+        score_map,
+    );
 
-    let mut ordered = ranked_bucketed_ids;
-    ordered.sort_by_key(|(cid, rank_bucket)| {
-        compute_candidate_priority_key(
-            cid,
-            *rank_bucket,
-            active_sub,
-            &active_host,
-            &node_by_id,
-            snaps,
-            enabled_relays,
-            diversify_provider,
-            preaccel_active,
-            topology,
-            groups,
-            health_pool,
-            now,
-        )
-    });
-    ordered.truncate(max_candidates);
-    ordered.into_iter().map(|(id, _)| id).collect()
+    struct RankedCandidate {
+        id: String,
+        orig_idx: usize,
+        key: CandidatePriorityKey,
+        base_provider_penalty: u8,
+        entry_domain_known: bool,
+        score: Option<f64>,
+    }
+
+    let mut ordered: Vec<RankedCandidate> = ranked_bucketed_ids
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, (cid, rank_bucket))| {
+            let eval = compute_candidate_priority_key_with_detail(
+                &cid,
+                rank_bucket,
+                &active_identity,
+                &node_by_id,
+                snaps,
+                enabled_relays,
+                diversify_provider,
+                preaccel_active,
+                topology,
+                groups,
+                health_pool,
+                now,
+                now_utc,
+                score_map,
+                &stratum_benchmarks,
+            );
+            let score = score_map
+                .and_then(|m| m.get(&cid).copied())
+                .filter(|v| v.is_finite());
+            RankedCandidate {
+                id: cid,
+                orig_idx,
+                key: eval.key,
+                base_provider_penalty: eval.base_provider_penalty,
+                entry_domain_known: eval.entry_domain_known,
+                score,
+            }
+        })
+        .collect();
+
+    ordered.sort_by_key(|item| item.key);
+
+    if ordered.len() > max_candidates && max_candidates >= 3 {
+        let top_key = ordered[0].key;
+        let top_stratum = top_key.outer_stratum();
+        let anchor_slots = WATCHDOG_TOP_SCORE_ANCHOR_SLOTS.min(max_candidates - 1);
+
+        let mut selected_indices: Vec<usize> = if score_map.is_some() {
+            let mut stratum_top_indices: Vec<usize> = ordered
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.score.is_some()
+                        && item.key.outer_stratum() == top_stratum
+                        && !item.key.soft_observation
+                        && item.key.provider_penalty < 3
+                        && item.key.rank_bucket <= top_key.rank_bucket
+                        && item.key.upload_tier <= top_key.upload_tier
+                        && (!item.key.forced_bare_direct || top_key.forced_bare_direct)
+                        && !has_recent_4h_runtime_storm(health_pool, &item.id, now)
+                        && !has_persisted_recent_instability(snaps.get(&item.id))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+
+            stratum_top_indices.sort_by(|&a, &b| {
+                let sa = ordered[a].score;
+                let sb = ordered[b].score;
+                match (sa, sb) {
+                    (Some(va), Some(vb)) => vb.total_cmp(&va),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| ordered[a].key.cmp(&ordered[b].key))
+                .then_with(|| ordered[a].orig_idx.cmp(&ordered[b].orig_idx))
+            });
+            stratum_top_indices.truncate(anchor_slots);
+
+            let top_set: HashSet<usize> = stratum_top_indices.iter().copied().collect();
+            let evicted_anchors: Vec<usize> = stratum_top_indices
+                .into_iter()
+                .filter(|&idx| idx >= max_candidates)
+                .collect();
+
+            if !evicted_anchors.is_empty() {
+                let protected_prefix = max_candidates - anchor_slots;
+                let replaceable_tail: Vec<usize> = (protected_prefix..max_candidates)
+                    .rev()
+                    .filter(|idx| !top_set.contains(idx))
+                    .collect();
+                let mut drop_indices: Vec<usize> = Vec::new();
+                let mut promoted_anchors: Vec<usize> = Vec::new();
+                for (&anchor_idx, &victim_idx) in
+                    evicted_anchors.iter().zip(replaceable_tail.iter())
+                {
+                    let anchor_strictly_higher = match (
+                        ordered[anchor_idx].score,
+                        ordered[victim_idx].score,
+                    ) {
+                        (Some(va), Some(vb)) => va > vb + 1e-9,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if anchor_strictly_higher {
+                        drop_indices.push(victim_idx);
+                        promoted_anchors.push(anchor_idx);
+                    }
+                }
+                if !promoted_anchors.is_empty() {
+                    let drop_set: HashSet<usize> = drop_indices.into_iter().collect();
+
+                    let mut kept: Vec<usize> = Vec::with_capacity(max_candidates);
+                    for idx in 0..max_candidates {
+                        if !drop_set.contains(&idx) {
+                            kept.push(idx);
+                        }
+                    }
+                    kept.extend(promoted_anchors);
+                    kept
+                } else {
+                    (0..max_candidates).collect()
+                }
+            } else {
+                (0..max_candidates).collect()
+            }
+        } else {
+            (0..max_candidates).collect()
+        };
+
+        // Emergency independent-fault-domain floor seat: if all `max_candidates` shortlisted
+        // entries still share the failing node's physical entry host / fault domain or lack a
+        // verified independent entry domain, replace ONLY the trailing seat (leaving the first
+        // `max_candidates - 1` seats untouched) with the best truncated candidate from a verified
+        // independent fault domain in `top_stratum`.
+        if diversify_provider
+            && selected_indices.iter().all(|&idx| {
+                ordered[idx].base_provider_penalty >= 2 || !ordered[idx].entry_domain_known
+            })
+        {
+            let selected_set: HashSet<usize> = selected_indices.iter().copied().collect();
+            let best_independent_idx = ordered
+                .iter()
+                .enumerate()
+                .filter(|(idx, item)| {
+                    !selected_set.contains(idx)
+                        && item.key.outer_stratum() == top_stratum
+                        && !item.key.soft_observation
+                        && item.key.upload_tier < 2
+                        && item.base_provider_penalty < 2
+                        && item.entry_domain_known
+                })
+                .min_by(|&(a, item_a), &(b, item_b)| {
+                    let instab_a = has_recent_4h_runtime_storm(health_pool, &item_a.id, now)
+                        || has_persisted_recent_instability(snaps.get(&item_a.id));
+                    let instab_b = has_recent_4h_runtime_storm(health_pool, &item_b.id, now)
+                        || has_persisted_recent_instability(snaps.get(&item_b.id));
+                    (
+                        item_a.key.upload_tier,
+                        item_a.key.rank_bucket,
+                        item_a.key.forced_bare_direct,
+                        instab_a,
+                        item_a.base_provider_penalty,
+                        item_a.key.provider_penalty,
+                    )
+                        .cmp(&(
+                            item_b.key.upload_tier,
+                            item_b.key.rank_bucket,
+                            item_b.key.forced_bare_direct,
+                            instab_b,
+                            item_b.base_provider_penalty,
+                            item_b.key.provider_penalty,
+                        ))
+                        .then_with(|| match (item_a.score, item_b.score) {
+                            (Some(va), Some(vb)) => vb.total_cmp(&va),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| item_a.orig_idx.cmp(&item_b.orig_idx))
+                        .then_with(|| a.cmp(&b))
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(indep_idx) = best_independent_idx {
+                if let Some(last) = selected_indices.last_mut() {
+                    *last = indep_idx;
+                }
+            }
+        }
+
+        return selected_indices
+            .into_iter()
+            .map(|idx| ordered[idx].id.clone())
+            .collect();
+    }
+
+    ordered
+        .into_iter()
+        .take(max_candidates)
+        .map(|item| item.id)
+        .collect()
 }
 
 /// Backward-compatible wrapper delegating to [`prioritize_watchdog_failover_candidates_with_relays`]
@@ -1569,8 +2523,12 @@ pub(super) fn build_watchdog_candidate_traces_with_context(
     .ok();
 
     let mut score_map: HashMap<&str, (Option<f64>, bool, Vec<String>)> = HashMap::new();
+    let mut numeric_scores: HashMap<String, f64> = HashMap::new();
     if let Some(ref rep) = eval_report {
         for c in rep.gate_passed.iter().chain(rep.gate_rejected.iter()) {
+            if c.score.is_finite() {
+                numeric_scores.insert(c.node_id.clone(), c.score);
+            }
             score_map.insert(
                 c.node_id.as_str(),
                 (
@@ -1757,6 +2715,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context(
                     health_pool,
                     now,
                     trace_ctx,
+                    (!numeric_scores.is_empty()).then_some(&numeric_scores),
                 )
             } else {
                 format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
@@ -1790,6 +2749,7 @@ fn explain_skipped_unprobed_reason(
     health_pool: &NodeHealthPool,
     now: Instant,
     ctx: &WatchdogTraceContext<'_>,
+    score_map: Option<&HashMap<String, f64>>,
 ) -> String {
     let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(active_node) = node_by_id.get(active_node_id).copied() else {
@@ -1801,14 +2761,31 @@ fn explain_skipped_unprobed_reason(
     let Some(&sel_bucket) = ctx.ranked_buckets.get(selected_id) else {
         return "顺位靠后，更高顺位备用已实测通过".to_string();
     };
-    let active_sub = active_node.sub_id.trim();
-    let active_host = active_node.server.trim().to_ascii_lowercase();
+    let now_utc = Utc::now();
+    let active_identity =
+        ActiveEntryIdentity::from_node(active_node, &node_by_id, ctx.topology, ctx.groups);
     let diversify = trigger_diversifies_provider(ctx.trigger);
-    let cand_key = compute_candidate_priority_key(
+    let stratum_benchmarks = build_stratum_benchmarks(
+        ctx.ranked_buckets
+            .iter()
+            .filter(|(id, _)| {
+                id.as_str() != active_node_id
+                    && ctx.effective_node_ids.contains(id.as_str())
+                    && super::route_guard::usable(ctx.topology, id.as_str())
+            })
+            .map(|(id, &bucket)| (id.as_str(), bucket)),
+        &node_by_id,
+        snaps,
+        ctx.topology,
+        Some(health_pool),
+        now,
+        now_utc,
+        score_map,
+    );
+    let cand_eval = compute_candidate_priority_key_with_detail(
         cand_id,
         cand_bucket,
-        active_sub,
-        &active_host,
+        &active_identity,
         &node_by_id,
         snaps,
         ctx.enabled_relays,
@@ -1818,12 +2795,14 @@ fn explain_skipped_unprobed_reason(
         ctx.groups,
         Some(health_pool),
         now,
+        now_utc,
+        score_map,
+        &stratum_benchmarks,
     );
-    let sel_key = compute_candidate_priority_key(
+    let sel_eval = compute_candidate_priority_key_with_detail(
         selected_id,
         sel_bucket,
-        active_sub,
-        &active_host,
+        &active_identity,
         &node_by_id,
         snaps,
         ctx.enabled_relays,
@@ -1833,9 +2812,15 @@ fn explain_skipped_unprobed_reason(
         ctx.groups,
         Some(health_pool),
         now,
+        now_utc,
+        score_map,
+        &stratum_benchmarks,
     );
+    let cand_key = cand_eval.key;
+    let cand_demotion = cand_eval.demotion_reason;
+    let sel_key = sel_eval.key;
 
-    // Inspect the exact 8-tuple ordering dimensions in priority order and stop at the FIRST
+    // Inspect the exact 9-tuple ordering dimensions in priority order and stop at the FIRST
     // differing key. If `cand` actually ranked better on that key (`cand < sel`), fall back to
     // the neutral message rather than misattributing a lower-precedence factor.
     if cand_key.gate_stratum != sel_key.gate_stratum {
@@ -1874,6 +2859,27 @@ fn explain_skipped_unprobed_reason(
             "顺位靠后，更高顺位备用已实测通过".to_string()
         };
     }
+    if cand_key.soft_observation != sel_key.soft_observation {
+        return if cand_key.soft_observation {
+            if let Some(entry) = health_pool.get(cand_id) {
+                if entry.probation_remaining > 0 {
+                    "顺位靠后（刚复绿处于恢复观察期，暂排在健康满血节点之后），更高顺位备用已实测通过"
+                        .to_string()
+                } else if matches!(entry.last_health, Some(RuntimeDualHealth::Degraded)) {
+                    "顺位靠后（运行期处于双源半残降权态，暂排在健康满血节点之后），更高顺位备用已实测通过"
+                        .to_string()
+                } else {
+                    "顺位靠后（运行期尚有恢复观察/残余降权罚分，暂排在健康满血节点之后），更高顺位备用已实测通过"
+                        .to_string()
+                }
+            } else {
+                "顺位靠后（运行期处于软观察降权态，暂排在健康满血节点之后），更高顺位备用已实测通过"
+                    .to_string()
+            }
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
     if cand_key.upload_tier != sel_key.upload_tier {
         return if cand_key.upload_tier > sel_key.upload_tier {
             "顺位靠后（持续上传测速档位低于已选目标），更高顺位备用已实测通过".to_string()
@@ -1904,9 +2910,38 @@ fn explain_skipped_unprobed_reason(
                 WatchdogFailoverTrigger::L1StallBlackhole => "黑洞避险",
                 _ => "故障避险",
             };
+            if cand_key.provider_penalty >= 3 {
+                return match cand_demotion {
+                    Some(DiversifyDemotionReason::ChainScoreTooLow) => format!(
+                        "顺位靠后（链式节点综合分显著低于同安全层最高分，{guard_label}降权不插队），更高顺位备用已实测通过"
+                    ),
+                    Some(DiversifyDemotionReason::ChainThroughputInsufficient) => format!(
+                        "顺位靠后（链式节点未满足高吞吐上传/下载实测门槛，{guard_label}降权不插队），更高顺位备用已实测通过"
+                    ),
+                    Some(DiversifyDemotionReason::CrossSubScoreTooLow) => format!(
+                        "顺位靠后（非同主机备选综合分显著低于同安全层最高分，{guard_label}降权不插队），更高顺位备用已实测通过"
+                    ),
+                    Some(DiversifyDemotionReason::RecentInstabilityOrObservation) => format!(
+                        "顺位靠后（近期存在失稳/断流或观察态记录，{guard_label}降权不插队），更高顺位备用已实测通过"
+                    ),
+                    None => format!(
+                        "顺位靠后（未满足{guard_label}优先插队门槛，已降权保兜底），更高顺位备用已实测通过"
+                    ),
+                };
+            }
             if cand_key.provider_penalty == 2 {
+                if cand_eval.same_front_group {
+                    return format!(
+                        "顺位靠后（与故障原节点同前置组故障域，{guard_label}优先实测了异域备用且已通过）"
+                    );
+                }
                 return format!(
                     "顺位靠后（与故障原节点同入口主机，{guard_label}优先实测了异域备用且已通过）"
+                );
+            }
+            if cand_eval.entry_unknown {
+                return format!(
+                    "顺位靠后（前置入口未知未获异源优先奖励，{guard_label}优先实测了确认异域备用且已通过）"
                 );
             }
             return format!(

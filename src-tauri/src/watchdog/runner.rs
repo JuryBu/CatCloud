@@ -24,7 +24,7 @@ use super::policy::{
     evaluate_storm_assisted_tick_with_context, evaluate_watchdog_active_health_tick,
     filter_l1_stall_failover_candidates, format_dual_probe_summary, format_trigger_reason,
     format_watchdog_decision_log_line, has_verified_fast_clean_standby,
-    is_watchdog_high_throughput, prioritize_with_topology_and_pool,
+    is_watchdog_high_throughput, prioritize_with_topology_and_pool_and_scores,
     resolve_effective_watchdog_cooldown_elapsed_with_signal,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, resolve_node_silent_drop_path_info,
@@ -2133,7 +2133,25 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let ranked_buckets: HashMap<String, u8> =
                                 full_ranked_bucketed.iter().cloned().collect();
                             full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
-                            let candidate_ids = prioritize_with_topology_and_pool(
+                            let candidate_scores: HashMap<String, f64> =
+                                catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime(
+                                    &latest_group,
+                                    &effective_nodes,
+                                    &snaps,
+                                    Some(&health_pool_snap),
+                                    rank_now,
+                                )
+                                .ok()
+                                .map(|rep| {
+                                    rep.gate_passed
+                                        .into_iter()
+                                        .chain(rep.gate_rejected)
+                                        .filter(|c| c.score.is_finite())
+                                        .map(|c| (c.node_id, c.score))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let candidate_ids = prioritize_with_topology_and_pool_and_scores(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
@@ -2146,6 +2164,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 &groups,
                                 Some(&health_pool_snap),
                                 rank_now,
+                                (!candidate_scores.is_empty()).then_some(&candidate_scores),
                             );
                             let shortlisted_candidate_ids: HashSet<String> =
                                 candidate_ids.iter().cloned().collect();

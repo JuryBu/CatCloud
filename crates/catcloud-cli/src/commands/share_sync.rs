@@ -12,10 +12,18 @@ use catcloud_core::sanitize::{
     sanitize_log_line,
 };
 use catcloud_core::share_bundle::{
-    ShareBundleExportRequest, ShareBundlePreview, ShareGroupsBundle, build_share_groups_bundle,
-    export_share_bundle_zip_bytes_with_groups, export_share_bundle_zip_file,
-    merge_imported_groups_into_storage, preview_share_bundle_zip_bytes,
-    preview_share_bundle_zip_file,
+    ShareBundleExportRequest, ShareBundlePreview, ShareGroupsBundle,
+    apply_imported_node_meta_into_storage_with_guards, apply_imported_sync_prefs_into_config,
+    backfill_and_audit_imported_chain_cycles_with_baseline,
+    build_share_groups_bundle_with_sync_keys,
+    build_share_node_meta_bundle_with_storage_and_warnings, build_share_sync_prefs_bundle,
+    expand_share_export_closure, export_share_bundle_zip_bytes_full,
+    export_share_bundle_zip_file_full,
+    merge_imported_groups_into_storage_with_sync_keys_and_ambiguity,
+    partition_imported_nodes_with_meta, persist_imported_local_clones_with_guards,
+    preflight_imported_sync_identities, preview_share_bundle_zip_bytes,
+    preview_share_bundle_zip_file, resolve_imported_sync_key_map_with_ambiguity,
+    snapshot_effective_cycle_edges,
 };
 use catcloud_core::sync::{
     KDF_MODE_PBKDF2_SHA256, KDF_MODE_RAW_KEY, KEY_LEN, LanSyncReceiveServer, LanSyncSendServer,
@@ -120,13 +128,45 @@ pub(super) fn handle_share_export(paths: &AppPaths, as_json: bool, args: ShareEx
         Vec::new()
     };
 
+    let all_nodes_for_closure = db.list_nodes()?;
+    let all_groups_for_closure = db.list_multi_groups()?;
+    let (closed_nodes, closed_groups) = expand_share_export_closure(
+        &selected_nodes,
+        &all_nodes_for_closure,
+        &all_groups_for_closure,
+        false,
+    );
+    let (node_meta, node_id_to_sync_key, raw_export_warnings) =
+        build_share_node_meta_bundle_with_storage_and_warnings(&db, &closed_nodes, &closed_groups)?;
+    let export_warnings: Vec<String> = raw_export_warnings
+        .iter()
+        .map(|w| sanitize_multiline_text(w))
+        .collect();
+    let groups_bundle = if closed_groups.is_empty() {
+        None
+    } else {
+        let built = build_share_groups_bundle_with_sync_keys(
+            &closed_groups,
+            &closed_nodes,
+            &node_id_to_sync_key,
+            None,
+            None,
+        );
+        (!built.groups.is_empty()).then_some(built)
+    };
     let req = ShareBundleExportRequest {
         name: args.name,
         description: args.description,
-        nodes: selected_nodes,
+        nodes: closed_nodes,
         relays: selected_relays,
     };
-    let manifest = export_share_bundle_zip_file(&req, &args.output)?;
+    let manifest = export_share_bundle_zip_file_full(
+        &req,
+        groups_bundle.as_ref(),
+        node_meta.as_ref(),
+        None,
+        &args.output,
+    )?;
     let sha256 = compute_file_sha256(&args.output)?;
     let display_output = redact_path_for_display(&args.output.to_string_lossy());
     let out = json!({
@@ -135,19 +175,24 @@ pub(super) fn handle_share_export(paths: &AppPaths, as_json: bool, args: ShareEx
         "output": &display_output,
         "sha256": &sha256,
         "manifest": &manifest,
+        "warnings": &export_warnings,
     });
-    emit_output(
-        as_json,
-        &out,
-        &format!(
-            "Exported share bundle `{}` to {} ({} node(s), {} relay(s), sha256={}).",
-            manifest.name,
-            display_output,
-            manifest.node_count,
-            manifest.relay_count,
-            &sha256[..sha256.len().min(12)]
-        ),
-    )
+    let mut human = format!(
+        "Exported share bundle `{}` to {} ({} node(s), {} relay(s), sha256={}).",
+        manifest.name,
+        display_output,
+        manifest.node_count,
+        manifest.relay_count,
+        &sha256[..sha256.len().min(12)]
+    );
+    if !export_warnings.is_empty() {
+        human.push_str(&format!(
+            " WARNING: {} export warning(s): {}",
+            export_warnings.len(),
+            export_warnings.join(" | ")
+        ));
+    }
+    emit_output(as_json, &out, &human)
 }
 
 pub(super) fn build_share_inspect_payload(file: &Path, summary: bool) -> Result<(Value, String)> {
@@ -240,7 +285,11 @@ pub(super) fn build_share_inspect_payload(file: &Path, summary: bool) -> Result<
                         json!({
                             "name": g.name,
                             "mode": g.mode,
-                            "member_count": g.member_fingerprints.len(),
+                            "member_count": if g.member_sync_keys.is_empty() {
+                                g.member_fingerprints.len()
+                            } else {
+                                g.member_sync_keys.len()
+                            },
                             "has_dynamic_filter": g.dynamic_filter.is_some(),
                             "independent_routing": g.independent_routing,
                         })
@@ -417,108 +466,282 @@ pub(super) fn execute_share_import(paths: &AppPaths, args: ShareImportArgs) -> R
         anyhow::bail!("nothing to import after applying --no-nodes / --no-relays filters");
     }
 
-    let mut db = open_storage(paths)?;
-    let mut imported_sub_id: Option<String> = None;
-    let mut node_update_result = None;
-    let mut imported_nodes_count = 0usize;
-    let mut target_sub_total_nodes: Option<usize> = None;
-
-    if !selected_nodes.is_empty() {
-        let id_remap = if let Some(ref target_sub) = args.target_sub {
-            let res =
-                db.update_subscription_nodes_with_mode(target_sub, &selected_nodes, update_mode)?;
-            if let Some(ref custom_name) = args.name {
-                let trimmed = custom_name.trim();
-                if !trimmed.is_empty() {
-                    let _ = db.rename_subscription(target_sub, trimmed)?;
-                }
-            }
-            imported_nodes_count = selected_nodes.len();
-            target_sub_total_nodes = Some(res.total_count);
-            imported_sub_id = Some(target_sub.clone());
-            let remap = res.id_remap.clone();
-            node_update_result = Some(res);
-            remap
-        } else {
-            let new_sub_id = generate_migration_subscription_id().replacen("migrated-", "share-", 1);
-            let sub_name = args
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| preview.manifest.name.clone());
-            let sub_rec = SubscriptionRecord {
-                id: new_sub_id.clone(),
-                name: sub_name,
-                kind: SubscriptionKind::File,
-                url_or_cmd: display_file.clone(),
-                ..Default::default()
-            };
-            db.upsert_subscription(&sub_rec)?;
-            let res = db.update_subscription_nodes_with_mode(
-                &new_sub_id,
-                &selected_nodes,
-                SubscriptionUpdateMode::ReplaceLatest,
-            )?;
-            imported_nodes_count = res.total_count;
-            imported_sub_id = Some(new_sub_id);
-            let remap = res.id_remap.clone();
-            node_update_result = Some(res);
-            remap
-        };
-        let _ = sync_active_single_node_after_mutation(paths, &db, &id_remap)?;
-    }
-
-    let imported_relays_count = if !selected_relays.is_empty() {
-        let (count, relay_warnings) =
-            catcloud_core::preaccel::import_relays_dedup_into_storage(&db, selected_relays)?;
-        warnings.extend(
-            relay_warnings
-                .into_iter()
-                .map(|w| sanitize_multiline_text(&w)),
-        );
-        count
+    let db = open_storage(paths)?;
+    let (regular_pairs, clone_pairs) = if args.no_nodes {
+        (Vec::new(), Vec::new())
     } else {
-        0
+        partition_imported_nodes_with_meta(&preview, None)
     };
 
-    let imported_groups_count = if !args.no_nodes {
-        if let Some(ref gb) = preview.groups_bundle {
-            let (count, group_warnings) = merge_imported_groups_into_storage(&db, gb)?;
-            warnings.extend(
-                group_warnings
-                    .into_iter()
-                    .map(|w| sanitize_multiline_text(&w)),
-            );
+    let (
+        imported_sub_id,
+        node_update_result,
+        imported_nodes_count,
+        target_sub_total_nodes,
+        imported_relays_count,
+        imported_groups_count,
+        id_remap,
+        backfill_warnings,
+        tx_warnings,
+    ) = db.run_atomic_import_transaction(|| -> catcloud_core::error::CatResult<_> {
+        let initial_cycle_edges = snapshot_effective_cycle_edges(&db)?;
+        let mut tx_warnings: Vec<String> = Vec::new();
+        let mut push_warn = |msg: String| {
+            if !tx_warnings.contains(&msg) {
+                tx_warnings.push(msg);
+            }
+        };
+
+        // Transaction-scoped pre-write identity, sidecar conflict, and ambiguity audit
+        // BEFORE creating subscriptions or mutating any ordinary/cloned node row.
+        let preflight = preflight_imported_sync_identities(
+            &db,
+            preview.node_meta.as_ref(),
+            &regular_pairs,
+            &clone_pairs,
+            args.target_sub.as_deref(),
+            args.target_sub.as_ref().map(|_| update_mode),
+        )?;
+        let mut ambiguous_sync_keys = preflight.ambiguous_sync_keys;
+        let allowed_regular_pairs = preflight.allowed_regular_pairs;
+        let allowed_clone_pairs = preflight.allowed_clone_pairs;
+        let allowed_regular_nodes: Vec<ProxyNode> = allowed_regular_pairs
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        for w in preflight.warnings {
+            push_warn(w);
+        }
+
+        let mut imported_sub_id: Option<String> = None;
+        let mut node_update_result = None;
+        let mut imported_nodes_count = 0usize;
+        let mut target_sub_total_nodes: Option<usize> = None;
+        let mut id_remap: HashMap<String, String> = HashMap::new();
+        let mut written_node_ids: HashMap<String, String> = HashMap::new();
+        let mut authoritative_written_ids: HashSet<String> = HashSet::new();
+        let mut backfill_warnings: Vec<String> = Vec::new();
+        let empty_backfill_scope: HashSet<String> = HashSet::new();
+
+        if !preflight.skip_regular_subscription_write && !allowed_regular_nodes.is_empty() {
+            if let Some(ref target_sub) = args.target_sub {
+                let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
+                    target_sub,
+                    &allowed_regular_nodes,
+                    update_mode,
+                    &preflight.preserved_target_sub_node_ids,
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                if let Some(ref custom_name) = args.name {
+                    let trimmed = custom_name.trim();
+                    if !trimmed.is_empty() {
+                        let _ = db.rename_subscription(target_sub, trimmed)?;
+                    }
+                }
+                imported_nodes_count = allowed_regular_nodes.len();
+                target_sub_total_nodes = Some(res.total_count);
+                imported_sub_id = Some(target_sub.clone());
+                id_remap = res.id_remap.clone();
+                written_node_ids = res.written_node_ids_by_incoming_id.clone();
+                for lid in &res.written_local_ids {
+                    let trimmed = lid.trim();
+                    if !trimmed.is_empty() {
+                        authoritative_written_ids.insert(trimmed.to_string());
+                    }
+                }
+                backfill_warnings = res.backfill_warnings.clone();
+                node_update_result = Some(res);
+            } else {
+                let new_sub_id =
+                    generate_migration_subscription_id().replacen("migrated-", "share-", 1);
+                let sub_name = args
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| preview.manifest.name.clone());
+                let sub_rec = SubscriptionRecord {
+                    id: new_sub_id.clone(),
+                    name: sub_name,
+                    kind: SubscriptionKind::File,
+                    url_or_cmd: display_file.clone(),
+                    ..Default::default()
+                };
+                db.upsert_subscription(&sub_rec)?;
+                let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
+                    &new_sub_id,
+                    &allowed_regular_nodes,
+                    SubscriptionUpdateMode::ReplaceLatest,
+                    &HashSet::new(),
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                imported_nodes_count = res.total_count;
+                imported_sub_id = Some(new_sub_id);
+                id_remap = res.id_remap.clone();
+                written_node_ids = res.written_node_ids_by_incoming_id.clone();
+                for lid in &res.written_local_ids {
+                    let trimmed = lid.trim();
+                    if !trimmed.is_empty() {
+                        authoritative_written_ids.insert(trimmed.to_string());
+                    }
+                }
+                backfill_warnings = res.backfill_warnings.clone();
+                node_update_result = Some(res);
+            }
+        }
+
+        let clone_res = persist_imported_local_clones_with_guards(
+            &db,
+            &allowed_clone_pairs,
+            &ambiguous_sync_keys,
+            &preflight.protected_readonly_target_sub_node_ids,
+        )?;
+        imported_nodes_count += clone_res.persisted_count;
+        authoritative_written_ids.extend(clone_res.written_clone_ids);
+        let clone_sync_key_map = clone_res.sync_key_to_node_id;
+        for w in clone_res.warnings {
+            push_warn(w);
+        }
+
+        let imported_relays_count = if !selected_relays.is_empty() {
+            let (count, relay_warnings) =
+                catcloud_core::preaccel::import_relays_dedup_into_storage(&db, selected_relays)?;
+            for w in relay_warnings {
+                push_warn(w);
+            }
             count
         } else {
             0
-        }
-    } else {
-        0
-    };
-    let mut backfill_warnings: Vec<String> = Vec::new();
-    if !selected_nodes.is_empty() || imported_groups_count > 0 {
-        if let Ok(bf) = db.backfill_legacy_chain_dialers(None) {
-            backfill_warnings = bf
-                .warnings
-                .into_iter()
-                .map(|w| sanitize_multiline_text(&w))
-                .collect();
-        }
-        if let Some(ref mut update_res) = node_update_result {
-            update_res.backfill_warnings = backfill_warnings.clone();
-        }
-        for warn_msg in &backfill_warnings {
-            if !warnings.contains(warn_msg) {
-                warnings.push(warn_msg.clone());
+        };
+
+        let sync_key_map = if imported_nodes_count > 0 {
+            let (sk_map, resolve_warns) = resolve_imported_sync_key_map_with_ambiguity(
+                &db,
+                &allowed_regular_pairs,
+                &written_node_ids,
+                imported_sub_id.as_deref(),
+                &clone_sync_key_map,
+                &mut ambiguous_sync_keys,
+            )?;
+            for w in resolve_warns {
+                push_warn(w);
             }
+            sk_map
+        } else {
+            clone_sync_key_map
+        };
+
+        let skip_groups_on_rejected_nodes = (preflight.skip_regular_subscription_write
+            && imported_nodes_count == 0
+            && !preview.nodes.is_empty())
+            || (imported_nodes_count == 0
+                && (!regular_pairs.is_empty() || !clone_pairs.is_empty()));
+        let imported_groups_count = if !args.no_nodes && !skip_groups_on_rejected_nodes {
+            if let Some(ref gb) = preview.groups_bundle {
+                let (count, group_warnings) =
+                    merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
+                        &db,
+                        gb,
+                        &sync_key_map,
+                        &ambiguous_sync_keys,
+                        Some(&empty_backfill_scope),
+                    )?;
+                for w in group_warnings {
+                    push_warn(w);
+                }
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if imported_nodes_count > 0 {
+            if let Some(ref nm) = preview.node_meta {
+                let (_, meta_warnings) = apply_imported_node_meta_into_storage_with_guards(
+                    &db,
+                    nm,
+                    &sync_key_map,
+                    &ambiguous_sync_keys,
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                for w in meta_warnings {
+                    push_warn(w);
+                }
+            }
+        }
+        if !authoritative_written_ids.is_empty() {
+            let audit_warns = backfill_and_audit_imported_chain_cycles_with_baseline(
+                &db,
+                &authoritative_written_ids,
+                &initial_cycle_edges,
+            )?;
+            for w in audit_warns {
+                if !backfill_warnings.contains(&w) {
+                    backfill_warnings.push(w);
+                }
+            }
+            if let Some(ref mut update_res) = node_update_result {
+                update_res.backfill_warnings = backfill_warnings
+                    .iter()
+                    .map(|w| sanitize_multiline_text(w))
+                    .collect();
+            }
+        }
+
+        let final_cycle_edges = snapshot_effective_cycle_edges(&db)?;
+        if final_cycle_edges
+            .difference(&initial_cycle_edges)
+            .next()
+            .is_some()
+        {
+            return Err(catcloud_core::error::CatError::Validation(
+                "检测到本次导入引发路由依赖变化并新增有效循环边，已自动回滚本次导入以保护既有路由拓扑"
+                    .into(),
+            ));
+        }
+
+        Ok((
+            imported_sub_id,
+            node_update_result,
+            imported_nodes_count,
+            target_sub_total_nodes,
+            imported_relays_count,
+            imported_groups_count,
+            id_remap,
+            backfill_warnings,
+            tx_warnings,
+        ))
+    })?;
+
+    if node_update_result.is_some() {
+        let _ = sync_active_single_node_after_mutation(paths, &db, &id_remap)?;
+    }
+    let backfill_warnings: Vec<String> = backfill_warnings
+        .into_iter()
+        .map(|w| sanitize_multiline_text(&w))
+        .collect();
+    for w in tx_warnings {
+        let sanitized = sanitize_multiline_text(&w);
+        if !warnings.contains(&sanitized) {
+            warnings.push(sanitized);
+        }
+    }
+    for warn_msg in &backfill_warnings {
+        if !warnings.contains(warn_msg) {
+            warnings.push(warn_msg.clone());
         }
     }
 
     drop(db);
-    let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+    let has_any_change =
+        imported_nodes_count > 0 || imported_relays_count > 0 || imported_groups_count > 0;
+    let live_reload_signaled = if has_any_change {
+        signal_config_reload_for_data_dir(&paths.root_data_dir)
+    } else {
+        false
+    };
 
     let out = json!({
         "ok": true,
@@ -557,10 +780,25 @@ pub(super) fn handle_share_import(paths: &AppPaths, as_json: bool, args: ShareIm
     emit_output(as_json, &out, &human)
 }
 
+#[cfg(test)]
 pub(super) fn build_cli_sync_export_zip(
     paths: &AppPaths,
     args: &ShareSendArgs,
 ) -> Result<(Vec<u8>, catcloud_core::share_bundle::ShareBundleManifest, usize)> {
+    let (zip_bytes, manifest, group_count, _warnings) =
+        build_cli_sync_export_zip_with_warnings(paths, args)?;
+    Ok((zip_bytes, manifest, group_count))
+}
+
+fn build_cli_sync_export_zip_with_warnings(
+    paths: &AppPaths,
+    args: &ShareSendArgs,
+) -> Result<(
+    Vec<u8>,
+    catcloud_core::share_bundle::ShareBundleManifest,
+    usize,
+    Vec<String>,
+)> {
     let db = open_storage(paths)?;
     let explicit_node_ids = parse_csv_ids(args.node_ids.as_deref());
     let explicit_relay_ids = parse_csv_ids(args.relay_ids.as_deref());
@@ -631,38 +869,65 @@ pub(super) fn build_cli_sync_export_zip(
         );
     }
 
-    let groups_bundle: Option<ShareGroupsBundle> = if args.no_groups {
+    let all_nodes_for_closure = db.list_nodes()?;
+    let all_groups = db.list_multi_groups()?;
+    let want_groups = !args.no_groups;
+    let (closed_nodes, closed_groups) = expand_share_export_closure(
+        &selected_nodes,
+        &all_nodes_for_closure,
+        &all_groups,
+        want_groups,
+    );
+    // Never fabricate default network preferences when `config.json` is absent or unreadable.
+    let loaded_cfg = if paths.config_path.is_file() {
+        config::load_or_default(paths).ok()
+    } else {
+        None
+    };
+    let (node_meta, node_id_to_sync_key, raw_export_warnings) =
+        build_share_node_meta_bundle_with_storage_and_warnings(&db, &closed_nodes, &closed_groups)?;
+    let export_warnings: Vec<String> = raw_export_warnings
+        .iter()
+        .map(|w| sanitize_multiline_text(w))
+        .collect();
+    let groups_bundle: Option<ShareGroupsBundle> = if closed_groups.is_empty() {
         None
     } else {
-        let all_groups = db.list_multi_groups()?;
-        if all_groups.is_empty() {
+        let built = build_share_groups_bundle_with_sync_keys(
+            &closed_groups,
+            &closed_nodes,
+            &node_id_to_sync_key,
+            want_groups
+                .then(|| loaded_cfg.as_ref().and_then(|c| c.active_group_id.as_deref()))
+                .flatten(),
+            want_groups
+                .then(|| loaded_cfg.as_ref().map(|c| c.route_mode.as_str()))
+                .flatten(),
+        );
+        if built.groups.is_empty() {
             None
         } else {
-            let cfg = config::load_or_default(paths).unwrap_or_default();
-            let built = build_share_groups_bundle(
-                &all_groups,
-                &selected_nodes,
-                cfg.active_group_id.as_deref(),
-                Some(cfg.route_mode.as_str()),
-            );
-            if built.groups.is_empty() {
-                None
-            } else {
-                Some(built)
-            }
+            Some(built)
         }
     };
+    let sync_prefs = loaded_cfg
+        .as_ref()
+        .and_then(|cfg| build_share_sync_prefs_bundle(cfg, &selected_relays));
     let group_count = groups_bundle.as_ref().map_or(0, |g| g.groups.len());
 
     let req = ShareBundleExportRequest {
         name: args.name.clone(),
         description: args.description.clone(),
-        nodes: selected_nodes,
+        nodes: closed_nodes,
         relays: selected_relays,
     };
-    let (zip_bytes, manifest) =
-        export_share_bundle_zip_bytes_with_groups(&req, groups_bundle.as_ref())?;
-    Ok((zip_bytes, manifest, group_count))
+    let (zip_bytes, manifest) = export_share_bundle_zip_bytes_full(
+        &req,
+        groups_bundle.as_ref(),
+        node_meta.as_ref(),
+        sync_prefs.as_ref(),
+    )?;
+    Ok((zip_bytes, manifest, group_count, export_warnings))
 }
 
 fn write_sync_bytes_atomic(target_path: &Path, bytes: &[u8]) -> Result<()> {
@@ -775,7 +1040,8 @@ pub(super) fn execute_share_send_ccsync(
     args: &ShareSendArgs,
     output_path: &Path,
 ) -> Result<(Value, String)> {
-    let (zip_bytes, manifest, group_count) = build_cli_sync_export_zip(paths, args)?;
+    let (zip_bytes, manifest, group_count, export_warnings) =
+        build_cli_sync_export_zip_with_warnings(paths, args)?;
     let fingerprint = plaintext_fingerprint(&zip_bytes);
     let key = generate_random_key()?;
     let envelope = seal_with_key(&zip_bytes, &key, "")?;
@@ -804,6 +1070,7 @@ pub(super) fn execute_share_send_ccsync(
         "relay_count": manifest.relay_count,
         "group_count": group_count,
         "manifest": &manifest,
+        "warnings": &export_warnings,
     });
     let mut human = format!(
         "Exported encrypted .ccsync bundle `{}` to {} ({} node(s), {} relay(s), {} group(s), {} bytes, fp={}).\nKey URI: {}",
@@ -816,6 +1083,13 @@ pub(super) fn execute_share_send_ccsync(
         fingerprint,
         key_uri,
     );
+    if !export_warnings.is_empty() {
+        human.push_str(&format!(
+            "\nWARNING: {} export warning(s): {}",
+            export_warnings.len(),
+            export_warnings.join(" | ")
+        ));
+    }
     if !args.no_qr {
         if let Ok(qr_ascii) = render_qr_terminal(&key_uri) {
             human.push('\n');
@@ -831,7 +1105,8 @@ async fn handle_share_send(paths: &AppPaths, as_json: bool, args: ShareSendArgs)
         return emit_output(as_json, &out, &human);
     }
 
-    let (zip_bytes, manifest, group_count) = build_cli_sync_export_zip(paths, &args)?;
+    let (zip_bytes, manifest, group_count, export_warnings) =
+        build_cli_sync_export_zip_with_warnings(paths, &args)?;
     let fingerprint = plaintext_fingerprint(&zip_bytes);
     let payload_bytes = zip_bytes.len();
 
@@ -846,11 +1121,19 @@ async fn handle_share_send(paths: &AppPaths, as_json: bool, args: ShareSendArgs)
             "node_count": manifest.node_count,
             "relay_count": manifest.relay_count,
             "group_count": group_count,
+            "warnings": &export_warnings,
         });
-        let human = format!(
+        let mut human = format!(
             "Pushed encrypted sync bundle `{}` ({} node(s), {} relay(s), {} group(s), fp={}).",
             manifest.name, manifest.node_count, manifest.relay_count, group_count, fingerprint
         );
+        if !export_warnings.is_empty() {
+            human.push_str(&format!(
+                " WARNING: {} export warning(s): {}",
+                export_warnings.len(),
+                export_warnings.join(" | ")
+            ));
+        }
         return emit_output(as_json, &out, &human);
     }
 
@@ -871,11 +1154,19 @@ async fn handle_share_send(paths: &AppPaths, as_json: bool, args: ShareSendArgs)
             "node_count": manifest.node_count,
             "relay_count": manifest.relay_count,
             "group_count": group_count,
+            "warnings": &export_warnings,
         });
-        let human = format!(
+        let mut human = format!(
             "Pushed encrypted sync bundle `{}` via PIN ({} node(s), {} relay(s), {} group(s), fp={}).",
             manifest.name, manifest.node_count, manifest.relay_count, group_count, fingerprint
         );
+        if !export_warnings.is_empty() {
+            human.push_str(&format!(
+                " WARNING: {} export warning(s): {}",
+                export_warnings.len(),
+                export_warnings.join(" | ")
+            ));
+        }
         return emit_output(as_json, &out, &human);
     }
 
@@ -912,6 +1203,7 @@ async fn handle_share_send(paths: &AppPaths, as_json: bool, args: ShareSendArgs)
             "node_count": manifest.node_count,
             "relay_count": manifest.relay_count,
             "group_count": group_count,
+            "warnings": &export_warnings,
         });
         use std::io::Write as _;
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -921,6 +1213,13 @@ async fn handle_share_send(paths: &AppPaths, as_json: bool, args: ShareSendArgs)
             "LAN sync sender ready for `{}` ({} node(s), {} relay(s), {} group(s), fp={}).",
             manifest.name, manifest.node_count, manifest.relay_count, group_count, info.fingerprint
         );
+        if !export_warnings.is_empty() {
+            println!(
+                "WARNING: {} export warning(s): {}",
+                export_warnings.len(),
+                export_warnings.join(" | ")
+            );
+        }
         println!("PIN: {} | URLs: {}", info.pin, lan_urls.join(", "));
         if let Some(ref ep) = info.custom_endpoint {
             println!("Endpoint: {ep}");
@@ -1002,6 +1301,7 @@ pub(super) fn execute_share_receive_from_zip_bytes(
             "would_import_nodes": redacted_nodes.len(),
             "would_import_relays": redacted_relays.len(),
             "would_import_groups": group_names.len(),
+            "has_sync_prefs": !args.no_prefs && preview.sync_prefs.is_some(),
             "group_names": &group_names,
             "nodes": redacted_nodes,
             "relays": redacted_relays,
@@ -1022,108 +1322,310 @@ pub(super) fn execute_share_receive_from_zip_bytes(
         anyhow::bail!("nothing to import after applying --no-nodes / --no-relays filters");
     }
 
-    let mut db = open_storage(paths)?;
-    let mut imported_sub_id: Option<String> = None;
-    let mut node_update_result = None;
-    let mut imported_nodes_count = 0usize;
-    let mut target_sub_total_nodes: Option<usize> = None;
-
-    if !selected_nodes.is_empty() {
-        let id_remap = if let Some(ref target_sub) = args.target_sub {
-            let res =
-                db.update_subscription_nodes_with_mode(target_sub, &selected_nodes, update_mode)?;
-            if let Some(ref custom_name) = args.name {
-                let trimmed = custom_name.trim();
-                if !trimmed.is_empty() {
-                    let _ = db.rename_subscription(target_sub, trimmed)?;
-                }
-            }
-            imported_nodes_count = selected_nodes.len();
-            target_sub_total_nodes = Some(res.total_count);
-            imported_sub_id = Some(target_sub.clone());
-            let remap = res.id_remap.clone();
-            node_update_result = Some(res);
-            remap
-        } else {
-            let new_sub_id = generate_migration_subscription_id().replacen("migrated-", "sync-", 1);
-            let sub_name = args
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| preview.manifest.name.clone());
-            let sub_rec = SubscriptionRecord {
-                id: new_sub_id.clone(),
-                name: sub_name,
-                kind: SubscriptionKind::File,
-                url_or_cmd: source_label.to_string(),
-                ..Default::default()
-            };
-            db.upsert_subscription(&sub_rec)?;
-            let res = db.update_subscription_nodes_with_mode(
-                &new_sub_id,
-                &selected_nodes,
-                SubscriptionUpdateMode::ReplaceLatest,
-            )?;
-            imported_nodes_count = res.total_count;
-            imported_sub_id = Some(new_sub_id);
-            let remap = res.id_remap.clone();
-            node_update_result = Some(res);
-            remap
-        };
-        let _ = sync_active_single_node_after_mutation(paths, &db, &id_remap)?;
-    }
-
-    let imported_relays_count = if !selected_relays.is_empty() {
-        let (count, relay_warnings) =
-            catcloud_core::preaccel::import_relays_dedup_into_storage(&db, selected_relays)?;
-        warnings.extend(
-            relay_warnings
-                .into_iter()
-                .map(|w| sanitize_multiline_text(&w)),
-        );
-        count
+    let db = open_storage(paths)?;
+    let (regular_pairs, clone_pairs) = if args.no_nodes {
+        (Vec::new(), Vec::new())
     } else {
-        0
+        partition_imported_nodes_with_meta(&preview, None)
     };
 
-    let imported_groups_count = if !args.no_groups && !args.no_nodes {
-        if let Some(ref gb) = preview.groups_bundle {
-            let (count, group_warnings) = merge_imported_groups_into_storage(&db, gb)?;
-            warnings.extend(
-                group_warnings
-                    .into_iter()
-                    .map(|w| sanitize_multiline_text(&w)),
-            );
+    let (
+        imported_sub_id,
+        node_update_result,
+        imported_nodes_count,
+        target_sub_total_nodes,
+        imported_relays_count,
+        imported_groups_count,
+        id_remap,
+        backfill_warnings,
+        tx_warnings,
+    ) = db.run_atomic_import_transaction(|| -> catcloud_core::error::CatResult<_> {
+        let initial_cycle_edges = snapshot_effective_cycle_edges(&db)?;
+        let mut tx_warnings: Vec<String> = Vec::new();
+        let mut push_warn = |msg: String| {
+            if !tx_warnings.contains(&msg) {
+                tx_warnings.push(msg);
+            }
+        };
+
+        // Transaction-scoped pre-write identity, sidecar conflict, and ambiguity audit
+        // BEFORE creating subscriptions or mutating any ordinary/cloned node row.
+        let preflight = preflight_imported_sync_identities(
+            &db,
+            preview.node_meta.as_ref(),
+            &regular_pairs,
+            &clone_pairs,
+            args.target_sub.as_deref(),
+            args.target_sub.as_ref().map(|_| update_mode),
+        )?;
+        let mut ambiguous_sync_keys = preflight.ambiguous_sync_keys;
+        let allowed_regular_pairs = preflight.allowed_regular_pairs;
+        let allowed_clone_pairs = preflight.allowed_clone_pairs;
+        let allowed_regular_nodes: Vec<ProxyNode> = allowed_regular_pairs
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        for w in preflight.warnings {
+            push_warn(w);
+        }
+
+        let mut imported_sub_id: Option<String> = None;
+        let mut node_update_result = None;
+        let mut imported_nodes_count = 0usize;
+        let mut target_sub_total_nodes: Option<usize> = None;
+        let mut id_remap: HashMap<String, String> = HashMap::new();
+        let mut written_node_ids: HashMap<String, String> = HashMap::new();
+        let mut authoritative_written_ids: HashSet<String> = HashSet::new();
+        let mut backfill_warnings: Vec<String> = Vec::new();
+        let empty_backfill_scope: HashSet<String> = HashSet::new();
+
+        if !preflight.skip_regular_subscription_write && !allowed_regular_nodes.is_empty() {
+            if let Some(ref target_sub) = args.target_sub {
+                let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
+                    target_sub,
+                    &allowed_regular_nodes,
+                    update_mode,
+                    &preflight.preserved_target_sub_node_ids,
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                if let Some(ref custom_name) = args.name {
+                    let trimmed = custom_name.trim();
+                    if !trimmed.is_empty() {
+                        let _ = db.rename_subscription(target_sub, trimmed)?;
+                    }
+                }
+                imported_nodes_count = allowed_regular_nodes.len();
+                target_sub_total_nodes = Some(res.total_count);
+                imported_sub_id = Some(target_sub.clone());
+                id_remap = res.id_remap.clone();
+                written_node_ids = res.written_node_ids_by_incoming_id.clone();
+                for lid in &res.written_local_ids {
+                    let trimmed = lid.trim();
+                    if !trimmed.is_empty() {
+                        authoritative_written_ids.insert(trimmed.to_string());
+                    }
+                }
+                backfill_warnings = res.backfill_warnings.clone();
+                node_update_result = Some(res);
+            } else {
+                let new_sub_id =
+                    generate_migration_subscription_id().replacen("migrated-", "sync-", 1);
+                let sub_name = args
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| preview.manifest.name.clone());
+                let sub_rec = SubscriptionRecord {
+                    id: new_sub_id.clone(),
+                    name: sub_name,
+                    kind: SubscriptionKind::File,
+                    url_or_cmd: source_label.to_string(),
+                    ..Default::default()
+                };
+                db.upsert_subscription(&sub_rec)?;
+                let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
+                    &new_sub_id,
+                    &allowed_regular_nodes,
+                    SubscriptionUpdateMode::ReplaceLatest,
+                    &HashSet::new(),
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                imported_nodes_count = res.total_count;
+                imported_sub_id = Some(new_sub_id);
+                id_remap = res.id_remap.clone();
+                written_node_ids = res.written_node_ids_by_incoming_id.clone();
+                for lid in &res.written_local_ids {
+                    let trimmed = lid.trim();
+                    if !trimmed.is_empty() {
+                        authoritative_written_ids.insert(trimmed.to_string());
+                    }
+                }
+                backfill_warnings = res.backfill_warnings.clone();
+                node_update_result = Some(res);
+            }
+        }
+
+        let clone_res = persist_imported_local_clones_with_guards(
+            &db,
+            &allowed_clone_pairs,
+            &ambiguous_sync_keys,
+            &preflight.protected_readonly_target_sub_node_ids,
+        )?;
+        imported_nodes_count += clone_res.persisted_count;
+        authoritative_written_ids.extend(clone_res.written_clone_ids);
+        let clone_sync_key_map = clone_res.sync_key_to_node_id;
+        for w in clone_res.warnings {
+            push_warn(w);
+        }
+
+        let imported_relays_count = if !selected_relays.is_empty() {
+            let (count, relay_warnings) =
+                catcloud_core::preaccel::import_relays_dedup_into_storage(&db, selected_relays)?;
+            for w in relay_warnings {
+                push_warn(w);
+            }
             count
         } else {
             0
+        };
+
+        let sync_key_map = if imported_nodes_count > 0 {
+            let (sk_map, resolve_warns) = resolve_imported_sync_key_map_with_ambiguity(
+                &db,
+                &allowed_regular_pairs,
+                &written_node_ids,
+                imported_sub_id.as_deref(),
+                &clone_sync_key_map,
+                &mut ambiguous_sync_keys,
+            )?;
+            for w in resolve_warns {
+                push_warn(w);
+            }
+            sk_map
+        } else {
+            clone_sync_key_map
+        };
+
+        let skip_groups_on_rejected_nodes = (preflight.skip_regular_subscription_write
+            && imported_nodes_count == 0
+            && !preview.nodes.is_empty())
+            || (imported_nodes_count == 0
+                && (!regular_pairs.is_empty() || !clone_pairs.is_empty()));
+        let imported_groups_count =
+            if !args.no_groups && !args.no_nodes && !skip_groups_on_rejected_nodes {
+                if let Some(ref gb) = preview.groups_bundle {
+                    let (count, group_warnings) =
+                        merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
+                            &db,
+                            gb,
+                            &sync_key_map,
+                            &ambiguous_sync_keys,
+                            Some(&empty_backfill_scope),
+                        )?;
+                    for w in group_warnings {
+                        push_warn(w);
+                    }
+                    count
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+        if imported_nodes_count > 0 {
+            if let Some(ref nm) = preview.node_meta {
+                let (_, meta_warnings) = apply_imported_node_meta_into_storage_with_guards(
+                    &db,
+                    nm,
+                    &sync_key_map,
+                    &ambiguous_sync_keys,
+                    &preflight.protected_readonly_target_sub_node_ids,
+                )?;
+                for w in meta_warnings {
+                    push_warn(w);
+                }
+            }
         }
-    } else {
-        0
-    };
-    let mut backfill_warnings: Vec<String> = Vec::new();
-    if !selected_nodes.is_empty() || imported_groups_count > 0 {
-        if let Ok(bf) = db.backfill_legacy_chain_dialers(None) {
-            backfill_warnings = bf
-                .warnings
-                .into_iter()
-                .map(|w| sanitize_multiline_text(&w))
-                .collect();
+        if !authoritative_written_ids.is_empty() {
+            let audit_warns = backfill_and_audit_imported_chain_cycles_with_baseline(
+                &db,
+                &authoritative_written_ids,
+                &initial_cycle_edges,
+            )?;
+            for w in audit_warns {
+                if !backfill_warnings.contains(&w) {
+                    backfill_warnings.push(w);
+                }
+            }
+            if let Some(ref mut update_res) = node_update_result {
+                update_res.backfill_warnings = backfill_warnings
+                    .iter()
+                    .map(|w| sanitize_multiline_text(w))
+                    .collect();
+            }
         }
-        if let Some(ref mut update_res) = node_update_result {
-            update_res.backfill_warnings = backfill_warnings.clone();
+
+        let final_cycle_edges = snapshot_effective_cycle_edges(&db)?;
+        if final_cycle_edges
+            .difference(&initial_cycle_edges)
+            .next()
+            .is_some()
+        {
+            return Err(catcloud_core::error::CatError::Validation(
+                "检测到本次导入引发路由依赖变化并新增有效循环边，已自动回滚本次导入以保护既有路由拓扑"
+                    .into(),
+            ));
         }
-        for warn_msg in &backfill_warnings {
-            if !warnings.contains(warn_msg) {
-                warnings.push(warn_msg.clone());
+
+        Ok((
+            imported_sub_id,
+            node_update_result,
+            imported_nodes_count,
+            target_sub_total_nodes,
+            imported_relays_count,
+            imported_groups_count,
+            id_remap,
+            backfill_warnings,
+            tx_warnings,
+        ))
+    })?;
+
+    if node_update_result.is_some() {
+        let _ = sync_active_single_node_after_mutation(paths, &db, &id_remap)?;
+    }
+    let backfill_warnings: Vec<String> = backfill_warnings
+        .into_iter()
+        .map(|w| sanitize_multiline_text(&w))
+        .collect();
+    for w in tx_warnings {
+        let sanitized = sanitize_multiline_text(&w);
+        if !warnings.contains(&sanitized) {
+            warnings.push(sanitized);
+        }
+    }
+    for warn_msg in &backfill_warnings {
+        if !warnings.contains(warn_msg) {
+            warnings.push(warn_msg.clone());
+        }
+    }
+
+    let mut sync_prefs_summary = None;
+    if !args.no_prefs && (imported_nodes_count > 0 || imported_relays_count > 0) {
+        if let Some(ref sp) = preview.sync_prefs {
+            let all_relays = db.list_preaccel_relays(false)?;
+            match config::load_or_default(paths) {
+                Ok(mut cfg) => {
+                    let summary = apply_imported_sync_prefs_into_config(&mut cfg, sp, &all_relays);
+                    for w in &summary.warnings {
+                        warnings.push(sanitize_multiline_text(w));
+                    }
+                    if summary.changed {
+                        config::save_full_replacing_preaccel_locked(paths, &mut cfg)?;
+                    }
+                    sync_prefs_summary = Some(summary);
+                }
+                Err(err) => {
+                    warnings.push(sanitize_multiline_text(&format!(
+                        "跳过应用同步网络偏好（无法读取本机配置）：{err}"
+                    )));
+                }
             }
         }
     }
 
     drop(db);
-    let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+    let sync_prefs_applied = sync_prefs_summary.as_ref().is_some_and(|s| s.changed);
+    let has_any_change = imported_nodes_count > 0
+        || imported_relays_count > 0
+        || imported_groups_count > 0
+        || sync_prefs_applied;
+    let live_reload_signaled = if has_any_change {
+        signal_config_reload_for_data_dir(&paths.root_data_dir)
+    } else {
+        false
+    };
 
     let out = json!({
         "ok": true,
@@ -1139,6 +1641,8 @@ pub(super) fn execute_share_receive_from_zip_bytes(
         "target_sub_total_nodes": target_sub_total_nodes,
         "imported_relays": imported_relays_count,
         "imported_groups": imported_groups_count,
+        "sync_prefs_applied": sync_prefs_applied,
+        "sync_prefs_summary": sync_prefs_summary,
         "node_update": node_update_result,
         "warnings": warnings,
         "backfill_warnings": backfill_warnings,
@@ -1288,8 +1792,11 @@ async fn handle_share_receive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catcloud_core::models::{ChainDialerTarget, MultiGroup};
+    use catcloud_core::models::MultiGroup;
     use catcloud_core::probe::generate_controller_secret;
+    use catcloud_core::share_bundle::{
+        build_share_groups_bundle, export_share_bundle_zip_bytes_with_groups,
+    };
 
     fn build_bundle_with_hk_group() -> Vec<u8> {
         let hk = ProxyNode {
@@ -1374,7 +1881,8 @@ mod tests {
     fn cli_share_import_and_receive_backfill_legacy_group_dialer_after_group_merge() {
         let zip_bytes = build_bundle_with_hk_group();
 
-        // 1. `share import` backfills legacy group dialer-proxy after `merge_imported_groups_into_storage`.
+        // 1. `share import` scopes legacy backfill strictly to newly written nodes and never
+        //    mutates unselected legacy nodes in pre-existing subscriptions.
         let import_dir = std::env::temp_dir().join(format!(
             "catcloud-cli-share-import-backfill-{}",
             &generate_controller_secret()[..12]
@@ -1404,21 +1912,26 @@ mod tests {
         {
             let db = open_storage(&import_paths).unwrap();
             let groups = db.list_multi_groups().unwrap();
-            let hk_group = groups
-                .iter()
-                .find(|g| g.name == "香港前置组")
-                .expect("imported group persisted");
+            assert!(
+                groups.iter().any(|g| g.name == "香港前置组"),
+                "imported group persisted"
+            );
+            // Unselected legacy node in an unrelated pre-existing subscription MUST remain untouched.
             let tw_after = db.get_node("tw-legacy-wait").unwrap().unwrap();
             assert_eq!(
-                tw_after.chain_dialer,
-                Some(ChainDialerTarget::Group {
-                    group_id: hk_group.id.clone(),
-                })
+                tw_after.chain_dialer, None,
+                "share import must not mutate unselected legacy nodes in other subscriptions"
+            );
+            assert_eq!(
+                tw_after.legacy_raw_dialer_proxy(),
+                Some("香港前置组"),
+                "unselected legacy raw dialer-proxy must stay intact"
             );
         }
         let _ = std::fs::remove_dir_all(&import_dir);
 
-        // 2. `share receive` backfills legacy group dialer-proxy after `merge_imported_groups_into_storage`.
+        // 2. `share receive` also scopes legacy backfill strictly to newly written nodes and
+        //    never mutates unselected legacy nodes in pre-existing subscriptions.
         let recv_dir = std::env::temp_dir().join(format!(
             "catcloud-cli-share-receive-backfill-{}",
             &generate_controller_secret()[..12]
@@ -1449,6 +1962,7 @@ mod tests {
             no_nodes: false,
             no_relays: false,
             no_groups: false,
+            no_prefs: false,
         };
         let (recv_out, _) = execute_share_receive_from_zip_bytes(
             &recv_paths,
@@ -1461,18 +1975,296 @@ mod tests {
         {
             let db = open_storage(&recv_paths).unwrap();
             let groups = db.list_multi_groups().unwrap();
-            let hk_group = groups
-                .iter()
-                .find(|g| g.name == "香港前置组")
-                .expect("received group persisted");
+            assert!(
+                groups.iter().any(|g| g.name == "香港前置组"),
+                "received group persisted"
+            );
             let tw_after = db.get_node("tw-legacy-wait").unwrap().unwrap();
             assert_eq!(
-                tw_after.chain_dialer,
-                Some(ChainDialerTarget::Group {
-                    group_id: hk_group.id.clone(),
-                })
+                tw_after.chain_dialer, None,
+                "share receive must not mutate unselected legacy nodes in other subscriptions"
+            );
+            assert_eq!(
+                tw_after.legacy_raw_dialer_proxy(),
+                Some("香港前置组"),
+                "unselected legacy raw dialer-proxy must stay intact"
             );
         }
         let _ = std::fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn cli_sync_export_omits_sync_prefs_when_config_missing_or_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-sync-missing-cfg-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub1".to_string(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "s.yaml".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+            db.upsert_node(&ProxyNode {
+                id: "n-1".to_string(),
+                sub_id: "sub-1".to_string(),
+                name: "JP-01".to_string(),
+                protocol: "anytls".to_string(),
+                server: "198.51.100.51".to_string(),
+                port: 8443,
+                raw_config: json!({
+                    "name": "JP-01",
+                    "type": "anytls",
+                    "server": "198.51.100.51",
+                    "port": 8443,
+                    "password": "demo"
+                }),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let send_args = ShareSendArgs {
+            name: "NoCfg".to_string(),
+            description: None,
+            node_ids: None,
+            sub_id: None,
+            all_nodes: true,
+            relay_ids: None,
+            all_relays: false,
+            no_groups: false,
+            endpoint: None,
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            ttl: 60,
+            allow_multiple: false,
+            push_uri: None,
+            push_addr: None,
+            pin: None,
+            ccsync_output: None,
+            no_qr: true,
+        };
+
+        // 1. Missing config.json -> must NOT fabricate default sync_prefs.json.
+        let (zip_missing, _, _) = build_cli_sync_export_zip(&paths, &send_args).unwrap();
+        let preview_missing = preview_share_bundle_zip_bytes(&zip_missing).unwrap();
+        assert!(
+            preview_missing.sync_prefs.is_none(),
+            "missing config.json must emit sync_prefs = None"
+        );
+
+        // 2. Corrupt/unreadable config.json -> must NOT fabricate default sync_prefs.json.
+        std::fs::write(&paths.config_path, b"{not-valid-json").unwrap();
+        let (zip_corrupt, _, _) = build_cli_sync_export_zip(&paths, &send_args).unwrap();
+        let preview_corrupt = preview_share_bundle_zip_bytes(&zip_corrupt).unwrap();
+        assert!(
+            preview_corrupt.sync_prefs.is_none(),
+            "corrupt config.json must emit sync_prefs = None"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_share_receive_applies_whitelisted_sync_prefs_and_respects_no_prefs_flag() {
+        use catcloud_core::models::{AppConfig, PreAccelDispatchStrategy, ThemeMode};
+
+        let src_dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-prefs-src-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let src_paths = AppPaths::from_data_dir(src_dir.clone(), true).unwrap();
+        {
+            let db = open_storage(&src_paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-s".to_string(),
+                name: "Src".to_string(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "s.yaml".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+            db.upsert_node(&ProxyNode {
+                id: "n-s".to_string(),
+                sub_id: "sub-s".to_string(),
+                name: "JP-Src".to_string(),
+                protocol: "anytls".to_string(),
+                server: "198.51.100.52".to_string(),
+                port: 8443,
+                raw_config: json!({
+                    "name": "JP-Src",
+                    "type": "anytls",
+                    "server": "198.51.100.52",
+                    "port": 8443,
+                    "password": "demo"
+                }),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let relay = PreAccelRelay {
+                id: "src-relay-1".to_string(),
+                name: "Campus-Relay-443".to_string(),
+                provider: "tencent".to_string(),
+                region: "CN-SH".to_string(),
+                server: "198.51.100.53".to_string(),
+                port: 443,
+                protocol: "anytls".to_string(),
+                password: "relay-demo-password".to_string(),
+                sni: None,
+                skip_cert_verify: true,
+                priority: 10,
+                expires_at: None,
+                enabled: true,
+                last_probe_ms: None,
+                last_mbps: None,
+                last_up_mbps: None,
+                last_down_mbps: None,
+                last_direct_up_mbps: None,
+                last_direct_down_mbps: None,
+                last_speed_ref_node: None,
+                supports_ipv6: false,
+            };
+            db.upsert_preaccel_relay(&relay).unwrap();
+
+            let mut src_cfg = AppConfig::default();
+            src_cfg.preaccel.sync_unified_enabled(true);
+            src_cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::LoadBalance;
+            src_cfg.preaccel.auto_failover = false;
+            src_cfg.preaccel.active_relay_id = Some(relay.id);
+            src_cfg.preaccel.campus_direct_domains = vec!["campus.example.edu".to_string()];
+            src_cfg.rules_override.global_prepend_rules =
+                vec!["DOMAIN-SUFFIX,openai.com,PROXY".to_string()];
+            config::save(&src_paths, &src_cfg).unwrap();
+        }
+
+        let send_args = ShareSendArgs {
+            name: "Prefs Sync".to_string(),
+            description: None,
+            node_ids: None,
+            sub_id: None,
+            all_nodes: true,
+            relay_ids: None,
+            all_relays: true,
+            no_groups: false,
+            endpoint: None,
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            ttl: 60,
+            allow_multiple: false,
+            push_uri: None,
+            push_addr: None,
+            pin: None,
+            ccsync_output: None,
+            no_qr: true,
+        };
+        let (zip_bytes, _, _) = build_cli_sync_export_zip(&src_paths, &send_args).unwrap();
+
+        let make_rx = |tag: &str| {
+            let rx_dir = std::env::temp_dir().join(format!(
+                "catcloud-cli-prefs-{tag}-{}",
+                &generate_controller_secret()[..12]
+            ));
+            let _ = std::fs::remove_dir_all(&rx_dir);
+            let rx_paths = AppPaths::from_data_dir(rx_dir.clone(), true).unwrap();
+            let mut rx_cfg = AppConfig::default();
+            rx_cfg.mixed_port = 18888;
+            rx_cfg.personalization.theme_mode = ThemeMode::MidnightBlue;
+            rx_cfg.preaccel.sync_unified_enabled(false);
+            config::save(&rx_paths, &rx_cfg).unwrap();
+            (rx_dir, rx_paths)
+        };
+
+        let base_recv_args = |no_prefs: bool| ShareReceiveArgs {
+            source: None,
+            uri: None,
+            addr: None,
+            pin: None,
+            ccsync: None,
+            key: None,
+            password: None,
+            listen: false,
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            endpoint: None,
+            ttl: 60,
+            no_qr: true,
+            dry_run: false,
+            apply: true,
+            target_sub: None,
+            name: None,
+            mode: "merge".to_string(),
+            no_nodes: false,
+            no_relays: false,
+            no_groups: false,
+            no_prefs,
+        };
+
+        // 1. Default (`--no-prefs` false) applies whitelisted prefs while keeping local port/theme.
+        let (rx_apply_dir, rx_apply_paths) = make_rx("apply");
+        let (out_apply, _) = execute_share_receive_from_zip_bytes(
+            &rx_apply_paths,
+            &base_recv_args(false),
+            &zip_bytes,
+            "sync://test",
+        )
+        .unwrap();
+        assert_eq!(out_apply["sync_prefs_applied"], json!(true));
+        let applied_cfg = config::load_or_default(&rx_apply_paths).unwrap();
+        assert!(applied_cfg.preaccel.enabled);
+        assert_eq!(
+            applied_cfg.preaccel.dispatch_strategy,
+            PreAccelDispatchStrategy::LoadBalance
+        );
+        assert!(!applied_cfg.preaccel.auto_failover);
+        assert!(applied_cfg.preaccel.active_relay_id.is_some());
+        assert!(
+            applied_cfg
+                .preaccel
+                .campus_direct_domains
+                .iter()
+                .any(|d| d == "campus.example.edu")
+        );
+        assert!(
+            applied_cfg
+                .rules_override
+                .global_prepend_rules
+                .iter()
+                .any(|r| r == "DOMAIN-SUFFIX,openai.com,PROXY")
+        );
+        assert_eq!(applied_cfg.mixed_port, 18888);
+        assert_eq!(applied_cfg.personalization.theme_mode, ThemeMode::MidnightBlue);
+
+        // 2. `--no-prefs` skips applying sync_prefs completely.
+        let (rx_skip_dir, rx_skip_paths) = make_rx("skip");
+        let (out_skip, _) = execute_share_receive_from_zip_bytes(
+            &rx_skip_paths,
+            &base_recv_args(true),
+            &zip_bytes,
+            "sync://test",
+        )
+        .unwrap();
+        assert_eq!(out_skip["sync_prefs_applied"], json!(false));
+        let skipped_cfg = config::load_or_default(&rx_skip_paths).unwrap();
+        assert!(!skipped_cfg.preaccel.enabled);
+        assert_eq!(
+            skipped_cfg.preaccel.dispatch_strategy,
+            PreAccelDispatchStrategy::Auto
+        );
+        assert!(skipped_cfg.preaccel.campus_direct_domains.is_empty());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&rx_apply_dir);
+        let _ = std::fs::remove_dir_all(&rx_skip_dir);
     }
 }

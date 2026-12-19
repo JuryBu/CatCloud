@@ -61,6 +61,7 @@ use crate::commands::groups_strategy::ensure_default_group_if_empty;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::strategy_rank::active_node_unavailable_reason_zh;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
+use crate::commands::strategy_rank::is_valid_group_member;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::state::AppState;
 use crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED;
@@ -359,6 +360,7 @@ pub(in crate::commands) struct DeleteLocalCloneInStorageResult {
     pub old_node: ProxyNode,
     pub prev_affected_groups: Vec<MultiGroup>,
     pub affected_chain_refs: Vec<(String, Option<ChainDialerTarget>)>,
+    pub affected_chain_snapshots: Vec<ChainDialerRollbackSnapshot>,
 }
 
 pub(in crate::commands) fn delete_local_clone_node_in_storage(
@@ -427,13 +429,24 @@ pub(in crate::commands) fn delete_local_clone_node_in_storage(
             }
         }
     }
-    let affected_chain_refs = db
-        .delete_node_with_chain_cleanup(&old_node.id)
+    let affected_chain_snapshots = db
+        .delete_node_with_chain_cleanup_snapshots(&old_node.id)
         .map_err(|e| e.to_string())?;
+    let affected_chain_refs: Vec<(String, Option<ChainDialerTarget>)> = affected_chain_snapshots
+        .iter()
+        .map(|snap| {
+            let target = snap
+                .prev_chain_dialer_raw
+                .as_deref()
+                .and_then(ChainDialerTarget::from_db_str);
+            (snap.node_id.clone(), target)
+        })
+        .collect();
     Ok(DeleteLocalCloneInStorageResult {
         old_node,
         prev_affected_groups,
         affected_chain_refs,
+        affected_chain_snapshots,
     })
 }
 
@@ -441,12 +454,16 @@ fn rollback_delete_local_clone_in_storage(
     db: &Storage,
     deleted: &DeleteLocalCloneInStorageResult,
 ) {
-    let _ = db.upsert_node(&deleted.old_node);
-    for prev_group in &deleted.prev_affected_groups {
-        let _ = db.upsert_multi_group(prev_group);
-    }
-    if !deleted.affected_chain_refs.is_empty() {
-        let _ = db.set_nodes_chain_dialer_batch(&deleted.affected_chain_refs);
+    if let Err(rb_err) = db.rollback_delete_node_checked(
+        &deleted.old_node,
+        &deleted.prev_affected_groups,
+        &deleted.affected_chain_snapshots,
+    ) {
+        tracing::warn!(
+            node_id = %deleted.old_node.id,
+            error = %rb_err,
+            "删除链式副本失败后原子补偿回滚未通过终态图安全校验，已保留当前合法配置"
+        );
     }
 }
 
@@ -634,7 +651,16 @@ pub async fn clone_node_with_chain(
             if let Ok(db) = state.storage.lock() {
                 let _ = db.delete_node(&persisted.cloned.id);
                 for prev_group in &persisted.prev_groups {
-                    let _ = db.upsert_multi_group(prev_group);
+                    if let Err(rb_err) = db.upsert_multi_group_checked_with_backfill_scope(
+                        prev_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        tracing::warn!(
+                            group_id = %prev_group.id,
+                            error = %rb_err,
+                            "克隆链式节点失败后回滚旧分组快照未通过终态图安全校验，已保留较新合法配置"
+                        );
+                    }
                 }
                 if persisted.created_local_sub {
                     let has_any_clone = db
@@ -3234,7 +3260,7 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
         let Ok(mut groups) = db.list_multi_groups() else {
             return;
         };
-        let all_groups_snap = groups.clone();
+        let mut all_groups_live = groups.clone();
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let mut rotated = Vec::new();
         for group in &mut groups {
@@ -3245,25 +3271,49 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
                 &active_id,
                 &nodes,
                 &subs,
-                &all_groups_snap,
+                &all_groups_live,
                 now_utc,
             ) else {
                 continue;
             };
-            let (effective_nodes, excl) = effective_nodes_for_group_selection(
+            let (mut effective_nodes, excl) = effective_nodes_for_group_selection(
                 group,
                 &nodes,
                 &subs,
-                &all_groups_snap,
+                &all_groups_live,
                 now_utc,
             );
             if excl.all_excluded_fallback {
                 continue;
             }
+            let candidate_ids: Vec<String> = effective_nodes
+                .iter()
+                .filter(|n| n.enabled && is_valid_group_member(group, &n.id, &effective_nodes))
+                .map(|n| n.id.clone())
+                .collect();
+            if !candidate_ids.is_empty() {
+                let mut unsafe_ids: HashSet<String> = HashSet::new();
+                let mut probe_group = group.clone();
+                for cid in candidate_ids {
+                    probe_group.active_node_id = Some(cid.clone());
+                    if validate_group_chain_safety(&nodes, &all_groups_live, &probe_group).is_err()
+                    {
+                        unsafe_ids.insert(cid);
+                    }
+                }
+                if !unsafe_ids.is_empty() {
+                    for node in &mut effective_nodes {
+                        if unsafe_ids.contains(&node.id) {
+                            node.enabled = false;
+                        }
+                    }
+                }
+            }
             let snaps = db
                 .get_probe_snapshots_batch(&node_ids, group.primary_probe_id.as_deref())
                 .unwrap_or_default();
             let prev_active = group.active_node_id.clone();
+            let prev_state = group.state.clone();
             if let Some(dec) = reconcile_group_best_node_in_memory_with_runtime(
                 group,
                 &effective_nodes,
@@ -3271,25 +3321,48 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
                 Some(&health_pool),
                 now_inst,
             ) {
-                if group.active_node_id != prev_active
-                    && db
-                        .update_multi_group_runtime(
-                            &group.id,
-                            group.active_node_id.as_deref(),
-                            &group.state,
-                            group.escalated_since.as_deref(),
-                        )
-                        .is_ok()
-                {
-                    rotated.push((
-                        group.id.clone(),
-                        group.name.clone(),
-                        dec.from_node_name,
-                        dec.to_node_name,
-                        group.active_node_id.clone(),
-                        reason_zh,
-                    ));
+                if group.active_node_id != prev_active {
+                    match db.update_multi_group_runtime(
+                        &group.id,
+                        group.active_node_id.as_deref(),
+                        &group.state,
+                        group.escalated_since.as_deref(),
+                    ) {
+                        Ok(true) => {
+                            if let Some(live) =
+                                all_groups_live.iter_mut().find(|g| g.id == group.id)
+                            {
+                                *live = group.clone();
+                            }
+                            rotated.push((
+                                group.id.clone(),
+                                group.name.clone(),
+                                dec.from_node_name,
+                                dec.to_node_name,
+                                group.active_node_id.clone(),
+                                reason_zh,
+                            ));
+                        }
+                        Ok(false) => {
+                            group.active_node_id = prev_active;
+                            group.state = prev_state;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                group_id = %group.id,
+                                group_name = %group.name,
+                                candidate_active = ?group.active_node_id,
+                                error = %err,
+                                "订阅刷新重载前切换分组活动节点未通过链式安全校验或写库失败，已保持原值"
+                            );
+                            group.active_node_id = prev_active;
+                            group.state = prev_state;
+                        }
+                    }
                 }
+            } else {
+                group.active_node_id = prev_active;
+                group.state = prev_state;
             }
         }
         rotated

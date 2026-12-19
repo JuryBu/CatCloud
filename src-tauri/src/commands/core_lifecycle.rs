@@ -45,6 +45,7 @@ use catcloud_core::core_adapter::sync_tun_service_core_elevated;
 use catcloud_core::core_adapter::uninstall_tun_service_elevated;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::ProxyMode;
+use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::platform::ThirdPartyTunConflict;
 #[cfg(not(test))]
 use catcloud_core::platform::detect_active_third_party_tun;
@@ -71,6 +72,7 @@ use crate::commands::state::routing::{
 };
 use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
+use crate::commands::strategy_rank::is_valid_group_member;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
@@ -414,17 +416,43 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
             let subs = db.list_subscriptions().unwrap_or_default();
-            let all_groups_snap = groups.clone();
+            let mut all_groups_live = groups.clone();
             let now_utc = chrono::Utc::now();
             for group in &mut groups {
-                let (effective_nodes, _) = effective_nodes_for_group_selection(
+                let (mut effective_nodes, _) = effective_nodes_for_group_selection(
                     group,
                     &nodes,
                     &subs,
-                    &all_groups_snap,
+                    &all_groups_live,
                     now_utc,
                 );
+                let candidate_ids: Vec<String> = effective_nodes
+                    .iter()
+                    .filter(|n| n.enabled && is_valid_group_member(group, &n.id, &effective_nodes))
+                    .map(|n| n.id.clone())
+                    .collect();
+                if !candidate_ids.is_empty() {
+                    let mut unsafe_ids: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut probe_group = group.clone();
+                    for cid in candidate_ids {
+                        probe_group.active_node_id = Some(cid.clone());
+                        if validate_group_chain_safety(&nodes, &all_groups_live, &probe_group)
+                            .is_err()
+                        {
+                            unsafe_ids.insert(cid);
+                        }
+                    }
+                    if !unsafe_ids.is_empty() {
+                        for node in &mut effective_nodes {
+                            if unsafe_ids.contains(&node.id) {
+                                node.enabled = false;
+                            }
+                        }
+                    }
+                }
                 let prev_active = group.active_node_id.clone();
+                let prev_state = group.state.clone();
                 let is_target =
                     primary_gid.as_deref() == Some(group.id.as_str()) || group.independent_routing;
                 let mut switch_reason: Option<String> = None;
@@ -471,26 +499,49 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                     );
                 }
                 if group.active_node_id != prev_active {
-                    let _ = db.upsert_multi_group(group);
-                    let from_name = prev_active
-                        .as_deref()
-                        .and_then(|pid| nodes.iter().find(|n| n.id == pid))
-                        .map(|n| n.name.clone())
-                        .unwrap_or_else(|| "未选".to_string());
-                    let to_name = group
-                        .active_node_id
-                        .as_deref()
-                        .and_then(|nid| nodes.iter().find(|n| n.id == nid))
-                        .map(|n| n.name.clone())
-                        .unwrap_or_else(|| "未选".to_string());
-                    startup_switches.push((
-                        group.id.clone(),
-                        group.name.clone(),
-                        from_name,
-                        to_name,
-                        group.active_node_id.clone(),
-                        switch_reason.unwrap_or_else(|| "启动时按组策略校正最优节点".to_string()),
-                    ));
+                    match db.upsert_multi_group_checked_with_backfill_scope(
+                        group,
+                        Some(&std::collections::HashSet::new()),
+                    ) {
+                        Ok(()) => {
+                            if let Some(live) =
+                                all_groups_live.iter_mut().find(|g| g.id == group.id)
+                            {
+                                *live = group.clone();
+                            }
+                            let from_name = prev_active
+                                .as_deref()
+                                .and_then(|pid| nodes.iter().find(|n| n.id == pid))
+                                .map(|n| n.name.clone())
+                                .unwrap_or_else(|| "未选".to_string());
+                            let to_name = group
+                                .active_node_id
+                                .as_deref()
+                                .and_then(|nid| nodes.iter().find(|n| n.id == nid))
+                                .map(|n| n.name.clone())
+                                .unwrap_or_else(|| "未选".to_string());
+                            startup_switches.push((
+                                group.id.clone(),
+                                group.name.clone(),
+                                from_name,
+                                to_name,
+                                group.active_node_id.clone(),
+                                switch_reason
+                                    .unwrap_or_else(|| "启动时按组策略校正最优节点".to_string()),
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                group_id = %group.id,
+                                group_name = %group.name,
+                                candidate_active = ?group.active_node_id,
+                                error = %err,
+                                "启动核心自动校正分组活动节点未通过链式安全校验或写库失败，已恢复原值"
+                            );
+                            group.active_node_id = prev_active;
+                            group.state = prev_state;
+                        }
+                    }
                 }
             }
             for (_, gname, from_name, to_name, _, reason) in &startup_switches {

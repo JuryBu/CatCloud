@@ -582,6 +582,7 @@ async fn share_send_ccsync_and_receive_dry_run_then_apply_merges_groups() {
         no_nodes: false,
         no_relays: false,
         no_groups: false,
+        no_prefs: false,
     };
     let zip_bytes =
         open_cli_ccsync_file(&ccsync_path, Some(&key_uri), None).expect("open ccsync");

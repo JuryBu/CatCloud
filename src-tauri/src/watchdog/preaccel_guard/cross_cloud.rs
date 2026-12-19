@@ -1028,6 +1028,20 @@ pub(super) fn compare_forced_alternatives_with_debounce(
         .then_with(|| left.name.cmp(right.name))
 }
 
+pub(super) fn compare_forced_alternatives_with_debounce_and_inhibit(
+    left: &Candidate<'_>,
+    right: &Candidate<'_>,
+    debouncing_relay_ids: &HashSet<String>,
+    inhibited_return_relay_names: &HashSet<String>,
+) -> std::cmp::Ordering {
+    inhibited_return_relay_names
+        .contains(left.name)
+        .cmp(&inhibited_return_relay_names.contains(right.name))
+        .then_with(|| {
+            compare_forced_alternatives_with_debounce(left, right, debouncing_relay_ids)
+        })
+}
+
 #[cfg(test)]
 pub(super) fn compare_forced_alternatives(left: &Candidate<'_>, right: &Candidate<'_>) -> std::cmp::Ordering {
     let empty = HashSet::new();
@@ -1158,13 +1172,21 @@ pub(super) async fn run_forced_tick(
                 return ForcedEvidence::NotCloudFault;
             }
         }
+        let forced_now = Instant::now();
+        let inhibited_return_relay_names = super::resolve_inhibited_return_relay_names(
+            st,
+            version,
+            &lookup,
+            forced_now,
+            false,
+        );
         let mut alternatives: Vec<_> = selector
             .all
             .iter()
             .filter_map(|name| {
                 if is_control_proxy_entry(name)
                     || name == &current
-                    || !backup_allowed(guard, name, Instant::now())
+                    || !backup_allowed(guard, name, forced_now)
                 {
                     return None;
                 }
@@ -1175,7 +1197,12 @@ pub(super) async fn run_forced_tick(
             })
             .collect();
         alternatives.sort_by(|left, right| {
-            compare_forced_alternatives_with_debounce(left, right, &debouncing_relay_ids)
+            compare_forced_alternatives_with_debounce_and_inhibit(
+                left,
+                right,
+                &debouncing_relay_ids,
+                &inhibited_return_relay_names,
+            )
         });
         let reference = match reference::select_with_error(
             st,
@@ -1596,7 +1623,7 @@ pub(super) async fn run_forced_tick(
         drop(config_guard);
         return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
     }
-    let Ok(confirmed_inhibit) = super::select_guard_target_confirmed_with_inhibit(
+    let Ok(confirmed_inhibits) = super::select_guard_target_confirmed_with_inhibit(
         st,
         controller,
         &verified.name,
@@ -1644,23 +1671,15 @@ pub(super) async fn run_forced_tick(
         std::slice::from_ref(&verified.name),
         switch_observed_at,
     );
-    let mut inhibit_suffix = String::new();
-    if let Some(inhibit) = confirmed_inhibit {
-        for (idx, dk) in inhibit.relay_dial_keys.iter().enumerate() {
-            let (strikes, dur) = st.record_preaccel_exit_relay_inhibit(
-                &inhibit.entry_key,
-                dk,
-                inhibit.recorded_at,
-            );
-            if idx == 0 {
-                inhibit_suffix = format!(
-                    "，对该出口抑制回切 {} 分钟（第 {} 次）",
-                    dur.as_secs() / 60,
-                    strikes
-                );
-            }
-        }
-    }
+    let active_carriers = HashSet::from([verified.name.as_str()]);
+    let committed_inhibits = super::commit_pending_selector_inhibitions(
+        st,
+        &confirmed_inhibits,
+        &verified.name,
+        &active_carriers,
+        switch_observed_at,
+    );
+    let inhibit_suffix = super::format_committed_inhibit_clauses(&committed_inhibits, "，");
     let mut affected = HashSet::from([current.clone()]);
     let mut departed: Vec<&str> = vec![current.as_str()];
     if selected == "DIRECT" {
@@ -2629,5 +2648,135 @@ mod tests {
             eligible_replacement(&snap_with_strict, &warm_sample),
             "DIRECT escape keeps reachable rescue relays eligible so strict-candidate IPv6/E2E failure never deadlocks"
         );
+    }
+
+    #[test]
+    fn forced_alternative_ranking_prefers_uninhibited_over_globally_inhibited_and_keeps_two_relay_escape() {
+        let p1_inhibited = PreAccelRelay {
+            id: "r1".into(),
+            name: "P1-GlobalInhibited".into(),
+            server: "p1.example.invalid".into(),
+            port: 443,
+            priority: 1,
+            last_probe_ms: Some(14.0),
+            last_up_mbps: Some(30.0),
+            last_down_mbps: Some(20.0),
+            ..Default::default()
+        };
+        let p2_faulty = PreAccelRelay {
+            id: "r2".into(),
+            name: "P2-ActiveFaulty".into(),
+            server: "p2.example.invalid".into(),
+            port: 443,
+            priority: 2,
+            last_probe_ms: Some(20.0),
+            ..Default::default()
+        };
+        let p3_clean = PreAccelRelay {
+            id: "r3".into(),
+            name: "P3-CleanBackup".into(),
+            server: "p3.example.invalid".into(),
+            port: 443,
+            priority: 3,
+            last_probe_ms: Some(36.0),
+            last_up_mbps: Some(25.0),
+            last_down_mbps: Some(15.0),
+            ..Default::default()
+        };
+        let inhibited = HashSet::from(["P1-GlobalInhibited".to_string()]);
+        let empty_debouncing = HashSet::new();
+
+        // 1. 3-relay pool (P1 globally inhibited, P2 active faulty, P3 uninhibited healthy):
+        //    forced alternative ranking places P3 strictly ahead of higher-priority P1.
+        let mut alternatives_three = [
+            Candidate {
+                name: "P1-GlobalInhibited",
+                relay: &p1_inhibited,
+            },
+            Candidate {
+                name: "P3-CleanBackup",
+                relay: &p3_clean,
+            },
+        ];
+        alternatives_three.sort_by(|l, r| {
+            compare_forced_alternatives_with_debounce_and_inhibit(
+                l,
+                r,
+                &empty_debouncing,
+                &inhibited,
+            )
+        });
+        let ordered_three: Vec<&str> = alternatives_three.iter().map(|c| c.name).collect();
+        assert_eq!(
+            ordered_three,
+            vec!["P3-CleanBackup", "P1-GlobalInhibited"],
+            "forced cross-cloud ranking must prefer uninhibited P3 ahead of globally inhibited P1"
+        );
+
+        // Even if P3 is debouncing while P1 is inhibited, inhibition stays the highest priority key.
+        let p3_debouncing = HashSet::from(["r3".to_string()]);
+        let mut alternatives_deb = [
+            Candidate {
+                name: "P1-GlobalInhibited",
+                relay: &p1_inhibited,
+            },
+            Candidate {
+                name: "P3-CleanBackup",
+                relay: &p3_clean,
+            },
+        ];
+        alternatives_deb.sort_by(|l, r| {
+            compare_forced_alternatives_with_debounce_and_inhibit(
+                l,
+                r,
+                &p3_debouncing,
+                &inhibited,
+            )
+        });
+        assert_eq!(alternatives_deb[0].name, "P3-CleanBackup");
+
+        // `comparison_paths` preserves the ranked order so `adjudicate` picks P3 before P1.
+        let reference = ProxyNode {
+            id: "exit-node".into(),
+            ..ProxyNode::default()
+        };
+        let paths_three = comparison_paths(
+            &reference,
+            Candidate {
+                name: "P2-ActiveFaulty",
+                relay: &p2_faulty,
+            },
+            &alternatives_three,
+        );
+        let keys_three: Vec<&str> = paths_three.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(
+            keys_three,
+            vec!["P2-ActiveFaulty", "P3-CleanBackup", "P1-GlobalInhibited"]
+        );
+
+        // 2. 2-relay pool (P1 globally inhibited, P2 active faulty): P1 stays in `alternatives`
+        //    and `comparison_paths` so forced failover retains an escape path without deadlocking.
+        let mut alternatives_two = [Candidate {
+            name: "P1-GlobalInhibited",
+            relay: &p1_inhibited,
+        }];
+        alternatives_two.sort_by(|l, r| {
+            compare_forced_alternatives_with_debounce_and_inhibit(
+                l,
+                r,
+                &empty_debouncing,
+                &inhibited,
+            )
+        });
+        let paths_two = comparison_paths(
+            &reference,
+            Candidate {
+                name: "P2-ActiveFaulty",
+                relay: &p2_faulty,
+            },
+            &alternatives_two,
+        );
+        let keys_two: Vec<&str> = paths_two.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys_two, vec!["P2-ActiveFaulty", "P1-GlobalInhibited"]);
     }
 }

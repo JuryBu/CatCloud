@@ -4894,31 +4894,31 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                     let groups = db.list_multi_groups().ok()?;
                     Some((nodes, groups))
                 });
-                if let Some((nodes, groups)) = db_snap {
+                let entry_keys = if let Some((nodes, groups)) = db_snap {
                     let (_, topology) = state.routing_snapshot();
-                    let entry_keys = crate::commands::resolve_active_preaccel_entry_host_keys(
+                    crate::commands::resolve_active_preaccel_entry_host_keys(
                         &prev_cfg,
                         &nodes,
                         &groups,
                         &topology,
-                    );
-                    let inhibited_dks = state
-                        .snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_failover);
-                    enabled_relays
-                        .iter()
-                        .filter(|r| {
-                            let dk = format!(
-                                "{}@{}",
-                                r.id,
-                                crate::commands::preaccel_relay_endpoint_fingerprint(r)
-                            );
-                            inhibited_dks.contains(&dk)
-                        })
-                        .map(|r| r.id.clone())
-                        .collect()
+                    )
                 } else {
                     HashSet::new()
-                }
+                };
+                let inhibited_dks = state
+                    .snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_failover);
+                enabled_relays
+                    .iter()
+                    .filter(|r| {
+                        let dk = format!(
+                            "{}@{}",
+                            r.id,
+                            crate::commands::preaccel_relay_endpoint_fingerprint(r)
+                        );
+                        inhibited_dks.contains(&dk)
+                    })
+                    .map(|r| r.id.clone())
+                    .collect()
             } else {
                 HashSet::new()
             };
@@ -6384,40 +6384,51 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     let healthy_streaks =
         state.snapshot_preaccel_high_priority_healthy_streaks_for_relays(&enabled_relays, now_smooth);
     let pre_await_routing_version = state.routing_snapshot().0;
-    // Honor per-exit cross-cloud E2E return inhibition: never smooth-return an active exit entry
-    // onto a relay currently under exponential backoff for that specific physical entry host.
+    // Honor per-exit cross-cloud E2E and global (`"*"`) high-latency return inhibitions: never
+    // smooth-return onto a relay currently under exponential backoff for the active entry host
+    // or global relay-wide high-latency inhibition.
     if state.has_any_active_preaccel_exit_relay_inhibit(now_smooth) {
         let id_to_name_inhibit = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
-        if let (Some(nodes), Some(groups)) = (active_nodes_opt.as_ref(), active_groups_opt.as_ref()) {
+        let entry_keys = if let (Some(nodes), Some(groups)) =
+            (active_nodes_opt.as_ref(), active_groups_opt.as_ref())
+        {
             let (snap_ver, topology) = state.routing_snapshot();
-            if snap_ver != pre_await_routing_version || topology.bindings.is_empty() {
+            if snap_ver != pre_await_routing_version {
                 return None;
             }
-            let entry_keys = crate::commands::resolve_active_preaccel_entry_host_keys(
-                &prev_cfg,
-                nodes,
-                groups,
-                &topology,
-            );
-            let inhibited_dks =
-                state.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_smooth);
-            for r in &enabled_relays {
-                let dk = format!(
-                    "{}@{}",
-                    r.id,
-                    crate::commands::preaccel_relay_endpoint_fingerprint(r)
-                );
-                if inhibited_dks.contains(&dk) {
-                    let pname = id_to_name_inhibit
-                        .get(&r.id)
-                        .cloned()
-                        .unwrap_or_else(|| r.name.trim().to_string());
-                    blackholed_relay_names.insert(pname);
-                }
+            if !topology.bindings.is_empty() {
+                crate::commands::resolve_active_preaccel_entry_host_keys(
+                    &prev_cfg,
+                    nodes,
+                    groups,
+                    &topology,
+                )
+            } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
+                return None;
+            } else {
+                HashSet::new()
             }
-        } else {
-            // Fail closed if DB failed to list nodes/groups while active exit-relay inhibitions exist.
+        } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
+            // Fail closed if DB failed to list nodes/groups while active per-exit inhibitions exist.
             return None;
+        } else {
+            HashSet::new()
+        };
+        let inhibited_dks =
+            state.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_smooth);
+        for r in &enabled_relays {
+            let dk = format!(
+                "{}@{}",
+                r.id,
+                crate::commands::preaccel_relay_endpoint_fingerprint(r)
+            );
+            if inhibited_dks.contains(&dk) {
+                let pname = id_to_name_inhibit
+                    .get(&r.id)
+                    .cloned()
+                    .unwrap_or_else(|| r.name.trim().to_string());
+                blackholed_relay_names.insert(pname);
+            }
         }
     }
 

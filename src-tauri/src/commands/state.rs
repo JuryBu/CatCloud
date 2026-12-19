@@ -356,12 +356,14 @@ pub struct AppState {
     pub preaccel_smooth_return_grace: Mutex<Vec<PreAccelSmoothReturnGrace>>,
     pub preaccel_smooth_return_grace_next_id: AtomicU64,
     pub preaccel_smooth_return_grace_max_session_id: AtomicU64,
-    /// Per-`(exit_entry_host:port, relay_id@7-col-fp)` exponential-backoff return inhibition table
-    /// populated when cross-cloud A/B E2E confirms a relay blackholes a specific physical entry
-    /// target while another relay succeeds. Prevents `RestoreAutoFallback` (after 10m TTL) and
-    /// smooth return from repeatedly bouncing an incompatible active exit back onto the same
-    /// rate-limiting relay, while immediately allowing return once the active route switches to a
-    /// different exit entry or the user/CLI manually selects a relay.
+    /// Per-`(exit_entry_host:port | "*", relay_id@7-col-fp)` exponential-backoff return inhibition
+    /// table populated when cross-cloud A/B E2E confirms a relay blackholes a specific physical
+    /// entry target while another relay succeeds, OR when sustained single-hop high latency on a
+    /// domestic relay itself triggers global (`"*"`) return inhibition. Prevents
+    /// `RestoreAutoFallback` (after 10m TTL or 120s cooldown) and smooth return from repeatedly
+    /// bouncing back onto a flaky/rate-limiting relay, while immediately allowing return once the
+    /// inhibition expires, the active route switches away (for per-exit entries), the relay is
+    /// edited/deleted, or the user/CLI manually selects a relay.
     pub preaccel_exit_relay_inhibit:
         Mutex<HashMap<(String, String), PreAccelExitRelayInhibitEntry>>,
     /// Ordered happens-before barrier between `preaccel_guard` Hold zombie-close chunks (read lock,
@@ -470,7 +472,7 @@ pub struct PreAccelSmoothReturnGrace {
     pub is_confirmed: bool,
 }
 
-/// Per-`(exit_entry_host:port, relay_id@7-col-fp)` cross-cloud E2E failure backoff entry.
+/// Per-`(exit_entry_host:port | "*", relay_id@7-col-fp)` return inhibition backoff entry.
 #[derive(Debug, Clone, Copy)]
 pub struct PreAccelExitRelayInhibitEntry {
     pub strikes: u32,
@@ -478,15 +480,18 @@ pub struct PreAccelExitRelayInhibitEntry {
     pub inhibit_until: Instant,
 }
 
-/// Sliding window for escalating repeated cross-cloud E2E blackholes on the same `(exit, relay)` pair (3h).
+/// Wildcard exit-entry key representing global (exit-independent) domestic relay return inhibition
+/// triggered by sustained single-hop high latency on the domestic relay itself.
+pub const PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY: &str = "*";
+/// Sliding window for escalating repeated return inhibitions on the same `(entry_key, relay)` pair (3h).
 pub const PREACCEL_EXIT_RELAY_INHIBIT_WINDOW: Duration = Duration::from_secs(3 * 3600);
-/// 1st cross-cloud blackhole return inhibition duration for that specific exit entry (20 min).
+/// 1st return inhibition duration (20 min).
 pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP1: Duration = Duration::from_secs(20 * 60);
-/// 2nd cross-cloud blackhole within 3h return inhibition duration (60 min).
+/// 2nd return inhibition duration within 3h (60 min).
 pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP2: Duration = Duration::from_secs(60 * 60);
-/// 3rd+ cross-cloud blackhole within 3h return inhibition duration (180 min cap).
+/// 3rd+ return inhibition duration within 3h (180 min cap).
 pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP3: Duration = Duration::from_secs(180 * 60);
-/// Maximum number of `(exit_entry, relay_dial_key)` entries retained in memory.
+/// Maximum number of `(entry_key, relay_dial_key)` entries retained in memory.
 pub const PREACCEL_EXIT_RELAY_INHIBIT_MAX_ENTRIES: usize = 256;
 
 /// Canonicalize a physical upstream proxy node's dial target (`host:port`, with IPv6 bracketed
@@ -1612,16 +1617,14 @@ impl AppState {
         (next_strikes, duration)
     }
 
-    /// Snapshot all `relay_dial_key` values currently under cross-cloud return inhibition for any
-    /// physical exit entry in `entry_keys`.
+    /// Snapshot all `relay_dial_key` values currently under return inhibition for any physical exit
+    /// entry in `entry_keys`, as well as any relay-wide global inhibition keyed by
+    /// [`PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY`] (including when `entry_keys` is empty).
     pub fn snapshot_inhibited_relay_dial_keys_for_entries(
         &self,
         entry_keys: &HashSet<String>,
         now: Instant,
     ) -> HashSet<String> {
-        if entry_keys.is_empty() {
-            return HashSet::new();
-        }
         let mut guard = self
             .preaccel_exit_relay_inhibit
             .lock()
@@ -1634,13 +1637,15 @@ impl AppState {
         guard
             .iter()
             .filter(|((entry_key, _), entry)| {
-                now < entry.inhibit_until && entry_keys.contains(entry_key)
+                now < entry.inhibit_until
+                    && (entry_key.as_str() == PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                        || entry_keys.contains(entry_key))
             })
             .map(|((_, relay_dial_key), _)| relay_dial_key.clone())
             .collect()
     }
 
-    /// Return `true` if any active (unexpired) cross-cloud exit-relay return inhibition exists.
+    /// Return `true` if any active (unexpired) per-exit or global (`"*"`) return inhibition exists.
     pub fn has_any_active_preaccel_exit_relay_inhibit(&self, now: Instant) -> bool {
         let mut guard = self
             .preaccel_exit_relay_inhibit
@@ -1652,6 +1657,23 @@ impl AppState {
                     <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
         });
         guard.values().any(|entry| now < entry.inhibit_until)
+    }
+
+    /// Return `true` if any active (unexpired) exit-specific (non-global) return inhibition exists.
+    pub fn has_any_active_per_exit_preaccel_relay_inhibit(&self, now: Instant) -> bool {
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            now < entry.inhibit_until
+                || now.saturating_duration_since(entry.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+        });
+        guard.iter().any(|((entry_key, _), entry)| {
+            now < entry.inhibit_until
+                && entry_key.as_str() != PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+        })
     }
 
     /// Clear all automatic cross-cloud exit-relay return inhibitions (e.g. explicit user/CLI selection).
@@ -5426,6 +5448,121 @@ mod tests {
             preaccel_exit_entry_host_key(&fqdn_node).as_deref(),
             Some("hk-ip4.example.com:14000")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preaccel_relay_global_inhibit_matches_any_or_empty_entries_escalates_and_clears_precisely() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-global-inhibit-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        let t0 = Instant::now();
+        let hk_set: HashSet<String> = ["hk-ip4.example.com:14000".to_string()]
+            .into_iter()
+            .collect();
+        let tw_set: HashSet<String> = ["tw-direct.example.com:22509".to_string()]
+            .into_iter()
+            .collect();
+        let empty_set: HashSet<String> = HashSet::new();
+        let sh_relay_v1 = "relay-sh@fp-v1";
+        let sh_relay_v2 = "relay-sh@fp-v2";
+        let hz_relay_v1 = "relay-hz@fp-v1";
+        let gz_relay_v1 = "relay-gz@fp-v1";
+
+        // 1. Global `"*"` inhibition applies to arbitrary exits AND empty `entry_keys`, while
+        //    remaining bound to the exact 7-column dial fingerprint.
+        let (s1, d1) = state.record_preaccel_exit_relay_inhibit(
+            PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            sh_relay_v1,
+            t0,
+        );
+        assert_eq!((s1, d1), (1, PREACCEL_EXIT_RELAY_INHIBIT_STEP1));
+        let t_mid = t0 + Duration::from_secs(60);
+        assert!(state.has_any_active_preaccel_exit_relay_inhibit(t_mid));
+        assert!(!state.has_any_active_per_exit_preaccel_relay_inhibit(t_mid));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t_mid)
+            .contains(sh_relay_v1));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t_mid)
+            .contains(sh_relay_v1));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&tw_set, t_mid)
+            .contains(sh_relay_v1));
+        assert!(!state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t_mid)
+            .contains(sh_relay_v2));
+
+        // 2. Escalates 20m -> 60m -> 180m within the 3h sliding window after earlier step expires.
+        let t2 = t0 + Duration::from_secs(25 * 60);
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t2)
+            .is_empty());
+        let (s2, d2) = state.record_preaccel_exit_relay_inhibit(
+            PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            sh_relay_v1,
+            t2,
+        );
+        assert_eq!((s2, d2), (2, PREACCEL_EXIT_RELAY_INHIBIT_STEP2));
+        let t3 = t2 + Duration::from_secs(65 * 60);
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t3)
+            .is_empty());
+        let (s3, d3) = state.record_preaccel_exit_relay_inhibit(
+            PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            sh_relay_v1,
+            t3,
+        );
+        assert_eq!((s3, d3), (3, PREACCEL_EXIT_RELAY_INHIBIT_STEP3));
+
+        // 3. Coexistence with per-exit inhibition: empty set returns only `"*"`, hk returns both,
+        //    tw returns only `"*"`.
+        let _ = state.record_preaccel_exit_relay_inhibit(
+            "hk-ip4.example.com:14000",
+            gz_relay_v1,
+            t3,
+        );
+        let t_check = t3 + Duration::from_secs(10);
+        assert!(state.has_any_active_per_exit_preaccel_relay_inhibit(t_check));
+        let snap_empty = state.snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t_check);
+        assert!(snap_empty.contains(sh_relay_v1));
+        assert!(!snap_empty.contains(gz_relay_v1));
+        let snap_hk = state.snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t_check);
+        assert!(snap_hk.contains(sh_relay_v1) && snap_hk.contains(gz_relay_v1));
+        let snap_tw = state.snapshot_inhibited_relay_dial_keys_for_entries(&tw_set, t_check);
+        assert!(snap_tw.contains(sh_relay_v1) && !snap_tw.contains(gz_relay_v1));
+
+        // 4. `clear_preaccel_exit_relay_inhibit_for_relay_id` removes only the edited/deleted
+        //    relay's `"*"` entry while preserving other relays' `"*"` entries.
+        let _ = state.record_preaccel_exit_relay_inhibit(
+            PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            hz_relay_v1,
+            t3,
+        );
+        state.clear_preaccel_exit_relay_inhibit_for_relay_id("relay-sh");
+        let after_relay_clear =
+            state.snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t_check);
+        assert!(!after_relay_clear.contains(sh_relay_v1));
+        assert!(after_relay_clear.contains(hz_relay_v1));
+
+        // 5. Explicit user/CLI `request_preaccel_guard_clear_pin` wipes all `"*"` & per-exit entries.
+        state.request_preaccel_guard_clear_pin();
+        assert!(!state.has_any_active_preaccel_exit_relay_inhibit(t_check));
+        assert!(!state.has_any_active_per_exit_preaccel_relay_inhibit(t_check));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&empty_set, t_check)
+            .is_empty());
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t_check)
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

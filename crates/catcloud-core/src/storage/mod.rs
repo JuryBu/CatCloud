@@ -4,6 +4,68 @@ use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVEPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct SavepointGuard<'a> {
+    conn: &'a Connection,
+    name: String,
+    committed: bool,
+}
+
+impl<'a> SavepointGuard<'a> {
+    fn enter(conn: &'a Connection, raw_name: &str) -> CatResult<Self> {
+        let seq = SAVEPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sanitized: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(32)
+            .collect();
+        let name = if sanitized.is_empty() {
+            format!("catcloud_sp_{seq}")
+        } else {
+            format!("catcloud_sp_{sanitized}_{seq}")
+        };
+        conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        Ok(Self {
+            conn,
+            name,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> CatResult<()> {
+        match self
+            .conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {};", self.name))
+        {
+            Ok(()) => {
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                    self.name
+                ));
+                self.committed = true;
+                Err(err.into())
+            }
+        }
+    }
+}
+
+impl Drop for SavepointGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                self.name
+            ));
+        }
+    }
+}
 
 mod groups;
 mod helpers;
@@ -79,6 +141,10 @@ pub struct SubscriptionNodesUpdateResult {
     pub replaced_count: usize,
     pub total_count: usize,
     pub id_remap: HashMap<String, String>,
+    #[serde(default)]
+    pub written_node_ids_by_incoming_id: HashMap<String, String>,
+    #[serde(default)]
+    pub written_local_ids: Vec<String>,
     #[serde(default)]
     pub backfill_warnings: Vec<String>,
 }
@@ -243,5 +309,30 @@ impl Storage {
         let res = op(&tx)?;
         tx.commit()?;
         Ok(res)
+    }
+
+    /// Execute an atomic closure inside a nestable SQLite `SAVEPOINT`.
+    ///
+    /// Safe both at top-level (starts and commits/rolls back an implicit transaction) and nested
+    /// inside an outer `SAVEPOINT` or transaction (zero `cannot start a transaction within a
+    /// transaction` failures). Automatically rolls back and releases on `Err` or panic.
+    pub fn with_savepoint<T, F>(&self, name: &str, f: F) -> CatResult<T>
+    where
+        F: FnOnce(&Connection) -> CatResult<T>,
+    {
+        let guard = SavepointGuard::enter(&self.conn, name)?;
+        let res = f(&self.conn)?;
+        guard.commit()?;
+        Ok(res)
+    }
+
+    /// Execute a multi-step share/sync import workflow inside a single atomic SQLite `SAVEPOINT`
+    /// transaction. Any inner `with_savepoint` write nests cleanly and the entire batch rolls back
+    /// atomically if any step returns `Err`.
+    pub fn run_atomic_import_transaction<T, F>(&self, f: F) -> CatResult<T>
+    where
+        F: FnOnce() -> CatResult<T>,
+    {
+        self.with_savepoint("atomic_import", |_| f())
     }
 }

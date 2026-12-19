@@ -710,15 +710,10 @@ impl ProxyNode {
     }
 }
 
-/// Validate that a multi-group is safe to act as an upstream chain relay (`ChainDialerTarget::Group`).
-///
-/// Requires at least one static, enabled, non-builtin (`DIRECT`/`REJECT`) member node so dynamic
-/// all-node `ConditionalPool` groups or empty groups can never form hidden self-cycles or silently
-/// downgrade a chained landing node to direct/reject traffic.
-pub fn validate_chain_relay_group_members(
+fn collect_enabled_static_group_members(
     group: &MultiGroup,
     enabled_node_ids: &HashSet<&str>,
-) -> Result<Vec<String>, String> {
+) -> Vec<String> {
     let mut static_enabled: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for raw_id in &group.member_node_ids {
@@ -733,6 +728,19 @@ pub fn validate_chain_relay_group_members(
             static_enabled.push(trimmed.to_string());
         }
     }
+    static_enabled
+}
+
+/// Validate that a multi-group is safe to act as an upstream chain relay (`ChainDialerTarget::Group`).
+///
+/// Requires at least one static, enabled, non-builtin (`DIRECT`/`REJECT`) member node so dynamic
+/// all-node `ConditionalPool` groups or empty groups can never form hidden self-cycles or silently
+/// downgrade a chained landing node to direct/reject traffic.
+pub fn validate_chain_relay_group_members(
+    group: &MultiGroup,
+    enabled_node_ids: &HashSet<&str>,
+) -> Result<Vec<String>, String> {
+    let static_enabled = collect_enabled_static_group_members(group, enabled_node_ids);
     if static_enabled.is_empty() {
         let label = if group.name.trim().is_empty() {
             group.id.as_str()
@@ -852,7 +860,7 @@ fn validate_full_chain_graph(
             continue;
         }
         let is_being_modified = chain_overrides.contains_key(&node.id)
-            || ((!is_legacy_only || node.enabled)
+            || (node.enabled
                 && group_override.is_some_and(|ov| {
                     matches!(&target, ChainDialerTarget::Group { group_id } if group_id == &ov.id)
                 }));
@@ -1102,7 +1110,7 @@ fn validate_full_chain_graph(
     let mut stack: Vec<String> = Vec::new();
     let mut sorted_ids: Vec<&str> = dfs_root_ids.into_iter().collect();
     sorted_ids.sort_unstable();
-    for nid in sorted_ids {
+    for &nid in &sorted_ids {
         dfs_depth(
             nid,
             &effective_chains,
@@ -1112,6 +1120,223 @@ fn validate_full_chain_graph(
             &mut states,
             &mut stack,
         )?;
+    }
+
+    // Unified cycle check across explicit chain bindings (`node -> node | group`), enabled static
+    // group members + enabled `active_node_id` (`group -> member`), and cross-pool fallback edges
+    // (`group -> fallback_pool_id`). Deliberately separate from `dfs_depth` so `fallback_pool_id`
+    // never inflates explicit chain hop counts (`MAX_EXPLICIT_CHAIN_DIALER_HOPS`) while catching
+    // every 1-hop / N-hop cross-layer cycle (including dynamic pools with `member_node_ids = []`).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum CycleVertex<'a> {
+        Node(&'a str),
+        Group(&'a str),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CycleState {
+        Visiting,
+        Done,
+    }
+
+    let mut cycle_members_by_group: HashMap<&str, Vec<String>> =
+        HashMap::with_capacity(groups_by_id.len());
+    for (&gid, &group) in &groups_by_id {
+        let mut members = if let Some(existing) = static_members_by_group.get(gid) {
+            existing.clone()
+        } else {
+            collect_enabled_static_group_members(group, &enabled_node_ids)
+        };
+        if let Some(active_id) = group
+            .active_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("DIRECT")
+                    && !s.eq_ignore_ascii_case("REJECT")
+            })
+        {
+            if enabled_node_ids.contains(active_id)
+                && !members.iter().any(|existing| existing.as_str() == active_id)
+            {
+                members.push(active_id.to_string());
+            }
+        }
+        cycle_members_by_group.insert(gid, members);
+    }
+
+    fn vertex_label<'a>(
+        vertex: CycleVertex<'a>,
+        groups_by_id: &HashMap<&'a str, &'a MultiGroup>,
+        node_name_by_id: &HashMap<&'a str, &'a str>,
+    ) -> String {
+        match vertex {
+            CycleVertex::Node(nid) => node_name_by_id.get(nid).copied().unwrap_or(nid).to_string(),
+            CycleVertex::Group(gid) => {
+                let g_label = groups_by_id
+                    .get(gid)
+                    .map(|g| {
+                        if g.name.trim().is_empty() {
+                            g.id.as_str()
+                        } else {
+                            g.name.trim()
+                        }
+                    })
+                    .unwrap_or(gid);
+                format!("[组:{g_label}]")
+            }
+        }
+    }
+
+    fn dfs_unified_cycle<'a>(
+        vertex: CycleVertex<'a>,
+        effective_chains: &HashMap<&'a str, ChainDialerTarget>,
+        cycle_members_by_group: &HashMap<&'a str, Vec<String>>,
+        groups_by_id: &HashMap<&'a str, &'a MultiGroup>,
+        node_name_by_id: &HashMap<&'a str, &'a str>,
+        states: &mut HashMap<CycleVertex<'a>, CycleState>,
+        stack: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if let Some(&state) = states.get(&vertex) {
+            return match state {
+                CycleState::Done => Ok(()),
+                CycleState::Visiting => {
+                    let mut path = stack.clone();
+                    path.push(vertex_label(vertex, groups_by_id, node_name_by_id));
+                    Err(format!(
+                        "检测到链式代理循环依赖：{}，已拒绝保存",
+                        path.join(" → ")
+                    ))
+                }
+            };
+        }
+
+        states.insert(vertex, CycleState::Visiting);
+        stack.push(vertex_label(vertex, groups_by_id, node_name_by_id));
+
+        match vertex {
+            CycleVertex::Node(nid) => {
+                if let Some(target) = effective_chains.get(nid) {
+                    match target {
+                        ChainDialerTarget::Node { node_id: next_id } => {
+                            if let Some((&canonical_id, _)) = node_name_by_id
+                                .get_key_value(next_id.as_str())
+                                .or_else(|| node_name_by_id.get_key_value(next_id.trim()))
+                            {
+                                dfs_unified_cycle(
+                                    CycleVertex::Node(canonical_id),
+                                    effective_chains,
+                                    cycle_members_by_group,
+                                    groups_by_id,
+                                    node_name_by_id,
+                                    states,
+                                    stack,
+                                )?;
+                            }
+                        }
+                        ChainDialerTarget::Group { group_id } => {
+                            if let Some((&canonical_gid, _)) = groups_by_id
+                                .get_key_value(group_id.as_str())
+                                .or_else(|| groups_by_id.get_key_value(group_id.trim()))
+                            {
+                                dfs_unified_cycle(
+                                    CycleVertex::Group(canonical_gid),
+                                    effective_chains,
+                                    cycle_members_by_group,
+                                    groups_by_id,
+                                    node_name_by_id,
+                                    states,
+                                    stack,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            CycleVertex::Group(gid) => {
+                if let Some(members) = cycle_members_by_group.get(gid) {
+                    for m_id in members {
+                        if let Some((&canonical_id, _)) =
+                            node_name_by_id.get_key_value(m_id.as_str())
+                        {
+                            dfs_unified_cycle(
+                                CycleVertex::Node(canonical_id),
+                                effective_chains,
+                                cycle_members_by_group,
+                                groups_by_id,
+                                node_name_by_id,
+                                states,
+                                stack,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(fallback_id) = groups_by_id
+                    .get(gid)
+                    .and_then(|g| g.fallback_pool_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some((&canonical_fb, _)) = groups_by_id.get_key_value(fallback_id) {
+                        dfs_unified_cycle(
+                            CycleVertex::Group(canonical_fb),
+                            effective_chains,
+                            cycle_members_by_group,
+                            groups_by_id,
+                            node_name_by_id,
+                            states,
+                            stack,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        stack.pop();
+        states.insert(vertex, CycleState::Done);
+        Ok(())
+    }
+
+    let mut cycle_states: HashMap<CycleVertex<'_>, CycleState> = HashMap::new();
+    let mut cycle_stack: Vec<String> = Vec::new();
+    for &nid in &sorted_ids {
+        dfs_unified_cycle(
+            CycleVertex::Node(nid),
+            &effective_chains,
+            &cycle_members_by_group,
+            &groups_by_id,
+            &node_name_by_id,
+            &mut cycle_states,
+            &mut cycle_stack,
+        )?;
+    }
+    if let Some(ov) = group_override {
+        if let Some((&canonical_gid, _)) = groups_by_id.get_key_value(ov.id.as_str()) {
+            dfs_unified_cycle(
+                CycleVertex::Group(canonical_gid),
+                &effective_chains,
+                &cycle_members_by_group,
+                &groups_by_id,
+                &node_name_by_id,
+                &mut cycle_states,
+                &mut cycle_stack,
+            )?;
+        }
+    } else if directly_modified_ids.is_empty() {
+        let mut sorted_gids: Vec<&str> = groups_by_id.keys().copied().collect();
+        sorted_gids.sort_unstable();
+        for gid in sorted_gids {
+            dfs_unified_cycle(
+                CycleVertex::Group(gid),
+                &effective_chains,
+                &cycle_members_by_group,
+                &groups_by_id,
+                &node_name_by_id,
+                &mut cycle_states,
+                &mut cycle_stack,
+            )?;
+        }
     }
 
     Ok(())
@@ -1172,11 +1397,35 @@ pub fn validate_group_chain_safety(
                 Some(ChainDialerTarget::Group { group_id }) if group_id == candidate_group.id
             )
     });
-    if !is_referenced_as_chain {
+    let candidate_id_trimmed = candidate_group.id.trim();
+    let has_own_fallback = candidate_group
+        .fallback_pool_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let is_referenced_as_fallback = !candidate_id_trimmed.is_empty()
+        && all_groups.iter().any(|g| {
+            g.id.trim() != candidate_id_trimmed
+                && g.fallback_pool_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|fb| fb == candidate_id_trimmed)
+        });
+    if !is_referenced_as_chain && !has_own_fallback && !is_referenced_as_fallback {
         return Ok(());
     }
     let empty_overrides: HashMap<String, Option<ChainDialerTarget>> = HashMap::new();
     validate_full_chain_graph(all_nodes, all_groups, &empty_overrides, Some(candidate_group))
+}
+
+/// Validate the full persisted chain and fallback-pool topology across all enabled nodes and
+/// multi-groups (cycles, hop-depth ceiling, and referenced relay-group static member invariants).
+pub fn validate_chain_topology(
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+) -> Result<(), String> {
+    let empty_overrides: HashMap<String, Option<ChainDialerTarget>> = HashMap::new();
+    validate_full_chain_graph(all_nodes, all_groups, &empty_overrides, None)
 }
 
 fn is_info_proxy_node_name(name: &str) -> bool {
@@ -3129,6 +3378,196 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn chain_graph_detects_fallback_pool_cycles_without_counting_fallback_as_chain_hops() {
+        let f1 = ProxyNode {
+            id: "f1".to_string(),
+            name: "前置F1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let f2 = ProxyNode {
+            id: "f2".to_string(),
+            name: "兜底F2".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let f3 = ProxyNode {
+            id: "f3".to_string(),
+            name: "独立前置F3".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let n1_cyclic = ProxyNode {
+            id: "n1".to_string(),
+            name: "落地N1".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "g1".to_string(),
+            }),
+            ..Default::default()
+        };
+        let g1_cyclic = MultiGroup {
+            id: "g1".to_string(),
+            name: "前置组G1".to_string(),
+            member_node_ids: vec!["f1".to_string()],
+            fallback_pool_id: Some("g2".to_string()),
+            ..Default::default()
+        };
+        let g2_cyclic = MultiGroup {
+            id: "g2".to_string(),
+            name: "兜底组G2".to_string(),
+            member_node_ids: vec!["n1".to_string()],
+            ..Default::default()
+        };
+
+        // Case 1: N1 -chain-> G1 -fallback-> G2 -member-> N1 must be rejected by validate_full_chain_graph,
+        // validate_chain_dialer_bindings, and validate_group_chain_safety (editing either G1 or G2).
+        let cyclic_nodes = vec![f1.clone(), n1_cyclic.clone()];
+        let cyclic_groups = vec![g1_cyclic.clone(), g2_cyclic.clone()];
+        let empty_overrides = HashMap::new();
+        let err = validate_full_chain_graph(&cyclic_nodes, &cyclic_groups, &empty_overrides, None)
+            .expect_err("N1 -> G1 -fallback-> G2 -> N1 must be rejected");
+        assert!(err.contains("循环"), "unexpected error: {err}");
+
+        let n1_unbound = ProxyNode {
+            chain_dialer: None,
+            ..n1_cyclic.clone()
+        };
+        assert!(
+            validate_chain_dialer_bindings(
+                &[f1.clone(), n1_unbound],
+                &cyclic_groups,
+                &["n1".to_string()],
+                Some(&ChainDialerTarget::Group {
+                    group_id: "g1".to_string()
+                }),
+            )
+            .is_err()
+        );
+        let g2_clean_before = MultiGroup {
+            member_node_ids: vec!["f2".to_string()],
+            ..g2_cyclic.clone()
+        };
+        assert!(
+            validate_group_chain_safety(
+                &[f1.clone(), f2.clone(), n1_cyclic.clone()],
+                &[g1_cyclic.clone(), g2_clean_before],
+                &g2_cyclic,
+            )
+            .is_err(),
+            "adding N1 into fallback pool G2 must be rejected as a cross-layer cycle"
+        );
+
+        // Case 2: Valid 2-hop chain (N2 -> N1 -> G1) whose upstream relay group G1 has an acyclic
+        // fallback_pool_id (G1 -fallback-> G2) must remain allowed without counting fallback as an extra hop.
+        let n2_two_hop = ProxyNode {
+            id: "n2".to_string(),
+            name: "二跳落地N2".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Node {
+                node_id: "n1".to_string(),
+            }),
+            ..Default::default()
+        };
+        let unrelated_chained_in_g2 = ProxyNode {
+            id: "l-other".to_string(),
+            name: "无关链式节点".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Node {
+                node_id: "f3".to_string(),
+            }),
+            ..Default::default()
+        };
+        let g2_acyclic = MultiGroup {
+            id: "g2".to_string(),
+            name: "兜底组G2".to_string(),
+            member_node_ids: vec!["f2".to_string(), "l-other".to_string()],
+            ..Default::default()
+        };
+        let valid_nodes = vec![f1, f2, f3, n1_cyclic, n2_two_hop, unrelated_chained_in_g2];
+        let valid_groups = vec![g1_cyclic.clone(), g2_acyclic];
+        assert!(
+            validate_full_chain_graph(&valid_nodes, &valid_groups, &empty_overrides, None).is_ok(),
+            "valid 2-hop chain with acyclic fallback_pool_id must pass"
+        );
+        assert!(
+            validate_chain_dialer_bindings(
+                &valid_nodes,
+                &valid_groups,
+                &["n2".to_string()],
+                Some(&ChainDialerTarget::Node {
+                    node_id: "n1".to_string()
+                }),
+            )
+            .is_ok()
+        );
+        assert!(validate_group_chain_safety(&valid_nodes, &valid_groups, &g1_cyclic).is_ok());
+    }
+
+    #[test]
+    fn validate_chain_graph_rejects_dynamic_pool_active_node_fallback_cycle() {
+        let relay = ProxyNode {
+            id: "relay-1".to_string(),
+            name: "前置节点".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let landing_unbound = ProxyNode {
+            id: "landing-1".to_string(),
+            name: "落地节点".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let landing_bound = ProxyNode {
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "front-pool".to_string(),
+            }),
+            ..landing_unbound.clone()
+        };
+        let front_pool = MultiGroup {
+            id: "front-pool".to_string(),
+            name: "前置中继组".to_string(),
+            member_node_ids: vec!["relay-1".to_string()],
+            fallback_pool_id: Some("dyn-pool".to_string()),
+            ..Default::default()
+        };
+        let dyn_pool_with_active = MultiGroup {
+            id: "dyn-pool".to_string(),
+            name: "动态条件池".to_string(),
+            mode: crate::models::MultiGroupMode::ConditionalPool,
+            member_node_ids: Vec::new(),
+            active_node_id: Some("landing-1".to_string()),
+            ..Default::default()
+        };
+        let dyn_pool_empty_active = MultiGroup {
+            active_node_id: None,
+            ..dyn_pool_with_active.clone()
+        };
+
+        // Binding landing-1 -> front-pool while fallback dynamic pool's active_node_id is landing-1
+        // must be rejected as a cross-layer cycle.
+        let err = validate_chain_dialer_bindings(
+            &[relay.clone(), landing_unbound],
+            &[front_pool.clone(), dyn_pool_with_active.clone()],
+            &["landing-1".to_string()],
+            Some(&ChainDialerTarget::Group {
+                group_id: "front-pool".to_string(),
+            }),
+        )
+        .expect_err("dynamic pool active_node_id fallback cycle must be rejected");
+        assert!(err.contains("循环"), "unexpected error: {err}");
+
+        // Switching dyn-pool's active_node_id to an already-bound landing-1 must also be rejected.
+        let group_err = validate_group_chain_safety(
+            &[relay, landing_bound],
+            &[front_pool, dyn_pool_empty_active],
+            &dyn_pool_with_active,
+        )
+        .expect_err("updating dynamic pool active_node_id into cycle must be rejected");
+        assert!(group_err.contains("循环"), "unexpected error: {group_err}");
     }
 
     #[test]

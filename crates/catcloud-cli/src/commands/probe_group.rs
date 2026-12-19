@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use catcloud_core::config;
+use catcloud_core::error::CatError;
 use catcloud_core::core_adapter::config_compiler::{
     CompileInput, cascade_group_name_change_in_global_rules, compile_mihomo_config_with_tun_excludes,
 };
@@ -1409,6 +1410,107 @@ fn resolve_compiled_switch_targets(
     (compiled_group, compiled_node)
 }
 
+struct GroupSwitchPlan {
+    group: MultiGroup,
+    all_groups: Vec<MultiGroup>,
+    nodes: Vec<ProxyNode>,
+    relays: Vec<PreAccelRelay>,
+    previous_node_id: Option<String>,
+    active_node_id: String,
+}
+
+fn select_and_persist_group_switch(
+    db: &Storage,
+    group_id: &str,
+    node: Option<&str>,
+) -> Result<GroupSwitchPlan> {
+    let plan = db.with_savepoint("cli_group_switch", |_| {
+        let mut group = db
+            .get_multi_group(group_id)?
+            .ok_or_else(|| CatError::NotFound(format!("multi-group `{group_id}` not found")))?;
+        let all_groups = db.list_multi_groups()?;
+        let nodes = db.list_nodes()?;
+        let relays = db.list_preaccel_relays(false)?;
+        let previous_node_id = group.active_node_id.clone();
+
+        let next_id = if let Some(explicit) = node {
+            if !nodes.iter().any(|n| n.id == explicit && n.enabled) {
+                return Err(CatError::Validation(format!(
+                    "node `{explicit}` not found or disabled"
+                )));
+            }
+            let mut candidate_group = group.clone();
+            candidate_group.active_node_id = Some(explicit.to_string());
+            if let Err(err) = validate_group_chain_safety(&nodes, &all_groups, &candidate_group) {
+                return Err(CatError::Validation(format!(
+                    "切换分组「{}」到节点「{}」未通过链式安全校验，已拒绝写入：{err}",
+                    group.id, explicit
+                )));
+            }
+            explicit.to_string()
+        } else {
+            let pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
+                nodes.iter().filter(|n| n.enabled).collect()
+            } else {
+                nodes
+                    .iter()
+                    .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
+                    .collect()
+            };
+            if pool.is_empty() {
+                return Err(CatError::Validation(
+                    "no enabled candidate nodes available".to_string(),
+                ));
+            }
+            let cur = group
+                .active_node_id
+                .as_deref()
+                .and_then(|id| pool.iter().position(|n| n.id == id))
+                .unwrap_or(pool.len() - 1);
+            let mut chosen: Option<String> = None;
+            let mut last_chain_err: Option<String> = None;
+            for offset in 1..=pool.len() {
+                let cand = pool[(cur + offset) % pool.len()];
+                let mut candidate_group = group.clone();
+                candidate_group.active_node_id = Some(cand.id.clone());
+                match validate_group_chain_safety(&nodes, &all_groups, &candidate_group) {
+                    Ok(()) => {
+                        chosen = Some(cand.id.clone());
+                        break;
+                    }
+                    Err(err) => {
+                        last_chain_err = Some(err);
+                    }
+                }
+            }
+            match chosen {
+                Some(id) => id,
+                None => {
+                    let detail = last_chain_err.unwrap_or_else(|| {
+                        "所有候选节点均会引入链式循环或违反安全约束".to_string()
+                    });
+                    return Err(CatError::Validation(format!(
+                        "分组「{}」无可切换的合法无环候选节点，未修改当前配置：{detail}",
+                        group.id
+                    )));
+                }
+            }
+        };
+
+        group.active_node_id = Some(next_id.clone());
+        db.upsert_multi_group_with_backfill_scope(&group, Some(&HashSet::new()))?;
+        Ok(GroupSwitchPlan {
+            group,
+            all_groups,
+            nodes,
+            relays,
+            previous_node_id,
+            active_node_id: next_id,
+        })
+    })?;
+    Ok(plan)
+}
+
 pub(super) async fn handle_group(
     paths: &AppPaths,
     as_json: bool,
@@ -1434,45 +1536,20 @@ pub(super) async fn handle_group(
 
         GroupCommand::Switch { group_id, node } => {
             let db = open_storage(paths)?;
-            let mut group = db
-                .get_multi_group(&group_id)?
-                .with_context(|| format!("multi-group `{group_id}` not found"))?;
-            let all_groups = db.list_multi_groups()?;
-            let nodes = db.list_nodes()?;
-            let relays = db.list_preaccel_relays(false)?;
-            let next_id = if let Some(explicit) = node {
-                if !nodes.iter().any(|n| n.id == explicit && n.enabled) {
-                    anyhow::bail!("node `{explicit}` not found or disabled");
-                }
-                explicit
-            } else {
-                let pool: Vec<&catcloud_core::models::ProxyNode> = if group.member_node_ids.is_empty() {
-                    nodes.iter().filter(|n| n.enabled).collect()
-                } else {
-                    nodes
-                        .iter()
-                        .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
-                        .collect()
-                };
-                if pool.is_empty() {
-                    anyhow::bail!("no enabled candidate nodes available");
-                }
-                let cur = group
-                    .active_node_id
-                    .as_deref()
-                    .and_then(|id| pool.iter().position(|n| n.id == id))
-                    .unwrap_or(pool.len() - 1);
-                pool[(cur + 1) % pool.len()].id.clone()
-            };
-            let prev = group.active_node_id.clone();
+            let GroupSwitchPlan {
+                group,
+                all_groups,
+                nodes,
+                relays,
+                previous_node_id: prev,
+                active_node_id: next_id,
+            } = select_and_persist_group_switch(&db, &group_id, node.as_deref())?;
+            drop(db);
             let supports_select_controller = matches!(
                 group.mode,
                 MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
             );
             let force_close_old = matches!(group.switch_mode, SwitchMode::ForceCloseOld);
-            group.active_node_id = Some(next_id.clone());
-            db.upsert_multi_group(&group)?;
-            drop(db);
             let (controller_switched, closed_connections) = if supports_select_controller {
                 let (compiled_group_name, compiled_node_name) = resolve_compiled_switch_targets(
                     paths,
@@ -1904,10 +1981,7 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
         }
     };
 
-    let all_nodes = db.list_nodes()?;
-    let all_groups = db.list_multi_groups()?;
-    validate_group_chain_safety(&all_nodes, &all_groups, &group).map_err(anyhow::Error::msg)?;
-    db.upsert_multi_group(&group)?;
+    db.upsert_multi_group_checked_with_backfill_scope(&group, None)?;
     drop(db);
 
     let mut cascaded_global_rules = 0usize;
@@ -2004,10 +2078,7 @@ pub(super) fn execute_group_members(paths: &AppPaths, args: GroupMembersArgs) ->
         }
     }
 
-    let all_nodes = db.list_nodes()?;
-    let all_groups = db.list_multi_groups()?;
-    validate_group_chain_safety(&all_nodes, &all_groups, &group).map_err(anyhow::Error::msg)?;
-    db.upsert_multi_group(&group)?;
+    db.upsert_multi_group_checked_with_backfill_scope(&group, None)?;
     drop(db);
     let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
     let out = json!({
@@ -2072,7 +2143,7 @@ pub(super) fn execute_group_policy(paths: &AppPaths, args: GroupPolicyArgs) -> R
     if let Some(indep) = args.independent_routing {
         group.independent_routing = indep;
     }
-    db.upsert_multi_group(&group)?;
+    db.upsert_multi_group_checked_with_backfill_scope(&group, Some(&HashSet::new()))?;
     drop(db);
     let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
     let out = json!({
@@ -2903,6 +2974,103 @@ mod tests {
         assert!(runtime_stage_severity("cooldown_s2") > runtime_stage_severity("degraded"));
         assert!(runtime_stage_severity("storm_cooldown") > runtime_stage_severity("cooldown_s2"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_group_switch_blocks_dynamic_pool_active_node_fallback_cycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-group-switch-cycle-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-1".to_string(),
+            name: "Sub 1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Ordering in `list_nodes()` is `sub_id, region_code, multiplier, name`:
+        // 01-Front (`front-1`) -> 02-Landing (`landing-1`) -> 03-Safe (`safe-1`).
+        let mut front = make_node("front-1", "198.51.100.1");
+        front.name = "01-Front".to_string();
+        let mut landing = make_node("landing-1", "203.0.113.2");
+        landing.name = "02-Landing".to_string();
+        landing.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "front-pool".to_string(),
+        });
+        let mut safe = make_node("safe-1", "198.51.100.3");
+        safe.name = "03-Safe".to_string();
+        db.upsert_node(&front).unwrap();
+        db.upsert_node(&landing).unwrap();
+        db.upsert_node(&safe).unwrap();
+
+        // Cycle topology: `landing-1 -> front-pool -fallback-> dyn-pool -> landing-1`.
+        db.upsert_multi_group(&MultiGroup {
+            id: "front-pool".to_string(),
+            name: "Front-Pool".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["front-1".to_string()],
+            active_node_id: Some("front-1".to_string()),
+            fallback_pool_id: Some("dyn-pool".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_multi_group(&MultiGroup {
+            id: "dyn-pool".to_string(),
+            name: "Dyn-Pool".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            active_node_id: Some("front-1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Explicit `--node landing-1` MUST be rejected without mutating SQLite.
+        let explicit_err = select_and_persist_group_switch(&db, "dyn-pool", Some("landing-1"))
+            .err()
+            .expect("explicit switch closing dynamic-pool fallback cycle must fail");
+        assert!(
+            explicit_err.to_string().contains("循环依赖") || explicit_err.to_string().contains("安全校验"),
+            "unexpected error: {explicit_err}"
+        );
+        assert_eq!(
+            db.get_multi_group("dyn-pool").unwrap().unwrap().active_node_id.as_deref(),
+            Some("front-1"),
+            "rejected explicit switch must not persist cyclic active_node_id"
+        );
+
+        // 2. Round-robin (`node = None`) from `front-1` MUST skip cyclic `landing-1` and land on `safe-1`.
+        let rotated = select_and_persist_group_switch(&db, "dyn-pool", None)
+            .expect("round-robin should skip cyclic candidate and choose safe-1");
+        assert_eq!(rotated.active_node_id, "safe-1");
+        assert_eq!(
+            db.get_multi_group("dyn-pool").unwrap().unwrap().active_node_id.as_deref(),
+            Some("safe-1")
+        );
+
+        // 3. When every enabled candidate would form a cycle, round-robin MUST fail without mutating SQLite.
+        front.enabled = false;
+        safe.enabled = false;
+        db.upsert_node(&front).unwrap();
+        db.upsert_node(&safe).unwrap();
+        let all_bad_err = select_and_persist_group_switch(&db, "dyn-pool", None)
+            .err()
+            .expect("round-robin with no acyclic candidates must fail");
+        assert!(
+            all_bad_err.to_string().contains("合法无环候选"),
+            "unexpected error: {all_bad_err}"
+        );
+        assert_eq!(
+            db.get_multi_group("dyn-pool").unwrap().unwrap().active_node_id.as_deref(),
+            Some("safe-1"),
+            "failed round-robin must preserve previous active_node_id"
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

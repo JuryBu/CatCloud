@@ -7,7 +7,7 @@ use catcloud_core::core_adapter::config_compiler::{
 use catcloud_core::core_adapter::mihomo::{ChainLandingEndpoint, ChainRelayTeardownScope};
 use catcloud_core::models::{
     AppConfig, ChainDialerTarget, MultiGroup, MultiGroupMode, MultiGroupState, OverrideMode,
-    ProxyNode, RouteTargetMode,
+    ProxyNode, RouteTargetMode, validate_group_chain_safety,
 };
 use tauri::{AppHandle, Manager};
 
@@ -306,6 +306,17 @@ fn plan_chain_switch(
     {
         return Err("ACTIVE_NODE_CHANGED: 前置分组记录与当前核心选择不一致".to_string());
     }
+    let mut candidate_group = group.clone();
+    candidate_group.active_node_id = Some(new_id.to_owned());
+    if let Err(err) = validate_group_chain_safety(&nodes, &groups, &candidate_group) {
+        tracing::warn!(
+            group_id = %group_id,
+            requested_node_id = %new_id,
+            error = %err,
+            "前置选择未通过链式安全校验，已中止热切"
+        );
+        return Err(format!("前置选择未通过链式安全校验：{err}"));
+    }
 
     let dependent_ids = topology
         .chain_group_dependents
@@ -398,7 +409,15 @@ fn persist_chain_selection(
             &group.state,
             group.escalated_since.as_deref(),
         )
-        .map_err(|_| "无法保存已确认的前置选择".to_string())?;
+        .map_err(|err| {
+            tracing::warn!(
+                group_id = %group_id,
+                requested_node_id = %pending.requested,
+                error = %err,
+                "保存已确认的前置选择未通过链式安全校验或写库失败"
+            );
+            format!("无法保存已确认的前置选择：{err}")
+        })?;
     saved
         .then_some(())
         .ok_or_else(|| "前置分组已不存在".to_string())

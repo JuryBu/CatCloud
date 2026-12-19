@@ -543,8 +543,22 @@ pub(super) async fn reconcile_live_group_active_nodes(
             if let Ok(Some(mut stored_group)) = db.get_multi_group(&group.id) {
                 if stored_group.active_node_id.as_deref() == expected_db_id {
                     stored_group.active_node_id = Some(live_node.id.clone());
-                    if db.upsert_multi_group(&stored_group).is_ok() {
-                        db_synced = true;
+                    match db.upsert_multi_group_checked_with_backfill_scope(
+                        &stored_group,
+                        Some(&HashSet::new()),
+                    ) {
+                        Ok(()) => {
+                            db_synced = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                group_id = %group.id,
+                                group_name = %compiled_group_name,
+                                live_node_id = %live_node.id,
+                                error = %err,
+                                "保号守卫同步实时内核出口未通过链式安全校验或写库失败，已跳过落盘"
+                            );
+                        }
                     }
                 }
             }

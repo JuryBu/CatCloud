@@ -2,9 +2,9 @@ use super::LegacyChainBackfillReport;
 use crate::error::{CatError, CatResult};
 use crate::models::{
     CHAIN_DIALER_CLEARED_SENTINEL, ChainDialerTarget, ChainResolutionIndex, DynamicFilterSpec,
-    FallbackPolicy, LegacyDialerResolveResult, MultiGroup, MultiGroupMode, MultiGroupState,
-    NodeSummary, PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord, ProxyNode,
-    SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
+    FallbackPolicy, LOCAL_CHAIN_CLONES_SUB_ID, LegacyDialerResolveResult, MultiGroup,
+    MultiGroupMode, MultiGroupState, NodeSummary, PreAccelRelay, ProbeDefinition, ProbeKind,
+    ProbeResultRecord, ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
     is_custom_legacy_dialer_proxy_name, strip_raw_dialer_proxy_keys,
     validate_chain_dialer_bindings,
 };
@@ -829,7 +829,7 @@ pub(super) fn bool_to_int(v: bool) -> i64 {
 }
 
 pub(super) fn load_nodes_for_subscription_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     sub_id: &str,
 ) -> CatResult<Vec<ProxyNode>> {
     let mut stmt = tx.prepare(
@@ -851,7 +851,7 @@ pub(super) fn load_nodes_for_subscription_in_tx(
 }
 
 pub(super) fn load_foreign_node_ids_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     sub_id: &str,
 ) -> CatResult<HashSet<String>> {
     let mut stmt = tx.prepare("SELECT id FROM nodes WHERE sub_id != ?1")?;
@@ -891,7 +891,7 @@ pub(super) fn allocate_unique_node_id(
 /// whenever `to_node_id` lacks a result for that `probe_id` or `from_node_id`'s latest
 /// `tested_at` timestamp is strictly newer.
 pub(super) fn migrate_newer_probe_results_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     from_node_id: &str,
     to_node_id: &str,
 ) -> CatResult<()> {
@@ -982,7 +982,7 @@ pub(super) fn migrate_newer_probe_results_in_tx(
 }
 
 pub(super) fn load_node_ids_for_subscription_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     sub_id: &str,
 ) -> CatResult<HashSet<String>> {
     let mut stmt = tx.prepare("SELECT id FROM nodes WHERE sub_id = ?1")?;
@@ -994,7 +994,7 @@ pub(super) fn load_node_ids_for_subscription_in_tx(
     Ok(ids)
 }
 
-pub(super) fn load_all_node_ids_in_tx(tx: &Transaction<'_>) -> CatResult<HashSet<String>> {
+pub(super) fn load_all_node_ids_in_tx(tx: &Connection) -> CatResult<HashSet<String>> {
     let mut stmt = tx.prepare("SELECT id FROM nodes")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut ids = HashSet::new();
@@ -1004,8 +1004,47 @@ pub(super) fn load_all_node_ids_in_tx(tx: &Transaction<'_>) -> CatResult<HashSet
     Ok(ids)
 }
 
+pub(super) fn load_all_nodes_in_tx(tx: &Connection) -> CatResult<Vec<ProxyNode>> {
+    let mut stmt = tx.prepare(
+        "
+        SELECT id, sub_id, name, protocol, server, port, raw_json,
+               region_code, multiplier, is_443_native, preaccel_eligible,
+               preaccel_override, tags_json, enabled, entry_is_cn, chain_dialer_target
+        FROM nodes
+        ORDER BY id ASC
+        ",
+    )?;
+    let rows = stmt.query_map([], row_to_node)?;
+    let mut nodes = Vec::new();
+    for row in rows {
+        nodes.push(row?);
+    }
+    Ok(nodes)
+}
+
+pub(super) fn load_all_multi_groups_in_tx(tx: &Connection) -> CatResult<Vec<MultiGroup>> {
+    let mut stmt = tx.prepare(
+        "
+        SELECT id, name, mode, match_rules_json, member_node_ids_json,
+               dynamic_filter_json, primary_probe_id, hard_gates_json,
+               trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
+               escalated_since, recover_probe_interval_sec, switch_mode,
+               cooldown_sec, hysteresis_pct, active_node_id, state,
+               independent_routing
+        FROM multi_groups
+        ORDER BY id ASC
+        ",
+    )?;
+    let rows = stmt.query_map([], row_to_multi_group)?;
+    let mut groups = Vec::new();
+    for row in rows {
+        groups.push(row?);
+    }
+    Ok(groups)
+}
+
 pub(super) fn remap_multi_groups_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     id_remap: &HashMap<String, String>,
     removed_unmapped_ids: &HashSet<String>,
     sub_id_replace: Option<(&str, &str)>,
@@ -1031,11 +1070,15 @@ pub(super) fn remap_multi_groups_in_tx(
         }
     }
 
+    let mut remapped_group_ids: HashSet<String> = HashSet::new();
+
     for group in groups {
+        let mut hit_id_remap = false;
         let mut new_members = Vec::with_capacity(group.member_node_ids.len());
         let mut seen_members: HashSet<String> = HashSet::with_capacity(group.member_node_ids.len());
         for mid in &group.member_node_ids {
             let resolved = if let Some(mapped) = id_remap.get(mid) {
+                hit_id_remap = true;
                 mapped.as_str()
             } else if removed_unmapped_ids.contains(mid) {
                 continue;
@@ -1055,6 +1098,7 @@ pub(super) fn remap_multi_groups_in_tx(
         let new_active = match group.active_node_id.as_deref() {
             Some(cur) => {
                 let candidate = if let Some(mapped) = id_remap.get(cur) {
+                    hit_id_remap = true;
                     Some(mapped.as_str())
                 } else if removed_unmapped_ids.contains(cur) {
                     None
@@ -1086,10 +1130,9 @@ pub(super) fn remap_multi_groups_in_tx(
             }
         }
 
-        if new_members != group.member_node_ids
-            || new_active != group.active_node_id
-            || new_dynamic_filter != group.dynamic_filter
-        {
+        let members_or_active_changed =
+            new_members != group.member_node_ids || new_active != group.active_node_id;
+        if members_or_active_changed || new_dynamic_filter != group.dynamic_filter {
             let member_json = serde_json::to_string(&new_members)?;
             let df_json = new_dynamic_filter
                 .as_ref()
@@ -1105,10 +1148,59 @@ pub(super) fn remap_multi_groups_in_tx(
                 ",
                 params![group.id, member_json, new_active, df_json],
             )?;
+            if hit_id_remap && members_or_active_changed {
+                remapped_group_ids.insert(group.id.clone());
+            }
+        }
+    }
+
+    if !remapped_group_ids.is_empty() {
+        let all_nodes = load_all_nodes_in_tx(tx)?;
+        let all_groups = load_all_multi_groups_in_tx(tx)?;
+        for grp in &all_groups {
+            if remapped_group_ids.contains(&grp.id) {
+                if let Err(detail) =
+                    crate::models::validate_group_chain_safety(&all_nodes, &all_groups, grp)
+                {
+                    tracing::warn!(
+                        group_id = %grp.id,
+                        detail = %detail,
+                        "remap_multi_groups_in_tx 终态图安全校验未通过，触发事务原子回滚"
+                    );
+                    return Err(CatError::Validation(format!(
+                        "订阅节点合并/重映射后将导致多选组链式安全校验失败，已自动回滚本次变更：{detail}"
+                    )));
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Load ordinary locked subscription IDs (`nodes_locked != 0`), explicitly excluding the managed
+/// `LOCAL_CHAIN_CLONES_SUB_ID` local chain-clones bucket which remains eligible for automated
+/// chain reference maintenance.
+pub(super) fn load_locked_ordinary_sub_ids_in_tx(tx: &Connection) -> CatResult<HashSet<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM subscriptions WHERE nodes_locked != 0 AND id != ?1",
+    )?;
+    let rows = stmt.query_map(params![LOCAL_CHAIN_CLONES_SUB_ID], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut locked_ids = HashSet::new();
+    for row in rows {
+        locked_ids.insert(row?);
+    }
+    Ok(locked_ids)
+}
+
+/// Detailed outcome returned by [`reconcile_chain_dialer_on_node_changes_detailed_in_tx`].
+pub(super) struct ReconcileChainDialerOutcome {
+    pub changed: usize,
+    pub preserved_broken_landings: Vec<String>,
+    pub rewritten_node_ids: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Reconcile `nodes.chain_dialer_target` references inside an active transaction after node ID
@@ -1118,6 +1210,8 @@ pub(super) fn remap_multi_groups_in_tx(
 /// - Remaps `"node:<old_id>"` to `"node:<new_id>"` in one step, clearing to `NULL` whenever the
 ///   target row itself has `id = new_id` (preventing `node -> self` self-loops).
 /// - Clears `"node:<old_id>"` to `NULL` for every unmapped removed node ID.
+/// - Strictly refuses any cross-table `UPDATE nodes` on locked ordinary subscriptions
+///   (`nodes_locked != 0 AND id != LOCAL_CHAIN_CLONES_SUB_ID`), preserving those rows verbatim.
 pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
     tx: &Connection,
     id_remap: &HashMap<String, String>,
@@ -1133,15 +1227,60 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
 /// single-node upstream (`node:<old_id>`) keep their `chain_dialer_target` intact instead of
 /// silently falling back to `NULL` (direct), and their node IDs are returned so callers can alert
 /// the user to re-select a relay hop. Fingerprint remaps (`id_remap`) still auto-heal seamlessly
-/// and self-loops are still cleared.
+/// and self-loops are still cleared. Locked ordinary subscription rows are never mutated.
 pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
     tx: &Connection,
     id_remap: &HashMap<String, String>,
     removed_ids: &HashSet<String>,
     preserve_broken_node_refs: bool,
 ) -> CatResult<(usize, Vec<String>)> {
+    let outcome = reconcile_chain_dialer_on_node_changes_detailed_in_tx(
+        tx,
+        id_remap,
+        removed_ids,
+        preserve_broken_node_refs,
+    )?;
+    Ok((outcome.changed, outcome.preserved_broken_landings))
+}
+
+/// Detailed policy-aware variant of [`reconcile_chain_dialer_on_node_changes_in_tx`] that also
+/// returns human-readable warnings when locked ordinary subscription nodes depend on removed or
+/// remapped upstreams and were preserved verbatim instead of being implicitly rewritten.
+pub(super) fn reconcile_chain_dialer_on_node_changes_detailed_in_tx(
+    tx: &Connection,
+    id_remap: &HashMap<String, String>,
+    removed_ids: &HashSet<String>,
+    preserve_broken_node_refs: bool,
+) -> CatResult<ReconcileChainDialerOutcome> {
+    reconcile_chain_dialer_on_node_changes_detailed_with_readonly_in_tx(
+        tx,
+        id_remap,
+        removed_ids,
+        preserve_broken_node_refs,
+        None,
+    )
+}
+
+/// Readonly-protected variant of [`reconcile_chain_dialer_on_node_changes_detailed_in_tx`].
+///
+/// Any node whose `id` is listed in `protected_readonly_ids` enjoys the exact same hard
+/// read-only protection as a locked ordinary subscription row: zero `UPDATE nodes`, zero
+/// `chain_dialer_target` rewrite, zero `raw_json` stripping, and zero `updated_at` bump, with a
+/// clear Chinese warning emitted whenever its upstream is removed or remapped.
+pub(super) fn reconcile_chain_dialer_on_node_changes_detailed_with_readonly_in_tx(
+    tx: &Connection,
+    id_remap: &HashMap<String, String>,
+    removed_ids: &HashSet<String>,
+    preserve_broken_node_refs: bool,
+    protected_readonly_ids: Option<&HashSet<String>>,
+) -> CatResult<ReconcileChainDialerOutcome> {
     if id_remap.is_empty() && removed_ids.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok(ReconcileChainDialerOutcome {
+            changed: 0,
+            preserved_broken_landings: Vec::new(),
+            rewritten_node_ids: Vec::new(),
+            warnings: Vec::new(),
+        });
     }
 
     let normalized_remap: HashMap<&str, &str> = id_remap
@@ -1163,33 +1302,112 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
         .filter(|id| !id.is_empty())
         .collect();
     if normalized_remap.is_empty() && normalized_removed.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok(ReconcileChainDialerOutcome {
+            changed: 0,
+            preserved_broken_landings: Vec::new(),
+            rewritten_node_ids: Vec::new(),
+            warnings: Vec::new(),
+        });
     }
 
-    let mut bindings: Vec<(String, String)> = Vec::new();
+    let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+    let readonly_ids: HashSet<&str> = protected_readonly_ids
+        .into_iter()
+        .flat_map(|set| set.iter())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let mut bindings: Vec<(String, String, String, String)> = Vec::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT id, chain_dialer_target FROM nodes WHERE chain_dialer_target LIKE 'node:%'",
+            "SELECT id, sub_id, name, chain_dialer_target FROM nodes WHERE chain_dialer_target LIKE 'node:%'",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         })?;
         for row in rows {
             bindings.push(row?);
         }
     }
     if bindings.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok(ReconcileChainDialerOutcome {
+            changed: 0,
+            preserved_broken_landings: Vec::new(),
+            rewritten_node_ids: Vec::new(),
+            warnings: Vec::new(),
+        });
     }
 
     let mut updates: Vec<(String, Option<String>)> = Vec::new();
     let mut preserved_broken_landings: Vec<String> = Vec::new();
-    for (row_id, raw_target) in bindings {
+    let mut warnings: Vec<String> = Vec::new();
+    for (row_id, sub_id, node_name, raw_target) in bindings {
         let Some(raw_old_target) = raw_target.strip_prefix("node:") else {
             continue;
         };
         let old_target_id = raw_old_target.trim();
         if old_target_id.is_empty() {
+            continue;
+        }
+
+        let is_locked_sub = locked_sub_ids.contains(&sub_id);
+        let is_readonly_node = readonly_ids.contains(row_id.trim());
+        if is_locked_sub || is_readonly_node {
+            let label = if node_name.trim().is_empty() {
+                row_id.as_str()
+            } else {
+                node_name.trim()
+            };
+            if normalized_removed.contains(old_target_id) {
+                preserved_broken_landings.push(row_id.clone());
+                let msg = if is_locked_sub {
+                    format!(
+                        "已锁定订阅「{sub_id}」中的链式节点「{label}」依赖的上游节点（{old_target_id}）已被移除，已按锁定保护原样保留该节点配置（未降级为直连），请手动调整其前置绑定"
+                    )
+                } else {
+                    format!(
+                        "受只读保护的链式节点「{label}」依赖的上游节点（{old_target_id}）已被移除，已按只读保护原样保留该节点配置（未降级为直连），请手动调整其前置绑定"
+                    )
+                };
+                tracing::warn!(
+                    node_id = %row_id,
+                    sub_id = %sub_id,
+                    removed_upstream_id = %old_target_id,
+                    locked_sub = is_locked_sub,
+                    readonly_protected = is_readonly_node,
+                    "{msg}"
+                );
+                warnings.push(msg);
+            } else if let Some(&new_target_id) = normalized_remap.get(old_target_id) {
+                if new_target_id != old_target_id {
+                    let msg = if is_locked_sub {
+                        format!(
+                            "已锁定订阅「{sub_id}」中的链式节点「{label}」引用的上游节点已重映射（{old_target_id} -> {new_target_id}），已按锁定保护原样保留该锁定行（未自动改写），请按需手动更新前置绑定"
+                        )
+                    } else {
+                        format!(
+                            "受只读保护的链式节点「{label}」引用的上游节点已重映射（{old_target_id} -> {new_target_id}），已按只读保护原样保留该节点原行（未自动改写），请按需手动更新前置绑定"
+                        )
+                    };
+                    tracing::warn!(
+                        node_id = %row_id,
+                        sub_id = %sub_id,
+                        old_upstream_id = %old_target_id,
+                        new_upstream_id = %new_target_id,
+                        locked_sub = is_locked_sub,
+                        readonly_protected = is_readonly_node,
+                        "{msg}"
+                    );
+                    warnings.push(msg);
+                }
+            }
             continue;
         }
 
@@ -1225,11 +1443,17 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
     preserved_broken_landings.dedup();
 
     if updates.is_empty() {
-        return Ok((0, preserved_broken_landings));
+        return Ok(ReconcileChainDialerOutcome {
+            changed: 0,
+            preserved_broken_landings,
+            rewritten_node_ids: Vec::new(),
+            warnings,
+        });
     }
 
     let mut changed = 0usize;
     let mut cleared_ids: Vec<String> = Vec::new();
+    let mut rewritten_node_ids: Vec<String> = Vec::new();
     {
         let mut update_stmt = tx.prepare(
             "
@@ -1242,15 +1466,65 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
         for (row_id, new_val) in updates {
             if new_val.is_none() {
                 cleared_ids.push(row_id.clone());
+            } else {
+                rewritten_node_ids.push(row_id.clone());
             }
             changed += update_stmt.execute(params![new_val, row_id])?;
         }
     }
     if !cleared_ids.is_empty() {
-        let _ = strip_raw_dialer_proxy_in_tx(tx, &cleared_ids)?;
+        let _ = strip_raw_dialer_proxy_with_readonly_in_tx(
+            tx,
+            &cleared_ids,
+            protected_readonly_ids,
+        )?;
     }
 
-    Ok((changed, preserved_broken_landings))
+    Ok(ReconcileChainDialerOutcome {
+        changed,
+        preserved_broken_landings,
+        rewritten_node_ids,
+        warnings,
+    })
+}
+
+/// Validate chain-dialer graph safety inside the active savepoint for all nodes whose
+/// `chain_dialer_target` was newly rewritten (via `id_remap` reconciliation) or inherited during
+/// subscription merge/replacement, rejecting newly introduced cycles or hop-limit violations
+/// without rejecting unrelated pre-existing legacy rows.
+pub(super) fn validate_remapped_chain_nodes_in_tx(
+    tx: &Connection,
+    touched_node_ids: &HashSet<String>,
+) -> CatResult<()> {
+    if touched_node_ids.is_empty() {
+        return Ok(());
+    }
+    let all_nodes = load_all_nodes_in_tx(tx)?;
+    let all_groups = load_all_multi_groups_in_tx(tx)?;
+    for node in &all_nodes {
+        if !touched_node_ids.contains(&node.id) {
+            continue;
+        }
+        let Some(ref target) = node.chain_dialer else {
+            continue;
+        };
+        if let Err(detail) = crate::models::validate_chain_dialer_bindings(
+            &all_nodes,
+            &all_groups,
+            std::slice::from_ref(&node.id),
+            Some(target),
+        ) {
+            tracing::warn!(
+                node_id = %node.id,
+                detail = %detail,
+                "订阅节点合并/重映射后链式重定向或继承校验未通过，触发事务原子回滚"
+            );
+            return Err(CatError::Validation(format!(
+                "订阅节点合并/重映射后将导致链式代理校验失败，已自动回滚本次变更：{detail}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Clear any dangling, malformed, or self-looping `nodes.chain_dialer_target` entries in place
@@ -1264,27 +1538,71 @@ pub(super) fn clear_dangling_chain_dialers_in_tx(tx: &Connection) -> CatResult<u
 /// Policy-aware variant of [`clear_dangling_chain_dialers_in_tx`].
 ///
 /// Always clears malformed targets, `node -> self` self-loops, missing groups, and
-/// `node -> group -> node` membership loops. When `preserve_dangling_node_refs` is `true`,
-/// dangling `node:<missing_id>` targets are preserved intact so user chain intent is never
-/// silently degraded to direct connections during upstream subscription refreshes.
+/// `node -> group -> node` membership loops on unlocked subscriptions and the dedicated
+/// `LOCAL_CHAIN_CLONES_SUB_ID` bucket. Locked ordinary subscriptions are never implicitly
+/// mutated across tables. When `preserve_dangling_node_refs` is `true`, dangling
+/// `node:<missing_id>` targets are preserved intact so user chain intent is never silently
+/// degraded to direct connections during upstream subscription refreshes.
 pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
     tx: &Connection,
     preserve_dangling_node_refs: bool,
 ) -> CatResult<usize> {
-    let mut bindings: Vec<(String, String)> = Vec::new();
+    clear_dangling_chain_dialers_detailed_in_tx(tx, preserve_dangling_node_refs)
+        .map(|(changed, _)| changed)
+}
+
+/// Detailed variant of [`clear_dangling_chain_dialers_with_policy_in_tx`] that also returns
+/// human-readable warnings for any locked ordinary subscription nodes that were preserved
+/// verbatim instead of being implicitly rewritten.
+pub(super) fn clear_dangling_chain_dialers_detailed_in_tx(
+    tx: &Connection,
+    preserve_dangling_node_refs: bool,
+) -> CatResult<(usize, Vec<String>)> {
+    clear_dangling_chain_dialers_detailed_with_readonly_in_tx(
+        tx,
+        preserve_dangling_node_refs,
+        None,
+    )
+}
+
+/// Readonly-protected variant of [`clear_dangling_chain_dialers_detailed_in_tx`].
+///
+/// Any node whose `id` is listed in `protected_readonly_ids` is preserved verbatim alongside
+/// locked ordinary subscription rows (zero `UPDATE nodes`, zero `raw_json` strip, zero
+/// `updated_at` bump) and surfaces a clear Chinese warning when its target is dangling/invalid.
+pub(super) fn clear_dangling_chain_dialers_detailed_with_readonly_in_tx(
+    tx: &Connection,
+    preserve_dangling_node_refs: bool,
+    protected_readonly_ids: Option<&HashSet<String>>,
+) -> CatResult<(usize, Vec<String>)> {
+    let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+    let readonly_ids: HashSet<&str> = protected_readonly_ids
+        .into_iter()
+        .flat_map(|set| set.iter())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let mut bindings: Vec<(String, String, String, String)> = Vec::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT id, chain_dialer_target FROM nodes WHERE chain_dialer_target IS NOT NULL",
+            "SELECT id, sub_id, name, chain_dialer_target FROM nodes WHERE chain_dialer_target IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
         })?;
         for row in rows {
             bindings.push(row?);
         }
     }
     if bindings.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let mut live_node_ids: HashSet<String> = HashSet::new();
@@ -1315,7 +1633,8 @@ pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
     }
 
     let mut to_clear: Vec<String> = Vec::new();
-    for (node_id, raw_target) in bindings {
+    let mut warnings: Vec<String> = Vec::new();
+    for (node_id, sub_id, node_name, raw_target) in bindings {
         if raw_target.trim() == CHAIN_DIALER_CLEARED_SENTINEL {
             continue;
         }
@@ -1331,12 +1650,40 @@ pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
             },
         };
         if should_clear {
+            let is_locked_sub = locked_sub_ids.contains(&sub_id);
+            let is_readonly_node = readonly_ids.contains(node_id.trim());
+            if is_locked_sub || is_readonly_node {
+                let label = if node_name.trim().is_empty() {
+                    node_id.as_str()
+                } else {
+                    node_name.trim()
+                };
+                let msg = if is_locked_sub {
+                    format!(
+                        "已锁定订阅「{sub_id}」中的链式节点「{label}」存在失效或悬空前置绑定（{raw_target}），已按锁定保护原样保留该节点配置（未降级为直连），请手动调整"
+                    )
+                } else {
+                    format!(
+                        "受只读保护的链式节点「{label}」存在失效或悬空前置绑定（{raw_target}），已按只读保护原样保留该节点配置（未降级为直连），请手动调整"
+                    )
+                };
+                tracing::warn!(
+                    node_id = %node_id,
+                    sub_id = %sub_id,
+                    target = %raw_target,
+                    locked_sub = is_locked_sub,
+                    readonly_protected = is_readonly_node,
+                    "{msg}"
+                );
+                warnings.push(msg);
+                continue;
+            }
             to_clear.push(node_id);
         }
     }
 
     if to_clear.is_empty() {
-        return Ok(0);
+        return Ok((0, warnings));
     }
 
     let mut changed = 0usize;
@@ -1353,21 +1700,40 @@ pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
             changed += stmt.execute(params![node_id])?;
         }
     }
-    let _ = strip_raw_dialer_proxy_in_tx(tx, &to_clear)?;
-    Ok(changed)
+    let _ = strip_raw_dialer_proxy_with_readonly_in_tx(tx, &to_clear, protected_readonly_ids)?;
+    Ok((changed, warnings))
 }
 
 /// Strip legacy `"dialer-proxy"` and `"dialer_proxy"` keys from `nodes.raw_json` for the given
 /// node IDs inside an active transaction, preventing zombie resurrection after structured binding
-/// promotion or cleanup.
+/// promotion or cleanup. Locked ordinary subscription rows are strictly skipped.
 pub(super) fn strip_raw_dialer_proxy_in_tx(
     tx: &Connection,
     node_ids: &[String],
 ) -> CatResult<usize> {
+    strip_raw_dialer_proxy_with_readonly_in_tx(tx, node_ids, None)
+}
+
+/// Readonly-protected variant of [`strip_raw_dialer_proxy_in_tx`]: strictly skips both locked
+/// ordinary subscription rows and any node listed in `protected_readonly_ids` (zero `UPDATE nodes`,
+/// zero `raw_json` mutation, zero `updated_at` bump).
+pub(super) fn strip_raw_dialer_proxy_with_readonly_in_tx(
+    tx: &Connection,
+    node_ids: &[String],
+    protected_readonly_ids: Option<&HashSet<String>>,
+) -> CatResult<usize> {
     if node_ids.is_empty() {
         return Ok(0);
     }
-    let mut select_stmt = tx.prepare("SELECT raw_json FROM nodes WHERE id = ?1")?;
+    let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+    let readonly_ids: HashSet<&str> = protected_readonly_ids
+        .into_iter()
+        .flat_map(|set| set.iter())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut select_stmt = tx.prepare("SELECT sub_id, raw_json FROM nodes WHERE id = ?1")?;
     let mut update_stmt = tx.prepare(
         "
         UPDATE nodes
@@ -1380,15 +1746,20 @@ pub(super) fn strip_raw_dialer_proxy_in_tx(
     let mut updated = 0usize;
     for raw_id in node_ids {
         let id = raw_id.trim();
-        if id.is_empty() || !seen.insert(id) {
+        if id.is_empty() || !seen.insert(id) || readonly_ids.contains(id) {
             continue;
         }
-        let Some(raw_json_str) = select_stmt
-            .query_row(params![id], |row| row.get::<_, String>(0))
+        let Some((sub_id, raw_json_str)) = select_stmt
+            .query_row(params![id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .optional()?
         else {
             continue;
         };
+        if locked_sub_ids.contains(&sub_id) {
+            continue;
+        }
         if !raw_json_str.contains("dialer-proxy") && !raw_json_str.contains("dialer_proxy") {
             continue;
         }
@@ -1439,13 +1810,24 @@ pub(super) fn mark_chain_dialer_cleared_in_tx(tx: &Connection, node_id: &str) ->
 /// `raw_json["dialer-proxy"]` / `raw_json["dialer_proxy"]` inside an active SQLite transaction.
 ///
 /// Uses an O(1) SQL pre-check to exit immediately when no unbackfilled legacy rows exist. Only
-/// scans nodes where `chain_dialer_target IS NULL` (never overwriting user-bound targets or the
-/// explicit `'none'` unbind sentinel), validates cycle freedom & hop depth <= 2, and strips
-/// migrated `dialer-proxy` / `dialer_proxy` keys from `raw_json` so subsequent edits/deletes can
-/// never resurrect stale upstream targets.
+/// scans nodes where `chain_dialer_target IS NULL` (never overwriting user-bound targets, the
+/// explicit `'none'` unbind sentinel, or locked ordinary subscription rows), validates cycle
+/// freedom & hop depth <= 2, and strips migrated `dialer-proxy` / `dialer_proxy` keys from
+/// `raw_json` so subsequent edits/deletes can never resurrect stale upstream targets.
 pub(super) fn backfill_legacy_chain_dialers_in_tx(
     tx: &Connection,
     only_node_ids: Option<&HashSet<String>>,
+) -> CatResult<LegacyChainBackfillReport> {
+    backfill_legacy_chain_dialers_with_readonly_in_tx(tx, only_node_ids, None)
+}
+
+/// Readonly-protected variant of [`backfill_legacy_chain_dialers_in_tx`] that strictly skips both
+/// locked ordinary subscription rows (excluding `LOCAL_CHAIN_CLONES_SUB_ID`) and any node listed
+/// in `protected_readonly_ids`.
+pub(super) fn backfill_legacy_chain_dialers_with_readonly_in_tx(
+    tx: &Connection,
+    only_node_ids: Option<&HashSet<String>>,
+    protected_readonly_ids: Option<&HashSet<String>>,
 ) -> CatResult<LegacyChainBackfillReport> {
     if let Some(ids) = only_node_ids {
         if ids.is_empty() {
@@ -1471,6 +1853,15 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
     if !has_any_candidate {
         return Ok(LegacyChainBackfillReport::default());
     }
+
+    let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+    let readonly_ids: HashSet<&str> = protected_readonly_ids
+        .into_iter()
+        .flat_map(|set| set.iter())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
 
     let mut all_nodes: Vec<ProxyNode> = Vec::new();
     let mut cleared_sentinel_ids: HashSet<String> = HashSet::new();
@@ -1505,7 +1896,11 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
         .iter()
         .enumerate()
         .filter_map(|(idx, node)| {
-            if node.chain_dialer.is_some() || cleared_sentinel_ids.contains(&node.id) {
+            if node.chain_dialer.is_some()
+                || cleared_sentinel_ids.contains(&node.id)
+                || locked_sub_ids.contains(&node.sub_id)
+                || readonly_ids.contains(node.id.trim())
+            {
                 return None;
             }
             if let Some(filter_ids) = only_node_ids {
@@ -1520,29 +1915,12 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
         return Ok(LegacyChainBackfillReport::default());
     }
 
-    let mut all_groups: Vec<MultiGroup> = Vec::new();
-    {
-        let mut stmt = tx.prepare(
-            "
-            SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                   dynamic_filter_json, primary_probe_id, hard_gates_json,
-                   trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                   escalated_since, recover_probe_interval_sec, switch_mode,
-                   cooldown_sec, hysteresis_pct, active_node_id, state,
-                   independent_routing
-            FROM multi_groups
-            ORDER BY id ASC
-            ",
-        )?;
-        let rows = stmt.query_map([], row_to_multi_group)?;
-        for row in rows {
-            all_groups.push(row?);
-        }
-    }
+    let all_groups = load_all_multi_groups_in_tx(tx)?;
 
     let index = ChainResolutionIndex::new(&all_nodes, &all_groups);
     let mut sim_nodes = all_nodes.clone();
     let mut accepted_updates: Vec<(String, String)> = Vec::new();
+    let mut rejected_strip_ids: Vec<String> = Vec::new();
     let mut report = LegacyChainBackfillReport::default();
 
     for idx in candidate_indices {
@@ -1560,9 +1938,17 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
             match index.resolve_legacy_name(&node.id, &node.sub_id, &node.name, raw_target) {
                 LegacyDialerResolveResult::Resolved(target) => target,
                 LegacyDialerResolveResult::SelfReference => {
-                    let msg = format!(
-                        "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」指向自身，已跳过自动回填"
-                    );
+                    let msg = if only_node_ids.is_some() {
+                        rejected_strip_ids.push(node.id.clone());
+                        strip_raw_dialer_proxy_keys(&mut sim_nodes[idx].raw_config);
+                        format!(
+                            "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」指向自身，已拦截并清理该违规旧式声明"
+                        )
+                    } else {
+                        format!(
+                            "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」指向自身，已跳过自动回填"
+                        )
+                    };
                     tracing::warn!(node_id = %node.id, raw_target = %raw_target, "{msg}");
                     report.warnings.push(msg);
                     continue;
@@ -1591,15 +1977,24 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
             std::slice::from_ref(&node.id),
             Some(&resolved_target),
         ) {
-            let msg = format!(
-                "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」未通过链路安全校验，已跳过自动回填：{err}"
-            );
+            let msg = if only_node_ids.is_some() {
+                rejected_strip_ids.push(node.id.clone());
+                strip_raw_dialer_proxy_keys(&mut sim_nodes[idx].raw_config);
+                format!(
+                    "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」未通过链路安全校验，已拦截并清理该违规旧式声明：{err}"
+                )
+            } else {
+                format!(
+                    "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」未通过链路安全校验，已跳过自动回填：{err}"
+                )
+            };
             tracing::warn!(node_id = %node.id, raw_target = %raw_target, error = %err, "{msg}");
             report.warnings.push(msg);
             continue;
         }
 
         sim_nodes[idx].chain_dialer = Some(resolved_target.clone());
+        strip_raw_dialer_proxy_keys(&mut sim_nodes[idx].raw_config);
         accepted_updates.push((node.id.clone(), resolved_target.to_db_str()));
     }
 
@@ -1624,11 +2019,31 @@ pub(super) fn backfill_legacy_chain_dialers_in_tx(
         }
         // Strip migrated raw_json dialer-proxy keys so structured chain_dialer_target becomes the
         // sole source of truth and later rebind/delete actions can never resurrect stale keys.
-        let _ = strip_raw_dialer_proxy_in_tx(tx, &backfilled_ids)?;
+        let _ = strip_raw_dialer_proxy_with_readonly_in_tx(
+            tx,
+            &backfilled_ids,
+            protected_readonly_ids,
+        )?;
         tracing::info!(
             backfilled = report.backfilled_count,
             warnings = report.warnings.len(),
             "backfilled legacy raw_config dialer-proxy entries into nodes.chain_dialer_target"
+        );
+    }
+
+    if !rejected_strip_ids.is_empty() {
+        // For explicitly scoped writes (subscription updates, refreshes, merges, or imports),
+        // strip rejected unsafe legacy `dialer-proxy` / `dialer_proxy` keys in the same
+        // transaction so no live cyclic/over-depth edge remains resolvable from `raw_json`.
+        let stripped = strip_raw_dialer_proxy_with_readonly_in_tx(
+            tx,
+            &rejected_strip_ids,
+            protected_readonly_ids,
+        )?;
+        tracing::warn!(
+            stripped_count = stripped,
+            rejected_candidates = rejected_strip_ids.len(),
+            "stripped unsafe legacy raw_json dialer-proxy keys for scoped nodes rejected by chain safety validation"
         );
     }
 

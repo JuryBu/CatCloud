@@ -3,17 +3,20 @@ use super::{
 };
 use super::helpers::{
     backfill_legacy_chain_dialers_in_tx, bool_to_int,
-    clear_dangling_chain_dialers_with_policy_in_tx, load_all_node_ids_in_tx,
-    load_cleared_chain_dialer_ids_for_sub_in_tx, load_nodes_for_subscription_in_tx,
-    make_placeholders, mark_chain_dialer_cleared_in_tx, normalize_server_host_key,
-    reconcile_chain_dialer_on_node_changes_in_tx,
-    reconcile_chain_dialer_on_node_changes_with_policy_in_tx, remap_multi_groups_in_tx,
-    row_to_node, row_to_node_summary, upsert_node_with_conn,
+    clear_dangling_chain_dialers_detailed_in_tx, load_all_multi_groups_in_tx,
+    load_all_node_ids_in_tx, load_all_nodes_in_tx, load_cleared_chain_dialer_ids_for_sub_in_tx,
+    load_locked_ordinary_sub_ids_in_tx, load_nodes_for_subscription_in_tx, make_placeholders,
+    mark_chain_dialer_cleared_in_tx, normalize_server_host_key,
+    reconcile_chain_dialer_on_node_changes_detailed_in_tx,
+    reconcile_chain_dialer_on_node_changes_in_tx, remap_multi_groups_in_tx, row_to_multi_group,
+    row_to_node, row_to_node_summary, upsert_multi_group_with_conn, upsert_node_with_conn,
+    validate_remapped_chain_nodes_in_tx,
 };
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    CHAIN_DIALER_CLEARED_SENTINEL, ChainDialerTarget, NodeFilter, NodeSummary, ProxyNode,
-    extract_legacy_raw_dialer_proxy, strip_raw_dialer_proxy_keys,
+    CHAIN_DIALER_CLEARED_SENTINEL, ChainDialerTarget, MultiGroup, NodeFilter, NodeSummary,
+    ProxyNode, extract_legacy_raw_dialer_proxy, strip_raw_dialer_proxy_keys,
+    validate_chain_topology,
 };
 use crate::subscription::parser::{
     contains_ascii_token, detect_region_code, node_dedup_fingerprint,
@@ -30,16 +33,31 @@ impl Storage {
         upsert_node_with_conn(&self.conn, node)
     }
 
-    /// Atomically upsert a batch of proxy nodes inside a single transaction and backfill any
-    /// unambiguous legacy `raw_config["dialer-proxy"]` / `dialer_proxy` bindings across the
-    /// database (including previously imported landing nodes waiting for newly added front hops).
+    /// Atomically upsert a batch of proxy nodes inside a nestable SQLite `SAVEPOINT` and backfill
+    /// any unambiguous legacy `raw_config["dialer-proxy"]` / `dialer_proxy` bindings strictly for
+    /// the nodes written in this batch (never mutating unrelated pre-existing subscriptions).
     pub fn upsert_nodes_batch(&mut self, nodes: &[ProxyNode]) -> CatResult<usize> {
-        self.in_transaction(|tx| {
+        self.with_savepoint("upsert_nodes_batch", |tx| {
+            let mut batch_ids: HashSet<String> = HashSet::with_capacity(nodes.len());
             for node in nodes {
                 upsert_node_with_conn(tx, node)?;
+                batch_ids.insert(node.id.clone());
             }
-            let _ = backfill_legacy_chain_dialers_in_tx(tx, None)?;
+            if !batch_ids.is_empty() {
+                let _ = backfill_legacy_chain_dialers_in_tx(tx, Some(&batch_ids))?;
+            }
             Ok(nodes.len())
+        })
+    }
+
+    /// Nestable-savepoint variant of [`Self::backfill_legacy_chain_dialers`] callable via `&self`
+    /// (including inside [`Self::run_atomic_import_transaction`]).
+    pub fn backfill_legacy_chain_dialers_scoped(
+        &self,
+        only_node_ids: Option<&HashSet<String>>,
+    ) -> CatResult<LegacyChainBackfillReport> {
+        self.with_savepoint("backfill_legacy_chain", |tx| {
+            backfill_legacy_chain_dialers_in_tx(tx, only_node_ids)
         })
     }
 
@@ -49,7 +67,7 @@ impl Storage {
         &mut self,
         only_node_ids: Option<&HashSet<String>>,
     ) -> CatResult<LegacyChainBackfillReport> {
-        self.in_transaction(|tx| backfill_legacy_chain_dialers_in_tx(tx, only_node_ids))
+        self.backfill_legacy_chain_dialers_scoped(only_node_ids)
     }
 
     /// Atomically sync nodes belonging to `sub_id` while protecting user groups and probe history:
@@ -95,7 +113,7 @@ impl Storage {
         let incoming_ids: HashSet<&str> = new_nodes.iter().map(|n| n.id.as_str()).collect();
         let incoming_fps: Vec<String> = new_nodes.iter().map(node_dedup_fingerprint).collect();
 
-        self.in_transaction(|tx| {
+        self.with_savepoint("replace_sub_nodes", |tx| {
             let existing_nodes = load_nodes_for_subscription_in_tx(tx, sub_id)?;
             let cleared_old_ids = load_cleared_chain_dialer_ids_for_sub_in_tx(tx, sub_id)?;
             let mut cleared_old_fps: HashSet<String> = HashSet::new();
@@ -146,6 +164,8 @@ impl Storage {
                 }
             }
 
+            let mut written_ids: HashSet<String> = HashSet::with_capacity(new_nodes.len());
+            let mut inherited_fp_ids: HashSet<String> = HashSet::new();
             for (idx, incoming) in new_nodes.iter().enumerate() {
                 let mut node = incoming.clone();
                 let mut preserve_explicit_clear = false;
@@ -162,6 +182,7 @@ impl Storage {
                             .find_map(|prev| prev.chain_dialer.as_ref())
                         {
                             node.chain_dialer = Some(found.clone());
+                            inherited_fp_ids.insert(node.id.clone());
                         } else if cleared_old_fps.contains(&incoming_fps[idx]) {
                             preserve_explicit_clear = true;
                         }
@@ -178,20 +199,33 @@ impl Storage {
                     strip_raw_dialer_proxy_keys(&mut node.raw_config);
                 }
                 upsert_node_with_conn(tx, &node)?;
+                written_ids.insert(node.id.clone());
                 if preserve_explicit_clear {
                     mark_chain_dialer_cleared_in_tx(tx, &node.id)?;
                 }
             }
 
             let mut preserved_broken_chain_landing_ids = Vec::new();
+            let mut backfill_warnings: Vec<String> = Vec::new();
+            let mut seen_warnings: HashSet<String> = HashSet::new();
+            let mut push_unique_warnings = |items: Vec<String>| {
+                for w in items {
+                    if seen_warnings.insert(w.clone()) {
+                        backfill_warnings.push(w);
+                    }
+                }
+            };
+            let mut touched_chain_node_ids: HashSet<String> = inherited_fp_ids;
             if !id_remap.is_empty() || !removed_ids.is_empty() {
-                let (_, preserved) = reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
+                let reconcile = reconcile_chain_dialer_on_node_changes_detailed_in_tx(
                     tx,
                     &id_remap,
                     &removed_ids,
                     preserve_broken_chain_refs,
                 )?;
-                preserved_broken_chain_landing_ids = preserved;
+                preserved_broken_chain_landing_ids = reconcile.preserved_broken_landings;
+                touched_chain_node_ids.extend(reconcile.rewritten_node_ids);
+                push_unique_warnings(reconcile.warnings);
                 let live_node_ids = load_all_node_ids_in_tx(tx)?;
                 remap_multi_groups_in_tx(
                     tx,
@@ -202,13 +236,23 @@ impl Storage {
                     Some(&live_node_ids),
                 )?;
             }
-            clear_dangling_chain_dialers_with_policy_in_tx(tx, preserve_broken_chain_refs)?;
-            let backfill = backfill_legacy_chain_dialers_in_tx(tx, None)?;
+            if !touched_chain_node_ids.is_empty() {
+                validate_remapped_chain_nodes_in_tx(tx, &touched_chain_node_ids)?;
+            }
+            let (_, dangling_warnings) =
+                clear_dangling_chain_dialers_detailed_in_tx(tx, preserve_broken_chain_refs)?;
+            push_unique_warnings(dangling_warnings);
+            let backfill = if written_ids.is_empty() {
+                LegacyChainBackfillReport::default()
+            } else {
+                backfill_legacy_chain_dialers_in_tx(tx, Some(&written_ids))?
+            };
+            push_unique_warnings(backfill.warnings);
 
             Ok(ReplaceSubscriptionNodesReport {
                 node_count: new_nodes.len(),
                 preserved_broken_chain_landing_ids,
-                backfill_warnings: backfill.warnings,
+                backfill_warnings,
             })
         })
     }
@@ -349,30 +393,30 @@ impl Storage {
         if host_is_cn.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        let mut changed_total = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "
-                UPDATE nodes
-                SET entry_is_cn = ?1,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
-                  AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?2
-                  AND (entry_is_cn IS NULL OR (entry_is_cn != 2 AND entry_is_cn != ?1))
-                ",
-            )?;
-            for (host, &is_cn) in host_is_cn {
-                let norm = normalize_server_host_key(host);
-                if norm.is_empty() {
-                    continue;
+        self.with_savepoint("update_entry_is_cn", |tx| {
+            let mut changed_total = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "
+                    UPDATE nodes
+                    SET entry_is_cn = ?1,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
+                      AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?2
+                      AND (entry_is_cn IS NULL OR (entry_is_cn != 2 AND entry_is_cn != ?1))
+                    ",
+                )?;
+                for (host, &is_cn) in host_is_cn {
+                    let norm = normalize_server_host_key(host);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    let val = bool_to_int(is_cn);
+                    changed_total += stmt.execute(params![val, norm])?;
                 }
-                let val = bool_to_int(is_cn);
-                changed_total += stmt.execute(params![val, norm])?;
             }
-        }
-        tx.commit()?;
-        Ok(changed_total)
+            Ok(changed_total)
+        })
     }
 
     /// Persist probe-verified direct-preferred status (`entry_is_cn = 2`, mapped to `Some(true)` on
@@ -382,29 +426,29 @@ impl Storage {
         if hosts.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        let mut changed_total = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "
-                UPDATE nodes
-                SET entry_is_cn = 2,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
-                  AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?1
-                  AND (entry_is_cn IS NULL OR entry_is_cn != 2)
-                ",
-            )?;
-            let mut seen = HashSet::new();
-            for host in hosts {
-                let norm = normalize_server_host_key(host);
-                if !norm.is_empty() && seen.insert(norm.clone()) {
-                    changed_total += stmt.execute(params![norm])?;
+        self.with_savepoint("mark_entry_direct", |tx| {
+            let mut changed_total = 0usize;
+            {
+                let mut stmt = tx.prepare(
+                    "
+                    UPDATE nodes
+                    SET entry_is_cn = 2,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
+                      AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?1
+                      AND (entry_is_cn IS NULL OR entry_is_cn != 2)
+                    ",
+                )?;
+                let mut seen = HashSet::new();
+                for host in hosts {
+                    let norm = normalize_server_host_key(host);
+                    if !norm.is_empty() && seen.insert(norm.clone()) {
+                        changed_total += stmt.execute(params![norm])?;
+                    }
                 }
             }
-        }
-        tx.commit()?;
-        Ok(changed_total)
+            Ok(changed_total)
+        })
     }
 
     /// Return all stored node IDs via a covering primary-key index scan without touching `raw_json`.
@@ -453,102 +497,109 @@ impl Storage {
         if updates.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.conn.unchecked_transaction()?;
-        let mut previous: Vec<ChainDialerRollbackSnapshot> = Vec::with_capacity(updates.len());
-        let mut recorded_ids: HashSet<String> = HashSet::with_capacity(updates.len());
-        {
-            let mut select_stmt =
-                tx.prepare("SELECT chain_dialer_target, raw_json FROM nodes WHERE id = ?1")?;
-            let mut update_target_stmt = tx.prepare(
-                "
-                UPDATE nodes
-                SET chain_dialer_target = ?2,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE id = ?1
-                ",
-            )?;
-            let mut update_target_and_raw_stmt = tx.prepare(
-                "
-                UPDATE nodes
-                SET chain_dialer_target = ?2,
-                    raw_json = ?3,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE id = ?1
-                ",
-            )?;
-            for (raw_node_id, new_target) in updates {
-                let node_id = raw_node_id.trim();
-                if node_id.is_empty() {
-                    continue;
-                }
-                let validated_new_db: Option<String> = match new_target {
-                    Some(target) => {
-                        if !target.is_valid() {
-                            return Err(CatError::Validation("前置接力目标 ID 不能为空".into()));
-                        }
-                        Some(target.to_db_str())
+        self.with_savepoint("set_chain_dialer_batch", |tx| {
+            let mut previous: Vec<ChainDialerRollbackSnapshot> = Vec::with_capacity(updates.len());
+            let mut recorded_ids: HashSet<String> = HashSet::with_capacity(updates.len());
+            {
+                let mut select_stmt =
+                    tx.prepare("SELECT chain_dialer_target, raw_json FROM nodes WHERE id = ?1")?;
+                let mut update_target_stmt = tx.prepare(
+                    "
+                    UPDATE nodes
+                    SET chain_dialer_target = ?2,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id = ?1
+                    ",
+                )?;
+                let mut update_target_and_raw_stmt = tx.prepare(
+                    "
+                    UPDATE nodes
+                    SET chain_dialer_target = ?2,
+                        raw_json = ?3,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id = ?1
+                    ",
+                )?;
+                for (raw_node_id, new_target) in updates {
+                    let node_id = raw_node_id.trim();
+                    if node_id.is_empty() {
+                        continue;
                     }
-                    None => None,
-                };
-                let existing_row: Option<(Option<String>, String)> = select_stmt
-                    .query_row(params![node_id], |row| {
-                        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .optional()?;
-                let Some((old_raw_target, old_raw_json)) = existing_row else {
-                    continue;
-                };
-                if recorded_ids.insert(node_id.to_string()) {
-                    previous.push(ChainDialerRollbackSnapshot {
-                        node_id: node_id.to_string(),
-                        prev_chain_dialer_raw: old_raw_target.clone(),
-                        prev_raw_json: old_raw_json.clone(),
-                    });
-                }
+                    let validated_new_db: Option<String> = match new_target {
+                        Some(target) => {
+                            if !target.is_valid() {
+                                return Err(CatError::Validation("前置接力目标 ID 不能为空".into()));
+                            }
+                            Some(target.to_db_str())
+                        }
+                        None => None,
+                    };
+                    let existing_row: Option<(Option<String>, String)> = select_stmt
+                        .query_row(params![node_id], |row| {
+                            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .optional()?;
+                    let Some((old_raw_target, old_raw_json)) = existing_row else {
+                        continue;
+                    };
+                    if recorded_ids.insert(node_id.to_string()) {
+                        previous.push(ChainDialerRollbackSnapshot {
+                            node_id: node_id.to_string(),
+                            prev_chain_dialer_raw: old_raw_target.clone(),
+                            prev_raw_json: old_raw_json.clone(),
+                        });
+                    }
 
-                let mut stripped_raw_json: Option<String> = None;
-                let mut had_legacy_raw = false;
-                if old_raw_json.contains("dialer-proxy") || old_raw_json.contains("dialer_proxy") {
-                    if let Ok(mut parsed_raw) =
-                        serde_json::from_str::<serde_json::Value>(&old_raw_json)
+                    let mut stripped_raw_json: Option<String> = None;
+                    let mut had_legacy_raw = false;
+                    if old_raw_json.contains("dialer-proxy") || old_raw_json.contains("dialer_proxy")
                     {
-                        had_legacy_raw = extract_legacy_raw_dialer_proxy(&parsed_raw).is_some();
-                        if strip_raw_dialer_proxy_keys(&mut parsed_raw) {
-                            stripped_raw_json = Some(serde_json::to_string(&parsed_raw)?);
+                        if let Ok(mut parsed_raw) =
+                            serde_json::from_str::<serde_json::Value>(&old_raw_json)
+                        {
+                            had_legacy_raw = extract_legacy_raw_dialer_proxy(&parsed_raw).is_some();
+                            if strip_raw_dialer_proxy_keys(&mut parsed_raw) {
+                                stripped_raw_json = Some(serde_json::to_string(&parsed_raw)?);
+                            }
                         }
                     }
-                }
 
-                let final_db_val: Option<String> = match validated_new_db {
-                    Some(val) => Some(val),
-                    None => {
-                        let had_structured = old_raw_target
-                            .as_deref()
-                            .and_then(ChainDialerTarget::from_db_str)
-                            .is_some();
-                        let was_already_cleared = old_raw_target.as_deref().map(str::trim)
-                            == Some(CHAIN_DIALER_CLEARED_SENTINEL);
-                        if had_structured || had_legacy_raw || was_already_cleared {
-                            Some(CHAIN_DIALER_CLEARED_SENTINEL.to_string())
-                        } else {
-                            None
+                    let final_db_val: Option<String> = match validated_new_db {
+                        Some(val) => Some(val),
+                        None => {
+                            let had_structured = old_raw_target
+                                .as_deref()
+                                .and_then(ChainDialerTarget::from_db_str)
+                                .is_some();
+                            let was_already_cleared = old_raw_target.as_deref().map(str::trim)
+                                == Some(CHAIN_DIALER_CLEARED_SENTINEL);
+                            if had_structured || had_legacy_raw || was_already_cleared {
+                                Some(CHAIN_DIALER_CLEARED_SENTINEL.to_string())
+                            } else {
+                                None
+                            }
                         }
-                    }
-                };
+                    };
 
-                if let Some(ref next_raw) = stripped_raw_json {
-                    update_target_and_raw_stmt.execute(params![node_id, final_db_val, next_raw])?;
-                } else {
-                    update_target_stmt.execute(params![node_id, final_db_val])?;
+                    if let Some(ref next_raw) = stripped_raw_json {
+                        update_target_and_raw_stmt
+                            .execute(params![node_id, final_db_val, next_raw])?;
+                    } else {
+                        update_target_stmt.execute(params![node_id, final_db_val])?;
+                    }
                 }
             }
-        }
-        tx.commit()?;
-        Ok(previous)
+            Ok(previous)
+        })
     }
 
     /// Atomically restore `chain_dialer_target` and `raw_json` snapshots returned by
     /// [`Self::set_nodes_chain_dialer_batch_with_rollback`].
+    ///
+    /// Re-checks current ordinary subscription locks inside the savepoint (excluding the managed
+    /// `LOCAL_CHAIN_CLONES_SUB_ID` bucket): if a node's subscription became locked before rollback,
+    /// that row is skipped with 0 `UPDATE` (preserving its binding, `raw_json`, and `updated_at`)
+    /// and a warning is logged.
     pub fn restore_nodes_chain_dialer_snapshots(
         &self,
         snapshots: &[ChainDialerRollbackSnapshot],
@@ -556,28 +607,9 @@ impl Storage {
         if snapshots.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        let mut restored = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "
-                UPDATE nodes
-                SET chain_dialer_target = ?2,
-                    raw_json = ?3,
-                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE id = ?1
-                ",
-            )?;
-            for snap in snapshots {
-                restored += stmt.execute(params![
-                    snap.node_id,
-                    snap.prev_chain_dialer_raw,
-                    snap.prev_raw_json
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(restored)
+        self.with_savepoint("restore_chain_dialer", |tx| {
+            restore_nodes_chain_dialer_snapshots_in_tx(tx, snapshots)
+        })
     }
 
     /// Backward-compatible wrapper around [`Self::set_nodes_chain_dialer_batch_with_rollback`]
@@ -599,8 +631,9 @@ impl Storage {
             .collect())
     }
 
-    /// Snapshot all nodes currently referencing `group_id` as their `chain_dialer` target
-    /// (used prior to `delete_multi_group` so bindings can be restored atomically if reload fails).
+    /// Snapshot all mutable (non-locked-ordinary-subscription) nodes currently referencing
+    /// `group_id` as their `chain_dialer` target (used prior to `delete_multi_group` so bindings
+    /// can be restored atomically if reload fails without replaying mutations onto locked rows).
     pub fn list_chain_referencers_for_group(
         &self,
         group_id: &str,
@@ -609,17 +642,24 @@ impl Storage {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(&self.conn)?;
         let target = ChainDialerTarget::Group {
             group_id: trimmed.to_string(),
         };
         let target_db = target.to_db_str();
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id FROM nodes WHERE chain_dialer_target = ?1 ORDER BY id ASC",
+            "SELECT id, sub_id FROM nodes WHERE chain_dialer_target = ?1 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![target_db], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![target_db], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut referencers = Vec::new();
         for row in rows {
-            referencers.push((row?, Some(target.clone())));
+            let (node_id, sub_id) = row?;
+            if locked_sub_ids.contains(&sub_id) {
+                continue;
+            }
+            referencers.push((node_id, Some(target.clone())));
         }
         Ok(referencers)
     }
@@ -635,81 +675,176 @@ impl Storage {
             return Err(CatError::Validation("节点名称不能为空".into()));
         }
 
-        let tx = self.conn.unchecked_transaction()?;
-        let existing_raw_json: Option<String> = tx
-            .query_row(
-                "SELECT raw_json FROM nodes WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(raw_json_str) = existing_raw_json else {
-            return Ok(false);
-        };
+        self.with_savepoint("rename_node", |tx| {
+            let existing_raw_json: Option<String> = tx
+                .query_row(
+                    "SELECT raw_json FROM nodes WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(raw_json_str) = existing_raw_json else {
+                return Ok(false);
+            };
 
-        let mut raw_val: serde_json::Value =
-            serde_json::from_str(&raw_json_str).unwrap_or_else(|_| serde_json::json!({}));
-        if let serde_json::Value::Object(ref mut map) = raw_val {
-            map.insert(
-                "name".to_string(),
-                serde_json::Value::String(trimmed_name.to_string()),
-            );
-        }
-        let updated_raw_json = serde_json::to_string(&raw_val)?;
-        let changed = tx.execute(
-            "
-            UPDATE nodes
-            SET name = ?2,
-                raw_json = ?3,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            WHERE id = ?1
-            ",
-            params![id, trimmed_name, updated_raw_json],
-        )?;
-        tx.commit()?;
-        Ok(changed > 0)
+            let mut raw_val: serde_json::Value =
+                serde_json::from_str(&raw_json_str).unwrap_or_else(|_| serde_json::json!({}));
+            if let serde_json::Value::Object(ref mut map) = raw_val {
+                map.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(trimmed_name.to_string()),
+                );
+            }
+            let updated_raw_json = serde_json::to_string(&raw_val)?;
+            let changed = tx.execute(
+                "
+                UPDATE nodes
+                SET name = ?2,
+                    raw_json = ?3,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?1
+                ",
+                params![id, trimmed_name, updated_raw_json],
+            )?;
+            Ok(changed > 0)
+        })
     }
 
     fn delete_node_internal(
         &self,
         node_id: &str,
-    ) -> CatResult<(bool, Vec<(String, Option<ChainDialerTarget>)>)> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut affected: Vec<(String, Option<ChainDialerTarget>)> = Vec::new();
-        let target = ChainDialerTarget::Node {
-            node_id: node_id.trim().to_string(),
-        };
-        if target.is_valid() {
-            let target_db = target.to_db_str();
-            let mut stmt = tx.prepare(
-                "SELECT id FROM nodes WHERE chain_dialer_target = ?1 AND id != ?2 ORDER BY id ASC",
-            )?;
-            let rows = stmt.query_map(params![target_db, node_id], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                affected.push((row?, Some(target.clone())));
+    ) -> CatResult<(bool, Vec<ChainDialerRollbackSnapshot>)> {
+        self.with_savepoint("delete_node", |tx| {
+            let mut affected: Vec<ChainDialerRollbackSnapshot> = Vec::new();
+            let target = ChainDialerTarget::Node {
+                node_id: node_id.trim().to_string(),
+            };
+            if target.is_valid() {
+                let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+                let target_db = target.to_db_str();
+                let mut stmt = tx.prepare(
+                    "SELECT id, sub_id, chain_dialer_target, raw_json FROM nodes WHERE chain_dialer_target = ?1 AND id != ?2 ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(params![target_db, node_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (ref_id, sub_id, prev_chain_dialer_raw, prev_raw_json) = row?;
+                    if locked_sub_ids.contains(&sub_id) {
+                        continue;
+                    }
+                    affected.push(ChainDialerRollbackSnapshot {
+                        node_id: ref_id,
+                        prev_chain_dialer_raw,
+                        prev_raw_json,
+                    });
+                }
             }
-        }
 
-        let changed = tx.execute("DELETE FROM nodes WHERE id = ?1", params![node_id])?;
-        if changed > 0 {
-            let empty_remap: HashMap<String, String> = HashMap::new();
-            let mut removed_ids: HashSet<String> = HashSet::with_capacity(1);
-            removed_ids.insert(node_id.to_string());
-            reconcile_chain_dialer_on_node_changes_in_tx(&tx, &empty_remap, &removed_ids)?;
-            let live_node_ids = load_all_node_ids_in_tx(&tx)?;
-            remap_multi_groups_in_tx(
-                &tx,
-                &empty_remap,
-                &removed_ids,
-                None,
-                None,
-                Some(&live_node_ids),
-            )?;
-        } else {
-            affected.clear();
-        }
-        tx.commit()?;
-        Ok((changed > 0, affected))
+            let changed = tx.execute("DELETE FROM nodes WHERE id = ?1", params![node_id])?;
+            if changed > 0 {
+                let empty_remap: HashMap<String, String> = HashMap::new();
+                let mut removed_ids: HashSet<String> = HashSet::with_capacity(1);
+                removed_ids.insert(node_id.to_string());
+                reconcile_chain_dialer_on_node_changes_in_tx(tx, &empty_remap, &removed_ids)?;
+                let live_node_ids = load_all_node_ids_in_tx(tx)?;
+                remap_multi_groups_in_tx(
+                    tx,
+                    &empty_remap,
+                    &removed_ids,
+                    None,
+                    None,
+                    Some(&live_node_ids),
+                )?;
+            } else {
+                affected.clear();
+            }
+            Ok((changed > 0, affected))
+        })
+    }
+
+    /// Delete a node atomically and return full rollback snapshots of affected mutable nodes
+    /// (covering both `chain_dialer_target` and `raw_json`).
+    pub fn delete_node_with_chain_cleanup_snapshots(
+        &self,
+        node_id: &str,
+    ) -> CatResult<Vec<ChainDialerRollbackSnapshot>> {
+        self.delete_node_internal(node_id)
+            .map(|(_, affected)| affected)
+    }
+
+    /// Atomically compensate a failed local-clone node deletion inside a single savepoint:
+    /// restores the node, conditionally re-inserts its membership into surviving affected groups,
+    /// restores chain dialer snapshots while skipping currently locked ordinary subscriptions
+    /// (0 UPDATE), and validates the full resulting chain topology before committing.
+    pub fn rollback_delete_node_checked(
+        &self,
+        old_node: &ProxyNode,
+        prev_affected_groups: &[MultiGroup],
+        affected_chain_snapshots: &[ChainDialerRollbackSnapshot],
+    ) -> CatResult<()> {
+        self.with_savepoint("rollback_delete_node", |tx| {
+            upsert_node_with_conn(tx, old_node)?;
+            {
+                let mut get_group_stmt = tx.prepare(
+                    "
+                    SELECT id, name, mode, match_rules_json, member_node_ids_json,
+                           dynamic_filter_json, primary_probe_id, hard_gates_json,
+                           trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
+                           escalated_since, recover_probe_interval_sec, switch_mode,
+                           cooldown_sec, hysteresis_pct, active_node_id, state,
+                           independent_routing
+                    FROM multi_groups
+                    WHERE id = ?1
+                    ",
+                )?;
+                for prev_group in prev_affected_groups {
+                    let current: Option<MultiGroup> = get_group_stmt
+                        .query_row(params![&prev_group.id], row_to_multi_group)
+                        .optional()?;
+                    let Some(mut current_group) = current else {
+                        continue;
+                    };
+                    let mut changed = false;
+                    if prev_group.member_node_ids.iter().any(|m| m == &old_node.id)
+                        && !current_group
+                            .member_node_ids
+                            .iter()
+                            .any(|m| m == &old_node.id)
+                    {
+                        let orig_idx = prev_group
+                            .member_node_ids
+                            .iter()
+                            .position(|m| m == &old_node.id)
+                            .unwrap_or(current_group.member_node_ids.len());
+                        let insert_at = orig_idx.min(current_group.member_node_ids.len());
+                        current_group
+                            .member_node_ids
+                            .insert(insert_at, old_node.id.clone());
+                        changed = true;
+                    }
+                    if prev_group.active_node_id.as_deref() == Some(old_node.id.as_str())
+                        && current_group.active_node_id.is_none()
+                    {
+                        current_group.active_node_id = Some(old_node.id.clone());
+                        changed = true;
+                    }
+                    if changed {
+                        upsert_multi_group_with_conn(tx, &current_group)?;
+                    }
+                }
+            }
+            let _ = restore_nodes_chain_dialer_snapshots_in_tx(tx, affected_chain_snapshots)?;
+            let all_nodes = load_all_nodes_in_tx(tx)?;
+            let all_groups = load_all_multi_groups_in_tx(tx)?;
+            validate_chain_topology(&all_nodes, &all_groups).map_err(CatError::Validation)?;
+            Ok(())
+        })
     }
 
     /// Delete a node atomically, clearing any `chain_dialer_target` references to it and removing
@@ -719,7 +854,19 @@ impl Storage {
         &self,
         node_id: &str,
     ) -> CatResult<Vec<(String, Option<ChainDialerTarget>)>> {
-        self.delete_node_internal(node_id).map(|(_, affected)| affected)
+        self.delete_node_with_chain_cleanup_snapshots(node_id)
+            .map(|snapshots| {
+                snapshots
+                    .into_iter()
+                    .map(|snap| {
+                        let target = snap
+                            .prev_chain_dialer_raw
+                            .as_deref()
+                            .and_then(ChainDialerTarget::from_db_str);
+                        (snap.node_id, target)
+                    })
+                    .collect()
+            })
     }
 
     pub fn delete_node(&self, id: &str) -> CatResult<bool> {
@@ -777,8 +924,7 @@ impl Storage {
             return Ok(0);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
-        {
+        self.with_savepoint("repair_cn_region", |tx| {
             let mut stmt = tx.prepare(
                 "UPDATE nodes
                  SET region_code = ?1,
@@ -788,9 +934,8 @@ impl Storage {
             for (id, new_code) in &updates {
                 stmt.execute(params![new_code, id])?;
             }
-        }
-        tx.commit()?;
-        Ok(updates.len())
+            Ok(updates.len())
+        })
     }
 
     /// Multi-dimensional node query supporting subscription source, region, multiplier bounds,
@@ -953,4 +1098,47 @@ impl Storage {
 
         Ok(nodes)
     }
+}
+
+pub(super) fn restore_nodes_chain_dialer_snapshots_in_tx(
+    tx: &rusqlite::Connection,
+    snapshots: &[ChainDialerRollbackSnapshot],
+) -> CatResult<usize> {
+    if snapshots.is_empty() {
+        return Ok(0);
+    }
+    let locked_sub_ids = load_locked_ordinary_sub_ids_in_tx(tx)?;
+    let mut restored = 0usize;
+    let mut select_sub_stmt = tx.prepare("SELECT sub_id FROM nodes WHERE id = ?1")?;
+    let mut stmt = tx.prepare(
+        "
+        UPDATE nodes
+        SET chain_dialer_target = ?2,
+            raw_json = ?3,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = ?1
+        ",
+    )?;
+    for snap in snapshots {
+        let cur_sub_id: Option<String> = select_sub_stmt
+            .query_row(params![snap.node_id], |row| row.get::<_, String>(0))
+            .optional()?;
+        let Some(cur_sub_id) = cur_sub_id else {
+            continue;
+        };
+        if locked_sub_ids.contains(&cur_sub_id) {
+            tracing::warn!(
+                node_id = %snap.node_id,
+                sub_id = %cur_sub_id,
+                "补偿恢复链式前置快照时检测到普通订阅已锁定，已跳过该节点（0 UPDATE 保持锁定行只读）"
+            );
+            continue;
+        }
+        restored += stmt.execute(params![
+            snap.node_id,
+            snap.prev_chain_dialer_raw,
+            snap.prev_raw_json
+        ])?;
+    }
+    Ok(restored)
 }

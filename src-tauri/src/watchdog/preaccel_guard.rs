@@ -163,6 +163,10 @@ pub(crate) enum PreAccelGuardDecision {
         to_relay: String,
         to_relay_delay_ms: u64,
         reason: String,
+        /// True when triggered by sustained single-hop high latency (Subcase 3b) so the guard
+        /// writes a global (`"*"`) 20m -> 60m -> 180m return inhibition for `from_target` upon
+        /// confirmed switch completion.
+        inhibit_global_return: bool,
     },
     DegradeToDirect {
         from_target: String,
@@ -589,42 +593,17 @@ impl PreAccelGuardState {
             {
                 if is_live_sample_faulty(fb_sample) || fb_sample.low_down_debouncing {
                     // Two-tier DIRECT recovery: when auto-pool head is faulty/debouncing, prefer a
-                    // clean backup NOT currently under per-exit return inhibition; fall back to
-                    // all samples only if every clean candidate is inhibited so DIRECT never locks.
-                    let uninhibited_samples: Vec<RelayLiveSample> = if inhibited_return_relay_names
-                        .is_empty()
-                    {
-                        Vec::new()
-                    } else {
-                        snapshot
-                            .samples
-                            .iter()
-                            .filter(|s| !inhibited_return_relay_names.contains(&s.proxy_name))
-                            .cloned()
-                            .collect()
-                    };
-                    let picked = (!uninhibited_samples.is_empty())
-                        .then(|| {
-                            pick_preferred_backup(
-                                &uninhibited_samples,
-                                backup_priority_order,
-                                Some(fb_now.as_str()),
-                                Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-                                true,
-                            )
-                            .cloned()
-                        })
-                        .flatten()
-                        .or_else(|| {
-                            pick_preferred_backup(
-                                &snapshot.samples,
-                                backup_priority_order,
-                                Some(fb_now.as_str()),
-                                Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-                                true,
-                            )
-                            .cloned()
-                        });
+                    // clean backup NOT currently under return inhibition; fall back to all samples
+                    // only if every clean candidate is inhibited so DIRECT never locks.
+                    let picked = pick_preferred_backup_with_inhibit(
+                        &snapshot.samples,
+                        backup_priority_order,
+                        Some(fb_now.as_str()),
+                        Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                        true,
+                        inhibited_return_relay_names,
+                    )
+                    .cloned();
                     if let Some(clean_fast) = picked {
                         let to_ms = clean_fast.live_delay_ms.unwrap_or(1);
                         let to_name = clean_fast.proxy_name;
@@ -641,6 +620,7 @@ impl PreAccelGuardState {
                             reason: format!(
                                 "国内中转已恢复可达（自动池首选中转「{fb_now}」仍异常，先切至健康备线）"
                             ),
+                            inhibit_global_return: false,
                         };
                     }
                 }
@@ -672,6 +652,7 @@ impl PreAccelGuardState {
                         to_relay_delay_ms: fb_ms,
                         reason: "国内中转已恢复可达（更高顺位主中转仍故障，先锁定健康备线防止回弹）"
                             .to_string(),
+                        inhibit_global_return: false,
                     };
                 }
             }
@@ -709,13 +690,13 @@ impl PreAccelGuardState {
                     to_relay_delay_ms: to_ms,
                     reason: "国内中转已恢复可达（自动双活池内层仍停留在 DIRECT，先直切健康中转避免滞留直连）"
                         .to_string(),
+                    inhibit_global_return: false,
                 };
             }
 
-            // When the auto fallback/LB pool contains any relay currently under per-exit return
-            // inhibition, prefer pinning a clean uninhibited backup directly instead of releasing
-            // the whole pool (if every healthy relay is inhibited, fall through so DIRECT never
-            // deadlocks).
+            // When the auto fallback/LB pool contains any relay currently under return inhibition,
+            // prefer pinning a clean uninhibited backup directly instead of releasing the whole
+            // pool (if every healthy relay is inhibited, fall through so DIRECT never deadlocks).
             if auto_pool_has_inhibited_member(false) {
                 let uninhibited_clean = backup_priority_order
                     .iter()
@@ -742,8 +723,9 @@ impl PreAccelGuardState {
                         from_target: "DIRECT".to_string(),
                         to_relay: to_name,
                         to_relay_delay_ms: to_ms,
-                        reason: "国内中转已恢复可达（自动池含当前出口回切抑制中转，先锁定未受抑健康备线）"
+                        reason: "国内中转已恢复可达（自动池含回切抑制中转，先锁定未受抑健康备线）"
                             .to_string(),
+                        inhibit_global_return: false,
                     };
                 }
             }
@@ -823,6 +805,7 @@ impl PreAccelGuardState {
                         to_relay_delay_ms: to_ms,
                         reason: "检测到「自动双活」内层仍停留在 DIRECT 但国内中转已恢复可达，立即直切健康中转脱离直连滞留"
                             .to_string(),
+                        inhibit_global_return: false,
                     };
                 }
             }
@@ -846,39 +829,43 @@ impl PreAccelGuardState {
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
             let target = if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
-                pick_preferred_backup_excluding_two(
+                pick_preferred_backup_excluding_two_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     avoid_departed,
                     None,
                     true,
+                    inhibited_return_relay_names,
                 )
                 .or_else(|| {
-                    pick_preferred_backup_excluding_two(
+                    pick_preferred_backup_excluding_two_with_inhibit(
                         &snapshot.samples,
                         backup_priority_order,
                         Some(active_name),
                         avoid_departed,
                         None,
                         false,
+                        inhibited_return_relay_names,
                     )
                 })
             } else {
-                pick_preferred_backup(
+                pick_preferred_backup_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     None,
                     true,
+                    inhibited_return_relay_names,
                 )
                 .or_else(|| {
-                    pick_preferred_backup(
+                    pick_preferred_backup_with_inhibit(
                         &snapshot.samples,
                         backup_priority_order,
                         Some(active_name),
                         None,
                         false,
+                        inhibited_return_relay_names,
                     )
                 })
             };
@@ -897,6 +884,7 @@ impl PreAccelGuardState {
                 to_relay: to_name,
                 to_relay_delay_ms: to_ms,
                 reason: format!("当前在用中转「{active_name}」实时 204 探活失败（超时/0ms）"),
+                inhibit_global_return: false,
             };
         };
 
@@ -925,39 +913,43 @@ impl PreAccelGuardState {
                 })
             } else if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
-                pick_preferred_backup_excluding_two(
+                pick_preferred_backup_excluding_two_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     avoid_departed,
                     None,
                     true,
+                    inhibited_return_relay_names,
                 )
                 .or_else(|| {
-                    pick_preferred_backup_excluding_two(
+                    pick_preferred_backup_excluding_two_with_inhibit(
                         &snapshot.samples,
                         backup_priority_order,
                         Some(active_name),
                         avoid_departed,
                         None,
                         false,
+                        inhibited_return_relay_names,
                     )
                 })
             } else {
-                pick_preferred_backup(
+                pick_preferred_backup_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     None,
                     true,
+                    inhibited_return_relay_names,
                 )
                 .or_else(|| {
-                    pick_preferred_backup(
+                    pick_preferred_backup_with_inhibit(
                         &snapshot.samples,
                         backup_priority_order,
                         Some(active_name),
                         None,
                         false,
+                        inhibited_return_relay_names,
                     )
                 })
             };
@@ -978,6 +970,7 @@ impl PreAccelGuardState {
                 reason: format!(
                     "当前在用中转「{active_name}」单跳 204 假绿（{active_ms} ms）但经现役出口实时 E2E 探活黑洞，对照备线 E2E 正常，立即熔断切备"
                 ),
+                inhibit_global_return: false,
             };
         }
 
@@ -990,12 +983,13 @@ impl PreAccelGuardState {
             if self.consecutive_high_latency_rounds < PREACCEL_GUARD_HIGH_LATENCY_ROUNDS {
                 return PreAccelGuardDecision::Hold;
             }
-            let Some(target) = pick_preferred_backup(
+            let Some(target) = pick_preferred_backup_with_inhibit(
                 &snapshot.samples,
                 backup_priority_order,
                 Some(active_name),
                 Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                 true,
+                inhibited_return_relay_names,
             ) else {
                 return PreAccelGuardDecision::Hold;
             };
@@ -1018,6 +1012,7 @@ impl PreAccelGuardState {
                 reason: format!(
                     "当前在用中转「{active_name}」连续 {rounds} 轮高延迟（实测 {active_ms} ms >= {PREACCEL_GUARD_HIGH_LATENCY_MS} ms），同池存在低延迟健康备线"
                 ),
+                inhibit_global_return: true,
             };
         }
 
@@ -1037,21 +1032,23 @@ impl PreAccelGuardState {
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
             let target = if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
-                pick_preferred_backup_excluding_two(
+                pick_preferred_backup_excluding_two_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     avoid_departed,
                     Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                     true,
+                    inhibited_return_relay_names,
                 )
             } else {
-                pick_preferred_backup(
+                pick_preferred_backup_with_inhibit(
                     &snapshot.samples,
                     backup_priority_order,
                     Some(active_name),
                     Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                     true,
+                    inhibited_return_relay_names,
                 )
             };
             if let Some(target) = target {
@@ -1069,6 +1066,7 @@ impl PreAccelGuardState {
                     reason: format!(
                         "当前在用中转「{active_name}」虽 204 延迟正常（{active_ms} ms）但实测吞吐已跌穿劣化，自动切至未劣化健康备线"
                     ),
+                    inhibit_global_return: false,
                 };
             }
             return PreAccelGuardDecision::Hold;
@@ -1142,6 +1140,7 @@ impl PreAccelGuardState {
                     to_relay: to_name,
                     to_relay_delay_ms: active_ms,
                     reason,
+                    inhibit_global_return: false,
                 };
             }
         }
@@ -1438,6 +1437,27 @@ pub(super) fn compare_backup_relay_samples(
         .then_with(|| left.proxy_name.cmp(&right.proxy_name))
 }
 
+/// Backup relay comparator with return-inhibition priority: uninhibited relays always sort ahead
+/// of relays under active global (`"*"`) or per-exit return inhibition, while inhibited relays
+/// remain at the tail so 2-relay pools (or pools where every remaining backup is inhibited) still
+/// retain an escape path without deadlocking.
+pub(super) fn compare_backup_relay_samples_with_inhibit(
+    left: &RelayLiveSample,
+    right: &RelayLiveSample,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    priority_order: &[String],
+    samples: &[RelayLiveSample],
+    inhibited_return_relay_names: &HashSet<String>,
+) -> std::cmp::Ordering {
+    inhibited_return_relay_names
+        .contains(&left.proxy_name)
+        .cmp(&inhibited_return_relay_names.contains(&right.proxy_name))
+        .then_with(|| {
+            compare_backup_relay_samples(left, right, relay_lookup, priority_order, samples)
+        })
+}
+
+#[cfg(test)]
 fn pick_preferred_backup<'a>(
     samples: &'a [RelayLiveSample],
     priority_order: &[String],
@@ -1445,53 +1465,84 @@ fn pick_preferred_backup<'a>(
     max_delay_exclusive_ms: Option<u64>,
     require_not_throughput_degraded: bool,
 ) -> Option<&'a RelayLiveSample> {
-    pick_preferred_backup_excluding_two(
+    let empty = HashSet::new();
+    pick_preferred_backup_with_inhibit(
+        samples,
+        priority_order,
+        exclude_name,
+        max_delay_exclusive_ms,
+        require_not_throughput_degraded,
+        &empty,
+    )
+}
+
+fn pick_preferred_backup_with_inhibit<'a>(
+    samples: &'a [RelayLiveSample],
+    priority_order: &[String],
+    exclude_name: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+    inhibited_return_relay_names: &HashSet<String>,
+) -> Option<&'a RelayLiveSample> {
+    pick_preferred_backup_excluding_two_with_inhibit(
         samples,
         priority_order,
         exclude_name,
         None,
         max_delay_exclusive_ms,
         require_not_throughput_degraded,
+        inhibited_return_relay_names,
     )
 }
 
-fn pick_preferred_backup_excluding_two<'a>(
+#[allow(clippy::too_many_arguments)]
+fn pick_preferred_backup_excluding_two_with_inhibit<'a>(
     samples: &'a [RelayLiveSample],
     priority_order: &[String],
     exclude_a: Option<&str>,
     exclude_b: Option<&str>,
     max_delay_exclusive_ms: Option<u64>,
     require_not_throughput_degraded: bool,
+    inhibited_return_relay_names: &HashSet<String>,
 ) -> Option<&'a RelayLiveSample> {
-    samples
-        .iter()
-        .filter(|s| {
-            is_sample_eligible_backup(
-                s,
-                exclude_a,
-                exclude_b,
-                max_delay_exclusive_ms,
-                require_not_throughput_degraded,
-            )
-        })
-        .min_by(|a, b| {
-            sample_health_tier(a)
-                .cmp(&sample_health_tier(b))
-                .then_with(|| {
-                    relay_live_delay_tier(a.live_delay_ms)
-                        .cmp(&relay_live_delay_tier(b.live_delay_ms))
-                })
-                .then_with(|| {
-                    priority_rank_in_order(&a.proxy_name, priority_order, samples)
-                        .cmp(&priority_rank_in_order(&b.proxy_name, priority_order, samples))
-                })
-                .then_with(|| {
-                    a.live_delay_ms
-                        .unwrap_or(u64::MAX)
-                        .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
-                })
-                .then_with(|| a.proxy_name.cmp(&b.proxy_name))
-        })
+    let best_matching = |skip_inhibited: bool| {
+        samples
+            .iter()
+            .filter(|s| {
+                (!skip_inhibited || !inhibited_return_relay_names.contains(&s.proxy_name))
+                    && is_sample_eligible_backup(
+                        s,
+                        exclude_a,
+                        exclude_b,
+                        max_delay_exclusive_ms,
+                        require_not_throughput_degraded,
+                    )
+            })
+            .min_by(|a, b| {
+                sample_health_tier(a)
+                    .cmp(&sample_health_tier(b))
+                    .then_with(|| {
+                        relay_live_delay_tier(a.live_delay_ms)
+                            .cmp(&relay_live_delay_tier(b.live_delay_ms))
+                    })
+                    .then_with(|| {
+                        priority_rank_in_order(&a.proxy_name, priority_order, samples)
+                            .cmp(&priority_rank_in_order(&b.proxy_name, priority_order, samples))
+                    })
+                    .then_with(|| {
+                        a.live_delay_ms
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| a.proxy_name.cmp(&b.proxy_name))
+            })
+    };
+    if !inhibited_return_relay_names.is_empty()
+        && let Some(uninhibited) = best_matching(true)
+    {
+        return Some(uninhibited);
+    }
+    best_matching(false)
 }
 
 fn pick_fastest_backup<'a>(
@@ -3749,13 +3800,181 @@ async fn select_guard_target_confirmed_for_restore(
     Ok(confirmed_version)
 }
 
+/// Maximum age between a pending return inhibition's `recorded_at` and the frozen confirmation
+/// observation timestamp (`reconcile_observed_at` or immediate confirmation instant), reusing the
+/// single source of truth `PENDING_SELECTOR_INHIBIT_WINDOW` shared with `chain_runtime` plan
+/// handoff (240s, covering the 180s unreadable pending-selector retry budget plus margin).
+pub(super) use super::chain_runtime::PENDING_SELECTOR_INHIBIT_WINDOW as PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW;
+
+/// Summary of one deduplicated inhibition entry committed during immediate or delayed confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommittedPendingInhibit {
+    pub is_global: bool,
+    pub relay_label: String,
+    pub strikes: u32,
+    pub duration: Duration,
+}
+
+impl CommittedPendingInhibit {
+    /// Unified human-readable clause shared by immediate confirmation (`SwitchToBackup`,
+    /// `cross_cloud::run_forced_tick`) and delayed reconciliation (`reconcile_selector`).
+    pub(super) fn summary_clause(&self) -> String {
+        let mins = self.duration.as_secs() / 60;
+        if self.is_global {
+            format!(
+                "已对高延迟中转「{}」启用 {} 分钟回切抑制（第 {} 次）",
+                self.relay_label, mins, self.strikes
+            )
+        } else {
+            format!(
+                "已对中转「{}」在当前出口启用 {} 分钟回切抑制（第 {} 次）",
+                self.relay_label, mins, self.strikes
+            )
+        }
+    }
+}
+
+/// Format all committed inhibitions into a unified log suffix (empty when none committed),
+/// prefixing each clause with `separator` (e.g. `"；"` or `"，"`).
+pub(super) fn format_committed_inhibit_clauses(
+    committed: &[CommittedPendingInhibit],
+    separator: &str,
+) -> String {
+    let mut out = String::new();
+    for item in committed {
+        out.push_str(separator);
+        out.push_str(&item.summary_clause());
+    }
+    out
+}
+
+/// Unified return-inhibition settlement helper shared by immediate confirmation (`SwitchToBackup`,
+/// `cross_cloud::run_forced_tick`) and delayed reconciliation (`reconcile_selector`):
+/// - Matches ONLY inhibitions whose original `expected_target == observed_target`;
+/// - Evaluates staleness strictly against the frozen `observed_at` instant (NEVER post-drain
+///   `Instant::now()`), with a 240s window covering the 180s unreadable-plan retry budget;
+/// - Skips any inhibition whose `departed_relay_name` is still present in `active_carrier_set`;
+/// - Deduplicates `(entry_key, relay_dial_key)` within the same settlement pass (covering exact
+///   `(entry_key, relay_dial_keys)` duplicates and partial key overlaps) so a single confirmation
+///   never double-escalates strikes.
+pub(super) fn commit_pending_selector_inhibitions(
+    st: &AppState,
+    inhibitions: &[super::chain_runtime::PendingSelectorInhibit],
+    observed_target: &str,
+    active_carrier_set: &HashSet<&str>,
+    observed_at: Instant,
+) -> Vec<CommittedPendingInhibit> {
+    let mut seen_entry_dial_keys: HashSet<(&str, &str)> = HashSet::new();
+    let mut committed: Vec<CommittedPendingInhibit> = Vec::new();
+    for inh in inhibitions {
+        if inh.expected_target != observed_target {
+            continue;
+        }
+        if observed_at.saturating_duration_since(inh.recorded_at)
+            > PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW
+        {
+            continue;
+        }
+        let departed = inh.departed_relay_name.trim();
+        if !departed.is_empty() && active_carrier_set.contains(departed) {
+            continue;
+        }
+        let is_global = inh.entry_key == commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY;
+        let mut first_record: Option<(String, u32, Duration)> = None;
+        for dk in &inh.relay_dial_keys {
+            if !seen_entry_dial_keys.insert((inh.entry_key.as_str(), dk.as_str())) {
+                continue;
+            }
+            let (strikes, dur) =
+                st.record_preaccel_exit_relay_inhibit(&inh.entry_key, dk, inh.recorded_at);
+            if first_record.is_none() {
+                let relay_label = if departed.is_empty() {
+                    dk.clone()
+                } else {
+                    departed.to_string()
+                };
+                first_record = Some((relay_label, strikes, dur));
+            }
+        }
+        if let Some((relay_label, strikes, duration)) = first_record {
+            committed.push(CommittedPendingInhibit {
+                is_global,
+                relay_label,
+                strikes,
+                duration,
+            });
+        }
+    }
+    committed
+}
+
+/// Resolve the set of compiled relay proxy names currently under active return inhibition
+/// (global `"*"` high-latency inhibition plus active-exit per-exit inhibition).
+///
+/// Acquires each lock briefly and strictly sequentially (never nested) so callers outside any
+/// DB/config lock can invoke it safely without introducing lock-order cycles.
+///
+/// When `fail_closed_if_per_exit_unresolvable` is `true` (used while pinned on a backup to avoid
+/// rebounding onto an exit-blackholed relay if DB lock or topology is transiently unavailable) and
+/// active per-exit inhibitions exist, returns all relay names in `relay_lookup`. Otherwise, falls
+/// back to honoring all active global (`"*"`) inhibitions without flattening backup ordering.
+pub(super) fn resolve_inhibited_return_relay_names(
+    st: &AppState,
+    version: commands::TopologyVersion,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    now: Instant,
+    fail_closed_if_per_exit_unresolvable: bool,
+) -> HashSet<String> {
+    if !st.has_any_active_preaccel_exit_relay_inhibit(now) {
+        return HashSet::new();
+    }
+    let db_snap = st.storage.try_lock().ok().and_then(|db| {
+        let nodes = db.list_nodes().ok()?;
+        let groups = db.list_multi_groups().ok()?;
+        Some((nodes, groups))
+    });
+    let live_cfg = st.snapshot_config();
+    let (snap_ver, topology) = st.routing_snapshot();
+    if snap_ver == version
+        && !topology.bindings.is_empty()
+        && let Some((nodes, groups)) = db_snap
+    {
+        let entry_keys =
+            commands::resolve_active_preaccel_entry_host_keys(&live_cfg, &nodes, &groups, &topology);
+        let inhibited_dks = st.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now);
+        relay_lookup
+            .iter()
+            .filter(|(_, r)| inhibited_dks.contains(&PreAccelGuardState::relay_dial_key(r)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    } else if fail_closed_if_per_exit_unresolvable
+        && st.has_any_active_per_exit_preaccel_relay_inhibit(now)
+    {
+        // Fail-closed while pinned if DB lock is transiently busy or topology just shifted
+        // and exit-specific inhibitions exist: hold the healthy pinned backup for one more
+        // 45s tick rather than risking a rebound onto an exit-blackholed relay.
+        relay_lookup.keys().cloned().collect()
+    } else {
+        // Even when unpinned, escaping DIRECT, ranking E2E backups, or transiently unable to
+        // resolve active exit `entry_keys`, still honor all active global (`"*"`) high-latency
+        // return inhibitions without blocking escape or flattening backup ordering on a DB miss.
+        let empty_entries = HashSet::new();
+        let inhibited_dks = st.snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, now);
+        relay_lookup
+            .iter()
+            .filter(|(_, r)| inhibited_dks.contains(&PreAccelGuardState::relay_dial_key(r)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
 async fn select_guard_target_confirmed_with_inhibit(
     st: &AppState,
     controller: cross_cloud::Controller<'_>,
     target: &str,
     pending_inhibit: Option<super::chain_runtime::PendingSelectorInhibit>,
     origin_ownership_seq: u64,
-) -> Result<Option<super::chain_runtime::PendingSelectorInhibit>, CatError> {
+) -> Result<Vec<super::chain_runtime::PendingSelectorInhibit>, CatError> {
     let (plan, _) = select_guard_target_confirmed_with_plan(
         st,
         controller,
@@ -3774,11 +3993,14 @@ async fn select_guard_target_confirmed_with_inhibit(
         },
     )
     .await?;
-    Ok(plan.and_then(|p| {
-        p.inhibitions
-            .into_iter()
-            .find(|inh| inh.expected_target == target)
-    }))
+    Ok(plan
+        .map(|p| {
+            p.inhibitions
+                .into_iter()
+                .filter(|inh| inh.expected_target == target)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 async fn select_guard_target_confirmed_with_plan(
@@ -3800,6 +4022,11 @@ async fn select_guard_target_confirmed_with_plan(
         .mark_selector_write_with_plan(session, target, plan);
     for stale_gid in superseded_graces {
         st.remove_preaccel_smooth_return_grace(stale_gid);
+    }
+    if attempt_id == 0 {
+        return Err(CatError::Process(
+            "国内提速入口切换计划已被新会话或手动选择覆盖，已取消写入".into(),
+        ));
     }
     st.bump_route_selection();
     let version = st.routing_snapshot().0;
@@ -4355,7 +4582,6 @@ async fn reconcile_selector(
     }
     let prev_last_switch_at = guard.last_switch_at;
     let prev_last_switch_was_restore = guard.last_switch_was_restore;
-    let reconcile_observed_at = Instant::now();
     let outer_name = tokio::time::timeout(Duration::from_millis(500), async {
         let selected = controller.get(PREACCEL_SELECT_GROUP).await?;
         if !group_members_semantically_consistent(&selected) {
@@ -4420,6 +4646,10 @@ async fn reconcile_selector(
         }
         return false;
     }
+
+    // Freeze the observation timestamp right when the controller readbacks yield a valid live
+    // observation (before plan resolution and any async drain), aligning with immediate confirmation.
+    let reconcile_observed_at = Instant::now();
 
     let (actual, lb_active_members, effective_direct) = match &inner_state_if_fallback {
         Some(PostRestoreInnerState::SingleRelay(head)) => (Some(head.clone()), Vec::new(), false),
@@ -4585,24 +4815,26 @@ async fn reconcile_selector(
     });
     let plan_retry_count = resolved_plan.as_ref().map(|p| p.drain_retry_count).unwrap_or(0);
 
-    // Record ONLY inhibitions whose ORIGINAL `expected_target` matches observed `name` AND whose
-    // `departed_relay_name` is genuinely absent from `active_carrier_set`!
-    if let Some(ref plan) = resolved_plan {
-        for inh in &plan.inhibitions {
-            if inh.expected_target == name
-                && inh.recorded_at.elapsed() <= Duration::from_secs(120)
-                && (inh.departed_relay_name.trim().is_empty()
-                    || !active_carrier_set.contains(inh.departed_relay_name.as_str()))
-            {
-                for dk in &inh.relay_dial_keys {
-                    let _ = st.record_preaccel_exit_relay_inhibit(
-                        &inh.entry_key,
-                        dk,
-                        inh.recorded_at,
-                    );
-                }
-            }
-        }
+    // Record ONLY inhibitions whose ORIGINAL `expected_target` matches observed `name`, whose age
+    // at frozen `reconcile_observed_at` (NEVER post-drain wall time) is within the 240s window,
+    // AND whose `departed_relay_name` is genuinely absent from `active_carrier_set`!
+    let committed_inhibits = if let Some(ref plan) = resolved_plan {
+        commit_pending_selector_inhibitions(
+            st,
+            &plan.inhibitions,
+            &name,
+            &active_carrier_set,
+            reconcile_observed_at,
+        )
+    } else {
+        Vec::new()
+    };
+    if !committed_inhibits.is_empty() {
+        let detail = format!(
+            "看门狗延迟对账确认已切至「{name}」{}",
+            format_committed_inhibit_clauses(&committed_inhibits, "；")
+        );
+        st.log_app_event("info", "国内提速", &detail);
     }
 
     // Unified four-state GuardRestore reconciliation (shares exact inner-state commit + DIRECT
@@ -5779,13 +6011,27 @@ async fn maybe_run_preaccel_guard_tick_inner(
             e2e_now,
         );
         if run_wave_ticket_verify || ordinary_e2e_eligible {
+            let e2e_inhibited_relay_names = resolve_inhibited_return_relay_names(
+                st,
+                version,
+                &relay_lookup,
+                e2e_now,
+                false,
+            );
             let mut ranked = samples.iter().filter(|sample| {
                 sample.proxy_name != active_name && sample.live_delay_ms.is_some()
                     && !sample.e2e_blackhole
                     && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, e2e_now)
             }).collect::<Vec<_>>();
             ranked.sort_by(|left, right| {
-                compare_backup_relay_samples(left, right, &relay_lookup, &fallback_order, &samples)
+                compare_backup_relay_samples_with_inhibit(
+                    left,
+                    right,
+                    &relay_lookup,
+                    &fallback_order,
+                    &samples,
+                    &e2e_inhibited_relay_names,
+                )
             });
             let backups: Vec<_> = ranked.iter().filter_map(|sample| {
                 Some(cross_cloud::Candidate {
@@ -6345,46 +6591,13 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .pinned_backup_by_guard
         .as_deref()
         == Some(snapshot.select_target.as_str());
-    let is_guard_degraded_direct = snapshot.select_target.eq_ignore_ascii_case("DIRECT")
-        && guard_state.degraded_to_direct_by_guard;
-    let is_fallback_inner_direct =
-        snapshot.select_target == PREACCEL_FALLBACK_GROUP && fallback_inner_is_direct;
-    let inhibited_return_relay_names: HashSet<String> =
-        if (is_pinned_on_select || is_guard_degraded_direct || is_fallback_inner_direct)
-            && st.has_any_active_preaccel_exit_relay_inhibit(eval_now)
-        {
-            let db_snap = st.storage.try_lock().ok().and_then(|db| {
-                let nodes = db.list_nodes().ok()?;
-                let groups = db.list_multi_groups().ok()?;
-                Some((nodes, groups))
-            });
-            let live_cfg = st.snapshot_config();
-            let (snap_ver, topology) = st.routing_snapshot();
-            if snap_ver == version
-                && !topology.bindings.is_empty()
-                && let Some((nodes, groups)) = db_snap
-            {
-                let entry_keys = commands::resolve_active_preaccel_entry_host_keys(
-                    &live_cfg, &nodes, &groups, &topology,
-                );
-                let inhibited_dks =
-                    st.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, eval_now);
-                relay_lookup
-                    .iter()
-                    .filter(|(_, r)| inhibited_dks.contains(&PreAccelGuardState::relay_dial_key(r)))
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            } else if is_pinned_on_select {
-                // Fail-closed while pinned if DB lock is transiently busy or topology just shifted:
-                // hold the healthy pinned backup for one more 45s tick rather than risking a rebound.
-                relay_lookup.keys().cloned().collect()
-            } else {
-                // Never block escaping temporary DIRECT outage on a transient DB lock miss.
-                HashSet::new()
-            }
-        } else {
-            HashSet::new()
-        };
+    let inhibited_return_relay_names = resolve_inhibited_return_relay_names(
+        st,
+        version,
+        &relay_lookup,
+        eval_now,
+        is_pinned_on_select,
+    );
     let mut decision = guard_state.evaluate_with_full_context_and_inner_direct(
         &snapshot,
         &fallback_order,
@@ -6969,6 +7182,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
             to_relay,
             to_relay_delay_ms,
             reason,
+            inhibit_global_return,
         } => {
             let from_faulty_relay = !is_control_proxy_entry(from_target);
             let from_degraded_direct = from_target.trim().eq_ignore_ascii_case("DIRECT")
@@ -6988,7 +7202,21 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     })
                 } else {
                     None
-                };
+                }
+                .or_else(|| {
+                    if !*inhibit_global_return || !from_faulty_relay || from_target == to_relay {
+                        return None;
+                    }
+                    let departed_relay = relay_lookup.get(from_target.as_str()).copied()?;
+                    Some(super::chain_runtime::PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: to_relay.clone(),
+                        departed_relay_name: from_target.clone(),
+                        entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                        relay_dial_keys: vec![PreAccelGuardState::relay_dial_key(departed_relay)],
+                        recorded_at: Instant::now(),
+                    })
+                });
             // Pre-compute soft-failover grace candidates using the EXACT SAME `active_lb_for_switch`
             // slice as post-PUT settlement so inactive configured LB members are NEVER pre-reserved
             // or confirmed as soft graces.
@@ -7121,14 +7349,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
             .await
             {
                 Ok((confirmed_plan, confirmed_version)) => {
-                    let (confirmed_inhibit, confirmed_graces) = match confirmed_plan {
+                    let confirm_observed_at = Instant::now();
+                    let (confirmed_inhibits, confirmed_graces) = match confirmed_plan {
                         Some(p) => (
                             p.inhibitions
                                 .into_iter()
-                                .find(|inh| inh.expected_target == *to_relay),
+                                .filter(|inh| inh.expected_target == *to_relay)
+                                .collect::<Vec<_>>(),
                             p.owned_graces,
                         ),
-                        None => (None, Vec::new()),
+                        None => (Vec::new(), Vec::new()),
                     };
                     let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
@@ -7369,23 +7599,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             }
                         }
                     }
-                    let mut inhibit_suffix = String::new();
-                    if let Some(inhibit) = confirmed_inhibit {
-                        for (idx, dk) in inhibit.relay_dial_keys.iter().enumerate() {
-                            let (strikes, dur) = st.record_preaccel_exit_relay_inhibit(
-                                &inhibit.entry_key,
-                                dk,
-                                inhibit.recorded_at,
-                            );
-                            if idx == 0 {
-                                inhibit_suffix = format!(
-                                    "；对该出口抑制回切 {} 分钟（第 {} 次）",
-                                    dur.as_secs() / 60,
-                                    strikes
-                                );
-                            }
-                        }
-                    }
+                    let active_carriers = HashSet::from([to_relay.as_str()]);
+                    let committed_inhibits = commit_pending_selector_inhibitions(
+                        st,
+                        &confirmed_inhibits,
+                        to_relay,
+                        &active_carriers,
+                        confirm_observed_at,
+                    );
+                    let inhibit_suffix =
+                        format_committed_inhibit_clauses(&committed_inhibits, "；");
                     let from_soft_grace_only =
                         from_faulty_relay && soft_grace_set.contains(from_target.as_str());
                     if from_soft_grace_only {
@@ -8252,6 +8475,7 @@ mod tests {
             to_relay: "Ali-SH-AnyTLS".to_string(),
             to_relay_delay_ms: 21,
             reason: "recovered backup".to_string(),
+            inhibit_global_return: false,
         };
         let (targets_direct, keep_direct) = detect_zombie_relays_to_drain_after_tick(
             None,
@@ -13368,6 +13592,1057 @@ mod tests {
             .chain_runtime
             .clear_owed_degraded_direct_teardown_if_at_most(sid, seq_d2);
         assert!(!state.chain_runtime.has_owed_degraded_direct_teardown(sid));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn subcase_3b_high_latency_switch_enables_global_return_inhibit_blocks_flash_green_rebound_and_never_deadlocks() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-subcase3b-global-inhibit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let app_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+
+        let sh_relay = PreAccelRelay {
+            id: "relay-sh".into(),
+            name: "Ali-SH-443".into(),
+            server: "sh.example.invalid".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let hz_relay = PreAccelRelay {
+            id: "relay-hz".into(),
+            name: "Ali-HZ-443".into(),
+            server: "hz.example.invalid".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let gz_relay = PreAccelRelay {
+            id: "relay-gz".into(),
+            name: "Ali-GZ-443".into(),
+            server: "gz.example.invalid".into(),
+            port: 443,
+            priority: 3,
+            enabled: true,
+            ..Default::default()
+        };
+        let relays = vec![sh_relay.clone(), hz_relay, gz_relay];
+        let lookup = build_compiled_relay_lookup(&relays);
+        let sh_dk = PreAccelGuardState::relay_dial_key(&sh_relay);
+        let fallback_two = vec!["Ali-SH-443".to_string(), "Ali-HZ-443".to_string()];
+        let fallback_three = vec![
+            "Ali-SH-443".to_string(),
+            "Ali-HZ-443".to_string(),
+            "Ali-GZ-443".to_string(),
+        ];
+        let empty_entries: HashSet<String> = HashSet::new();
+
+        // 1. Subcase 3b: 2 consecutive rounds of high latency (280ms >= 120ms) on `Ali-SH-443`
+        //    switches to `Ali-HZ-443` (26ms < 60ms) with `inhibit_global_return == true`.
+        let t0 = Instant::now();
+        let mut guard = PreAccelGuardState::default();
+        let snap_sh_high = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(280), false),
+                sample("Ali-HZ-443", Some(26), false),
+            ],
+        };
+        assert_eq!(
+            guard.evaluate_with_full_context(
+                &snap_sh_high,
+                &fallback_two,
+                &fallback_two,
+                false,
+                &[],
+                false,
+                t0,
+                None,
+                true,
+                false,
+                &HashSet::new(),
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        let t_switch = t0 + Duration::from_secs(45);
+        let dec_3b = guard.evaluate_with_full_context(
+            &snap_sh_high,
+            &fallback_two,
+            &fallback_two,
+            false,
+            &[],
+            false,
+            t_switch,
+            None,
+            true,
+            false,
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(
+                dec_3b,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    to_relay_delay_ms: 26,
+                    inhibit_global_return: true,
+                    ..
+                } if from_target == "Ali-SH-443" && to_relay == "Ali-HZ-443"
+            ),
+            "Subcase 3b must emit SwitchToBackup with inhibit_global_return=true, got {dec_3b:?}"
+        );
+
+        // Non-high-latency failovers (Subcase 3a timeout / Subcase 3c throughput) keep false.
+        let mut guard_3a = PreAccelGuardState::default();
+        let snap_3a = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", None, false),
+                sample("Ali-HZ-443", Some(26), false),
+            ],
+        };
+        assert!(matches!(
+            guard_3a.evaluate(&snap_3a, t0),
+            PreAccelGuardDecision::SwitchToBackup {
+                inhibit_global_return: false,
+                ..
+            }
+        ));
+        let mut guard_3c = PreAccelGuardState::default();
+        let snap_3c = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(20), true),
+                sample("Ali-HZ-443", Some(26), false),
+            ],
+        };
+        assert!(matches!(
+            guard_3c.evaluate(&snap_3c, t0),
+            PreAccelGuardDecision::SwitchToBackup {
+                inhibit_global_return: false,
+                ..
+            }
+        ));
+
+        // 2. Persist global `"*"` inhibition (as done by immediate confirm or late reconcile):
+        //    after >120s cooldown, even when `Ali-SH-443` flashes green (<60ms) for multiple
+        //    consecutive rounds, Subcase 3d stays pinned on `Ali-HZ-443` and never rebounds!
+        let (strikes1, dur1) = app_state.record_preaccel_exit_relay_inhibit(
+            commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            &sh_dk,
+            t_switch,
+        );
+        assert_eq!((strikes1, dur1), (1, commands::PREACCEL_EXIT_RELAY_INHIBIT_STEP1));
+
+        let resolve_inhibited_names = |now: Instant| -> HashSet<String> {
+            let dks = app_state.snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, now);
+            lookup
+                .iter()
+                .filter(|(_, r)| dks.contains(&PreAccelGuardState::relay_dial_key(r)))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+
+        let snap_sh_flash_green = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-443".to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(22), false),
+                sample("Ali-HZ-443", Some(28), false),
+            ],
+        };
+        for step in 0..3 {
+            let t_tick = t_switch + Duration::from_secs(125 + 45 * step);
+            let inhibited = resolve_inhibited_names(t_tick);
+            assert!(inhibited.contains("Ali-SH-443"));
+            let dec = guard.evaluate_with_full_context(
+                &snap_sh_flash_green,
+                &fallback_two,
+                &fallback_two,
+                false,
+                &[],
+                false,
+                t_tick,
+                None,
+                true,
+                false,
+                &inhibited,
+            );
+            assert_eq!(
+                dec,
+                PreAccelGuardDecision::Hold,
+                "must stay locked on Ali-HZ-443 when Ali-SH-443 flashes green under 20m global inhibit (step {step})"
+            );
+        }
+        assert_eq!(guard.pinned_backup_by_guard.as_deref(), Some("Ali-HZ-443"));
+
+        // 3a. Soft fallback on 2-relay pool: if pinned `Ali-HZ-443` itself times out while
+        //     `Ali-SH-443` is globally inhibited (and only reachable relay), MUST escape to
+        //     `Ali-SH-443` instead of deadlocking!
+        let t_backup_fault = t_switch + Duration::from_secs(260);
+        let inhibited_now = resolve_inhibited_names(t_backup_fault);
+        let mut guard_two_escape = guard.clone();
+        let snap_hz_timeout_two = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-443".to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(22), false),
+                sample("Ali-HZ-443", None, false),
+            ],
+        };
+        let dec_two_escape = guard_two_escape.evaluate_with_full_context(
+            &snap_hz_timeout_two,
+            &fallback_two,
+            &fallback_two,
+            false,
+            &[],
+            false,
+            t_backup_fault,
+            None,
+            true,
+            false,
+            &inhibited_now,
+        );
+        assert!(
+            matches!(
+                dec_two_escape,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    inhibit_global_return: false,
+                    ..
+                } if from_target == "Ali-HZ-443" && to_relay == "Ali-SH-443"
+            ),
+            "2-relay pool must soft-fallback to inhibited Ali-SH-443 when pinned Ali-HZ-443 times out, got {dec_two_escape:?}"
+        );
+
+        // 3b. 3-relay pool: when pinned `Ali-HZ-443` times out while `Ali-SH-443` is inhibited and
+        //     `Ali-GZ-443` is uninhibited, MUST prefer uninhibited `Ali-GZ-443` over `Ali-SH-443`!
+        let mut guard_three_escape = guard.clone();
+        let snap_hz_timeout_three = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-443".to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(22), false),
+                sample("Ali-HZ-443", None, false),
+                sample("Ali-GZ-443", Some(35), false),
+            ],
+        };
+        let dec_three_escape = guard_three_escape.evaluate_with_full_context(
+            &snap_hz_timeout_three,
+            &fallback_three,
+            &fallback_three,
+            false,
+            &[],
+            false,
+            t_backup_fault,
+            None,
+            true,
+            false,
+            &inhibited_now,
+        );
+        assert!(
+            matches!(
+                dec_three_escape,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    inhibit_global_return: false,
+                    ..
+                } if from_target == "Ali-HZ-443" && to_relay == "Ali-GZ-443"
+            ),
+            "3-relay pool must prefer uninhibited Ali-GZ-443 over inhibited Ali-SH-443, got {dec_three_escape:?}"
+        );
+
+        // 3c. 2-relay pool high-latency backup escape: if pinned `Ali-HZ-443` itself hits 2
+        //     consecutive high-latency rounds while `Ali-SH-443` is inhibited (<60ms), MUST soft
+        //     fallback to `Ali-SH-443` with `inhibit_global_return == true` instead of deadlocking!
+        let mut guard_two_high_lat = guard.clone();
+        let snap_hz_high_two = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-443".to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-SH-443".to_string()),
+            samples: vec![
+                sample("Ali-SH-443", Some(22), false),
+                sample("Ali-HZ-443", Some(280), false),
+            ],
+        };
+        assert_eq!(
+            guard_two_high_lat.evaluate_with_full_context(
+                &snap_hz_high_two,
+                &fallback_two,
+                &fallback_two,
+                false,
+                &[],
+                false,
+                t_backup_fault,
+                None,
+                true,
+                false,
+                &inhibited_now,
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        let dec_two_high_escape = guard_two_high_lat.evaluate_with_full_context(
+            &snap_hz_high_two,
+            &fallback_two,
+            &fallback_two,
+            false,
+            &[],
+            false,
+            t_backup_fault + Duration::from_secs(45),
+            None,
+            true,
+            false,
+            &inhibited_now,
+        );
+        assert!(
+            matches!(
+                dec_two_high_escape,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    inhibit_global_return: true,
+                    ..
+                } if from_target == "Ali-HZ-443" && to_relay == "Ali-SH-443"
+            ),
+            "2-relay pool must soft-fallback when pinned backup sustains high latency, got {dec_two_high_escape:?}"
+        );
+
+        // 4. After 20m global inhibition expires, 2 consecutive healthy rounds (<60ms) smoothly
+        //    restore `PREACCEL_FALLBACK_GROUP`.
+        let t_expired =
+            t_switch + commands::PREACCEL_EXIT_RELAY_INHIBIT_STEP1 + Duration::from_secs(5);
+        let inhibited_after_expiry = resolve_inhibited_names(t_expired);
+        assert!(inhibited_after_expiry.is_empty());
+        assert_eq!(
+            guard.evaluate_with_full_context(
+                &snap_sh_flash_green,
+                &fallback_two,
+                &fallback_two,
+                false,
+                &[],
+                false,
+                t_expired,
+                None,
+                true,
+                false,
+                &inhibited_after_expiry,
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        let dec_restore = guard.evaluate_with_full_context(
+            &snap_sh_flash_green,
+            &fallback_two,
+            &fallback_two,
+            false,
+            &[],
+            false,
+            t_expired + Duration::from_secs(45),
+            None,
+            true,
+            false,
+            &inhibited_after_expiry,
+        );
+        assert!(
+            matches!(
+                dec_restore,
+                PreAccelGuardDecision::RestoreAutoFallback {
+                    ref from_target,
+                    ref recovered_relay,
+                    ..
+                } if from_target == "Ali-HZ-443" && recovered_relay == "Ali-SH-443"
+            ),
+            "must restore auto fallback after global inhibition expires, got {dec_restore:?}"
+        );
+
+        // 5. Explicit manual selection (`request_preaccel_guard_clear_pin`) clears active `"*"`
+        //    inhibition immediately even mid-window.
+        let _ = app_state.record_preaccel_exit_relay_inhibit(
+            commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            &sh_dk,
+            t_expired,
+        );
+        assert!(!resolve_inhibited_names(t_expired + Duration::from_secs(10)).is_empty());
+        app_state.request_preaccel_guard_clear_pin();
+        assert!(resolve_inhibited_names(t_expired + Duration::from_secs(10)).is_empty());
+
+        // 6. Deferred reconciliation idempotency for high-latency global `"*"` inhibition:
+        //    only the matching `expected_target` consumes the pending `"*"` payload once.
+        let rt = crate::watchdog::chain_runtime::ChainRuntime::default();
+        let pending_global_inhibit = crate::watchdog::chain_runtime::PendingSelectorInhibit {
+            attempt_id: 0,
+            expected_target: "Ali-HZ-443".into(),
+            departed_relay_name: "Ali-SH-443".into(),
+            entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+            relay_dial_keys: vec![sh_dk.clone()],
+            recorded_at: Instant::now(),
+        };
+        rt.mark_selector_write_with_inhibit(9, "Ali-HZ-443", Some(pending_global_inhibit));
+        assert!(rt.resolve_selector(9, "Ali-GZ-443").is_none());
+        let resolved_once = rt
+            .resolve_selector(9, "Ali-HZ-443")
+            .expect("matching target must consume deferred global inhibit once");
+        assert_eq!(
+            resolved_once.entry_key,
+            commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+        );
+        assert_eq!(resolved_once.relay_dial_keys, vec![sh_dk]);
+        assert!(rt.resolve_selector(9, "Ali-HZ-443").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ordinary_e2e_backup_ranking_prefers_uninhibited_over_globally_inhibited_and_keeps_two_relay_escape() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-e2e-inhibit-rank-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let app_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+
+        let p1 = PreAccelRelay {
+            id: "relay-p1".into(),
+            name: "P1-GlobalInhibited".into(),
+            server: "p1.example.invalid".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            last_probe_ms: Some(15.0),
+            ..Default::default()
+        };
+        let p2 = PreAccelRelay {
+            id: "relay-p2".into(),
+            name: "P2-ActiveFaulty".into(),
+            server: "p2.example.invalid".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            last_probe_ms: Some(25.0),
+            ..Default::default()
+        };
+        let p3 = PreAccelRelay {
+            id: "relay-p3".into(),
+            name: "P3-CleanBackup".into(),
+            server: "p3.example.invalid".into(),
+            port: 443,
+            priority: 3,
+            enabled: true,
+            last_probe_ms: Some(38.0),
+            ..Default::default()
+        };
+        let relays = vec![p1.clone(), p2.clone(), p3.clone()];
+        let lookup = build_compiled_relay_lookup(&relays);
+        let fallback_order = vec![
+            "P1-GlobalInhibited".to_string(),
+            "P2-ActiveFaulty".to_string(),
+            "P3-CleanBackup".to_string(),
+        ];
+
+        // Record global `"*"` high-latency return inhibition on P1.
+        let t0 = Instant::now();
+        let p1_dk = PreAccelGuardState::relay_dial_key(&p1);
+        let _ = app_state.record_preaccel_exit_relay_inhibit(
+            commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            &p1_dk,
+            t0,
+        );
+        let version = app_state.routing_snapshot().0;
+        let inhibited = resolve_inhibited_return_relay_names(
+            &app_state,
+            version,
+            &lookup,
+            t0 + Duration::from_secs(10),
+            false,
+        );
+        assert!(inhibited.contains("P1-GlobalInhibited"));
+        assert!(!inhibited.contains("P3-CleanBackup"));
+
+        // 1. 3-relay pool (P1 globally inhibited, P2 active faulty, P3 clean uninhibited):
+        //    ordinary/wave E2E backup ranking must place P3 strictly ahead of higher-priority,
+        //    lower-RTT globally inhibited P1.
+        let samples_three = vec![
+            sample("P1-GlobalInhibited", Some(15), false),
+            sample("P2-ActiveFaulty", Some(25), false),
+            sample("P3-CleanBackup", Some(38), false),
+        ];
+        let guard = PreAccelGuardState::default();
+        let e2e_now = t0 + Duration::from_secs(10);
+        let mut ranked_three: Vec<&RelayLiveSample> = samples_three
+            .iter()
+            .filter(|s| {
+                s.proxy_name != "P2-ActiveFaulty"
+                    && s.live_delay_ms.is_some()
+                    && !s.e2e_blackhole
+                    && cross_cloud::backup_allowed(&guard, &s.proxy_name, e2e_now)
+            })
+            .collect();
+        ranked_three.sort_by(|left, right| {
+            compare_backup_relay_samples_with_inhibit(
+                left,
+                right,
+                &lookup,
+                &fallback_order,
+                &samples_three,
+                &inhibited,
+            )
+        });
+        let ordered_three: Vec<&str> = ranked_three
+            .iter()
+            .map(|s| s.proxy_name.as_str())
+            .collect();
+        assert_eq!(
+            ordered_three,
+            vec!["P3-CleanBackup", "P1-GlobalInhibited"],
+            "uninhibited P3 must rank ahead of globally inhibited P1 during ordinary/wave E2E review"
+        );
+
+        // 2. 2-relay pool (P1 globally inhibited, P2 active faulty): P1 must remain in the ranked
+        //    backup list as the last-resort escape path without deadlocking.
+        let samples_two = vec![
+            sample("P1-GlobalInhibited", Some(15), false),
+            sample("P2-ActiveFaulty", Some(25), false),
+        ];
+        let mut ranked_two: Vec<&RelayLiveSample> = samples_two
+            .iter()
+            .filter(|s| {
+                s.proxy_name != "P2-ActiveFaulty"
+                    && s.live_delay_ms.is_some()
+                    && !s.e2e_blackhole
+                    && cross_cloud::backup_allowed(&guard, &s.proxy_name, e2e_now)
+            })
+            .collect();
+        ranked_two.sort_by(|left, right| {
+            compare_backup_relay_samples_with_inhibit(
+                left,
+                right,
+                &lookup,
+                &fallback_order[..2],
+                &samples_two,
+                &inhibited,
+            )
+        });
+        let ordered_two: Vec<&str> = ranked_two.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(
+            ordered_two,
+            vec!["P1-GlobalInhibited"],
+            "2-relay pool must keep globally inhibited P1 as fallback escape candidate"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pending_inhibit_settlement_uses_observed_at_240s_window_and_commits_all_matching_deduped() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-inhibit-settle-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let app_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+
+        let t_recorded = Instant::now();
+        let sh_dk = "relay-sh@fp-v1".to_string();
+        let hk_entry = "hk.example.invalid:443".to_string();
+        let empty_entries: HashSet<String> = HashSet::new();
+        let hk_entries: HashSet<String> = HashSet::from([hk_entry.clone()]);
+
+        // 1. Delayed reconciliation window strictly follows frozen `reconcile_observed_at` up to
+        //    240s (covering the 180s unreadable-plan retry tolerance): 135s and 240s commit cleanly,
+        //    while 241s expires; active carriers and mismatched targets are skipped.
+        let delayed_global = crate::watchdog::chain_runtime::PendingSelectorInhibit {
+            attempt_id: 1,
+            expected_target: "Ali-HZ-443".into(),
+            departed_relay_name: "Ali-SH-443".into(),
+            entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+            relay_dial_keys: vec![sh_dk.clone()],
+            recorded_at: t_recorded,
+        };
+        let active_hz = HashSet::from(["Ali-HZ-443"]);
+        let committed_135s = commit_pending_selector_inhibitions(
+            &app_state,
+            std::slice::from_ref(&delayed_global),
+            "Ali-HZ-443",
+            &active_hz,
+            t_recorded + Duration::from_secs(135),
+        );
+        assert_eq!(committed_135s.len(), 1);
+        assert!(committed_135s[0].is_global);
+        assert_eq!(committed_135s[0].strikes, 1);
+        assert_eq!(
+            committed_135s[0].duration,
+            commands::PREACCEL_EXIT_RELAY_INHIBIT_STEP1
+        );
+        assert!(
+            app_state
+                .snapshot_inhibited_relay_dial_keys_for_entries(
+                    &empty_entries,
+                    t_recorded + Duration::from_secs(140)
+                )
+                .contains(&sh_dk),
+            "135s delayed reconciliation must commit global inhibit within 240s observed_at window"
+        );
+
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let committed_240s = commit_pending_selector_inhibitions(
+            &app_state,
+            std::slice::from_ref(&delayed_global),
+            "Ali-HZ-443",
+            &active_hz,
+            t_recorded + PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW,
+        );
+        assert_eq!(committed_240s.len(), 1);
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let committed_241s = commit_pending_selector_inhibitions(
+            &app_state,
+            std::slice::from_ref(&delayed_global),
+            "Ali-HZ-443",
+            &active_hz,
+            t_recorded + PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW + Duration::from_secs(1),
+        );
+        assert!(
+            committed_241s.is_empty(),
+            "inhibition older than 240s at observed_at must be dropped"
+        );
+        // Active carrier guard: if departed relay is still carrying traffic, skip inhibition.
+        let active_sh = HashSet::from(["Ali-SH-443"]);
+        assert!(
+            commit_pending_selector_inhibitions(
+                &app_state,
+                std::slice::from_ref(&delayed_global),
+                "Ali-HZ-443",
+                &active_sh,
+                t_recorded + Duration::from_secs(10),
+            )
+            .is_empty()
+        );
+
+        // 2. Immediate confirmation commits ALL matching `expected_target == target` inhibitions
+        //    merged in `PendingSelectorPlan` (never `.find()` first-only), while deduplicating
+        //    identical `(entry_key, relay_dial_key)` pairs so strikes never double-escalate.
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let rt = crate::watchdog::chain_runtime::ChainRuntime::default();
+        let (_, _) = rt.mark_selector_write_with_plan(
+            7,
+            "Ali-HZ-443",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 0,
+                inhibitions: vec![
+                    crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: hk_entry.clone(),
+                        relay_dial_keys: vec![sh_dk.clone()],
+                        recorded_at: t_recorded,
+                    },
+                    // Different expected_target must NOT be committed when confirming Ali-HZ-443.
+                    crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-GZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: "jp.example.invalid:443".into(),
+                        relay_dial_keys: vec!["relay-other@fp-v1".into()],
+                        recorded_at: t_recorded,
+                    },
+                ],
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(t_recorded),
+            },
+        );
+        let (attempt2, _) = rt.mark_selector_write_with_plan(
+            7,
+            "Ali-HZ-443",
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+                origin_ownership_seq: 0,
+                inhibitions: vec![
+                    crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                        relay_dial_keys: vec![sh_dk.clone()],
+                        recorded_at: t_recorded,
+                    },
+                    // Duplicate per-exit entry in same round must deduplicate without raising strikes to 2.
+                    crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                        attempt_id: 0,
+                        expected_target: "Ali-HZ-443".into(),
+                        departed_relay_name: "Ali-SH-443".into(),
+                        entry_key: hk_entry.clone(),
+                        relay_dial_keys: vec![sh_dk.clone()],
+                        recorded_at: t_recorded,
+                    },
+                ],
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(t_recorded),
+            },
+        );
+        let resolved_plan = rt
+            .resolve_selector_attempt(7, "Ali-HZ-443", attempt2)
+            .expect("immediate confirm must consume merged pending plan");
+        let confirmed_inhibits: Vec<_> = resolved_plan
+            .inhibitions
+            .into_iter()
+            .filter(|inh| inh.expected_target == "Ali-HZ-443")
+            .collect();
+        assert_eq!(
+            confirmed_inhibits.len(),
+            3,
+            "merged plan retains both per-exit and global inhibitions targeting Ali-HZ-443"
+        );
+        let committed_all = commit_pending_selector_inhibitions(
+            &app_state,
+            &confirmed_inhibits,
+            "Ali-HZ-443",
+            &active_hz,
+            t_recorded + Duration::from_secs(2),
+        );
+        assert_eq!(
+            committed_all.len(),
+            2,
+            "both global and per-exit inhibitions must commit while same-round duplicate deduplicates"
+        );
+        assert!(committed_all.iter().all(|c| c.strikes == 1));
+        assert!(committed_all.iter().any(|c| c.is_global));
+        assert!(committed_all.iter().any(|c| !c.is_global));
+        let t_check = t_recorded + Duration::from_secs(30);
+        assert!(
+            app_state
+                .snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, t_check)
+                .contains(&sh_dk)
+        );
+        assert!(app_state.has_any_active_per_exit_preaccel_relay_inhibit(t_check));
+        assert!(
+            app_state
+                .snapshot_inhibited_relay_dial_keys_for_entries(&hk_entries, t_check)
+                .contains(&sh_dk)
+        );
+        let jp_entries: HashSet<String> = HashSet::from(["jp.example.invalid:443".to_string()]);
+        assert!(
+            !app_state
+                .snapshot_inhibited_relay_dial_keys_for_entries(&jp_entries, t_check)
+                .contains("relay-other@fp-v1"),
+            "non-matching expected_target inhibition must NOT be committed"
+        );
+        let suffix = format_committed_inhibit_clauses(&committed_all, "；");
+        assert!(suffix.contains("已对高延迟中转「Ali-SH-443」启用 20 分钟回切抑制（第 1 次）"));
+        assert!(suffix.contains("已对中转「Ali-SH-443」在当前出口启用 20 分钟回切抑制（第 1 次）"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pending_global_inhibit_at_150s_survives_plan_handoff_and_settles_identically_to_direct_settlement()
+    {
+        assert_eq!(
+            PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW,
+            crate::watchdog::chain_runtime::PENDING_SELECTOR_INHIBIT_WINDOW
+        );
+        assert_eq!(
+            PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW,
+            Duration::from_secs(240)
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-inhibit-handoff-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let app_state = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+
+        let r_sh = PreAccelRelay {
+            id: "relay-sh".into(),
+            name: "Ali-SH-443".into(),
+            server: "sh.example.invalid".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let r_bj = PreAccelRelay {
+            id: "relay-bj".into(),
+            name: "Ali-BJ-443".into(),
+            server: "bj.example.invalid".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let r_expired = PreAccelRelay {
+            id: "relay-expired".into(),
+            name: "Ali-Old-443".into(),
+            server: "old.example.invalid".into(),
+            port: 443,
+            priority: 3,
+            enabled: true,
+            ..Default::default()
+        };
+        let r_hz = PreAccelRelay {
+            id: "relay-hz".into(),
+            name: "Ali-HZ-443".into(),
+            server: "hz.example.invalid".into(),
+            port: 443,
+            priority: 4,
+            enabled: true,
+            ..Default::default()
+        };
+        let sh_dk = PreAccelGuardState::relay_dial_key(&r_sh);
+        let bj_dk = PreAccelGuardState::relay_dial_key(&r_bj);
+        let expired_dk = PreAccelGuardState::relay_dial_key(&r_expired);
+        let relays = vec![r_sh, r_bj, r_expired, r_hz];
+        let lookup = build_compiled_relay_lookup(&relays);
+
+        let now = Instant::now();
+        let t_150s = now
+            .checked_sub(Duration::from_secs(150))
+            .expect("monotonic clock uptime >= 150s");
+        let t_245s = now
+            .checked_sub(PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW + Duration::from_secs(5))
+            .expect("monotonic clock uptime >= 245s");
+
+        let build_initial_plan = || crate::watchdog::chain_runtime::PendingSelectorPlan {
+            attempt_id: 0,
+            origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
+            origin_ownership_seq: 5,
+            inhibitions: vec![
+                // Existing 150s global `"*"` inhibition (strictly between 120s and 240s).
+                crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Ali-HZ-443".into(),
+                    departed_relay_name: "Ali-SH-443".into(),
+                    entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec![sh_dk.clone()],
+                    recorded_at: t_150s,
+                },
+                // Same target/entry_key with a distinct relay dial key must not be swallowed.
+                crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Ali-HZ-443".into(),
+                    departed_relay_name: "Ali-BJ-443".into(),
+                    entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec![bj_dk.clone()],
+                    recorded_at: t_150s,
+                },
+                // Over-240s inhibition must still expire in both direct and handoff paths.
+                crate::watchdog::chain_runtime::PendingSelectorInhibit {
+                    attempt_id: 0,
+                    expected_target: "Ali-HZ-443".into(),
+                    departed_relay_name: "Ali-Old-443".into(),
+                    entry_key: commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY.to_string(),
+                    relay_dial_keys: vec![expired_dk.clone()],
+                    recorded_at: t_245s,
+                },
+            ],
+            owned_graces: Vec::new(),
+            hard_drain_entries: Vec::new(),
+            restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+            owed_direct_teardown: false,
+            drain_retry_count: 0,
+            created_at: Some(t_150s),
+        };
+
+        let active_hz = HashSet::from(["Ali-HZ-443"]);
+        let empty_entries: HashSet<String> = HashSet::new();
+        let version = app_state.routing_snapshot().0;
+
+        // 1. Direct settlement of the original plan without handoff.
+        let rt_direct = crate::watchdog::chain_runtime::ChainRuntime::default();
+        let (direct_attempt, _) =
+            rt_direct.mark_selector_write_with_plan(11, "Ali-HZ-443", build_initial_plan());
+        let direct_plan = rt_direct
+            .resolve_selector_attempt(11, "Ali-HZ-443", direct_attempt)
+            .expect("resolve direct pending plan");
+        let observed_at = Instant::now();
+        let check_at = observed_at + Duration::from_secs(10);
+        let direct_committed = commit_pending_selector_inhibitions(
+            &app_state,
+            &direct_plan.inhibitions,
+            "Ali-HZ-443",
+            &active_hz,
+            observed_at,
+        );
+        let direct_protected_keys =
+            app_state.snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, check_at);
+        let direct_protected_names =
+            resolve_inhibited_return_relay_names(&app_state, version, &lookup, check_at, false);
+
+        // 2. Same-session legal handoff to a follow-up plan carrying NO new inhibitions, followed
+        //    by settlement via `commit_pending_selector_inhibitions`.
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let rt_handoff = crate::watchdog::chain_runtime::ChainRuntime::default();
+        let (orig_attempt, _) =
+            rt_handoff.mark_selector_write_with_plan(11, "Ali-HZ-443", build_initial_plan());
+        let (handoff_attempt, _) = rt_handoff.mark_selector_write_with_plan(
+            11,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 5,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        let handoff_plan = rt_handoff
+            .resolve_selector_attempt(11, PREACCEL_FALLBACK_GROUP, handoff_attempt)
+            .expect("resolve handed-off pending plan");
+        assert_eq!(
+            handoff_plan.inhibitions.len(),
+            2,
+            "150s global inhibitions must survive same-session handoff while >240s inhibition expires"
+        );
+        assert!(handoff_plan.inhibitions.iter().all(|inh| {
+            inh.attempt_id == orig_attempt
+                && inh.expected_target == "Ali-HZ-443"
+                && inh.entry_key == commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY
+                && inh.recorded_at == t_150s
+        }));
+        let handoff_committed = commit_pending_selector_inhibitions(
+            &app_state,
+            &handoff_plan.inhibitions,
+            "Ali-HZ-443",
+            &active_hz,
+            observed_at,
+        );
+        let handoff_protected_keys =
+            app_state.snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, check_at);
+        let handoff_protected_names =
+            resolve_inhibited_return_relay_names(&app_state, version, &lookup, check_at, false);
+
+        assert_eq!(
+            handoff_committed, direct_committed,
+            "legal handoff must yield identical committed inhibitions to direct settlement"
+        );
+        assert_eq!(
+            handoff_protected_keys, direct_protected_keys,
+            "legal handoff must yield identical protected dial keys to direct settlement"
+        );
+        assert_eq!(
+            handoff_protected_names, direct_protected_names,
+            "legal handoff must yield identical protected relay names to direct settlement"
+        );
+        assert!(handoff_protected_keys.contains(&sh_dk));
+        assert!(handoff_protected_keys.contains(&bj_dk));
+        assert!(
+            !handoff_protected_keys.contains(&expired_dk),
+            "inhibition older than 240s must remain excluded"
+        );
+        assert_eq!(
+            handoff_protected_names,
+            HashSet::from(["Ali-SH-443".to_string(), "Ali-BJ-443".to_string()])
+        );
+
+        // 3. Crossing a manual high-watermark MUST still drop prior 150s inhibitions on handoff.
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let rt_manual = crate::watchdog::chain_runtime::ChainRuntime::default();
+        let _ = rt_manual.mark_selector_write_with_plan(11, "Ali-HZ-443", build_initial_plan());
+        rt_manual.advance_manual_clear_seq(6);
+        let (post_manual_attempt, _) = rt_manual.mark_selector_write_with_plan(
+            11,
+            PREACCEL_FALLBACK_GROUP,
+            crate::watchdog::chain_runtime::PendingSelectorPlan {
+                attempt_id: 0,
+                origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
+                origin_ownership_seq: 6,
+                inhibitions: Vec::new(),
+                owned_graces: Vec::new(),
+                hard_drain_entries: Vec::new(),
+                restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
+                owed_direct_teardown: false,
+                drain_retry_count: 0,
+                created_at: Some(now),
+            },
+        );
+        let post_manual_plan = rt_manual
+            .resolve_selector_attempt(11, PREACCEL_FALLBACK_GROUP, post_manual_attempt)
+            .expect("resolve post-manual plan");
+        assert!(
+            post_manual_plan.inhibitions.is_empty(),
+            "pre-manual 150s inhibition MUST be discarded across manual high-watermark"
+        );
+        let post_manual_committed = commit_pending_selector_inhibitions(
+            &app_state,
+            &post_manual_plan.inhibitions,
+            "Ali-HZ-443",
+            &active_hz,
+            observed_at,
+        );
+        assert!(post_manual_committed.is_empty());
+        assert!(
+            app_state
+                .snapshot_inhibited_relay_dial_keys_for_entries(&empty_entries, check_at)
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
