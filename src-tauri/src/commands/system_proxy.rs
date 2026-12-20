@@ -548,6 +548,20 @@ pub(crate) fn can_auto_start_standalone_windivert_for_state(
 }
 
 
+pub(in crate::commands) fn format_tun_exit_standalone_resume_log(
+    trigger_label: &str,
+    mode: &str,
+) -> String {
+    if trigger_label.contains("虚拟网卡") {
+        format!("{trigger_label}已关闭，已自动恢复独立底层国内提速（模式：{mode}）")
+    } else {
+        format!(
+            "{trigger_label}切换后已退出虚拟网卡（TUN）接管，已自动恢复独立底层国内提速（模式：{mode}）"
+        )
+    }
+}
+
+
 /// Coordinate standalone global pre-acceleration whenever TUN virtual NIC takeover transitions
 /// between inactive and active:
 /// - `false -> true`: suspend a running standalone 443 tunnel because TUN already routes host
@@ -601,9 +615,9 @@ pub(in crate::commands) async fn coordinate_global_preaccel_on_tun_transition(
                         state.log_app_event(
                             "info",
                             "国内提速",
-                            &format!(
-                                "{trigger_label}已关闭，已自动恢复独立底层国内提速（模式：{}）",
-                                global_st.mode
+                            &format_tun_exit_standalone_resume_log(
+                                trigger_label,
+                                &global_st.mode,
                             ),
                         );
                     }

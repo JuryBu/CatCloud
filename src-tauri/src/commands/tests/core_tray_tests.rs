@@ -2620,3 +2620,119 @@ fn stage40_tun_phantom_device_rotation_and_retry_guard() {
     );
     assert_eq!(unlock_targets, vec!["vc.fireduocc.com".to_string()]);
 }
+
+#[test]
+fn v0324_boot_race_power_on_idempotency_and_tun_intent_preservation() {
+    // 1. Live core already active via auto-start (Service+TUN or sys_proxy) -> idempotent no-op,
+    //    never overwriting `tun.enabled = true` or triggering a downgrade restart.
+    assert!(should_idempotently_keep_live_proxy_on_power_on(
+        true, true, true, true
+    ));
+    assert!(should_idempotently_keep_live_proxy_on_power_on(
+        true, false, true, true
+    ));
+    assert!(should_idempotently_keep_live_proxy_on_power_on(
+        true, true, false, false
+    ));
+    // Stopped core or orphaned core with zero active takeover must NOT short-circuit.
+    assert!(!should_idempotently_keep_live_proxy_on_power_on(
+        false, true, true, true
+    ));
+    assert!(!should_idempotently_keep_live_proxy_on_power_on(
+        true, false, false, false
+    ));
+
+    // 2. Cold boot before auto-start acquires lock: transient memory is None, persisted config
+    //    has `tun.enabled = true` -> honor persisted TUN intent instead of silently downgrading.
+    let cold_dual_mem = resolve_effective_power_on_memory(None, true, true);
+    assert_eq!(cold_dual_mem, Some((true, true)));
+    assert_eq!(
+        resolve_power_on_takeover_plan(cold_dual_mem, true),
+        PowerOnTakeoverPlan {
+            enable_sys_proxy: true,
+            enable_tun: true,
+            degraded_from_tun_due_to_privilege: false,
+        }
+    );
+    // When TUN privilege is unavailable, degrade explicitly with flag set (never silently).
+    assert_eq!(
+        resolve_power_on_takeover_plan(cold_dual_mem, false),
+        PowerOnTakeoverPlan {
+            enable_sys_proxy: true,
+            enable_tun: false,
+            degraded_from_tun_due_to_privilege: true,
+        }
+    );
+
+    let cold_pure_tun_mem = resolve_effective_power_on_memory(None, false, true);
+    assert_eq!(cold_pure_tun_mem, Some((false, true)));
+    assert_eq!(
+        resolve_power_on_takeover_plan(cold_pure_tun_mem, true),
+        PowerOnTakeoverPlan {
+            enable_sys_proxy: false,
+            enable_tun: true,
+            degraded_from_tun_due_to_privilege: false,
+        }
+    );
+
+    // Explicit power-off memory still overrides persisted (false, false) flags.
+    assert_eq!(
+        resolve_effective_power_on_memory(Some((false, true)), false, false),
+        Some((false, true))
+    );
+    // Clean cold start with both flags false still defaults to system-proxy-only.
+    assert_eq!(resolve_effective_power_on_memory(None, false, false), None);
+    assert_eq!(
+        resolve_power_on_takeover_plan(None, true),
+        PowerOnTakeoverPlan {
+            enable_sys_proxy: true,
+            enable_tun: false,
+            degraded_from_tun_due_to_privilege: false,
+        }
+    );
+
+    // 3. Log wording when exiting TUN takeover must never say "代理总开关已关闭".
+    let power_msg = format_tun_exit_standalone_resume_log("代理总开关", "windivert");
+    assert!(!power_msg.contains("代理总开关已关闭"), "unexpected log: {power_msg}");
+    assert!(power_msg.contains("退出虚拟网卡（TUN）接管"), "unexpected log: {power_msg}");
+    let tun_msg = format_tun_exit_standalone_resume_log("虚拟网卡（TUN）", "windivert");
+    assert!(tun_msg.contains("虚拟网卡（TUN）已关闭"), "unexpected log: {tun_msg}");
+}
+
+#[test]
+fn v0324_nsis_arch_hooks_all_wire_lan_sync_firewall_rules() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let win_dir = manifest_dir.join("windows");
+    for hook_name in ["hooks.nsh", "hooks-x64.nsh", "hooks-arm64.nsh"] {
+        let content = std::fs::read_to_string(win_dir.join(hook_name))
+            .unwrap_or_else(|e| panic!("failed to read {hook_name}: {e}"));
+        assert!(
+            content.contains("!macro NSIS_HOOK_POSTINSTALL"),
+            "{hook_name} missing NSIS_HOOK_POSTINSTALL"
+        );
+        assert!(
+            content.contains("!insertmacro CatCloudEnsureLanSyncFirewallRule"),
+            "{hook_name} missing CatCloudEnsureLanSyncFirewallRule"
+        );
+        assert!(
+            content.contains("!insertmacro CatCloudRemoveLanSyncFirewallRule"),
+            "{hook_name} missing CatCloudRemoveLanSyncFirewallRule"
+        );
+    }
+    let common = std::fs::read_to_string(win_dir.join("graceful-shutdown.nsh"))
+        .expect("failed to read graceful-shutdown.nsh");
+    let ensure_start = common
+        .find("!macro CatCloudEnsureLanSyncFirewallRule")
+        .expect("missing CatCloudEnsureLanSyncFirewallRule macro");
+    let ensure_block = &common[ensure_start..];
+    let ensure_end = ensure_block.find("!macroend").expect("unterminated macro");
+    let body = &ensure_block[..ensure_end];
+    assert!(body.contains("Push $0") && body.contains("Push $1"));
+    assert!(body.contains("Pop $0") && body.contains("Pop $1"));
+    assert!(
+        body.contains(
+            r#"delete rule name="CatCloud LAN Sync" program="$INSTDIR\${MAINBINARYNAME}.exe""#
+        ),
+        "firewall delete in NSIS postinstall must scope to installed program path"
+    );
+}

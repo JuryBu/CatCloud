@@ -447,12 +447,18 @@
   ; Best-effort silent LocalSubnet TCP inbound allow rule for LAN device sync.
   ; Succeeds automatically when installed with administrator privileges; silently no-ops
   ; under per-user non-elevated installs without blocking setup or prompting UAC.
-  nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="CatCloud LAN Sync"'
+  ; Scoped strictly by `program="$INSTDIR\${MAINBINARYNAME}.exe"` so side-by-side portable
+  ; rules on the same machine are never disturbed.
+  Push $0
+  Push $1
+  nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="CatCloud LAN Sync" program="$INSTDIR\${MAINBINARYNAME}.exe"'
   Pop $0
   Pop $1
   nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="CatCloud LAN Sync" dir=in action=allow protocol=TCP remoteip=localsubnet profile=any program="$INSTDIR\${MAINBINARYNAME}.exe"'
   Pop $0
   Pop $1
+  Pop $1
+  Pop $0
 !macroend
 
 !macro CatCloudRemoveLanSyncFirewallRule

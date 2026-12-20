@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.24] - 2026-12-20
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.24-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.24-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.24-windows-arm64-setup.exe` 或 `CatCloud-0.3.24-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.24-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.24-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根修开机冷启动 TUN 降级竞态、独立提速日志歧义与架构 NSIS 防火墙钩子
+- **彻底根除冷启动期间主开关触发导致的 TUN 静默降级与双核并跑竞态**：
+  - 修复桌面端开机自启拉起后台提权服务 + 虚拟网卡（TUN）的启动窗口内，若主开关触发「开启代理」，因冷启动无历史关机记忆导致无视已生效的 TUN 接管态、将配置覆写为 `tun.enabled = false` 并触发核心重启降级为普通用户系统代理及额外拉起独立 WinDivert 核心的竞态缺陷。
+  - `enable_proxy_power` 新增两层硬护栏：主核心已处于有效接管运行态时严格幂等保活（零覆写、零降级重启）；冷启动抢先触发时尊重持久化配置中的 `tun.enabled` 意图，并在 Windows 服务模式下按需实时刷新后台服务快照，避免启动初期缓存空窗误判权限；切换启用 TUN 重载前同步先暂挂独立 WinDivert 隧道确保互斥。
+- **修正退出虚拟网卡切换日志文案**：
+  - 当总开关、配置页或热重载退出虚拟网卡（TUN）并恢复独立底层国内提速时，日志明确记录「切换后已退出虚拟网卡（TUN）接管」，消除与开启总开关日志并排出现时的歧义。
+- **补齐 Windows `x64` / `arm64` 安装包局域网同步防火墙自动放行钩子**：
+  - 将 `NSIS_HOOK_POSTINSTALL` 与卸载清理宏同步接入实际发版使用的 `hooks-x64.nsh` 与 `hooks-arm64.nsh`，并加固 NSIS 寄存器栈保护及按当前安装目录精准去重规则（绝不误删同机绿色便携版的防火墙放行规则）。
+
 ## [0.3.23] - 2026-12-20
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

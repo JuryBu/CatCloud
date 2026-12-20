@@ -2762,9 +2762,46 @@ pub(in crate::commands) fn resolve_power_on_takeover_plan(
 }
 
 
+/// Resolve effective takeover intent for `enable_proxy_power`:
+/// 1. Explicit transient memory captured by `disable_all_proxy_and_stop_core` wins;
+/// 2. Otherwise, if persisted config already expresses an active takeover intent
+///    (e.g., cold boot `auto-start` racing with an early main-power click while
+///    `config.json` still has `tun.enabled = true`), honor that intent instead of
+///    silently overwriting TUN to `false`;
+/// 3. Fall back to `None` (default system-proxy-only) only when both flags are off.
+pub(in crate::commands) fn resolve_effective_power_on_memory(
+    saved_memory: Option<(bool, bool)>,
+    cfg_sys_proxy: bool,
+    cfg_tun: bool,
+) -> Option<(bool, bool)> {
+    saved_memory.or_else(|| {
+        if cfg_sys_proxy || cfg_tun {
+            Some((cfg_sys_proxy, cfg_tun))
+        } else {
+            None
+        }
+    })
+}
+
+
+/// Return `true` when `enable_proxy_power_internal` is called while the managed core is
+/// already running with an effective takeover (system proxy and/or live/effective TUN).
+/// Treating this as an idempotent no-op prevents cold-boot races or double-clicks from
+/// downgrading an already-active Service+TUN core into user-mode system proxy.
+pub(in crate::commands) fn should_idempotently_keep_live_proxy_on_power_on(
+    was_core_running: bool,
+    cfg_sys_proxy: bool,
+    was_tun_active: bool,
+    old_eff_tun: bool,
+) -> bool {
+    was_core_running && (cfg_sys_proxy || was_tun_active || old_eff_tun)
+}
+
+
 /// Atomically power ON the main proxy core and restore the prior `(system_proxy, tun)` takeover
-/// combination captured before power-off (defaulting to `(true, false)` on cold start or when
-/// cleared; safely degrading TUN to system proxy if administrator privileges are unavailable).
+/// combination captured before power-off (honoring already-active takeover on cold-boot races,
+/// defaulting to `(true, false)` only when both flags and transient memory are empty, and safely
+/// degrading TUN to system proxy if administrator/service privileges are unavailable).
 pub async fn enable_proxy_power_internal(
     app: &AppHandle,
     state: &AppState,
@@ -2774,14 +2811,49 @@ pub async fn enable_proxy_power_internal(
         return Err("暂无可用节点，请先导入订阅".to_string());
     }
 
-    let saved_memory = state.take_power_off_takeover_memory();
-    let tun_ready = is_tun_privilege_ready(state);
-    let mut plan = resolve_power_on_takeover_plan(saved_memory, tun_ready);
-
     let old_cfg = state.snapshot_config();
     let old_rt = state.snapshot_runtime();
     let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
     let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
+    let old_eff_tun = effective_tun_enabled(state, &old_cfg);
+
+    if should_idempotently_keep_live_proxy_on_power_on(
+        was_core_running,
+        old_cfg.system_proxy.enabled,
+        was_tun_active,
+        old_eff_tun,
+    ) {
+        state.clear_power_off_takeover_memory();
+        if old_cfg.system_proxy.enabled {
+            let effective_port = if old_rt.running && old_rt.mixed_port > 0 {
+                old_rt.mixed_port
+            } else {
+                old_cfg.mixed_port
+            };
+            if let Err(err) = apply_system_proxy_if_still_enabled(state, effective_port) {
+                tracing::warn!("幂等确认已运行代理的系统代理状态失败：{err}");
+            }
+        }
+        sync_tray_and_window_side_effects(app, state, &old_cfg);
+        emit_config_updated(app, &old_cfg);
+        return build_runtime_info_dto(state);
+    }
+
+    let saved_memory = state.take_power_off_takeover_memory();
+    let effective_memory = resolve_effective_power_on_memory(
+        saved_memory,
+        old_cfg.system_proxy.enabled,
+        old_cfg.tun.enabled,
+    );
+    #[cfg(target_os = "windows")]
+    if effective_memory.is_some_and(|(_, want_tun)| want_tun)
+        && old_cfg.tun.service_mode
+        && !is_tun_privilege_ready(state)
+    {
+        let _ = state.refresh_tun_service_snapshot_async(false).await;
+    }
+    let tun_ready = is_tun_privilege_ready(state);
+    let mut plan = resolve_power_on_takeover_plan(effective_memory, tun_ready);
 
     let mut degraded_from_tun_due_to_conflict: Option<String> = None;
     if plan.enable_tun {
@@ -2832,7 +2904,23 @@ pub async fn enable_proxy_power_internal(
             return Err(format!("保存代理开启状态失败：{e}"));
         }
     } else {
+        let mut pre_suspended_global_preaccel = false;
+        if !was_tun_active && next_cfg.tun.enabled && state.global_preaccel.status().running {
+            let active_relays: Vec<String> = load_enabled_preaccel_relays(state)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            let _ = state.global_preaccel.suspend_for_tun(active_relays).await;
+            pre_suspended_global_preaccel = true;
+        }
         if let Err(e) = state.persist_non_preaccel_config(&next_cfg) {
+            if pre_suspended_global_preaccel
+                && !state.shutting_down.load(Ordering::SeqCst)
+                && can_auto_start_standalone_windivert_for_state(state, &old_cfg)
+            {
+                let _ = start_global_preaccel_engine(state, &old_cfg).await;
+            }
             state.restore_power_off_takeover_memory(saved_memory);
             return Err(format!("保存代理开启状态失败：{e}"));
         }
@@ -2840,6 +2928,12 @@ pub async fn enable_proxy_power_internal(
             if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
                 if outcome.rejected {
                     let _ = state.persist_non_preaccel_config(&old_cfg);
+                    if pre_suspended_global_preaccel
+                        && !state.shutting_down.load(Ordering::SeqCst)
+                        && can_auto_start_standalone_windivert_for_state(state, &old_cfg)
+                    {
+                        let _ = start_global_preaccel_engine(state, &old_cfg).await;
+                    }
                     state.restore_power_off_takeover_memory(saved_memory);
                     sync_tray_and_window_side_effects(app, state, &old_cfg);
                     let detail = outcome
