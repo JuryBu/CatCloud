@@ -540,10 +540,11 @@ class LanSyncClientSecurityTest {
         assertFalse(secretToast.contains("secret-uuid-999"))
         assertFalse(secretToast.contains("mySecretPass"))
 
-        // 3. CancellationException must propagate from LanSyncClient without being swallowed
-        val cancelClient = LanSyncClient(
+        // 3. CancellationException propagates cleanly when the parent coroutine is cancelled mid-flight,
+        //    and a cancelled sibling probe never deadlocks raceWinnerBaseUrlByInfo.
+        val childCancelClient = LanSyncClient(
             raceClient = OkHttpClient.Builder()
-                .addInterceptor { throw CancellationException("caller cancelled") }
+                .addInterceptor { throw CancellationException("sibling probe cancelled") }
                 .build(),
         )
         val parsed = ParsedSyncUri(
@@ -553,8 +554,22 @@ class LanSyncClientSecurityTest {
             hosts = listOf("127.0.0.1"),
             port = 28999,
         )
-        assertThrows<CancellationException>("CancellationException must not be wrapped or swallowed") {
-            runBlocking { cancelClient.pullBySyncUri(parsed) }
+        assertThrows<SyncDiagnosticException>("Cancelled probe child must close channel promptly without deadlocking") {
+            runBlocking { childCancelClient.pullBySyncUri(parsed) }
+        }
+
+        val relayCancelClient = LanSyncClient(
+            relayClient = OkHttpClient.Builder()
+                .addInterceptor { throw CancellationException("caller cancelled") }
+                .build(),
+        )
+        val relayParsed = ParsedSyncUri(
+            role = SyncRole.RELAY_URL,
+            keyBytes = ByteArray(32) { 7 },
+            relayUrl = "https://relay.example.org/demo.ccsync",
+        )
+        assertThrows<CancellationException>("Direct CancellationException must propagate without wrapping") {
+            runBlocking { relayCancelClient.pullBySyncUri(relayParsed) }
         }
     }
 

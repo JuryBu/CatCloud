@@ -727,54 +727,62 @@ class LanSyncClient(
     ): String = coroutineScope {
         val activeCalls = ArrayList<Pair<String, Call>>(baseUrls.size)
         val channel = Channel<Result<String>>(baseUrls.size)
+        val remaining = java.util.concurrent.atomic.AtomicInteger(baseUrls.size)
 
         for (base in baseUrls) {
             val req = Request.Builder().url("$base/sync/v1/info").get().build()
             val call = raceClient.newCall(req)
             synchronized(activeCalls) { activeCalls.add(base to call) }
             launch(Dispatchers.IO) {
-                val res = try {
-                    val body = executeCallBounded(call)
-                    val obj = JSONObject(body.toString(Charsets.UTF_8))
-                    val actualSid = obj.optString("sid", "").trim()
-                    if (expectedSid.isNotEmpty() && actualSid != expectedSid) {
-                        throw SecurityException("对端同步会话 sid 不匹配 (expected=$expectedSid, got=$actualSid)")
-                    }
-                    if (!expectedRole.isNullOrBlank()) {
-                        val actualRole = obj.optString("role", "").trim()
-                        if (actualRole.isNotEmpty() && !actualRole.equals(expectedRole, ignoreCase = true)) {
-                            throw SecurityException("对端同步角色不匹配 (expected=$expectedRole, got=$actualRole)")
+                try {
+                    val res = try {
+                        val body = executeCallBounded(call)
+                        val obj = JSONObject(body.toString(Charsets.UTF_8))
+                        val actualSid = obj.optString("sid", "").trim()
+                        if (expectedSid.isNotEmpty() && actualSid != expectedSid) {
+                            throw SecurityException("对端同步会话 sid 不匹配 (expected=$expectedSid, got=$actualSid)")
                         }
+                        if (!expectedRole.isNullOrBlank()) {
+                            val actualRole = obj.optString("role", "").trim()
+                            if (actualRole.isNotEmpty() && !actualRole.equals(expectedRole, ignoreCase = true)) {
+                                throw SecurityException("对端同步角色不匹配 (expected=$expectedRole, got=$actualRole)")
+                            }
+                        }
+                        Result.success(base)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
                     }
-                    Result.success(base)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Result.failure(t)
+                    channel.trySend(res)
+                } finally {
+                    if (remaining.decrementAndGet() == 0) {
+                        channel.close()
+                    }
                 }
-                channel.trySend(res)
             }
         }
 
         var lastError: Throwable? = null
         var winner: String? = null
-        for (i in baseUrls.indices) {
-            val res = channel.receive()
-            if (res.isSuccess) {
-                winner = res.getOrThrow()
-                break
-            } else {
-                lastError = res.exceptionOrNull()
+        try {
+            for (res in channel) {
+                if (res.isSuccess) {
+                    winner = res.getOrThrow()
+                    break
+                } else {
+                    lastError = res.exceptionOrNull()
+                }
             }
-        }
-
-        // Deterministically cancel any remaining in-flight sibling probe calls (skip winner)
-        synchronized(activeCalls) {
-            for ((base, c) in activeCalls) {
-                if (base != winner && !c.isCanceled()) c.cancel()
+        } finally {
+            // Deterministically cancel any remaining in-flight sibling probe calls (skip winner)
+            synchronized(activeCalls) {
+                for ((base, c) in activeCalls) {
+                    if (base != winner && !c.isCanceled()) c.cancel()
+                }
             }
+            coroutineContext.cancelChildren()
         }
-        coroutineContext.cancelChildren()
 
         if (winner != null) {
             winner
