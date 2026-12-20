@@ -1364,71 +1364,73 @@ class AppViewModel(private val appContext: Context) {
             val nodeDepthMemo = HashMap<String, Int>()
             val groupDepthMemo = HashMap<String, Int>()
 
-            fun groupDepth(gid: String): Int {
-                groupDepthMemo[gid]?.let { return it }
-                if ((groupColor[gid] ?: 0) == 1) return maxAllowed + 1
-                val g = groupById[gid] ?: return 0
-                groupColor[gid] = 1
-                var best = 0
-                for (mid in g.memberNodeIds) {
-                    val d = nodeDepth(mid)
-                    if (d > best) best = d
-                }
-                g.activeNodeId?.trim()?.takeIf { it.isNotEmpty() }?.let { aid ->
-                    val d = nodeDepth(aid)
-                    if (d > best) best = d
-                }
-                g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { fbId ->
-                    val d = groupDepth(fbId)
-                    if (d > best) best = d
-                }
-                groupColor[gid] = 2
-                groupDepthMemo[gid] = best
-                return best
-            }
-
-            fun nodeDepth(nid: String): Int {
-                nodeDepthMemo[nid]?.let { return it }
-                if ((nodeColor[nid] ?: 0) == 1) return maxAllowed + 1
-                val outgoing = if (overrideSourceId != null && nid == overrideSourceId) {
-                    if (overrideTarget.isNullOrBlank()) emptyList() else listOf(overrideTarget)
-                } else {
-                    val n = nodeById[nid]
-                    if (n != null) resolveNodeOutgoingChainTargets(n, groupIdsByName, nodeIdsByName) else emptyList()
-                }
-                if (outgoing.isEmpty()) {
-                    nodeColor[nid] = 2
-                    nodeDepthMemo[nid] = 0
-                    return 0
-                }
-                nodeColor[nid] = 1
-                var maxChild = 0
-                for (edge in outgoing) {
-                    val cur = edge.trim()
-                    val childDepth = when {
-                        cur.startsWith("node:") -> {
-                            val tid = cur.removePrefix("node:").trim()
-                            if (tid.isNotEmpty()) nodeDepth(tid) else 0
-                        }
-                        cur.startsWith("group:") -> {
-                            val gid = cur.removePrefix("group:").trim()
-                            if (gid.isNotEmpty()) groupDepth(gid) else 0
-                        }
-                        else -> 0
+            val solver = object {
+                fun groupDepth(gid: String): Int {
+                    groupDepthMemo[gid]?.let { return it }
+                    if ((groupColor[gid] ?: 0) == 1) return maxAllowed + 1
+                    val g = groupById[gid] ?: return 0
+                    groupColor[gid] = 1
+                    var best = 0
+                    for (mid in g.memberNodeIds) {
+                        val d = nodeDepth(mid)
+                        if (d > best) best = d
                     }
-                    if (childDepth > maxChild) maxChild = childDepth
+                    g.activeNodeId?.trim()?.takeIf { it.isNotEmpty() }?.let { aid ->
+                        val d = nodeDepth(aid)
+                        if (d > best) best = d
+                    }
+                    g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { fbId ->
+                        val d = groupDepth(fbId)
+                        if (d > best) best = d
+                    }
+                    groupColor[gid] = 2
+                    groupDepthMemo[gid] = best
+                    return best
                 }
-                val total = 1 + maxChild
-                nodeColor[nid] = 2
-                nodeDepthMemo[nid] = total
-                return total
+
+                fun nodeDepth(nid: String): Int {
+                    nodeDepthMemo[nid]?.let { return it }
+                    if ((nodeColor[nid] ?: 0) == 1) return maxAllowed + 1
+                    val outgoing = if (overrideSourceId != null && nid == overrideSourceId) {
+                        if (overrideTarget.isNullOrBlank()) emptyList() else listOf(overrideTarget)
+                    } else {
+                        val n = nodeById[nid]
+                        if (n != null) resolveNodeOutgoingChainTargets(n, groupIdsByName, nodeIdsByName) else emptyList()
+                    }
+                    if (outgoing.isEmpty()) {
+                        nodeColor[nid] = 2
+                        nodeDepthMemo[nid] = 0
+                        return 0
+                    }
+                    nodeColor[nid] = 1
+                    var maxChild = 0
+                    for (edge in outgoing) {
+                        val cur = edge.trim()
+                        val childDepth = when {
+                            cur.startsWith("node:") -> {
+                                val tid = cur.removePrefix("node:").trim()
+                                if (tid.isNotEmpty()) nodeDepth(tid) else 0
+                            }
+                            cur.startsWith("group:") -> {
+                                val gid = cur.removePrefix("group:").trim()
+                                if (gid.isNotEmpty()) groupDepth(gid) else 0
+                            }
+                            else -> 0
+                        }
+                        if (childDepth > maxChild) maxChild = childDepth
+                    }
+                    val total = 1 + maxChild
+                    nodeColor[nid] = 2
+                    nodeDepthMemo[nid] = total
+                    return total
+                }
             }
 
             if (overrideSourceId != null) {
-                nodeDepth(overrideSourceId)
+                solver.nodeDepth(overrideSourceId)
             }
             for (n in allNodes) {
-                nodeDepth(n.id)
+                solver.nodeDepth(n.id)
             }
             return nodeDepthMemo
         }
