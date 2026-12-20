@@ -1887,8 +1887,8 @@ class ShareBundleCodecTest {
         """.trimIndent().toByteArray(Charsets.UTF_8)
         val relaysWithNulls = """
             {
-              "schema": "catcloud-mmrelay/v1",
-              "role": "domestic_preaccel",
+              "schema": "${ShareBundleCodec.MMRELAY_SCHEMA_V1}",
+              "role": "${ShareBundleCodec.MMRELAY_ROLE}",
               "relays": [
                 {
                   "id": null,

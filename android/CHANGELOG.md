@@ -1,6 +1,6 @@
 # CatCloud Android Changelog
 
-## 0.3.12
+## 0.3.13
 
 ### 根治跨设备同步「拉取同步失败：null」崩溃、全链路脱敏诊断与扫码导入体验升级
 - **根治 SnakeYAML 2.3 在 1024 字符边界遇国旗/Emoji 高代理项触发 `IndexOutOfBoundsException()`（`message == null`）崩溃**：
