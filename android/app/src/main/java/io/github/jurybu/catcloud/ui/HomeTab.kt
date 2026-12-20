@@ -51,6 +51,7 @@ import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
+import io.github.jurybu.catcloud.data.ShareBundleCodec
 import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
 import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
@@ -77,10 +78,20 @@ fun HomeTab(
     var showRouteSheet by remember { mutableStateOf(false) }
 
     val hasAnyNode = remember(state.nodes) { state.nodes.any { it.enabled } }
-    val isGroupMode = state.settings.routeMode == RouteMode.GROUP && state.groups.isNotEmpty()
-    val activeGroup: MultiGroupRecord? = if (isGroupMode) {
-        state.groups.firstOrNull { it.id == state.settings.activeGroupId } ?: state.groups.firstOrNull()
+    val chainOnlyGroupIds = remember(state.groups, state.nodes) {
+        ShareBundleCodec.identifyChainOnlyGroupIds(
+            groups = state.groups,
+            nodes = state.nodes,
+            activeGroupId = null,
+        )
+    }
+    val businessGroups = remember(state.groups, chainOnlyGroupIds) {
+        state.groups.filterNot { chainOnlyGroupIds.contains(it.id) }
+    }
+    val activeGroup: MultiGroupRecord? = if (state.settings.routeMode == RouteMode.GROUP && businessGroups.isNotEmpty()) {
+        businessGroups.firstOrNull { it.id == state.settings.activeGroupId } ?: businessGroups.firstOrNull()
     } else null
+    val isGroupMode = activeGroup != null
     val activeSingleNode: ProxyNodeRecord? = if (!isGroupMode) {
         state.nodes.firstOrNull { it.id == state.settings.activeSingleNodeId }
             ?: NodeFingerprint.pickSmartDefaultNodeId(state.nodes)?.let { smartId ->
@@ -118,10 +129,24 @@ fun HomeTab(
     val routeCardTint = if (isGroupMode && hasAnyNode) palette.warmGoldGroupBg else palette.mintSingleBg
     val activeLatency = activeSingleNode?.lastLatencyMs
 
+    val nodeById = remember(state.nodes) { state.nodes.associateBy { it.id } }
+    val groupById = remember(state.groups) { state.groups.associateBy { it.id } }
+    val activeChainFrontLabel = remember(activeSingleNode, nodeById, groupById) {
+        activeSingleNode?.let { resolveChainHopDisplayName(it, nodeById, groupById) }
+    }
     val enabledRelays = remember(state.relays) { state.relays.filter { it.enabled } }
     val relaySelection = remember(enabledRelays) { NodeFingerprint.selectPhysicalHostRelays(enabledRelays) }
     val activeRelay = enabledRelays.firstOrNull { it.id == state.settings.preaccelActiveRelayId }
         ?: enabledRelays.firstOrNull()
+    val activeChainCapsuleText = remember(activeChainFrontLabel, state.settings.preaccelEnabled, activeRelay) {
+        if (activeChainFrontLabel == null) {
+            null
+        } else if (state.settings.preaccelEnabled && activeRelay != null) {
+            "⚡ ${activeRelay.name.take(10)} → $activeChainFrontLabel → 落地"
+        } else {
+            "🔗 经 $activeChainFrontLabel → 落地"
+        }
+    }
     val multiCloudLbActive = relaySelection.distinctHostCount >= 2 &&
         state.settings.preaccelDispatchStrategy == PreAccelDispatchStrategy.LOAD_BALANCE
     val preAccelSubtext = when {
@@ -312,6 +337,24 @@ fun HomeTab(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                                if (!activeChainCapsuleText.isNullOrBlank()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = palette.accentStarBlue.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, palette.accentStarBlue.copy(alpha = 0.30f)),
+                                    ) {
+                                        Text(
+                                            text = activeChainCapsuleText,
+                                            color = palette.accentStarBlue,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                    }
                                 }
                             }
                             if (activeLatency != null) {
@@ -534,4 +577,18 @@ private fun ModePillItem(
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
+}
+
+internal fun resolveChainHopDisplayName(
+    node: ProxyNodeRecord,
+    nodeById: Map<String, ProxyNodeRecord>,
+    groupById: Map<String, MultiGroupRecord>,
+): String? {
+    node.parsedChainDialerGroupId()?.let { gid ->
+        return groupById[gid]?.name?.trim()?.ifEmpty { gid } ?: gid
+    }
+    node.parsedChainDialerNodeId()?.let { nid ->
+        return nodeById[nid]?.name?.trim()?.ifEmpty { nid } ?: nid
+    }
+    return node.legacyRawDialerProxy()
 }

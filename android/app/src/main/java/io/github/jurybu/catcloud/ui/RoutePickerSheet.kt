@@ -55,6 +55,7 @@ import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
+import io.github.jurybu.catcloud.data.ShareBundleCodec
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
 
 private const val QUICK_REGION_CHIP_LIMIT = 6
@@ -75,15 +76,24 @@ fun RoutePickerBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val hasGroups = state.groups.isNotEmpty()
-    val orderedGroups = remember(state.groups, state.settings.activeGroupId, state.settings.routeMode) {
-        val activeId = state.settings.activeGroupId
-        if (activeId.isNullOrBlank()) {
-            state.groups
-        } else {
-            val active = state.groups.filter { it.id == activeId }
-            val rest = state.groups.filterNot { it.id == activeId }
-            active + rest
-        }
+    val effectiveActiveGroupId = if (state.settings.routeMode == RouteMode.GROUP) {
+        state.settings.activeGroupId
+    } else {
+        null
+    }
+    val chainOnlyGroupIds = remember(state.groups, state.nodes, effectiveActiveGroupId) {
+        ShareBundleCodec.identifyChainOnlyGroupIds(
+            groups = state.groups,
+            nodes = state.nodes,
+            activeGroupId = effectiveActiveGroupId,
+        )
+    }
+    val orderedGroups = remember(state.groups, effectiveActiveGroupId, chainOnlyGroupIds) {
+        val activeId = effectiveActiveGroupId?.takeUnless { chainOnlyGroupIds.contains(it) }
+        val active = if (activeId.isNullOrBlank()) emptyList() else state.groups.filter { it.id == activeId }
+        val businessRest = state.groups.filter { it.id != activeId && !chainOnlyGroupIds.contains(it.id) }
+        val chainPools = state.groups.filter { it.id != activeId && chainOnlyGroupIds.contains(it.id) }
+        active + businessRest + chainPools
     }
 
     var pickerTab by remember {
@@ -91,9 +101,9 @@ fun RoutePickerBottomSheet(
             if (state.settings.routeMode == RouteMode.GROUP && hasGroups) 0 else 1,
         )
     }
-    var viewingGroupId by remember(orderedGroups) {
+    var viewingGroupId by remember(orderedGroups, effectiveActiveGroupId) {
         mutableStateOf(
-            orderedGroups.firstOrNull { it.id == state.settings.activeGroupId }?.id
+            orderedGroups.firstOrNull { it.id == effectiveActiveGroupId }?.id
                 ?: orderedGroups.firstOrNull()?.id,
         )
     }
@@ -115,6 +125,9 @@ fun RoutePickerBottomSheet(
     }
     val nodeById = remember(state.nodes) {
         state.nodes.associateBy { it.id }
+    }
+    val groupById = remember(state.groups) {
+        state.groups.associateBy { it.id }
     }
     val regionBuckets = remember(enabledNodes) {
         RegionMeta.buildBuckets(enabledNodes, enabledOnly = true)
@@ -325,7 +338,8 @@ fun RoutePickerBottomSheet(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(orderedGroups, key = { it.id }) { g ->
                             val isViewing = viewingGroup?.id == g.id
-                            val isSystemActive = state.settings.routeMode == RouteMode.GROUP &&
+                            val isSystemActive = !chainOnlyGroupIds.contains(g.id) &&
+                                state.settings.routeMode == RouteMode.GROUP &&
                                 state.settings.activeGroupId == g.id
                             val labelPrefix = if (isSystemActive) "● " else ""
                             FilterChip(
@@ -345,7 +359,8 @@ fun RoutePickerBottomSheet(
                     Spacer(Modifier.height(8.dp))
 
                     viewingGroup?.let { group ->
-                        val isGroupActive = state.settings.routeMode == RouteMode.GROUP &&
+                        val isChainPool = chainOnlyGroupIds.contains(group.id)
+                        val isGroupActive = !isChainPool && state.settings.routeMode == RouteMode.GROUP &&
                             state.settings.activeGroupId == group.id
                         val isLbGroup = group.mode.trim().lowercase().startsWith("load_balance")
 
@@ -382,11 +397,11 @@ fun RoutePickerBottomSheet(
                                         )
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
-                                            color = palette.warmGoldGroup.copy(alpha = 0.16f),
+                                            color = (if (isChainPool) palette.accentStarBlue else palette.warmGoldGroup).copy(alpha = 0.16f),
                                         ) {
                                             Text(
-                                                text = friendlyRouteGroupMode(group.mode),
-                                                color = palette.warmGoldGroup,
+                                                text = if (isChainPool) "前置池" else friendlyRouteGroupMode(group.mode),
+                                                color = if (isChainPool) palette.accentStarBlue else palette.warmGoldGroup,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -396,6 +411,8 @@ fun RoutePickerBottomSheet(
                                     Spacer(Modifier.height(2.dp))
                                     Text(
                                         text = when {
+                                            isChainPool && isLbGroup -> "链式前置均衡池 · 由均衡策略自动分发全部 ${viewingGroupMembers.size} 个成员，无需手动固定"
+                                            isChainPool -> "链式前置接力池 · 轻点下方成员可直切前置节点"
                                             isLbGroup -> "均衡分担组自动分发全部 ${viewingGroupMembers.size} 个成员"
                                             isGroupActive -> "当前生效中 · 轻点下方成员可直切组内节点"
                                             else -> "仅展示本组 ${viewingGroupMembers.size} 个成员 · 点成员自动启用本组"
@@ -407,7 +424,7 @@ fun RoutePickerBottomSheet(
                                 }
                                 Spacer(Modifier.width(6.dp))
                                 Column(horizontalAlignment = Alignment.End) {
-                                    if (!isGroupActive) {
+                                    if (!isGroupActive && !isChainPool) {
                                         TextButton(
                                             onClick = {
                                                 onSelectGroup(group.id)
@@ -485,22 +502,27 @@ fun RoutePickerBottomSheet(
                                     .height(330.dp),
                             ) {
                                 items(viewingGroupMembers, key = { it.id }) { node ->
-                                    val isMemberActive = isGroupActive && (
+                                    val isMemberActive = !isLbGroup && (isGroupActive || isChainPool) && (
                                         group.activeNodeId == node.id ||
                                             (group.activeNodeId.isNullOrBlank() && node == viewingGroupMembers.firstOrNull())
                                         )
+                                    val canClickMember = !(isChainPool && isLbGroup)
                                     RouteNodeCard(
                                         node = node,
+                                        chainFrontLabel = resolveChainHopDisplayName(node, nodeById, groupById),
                                         selected = isMemberActive,
-                                        accentColor = palette.warmGoldGroup,
-                                        selectedBg = palette.warmGoldGroupBg,
+                                        accentColor = if (isChainPool) palette.accentStarBlue else palette.warmGoldGroup,
+                                        selectedBg = if (isChainPool) palette.accentStarBlue.copy(alpha = 0.12f) else palette.warmGoldGroupBg,
+                                        enabled = canClickMember,
                                         onClick = {
-                                            if (isLbGroup) {
-                                                onSelectGroup(group.id)
-                                            } else {
-                                                onSelectNodeInsideGroup(group.id, node.id)
+                                            if (canClickMember) {
+                                                if (isLbGroup && !isChainPool) {
+                                                    onSelectGroup(group.id)
+                                                } else {
+                                                    onSelectNodeInsideGroup(group.id, node.id)
+                                                }
+                                                onDismiss()
                                             }
-                                            onDismiss()
                                         },
                                     )
                                 }
@@ -670,6 +692,7 @@ fun RoutePickerBottomSheet(
                                 state.settings.activeSingleNodeId == node.id
                             RouteNodeCard(
                                 node = node,
+                                chainFrontLabel = resolveChainHopDisplayName(node, nodeById, groupById),
                                 selected = selected,
                                 accentColor = palette.mintSingle,
                                 selectedBg = palette.mintSingleBg,
@@ -877,9 +900,11 @@ private fun RouteModeTabPill(
 @Composable
 private fun RouteNodeCard(
     node: ProxyNodeRecord,
+    chainFrontLabel: String? = null,
     selected: Boolean,
     accentColor: Color,
     selectedBg: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
@@ -889,7 +914,7 @@ private fun RouteNodeCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
         shape = RoundedCornerShape(15.dp),
         color = if (selected) selectedBg else palette.surfaceElevated,
         border = BorderStroke(
@@ -926,6 +951,16 @@ private fun RouteNodeCard(
                         modifier = Modifier.size(15.dp),
                     )
                 }
+            }
+            if (!chainFrontLabel.isNullOrBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "🔗 经 $chainFrontLabel",
+                    color = palette.accentStarBlue,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.height(7.dp))
             Row(

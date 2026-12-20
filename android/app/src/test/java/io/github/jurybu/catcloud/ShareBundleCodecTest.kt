@@ -1,12 +1,22 @@
 package io.github.jurybu.catcloud
 
+import io.github.jurybu.catcloud.data.AppSettings
+import io.github.jurybu.catcloud.data.LOCAL_CHAIN_CLONES_SUB_ID
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
+import io.github.jurybu.catcloud.data.PerAppMode
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.ShareBundleCodec
+import io.github.jurybu.catcloud.data.ShareChainDialerRef
 import io.github.jurybu.catcloud.data.ShareGroupRecord
 import io.github.jurybu.catcloud.data.ShareGroupsDocument
+import io.github.jurybu.catcloud.data.ShareNodeMetaBundle
+import io.github.jurybu.catcloud.data.ShareNodeMetaRecord
+import io.github.jurybu.catcloud.data.ShareSyncPrefsBundle
+import io.github.jurybu.catcloud.data.ThemePreference
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -457,6 +467,1315 @@ class ShareBundleCodecTest {
         assertEquals("Demo-Dup-Key", yamlNodes[0].name)
         assertEquals("trojan", yamlNodes[0].protocol)
     }
+
+    @Test
+    fun desktopV0322ZipChainClonesSyncPrefsAndGroupsRoundtripWithoutSwallowing() {
+        val hkFront = demoNode("n-hk", "HK-Front", "203.0.113.41", "00000000-0000-4000-8000-000000000041")
+        val sgFront = demoNode("n-sg", "SG-Front", "203.0.113.42", "00000000-0000-4000-8000-000000000042")
+        val twBase = demoNode("n-tw", "TW-Landing", "203.0.113.43", "00000000-0000-4000-8000-000000000043")
+
+        val fpHk = hkFront.fingerprint
+        val fpSg = sgFront.fingerprint
+        val fpTw = twBase.fingerprint
+        val cloneKey1 = "$fpTw#id-111122223333"
+        val cloneKey2 = "$fpTw#id-444455556666"
+
+        val nodesYaml = """
+            proxies:
+              - name: "HK-Front"
+                type: vless
+                server: 203.0.113.41
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000041
+                tls: true
+                servername: demo.example.invalid
+              - name: "SG-Front"
+                type: vless
+                server: 203.0.113.42
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000042
+                tls: true
+                servername: demo.example.invalid
+              - name: "TW-Landing"
+                type: vless
+                server: 203.0.113.43
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000043
+                tls: true
+                servername: demo.example.invalid
+              - name: "TW-Landing #2"
+                type: vless
+                server: 203.0.113.43
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000043
+                tls: true
+                servername: demo.example.invalid
+              - name: "TW-Landing #3"
+                type: vless
+                server: 203.0.113.43
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000043
+                tls: true
+                servername: demo.example.invalid
+        """.trimIndent()
+
+        val nodeMetaJson = """
+            {
+              "schema": "catcloud-node-meta/v1",
+              "entries": [
+                {
+                  "index": 0,
+                  "exported_name": "HK-Front",
+                  "fingerprint": "$fpHk",
+                  "sync_key": "$fpHk",
+                  "entry_direct_verified": true
+                },
+                {
+                  "index": 1,
+                  "exported_name": "SG-Front",
+                  "fingerprint": "$fpSg",
+                  "sync_key": "$fpSg"
+                },
+                {
+                  "index": 2,
+                  "exported_name": "TW-Landing",
+                  "fingerprint": "$fpTw",
+                  "sync_key": "$fpTw",
+                  "preaccel_override": false
+                },
+                {
+                  "index": 3,
+                  "exported_name": "TW-Landing #2",
+                  "raw_name": "TW-Landing",
+                  "fingerprint": "$fpTw",
+                  "sync_key": "$cloneKey1",
+                  "is_local_clone": true,
+                  "chain_dialer": {
+                    "kind": "node",
+                    "target_sync_key": "$fpHk",
+                    "target_exported_name": "HK-Front"
+                  }
+                },
+                {
+                  "index": 4,
+                  "exported_name": "TW-Landing #3",
+                  "raw_name": "TW-Landing (SG)",
+                  "fingerprint": "$fpTw",
+                  "sync_key": "$cloneKey2",
+                  "is_local_clone": true,
+                  "chain_dialer": {
+                    "kind": "group",
+                    "group_name": "Front-Pool"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val groupsJson = """
+            {
+              "schema": "catcloud-groups/v1",
+              "active_group_name": "AI-Main",
+              "route_mode": "group",
+              "groups": [
+                {
+                  "name": "Front-Pool",
+                  "mode": "sticky_best",
+                  "member_fingerprints": ["$fpHk", "$fpSg"],
+                  "member_sync_keys": ["$fpHk", "$fpSg"],
+                  "active_node_fingerprint": "$fpHk",
+                  "active_node_sync_key": "$fpHk",
+                  "independent_routing": false
+                },
+                {
+                  "name": "AI-Main",
+                  "mode": "sticky_best",
+                  "member_fingerprints": ["$fpTw"],
+                  "member_sync_keys": ["$fpTw", "$cloneKey1", "$cloneKey2"],
+                  "active_node_fingerprint": "$fpTw",
+                  "active_node_sync_key": "$cloneKey2",
+                  "independent_routing": false
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val syncPrefsJson = """
+            {
+              "schema": "catcloud-sync-prefs/v1",
+              "preaccel_enabled": true,
+              "preaccel_skip_443_native": true,
+              "preaccel_dispatch_strategy": "fallback",
+              "preaccel_auto_failover": true,
+              "preaccel_active_relay_name": "杭州-443专线",
+              "campus_direct_domains": ["demo.edu.cn"],
+              "global_prepend_rules": ["PROCESS-NAME,DemoApp.exe,DIRECT", "DOMAIN-SUFFIX,openai.com,PROXY"],
+              "block_quic_udp_443": true,
+              "domestic_direct_enabled": true
+            }
+        """.trimIndent()
+
+        val relaysJson = ShareBundleCodec.serializeMmRelayJson(
+            listOf(
+                demoRelay().copy(id = "r-gz", name = "广州-443备用", priority = 10, server = "198.51.100.10"),
+                demoRelay().copy(id = "r-hz", name = "杭州-443专线", priority = 20, server = "198.51.100.11"),
+            )
+        )
+
+        val desktopZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to """{"schema":"catcloud-share/v1","name":"Desktop-v0.3.22","created_at":"2026-12-19T00:00:00Z","node_count":5,"relay_count":2}""".toByteArray(),
+                "nodes.yaml" to nodesYaml.toByteArray(),
+                "relays.mmrelay.json" to relaysJson.toByteArray(),
+                "groups.json" to groupsJson.toByteArray(),
+                "node_meta.json" to nodeMetaJson.toByteArray(),
+                "sync_prefs.json" to syncPrefsJson.toByteArray(),
+            )
+        )
+
+        // 1. Preview parses node_meta.json + sync_prefs.json + disambiguated clone identities without ID collisions
+        val preview = ShareBundleCodec.previewShareBundleZip(desktopZip)
+        assertEquals(5, preview.nodes.size)
+        assertEquals(5, preview.nodes.map { it.id }.distinct().size)
+        assertNotNull(preview.nodeMetaBundle)
+        assertNotNull(preview.syncPrefsBundle)
+        assertEquals(5, preview.nodeMetaBundle!!.entries.size)
+
+        val pHk = preview.nodes[0]
+        val pSg = preview.nodes[1]
+        val pTwNormal = preview.nodes[2]
+        val pTwClone1 = preview.nodes[3]
+        val pTwClone2 = preview.nodes[4]
+
+        assertTrue(pHk.entryDirectVerified)
+        assertNull(pTwNormal.cloneKey)
+        assertEquals(false, pTwNormal.preaccelOverride)
+        assertEquals("TW-Landing", pTwNormal.name)
+
+        // Clones restore raw_name (no #2/#3 suffix pollution) and keep distinct cloneKeys + LOCAL_CHAIN_CLONES_SUB_ID
+        assertEquals(LOCAL_CHAIN_CLONES_SUB_ID, pTwClone1.subId)
+        assertEquals("TW-Landing", pTwClone1.name)
+        assertEquals(cloneKey1, pTwClone1.cloneKey)
+        assertEquals(LOCAL_CHAIN_CLONES_SUB_ID, pTwClone2.subId)
+        assertEquals("TW-Landing (SG)", pTwClone2.name)
+        assertEquals(cloneKey2, pTwClone2.cloneKey)
+        assertTrue(pTwNormal.id != pTwClone1.id && pTwNormal.id != pTwClone2.id && pTwClone1.id != pTwClone2.id)
+
+        // 2. Group merge keeps all 3 same-fingerprint nodes distinct inside AI-Main and restores active_node_sync_key
+        val fpToId = mapOf(fpHk to pHk.id, fpSg to pSg.id, fpTw to pTwNormal.id)
+        val syncKeyToId = mapOf(
+            fpHk to pHk.id,
+            fpSg to pSg.id,
+            fpTw to pTwNormal.id,
+            cloneKey1 to pTwClone1.id,
+            cloneKey2 to pTwClone2.id,
+        )
+        val groupMerge = ShareBundleCodec.mergeImportedGroups(
+            existingGroups = emptyList(),
+            importedDoc = preview.groupsDoc!!,
+            fingerprintToNodeId = fpToId,
+            syncKeyToNodeId = syncKeyToId,
+        )
+        assertEquals(2, groupMerge.importedCount)
+        val frontPool = groupMerge.mergedGroups.first { it.name == "Front-Pool" }
+        val aiMain = groupMerge.mergedGroups.first { it.name == "AI-Main" }
+        assertEquals(listOf(pTwNormal.id, pTwClone1.id, pTwClone2.id), aiMain.memberNodeIds)
+        assertEquals(pTwClone2.id, aiMain.activeNodeId)
+
+        // 3. Resolve chain bindings cleanly restores node:<hk> and group:<frontPool>
+        val chainRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = preview.nodes,
+            allGroups = groupMerge.mergedGroups,
+            nodeMeta = preview.nodeMetaBundle!!,
+            syncKeyToNodeId = syncKeyToId,
+            fpToNodeId = fpToId,
+        )
+        assertEquals(2, chainRes.appliedCount)
+        assertTrue(chainRes.warnings.isEmpty())
+        val resolvedById = chainRes.updatedNodes.associateBy { it.id }
+        assertNull(resolvedById[pTwNormal.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(pHk.id), resolvedById[pTwClone1.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeGroupChainTarget(frontPool.id), resolvedById[pTwClone2.id]!!.chainDialerTarget)
+
+        // 4. Export back to ZIP and verify A -> B -> A roundtrip preserves syncKeys, chain refs, groups, and sync_prefs
+        val (reExportedZip, reManifest) = ShareBundleCodec.exportShareBundleZip(
+            name = "Android-Roundtrip",
+            nodes = chainRes.updatedNodes,
+            relays = preview.relays,
+            groups = groupMerge.mergedGroups,
+            activeGroupName = "AI-Main",
+            routeMode = "group",
+            syncPrefs = preview.syncPrefsBundle,
+        )
+        assertEquals(5, reManifest.nodeCount)
+        val rePreview = ShareBundleCodec.previewShareBundleZip(reExportedZip)
+        assertNotNull(rePreview.nodeMetaBundle)
+        assertNotNull(rePreview.syncPrefsBundle)
+        assertNotNull(rePreview.groupsDoc)
+
+        val reMetaBySyncKey = rePreview.nodeMetaBundle!!.entries.associateBy { it.syncKey }
+        assertTrue(reMetaBySyncKey.containsKey(cloneKey1))
+        assertTrue(reMetaBySyncKey.containsKey(cloneKey2))
+        assertEquals(
+            ShareChainDialerRef.Node(targetSyncKey = fpHk, targetExportedName = "HK-Front"),
+            reMetaBySyncKey[cloneKey1]!!.chainDialer,
+        )
+        assertEquals(
+            ShareChainDialerRef.Group(groupName = "Front-Pool"),
+            reMetaBySyncKey[cloneKey2]!!.chainDialer,
+        )
+        val reAiGroup = rePreview.groupsDoc!!.groups.first { it.name == "AI-Main" }
+        assertEquals(listOf(fpTw, cloneKey1, cloneKey2), reAiGroup.memberSyncKeys)
+        assertEquals(cloneKey2, reAiGroup.activeNodeSyncKey)
+        assertEquals("杭州-443专线", rePreview.syncPrefsBundle!!.preaccelActiveRelayName)
+        assertTrue(rePreview.nodes.none { it.rawConfigJson.contains("dialer-proxy") })
+    }
+
+    @Test
+    fun resolveImportedChainBindingsRejectsCyclesAndDepthOverTwoWithWarnings() {
+        val n1 = demoNode("n1", "Node-1", "203.0.113.51", "00000000-0000-4000-8000-000000000051")
+        val n2 = demoNode("n2", "Node-2", "203.0.113.52", "00000000-0000-4000-8000-000000000052")
+        val n3 = demoNode("n3", "Node-3", "203.0.113.53", "00000000-0000-4000-8000-000000000053")
+        val n4 = demoNode("n4", "Node-4", "203.0.113.54", "00000000-0000-4000-8000-000000000054")
+        val allNodes = listOf(n1, n2, n3, n4)
+        val fpMap = allNodes.associate { it.fingerprint to it.id }
+
+        // Case 1: Direct 2-node cycle (n1 -> n2 -> n1) and self-loop (n3 -> n3) must both be rejected
+        val cyclicMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = n1.name,
+                    fingerprint = n1.fingerprint,
+                    syncKey = n1.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n2.fingerprint, n2.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = n2.name,
+                    fingerprint = n2.fingerprint,
+                    syncKey = n2.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n1.fingerprint, n1.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 2,
+                    exportedName = n3.name,
+                    fingerprint = n3.fingerprint,
+                    syncKey = n3.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n3.fingerprint, n3.name),
+                ),
+            )
+        )
+        val cyclicRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = emptyList(),
+            nodeMeta = cyclicMeta,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(0, cyclicRes.appliedCount)
+        assertTrue(cyclicRes.warnings.size >= 3)
+        assertTrue(cyclicRes.updatedNodes.all { it.chainDialerTarget == null })
+
+        // Case 2: Cross-layer node -> group -> fallback_pool -> node cycle must be rejected
+        val gFallback = MultiGroupRecord(id = "g-fb", name = "FallbackPool", memberNodeIds = listOf(n1.id))
+        val gFront = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf(n2.id),
+            fallbackPoolId = gFallback.id,
+        )
+        val crossLayerMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = n1.name,
+                    fingerprint = n1.fingerprint,
+                    syncKey = n1.fingerprint,
+                    chainDialer = ShareChainDialerRef.Group("FrontPool"),
+                ),
+            )
+        )
+        val crossRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = listOf(gFront, gFallback),
+            nodeMeta = crossLayerMeta,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(0, crossRes.appliedCount)
+        assertTrue(crossRes.warnings.isNotEmpty())
+        assertNull(crossRes.updatedNodes.first { it.id == n1.id }.chainDialerTarget)
+
+        // Case 3: 3-hop chain (n1 -> n2 -> n3 -> n4) rejects over-depth hop n1 -> n2 while keeping valid <= 2-hop n2 -> n3 -> n4
+        val overDepthMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = n1.name,
+                    fingerprint = n1.fingerprint,
+                    syncKey = n1.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n2.fingerprint, n2.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = n2.name,
+                    fingerprint = n2.fingerprint,
+                    syncKey = n2.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n3.fingerprint, n3.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 2,
+                    exportedName = n3.name,
+                    fingerprint = n3.fingerprint,
+                    syncKey = n3.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(n4.fingerprint, n4.name),
+                ),
+            )
+        )
+        val depthRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = emptyList(),
+            nodeMeta = overDepthMeta,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(2, depthRes.appliedCount)
+        assertTrue(depthRes.warnings.any { it.contains("跳数") })
+        val byId = depthRes.updatedNodes.associateBy { it.id }
+        assertNull(byId[n1.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(n3.id), byId[n2.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(n4.id), byId[n3.id]!!.chainDialerTarget)
+    }
+
+    @Test
+    fun applyImportedSyncPrefsEnforcesStrictWhitelistFiltersProcessRulesAndMatchesHangzhouRelay() {
+        val current = AppSettings(
+            preaccelEnabled = false,
+            preaccelSkip443Native = false,
+            preaccelDispatchStrategy = PreAccelDispatchStrategy.AUTO,
+            preaccelAutoFailover = false,
+            preaccelActiveRelayId = "r-gz",
+            campusDirectDomains = listOf("existing.edu.cn"),
+            globalPrependRules = listOf("DOMAIN-SUFFIX,keep.example.invalid,DIRECT"),
+            globalAppendRules = listOf("IP-CIDR,198.51.100.0/24,DIRECT"),
+            blockQuicUdp443 = false,
+            domesticDirectEnabled = false,
+            // Protected local appearance, update, and per-app preferences must NEVER change
+            theme = ThemePreference.MIDNIGHT_BLUE,
+            themeScheduleMode = "fixed",
+            themeLightStart = "08:15",
+            wallpaperPresetId = "custom",
+            customWallpaperFile = "user-wall-demo.png",
+            wallpaperBlurDp = 16,
+            wallpaperScrimAlpha = 0.65f,
+            autoCheckUpdate = false,
+            ignoredUpdateVersion = "0.3.7",
+            perAppMode = PerAppMode.ALLOW,
+            perAppPackages = listOf("com.demo.keep"),
+        )
+        val relays = listOf(
+            demoRelay().copy(id = "r-gz", name = "广州-443备用", priority = 10, server = "198.51.100.20"),
+            demoRelay().copy(id = "r-hz", name = "杭州-443优先", priority = 25, server = "198.51.100.21"),
+        )
+        val prefs = ShareSyncPrefsBundle(
+            preaccelEnabled = true,
+            preaccelSkip443Native = true,
+            preaccelDispatchStrategy = "fallback",
+            preaccelAutoFailover = true,
+            preaccelActiveRelayName = "杭州-443优先",
+            campusDirectDomains = listOf("EXISTING.EDU.CN", "nju.example.edu.cn"),
+            globalPrependRules = listOf(
+                "PROCESS-NAME,WeChat.exe,DIRECT",
+                "PROCESS-PATH,/Applications/Demo.app,DIRECT",
+                "AND,((PROCESS-NAME,curl),(DST-PORT,443)),DIRECT",
+                "DOMAIN-SUFFIX,openai.com,PROXY",
+            ),
+            globalAppendRules = listOf(
+                "PROCESS-NAME-REGEX,.*demo.*,DIRECT",
+                "DOMAIN-SUFFIX,anthropic.com,PROXY",
+            ),
+            blockQuicUdp443 = true,
+            domesticDirectEnabled = true,
+        )
+
+        val res = ShareBundleCodec.applyImportedSyncPrefs(current, prefs, relays)
+        assertTrue(res.changed)
+        assertEquals("r-hz", res.matchedActiveRelayId)
+        assertEquals("r-hz", res.settings.preaccelActiveRelayId)
+        assertTrue(res.settings.preaccelEnabled)
+        assertTrue(res.settings.preaccelSkip443Native)
+        assertEquals(PreAccelDispatchStrategy.FALLBACK, res.settings.preaccelDispatchStrategy)
+        assertTrue(res.settings.preaccelAutoFailover)
+        assertTrue(res.settings.blockQuicUdp443)
+        assertTrue(res.settings.domesticDirectEnabled)
+
+        // Hangzhou relay is promoted ahead of Guangzhou relay in updatedRelays
+        val hzAfter = res.updatedRelays.first { it.id == "r-hz" }
+        val gzAfter = res.updatedRelays.first { it.id == "r-gz" }
+        assertTrue(hzAfter.priority < gzAfter.priority)
+
+        // Domains & rules merged without duplicates and strictly free of desktop PROCESS-* rules
+        assertEquals(listOf("existing.edu.cn", "nju.example.edu.cn"), res.settings.campusDirectDomains)
+        assertEquals(
+            listOf("DOMAIN-SUFFIX,keep.example.invalid,DIRECT", "DOMAIN-SUFFIX,openai.com,PROXY"),
+            res.settings.globalPrependRules,
+        )
+        assertEquals(
+            listOf("IP-CIDR,198.51.100.0/24,DIRECT", "DOMAIN-SUFFIX,anthropic.com,PROXY"),
+            res.settings.globalAppendRules,
+        )
+        assertTrue(res.warnings.any { it.contains("PROCESS-*") })
+
+        // Protected local settings are strictly untouched
+        assertEquals(current.theme, res.settings.theme)
+        assertEquals(current.themeScheduleMode, res.settings.themeScheduleMode)
+        assertEquals(current.themeLightStart, res.settings.themeLightStart)
+        assertEquals(current.wallpaperPresetId, res.settings.wallpaperPresetId)
+        assertEquals(current.customWallpaperFile, res.settings.customWallpaperFile)
+        assertEquals(current.wallpaperBlurDp, res.settings.wallpaperBlurDp)
+        assertEquals(current.wallpaperScrimAlpha, res.settings.wallpaperScrimAlpha)
+        assertEquals(current.autoCheckUpdate, res.settings.autoCheckUpdate)
+        assertEquals(current.ignoredUpdateVersion, res.settings.ignoredUpdateVersion)
+        assertEquals(current.perAppMode, res.settings.perAppMode)
+        assertEquals(current.perAppPackages, res.settings.perAppPackages)
+
+        // Absent (null) fields never overwrite existing settings
+        val emptyPrefsRes = ShareBundleCodec.applyImportedSyncPrefs(res.settings, ShareSyncPrefsBundle(), relays)
+        assertFalse(emptyPrefsRes.changed)
+        assertEquals(res.settings, emptyPrefsRes.settings)
+    }
+
+    @Test
+    fun identifyChainOnlyGroupIdsProtectsDefaultPrimaryRouteSelection() {
+        val gFront = MultiGroupRecord(id = "g-front", name = "HK-Front-Pool", independentRouting = false, fallbackPoolId = "g-front-bak")
+        val gFrontBak = MultiGroupRecord(id = "g-front-bak", name = "HK-Front-Backup", independentRouting = false)
+        val gSplit = MultiGroupRecord(id = "g-split", name = "Split-Also-Front", independentRouting = true)
+        val gDisabledOnly = MultiGroupRecord(id = "g-disabled-ref", name = "Disabled-Ref", independentRouting = false)
+        val gMain = MultiGroupRecord(id = "g-main", name = "AI-Main", independentRouting = false)
+        val groups = listOf(gFront, gFrontBak, gSplit, gDisabledOnly, gMain)
+
+        val nodes = listOf(
+            demoNode("n-l1", "TW-1", "203.0.113.61", "00000000-0000-4000-8000-000000000061")
+                .copy(chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget(gFront.id), enabled = true),
+            demoNode("n-l2", "TW-2", "203.0.113.62", "00000000-0000-4000-8000-000000000062")
+                .copy(chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget(gSplit.id), enabled = true),
+            demoNode("n-l3", "TW-3", "203.0.113.63", "00000000-0000-4000-8000-000000000063")
+                .copy(chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget(gDisabledOnly.id), enabled = false),
+        )
+
+        val chainOnly = ShareBundleCodec.identifyChainOnlyGroupIds(groups, nodes, activeGroupId = null)
+        assertEquals(setOf("g-front", "g-front-bak"), chainOnly)
+
+        // Picking default primary group after excluding chain-only groups must skip gFront/gFrontBak
+        val primaryCandidates = groups.filterNot { it.id in chainOnly }
+        assertFalse(primaryCandidates.any { it.id == gFront.id || it.id == gFrontBak.id })
+        assertTrue(primaryCandidates.any { it.id == gMain.id })
+
+        // If gFront is explicitly active primary route, it is no longer classified as chain-only
+        val whenActive = ShareBundleCodec.identifyChainOnlyGroupIds(groups, nodes, activeGroupId = gFront.id)
+        assertTrue(whenActive.isEmpty())
+    }
+
+    @Test
+    fun legacyZipWithoutNodeMetaOrSyncPrefsRemainsFullyBackwardCompatible() {
+        val n1 = demoNode("n1", "JP-Legacy", "203.0.113.71", "00000000-0000-4000-8000-000000000071")
+        val legacyGroups = JSONObject().apply {
+            put("schema", "catcloud-groups/v1")
+            put("active_group_name", "LegacyGroup")
+            put("route_mode", "group")
+            put(
+                "groups",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("name", "LegacyGroup")
+                        put("mode", "sticky_best")
+                        put("member_fingerprints", JSONArray().put(n1.fingerprint))
+                        put("active_node_fingerprint", n1.fingerprint)
+                    }
+                )
+            )
+        }.toString()
+
+        val legacyZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to """{"schema":"catcloud-share/v1","name":"Legacy-Pack","created_at":"2026-01-01T00:00:00Z","node_count":1,"relay_count":0}""".toByteArray(),
+                "nodes.yaml" to """
+                    proxies:
+                      - name: "JP-Legacy"
+                        type: vless
+                        server: 203.0.113.71
+                        port: 443
+                        uuid: 00000000-0000-4000-8000-000000000071
+                        tls: true
+                        servername: demo.example.invalid
+                """.trimIndent().toByteArray(),
+                "groups.json" to legacyGroups.toByteArray(),
+            )
+        )
+
+        val preview = ShareBundleCodec.previewShareBundleZip(legacyZip)
+        assertNull(preview.nodeMetaBundle)
+        assertNull(preview.syncPrefsBundle)
+        assertEquals(1, preview.nodes.size)
+        assertNull(preview.nodes[0].cloneKey)
+        assertNotNull(preview.groupsDoc)
+        assertTrue(preview.groupsDoc!!.groups[0].memberSyncKeys.isEmpty())
+        assertNull(preview.groupsDoc!!.groups[0].activeNodeSyncKey)
+
+        // Legacy 3-argument mergeImportedGroups signature continues to work seamlessly
+        val merged = ShareBundleCodec.mergeImportedGroups(
+            existingGroups = emptyList(),
+            importedDoc = preview.groupsDoc!!,
+            fingerprintToNodeId = mapOf(n1.fingerprint to "local-legacy-1"),
+        )
+        assertEquals(1, merged.importedCount)
+        assertEquals(listOf("local-legacy-1"), merged.mergedGroups[0].memberNodeIds)
+        assertEquals("local-legacy-1", merged.mergedGroups[0].activeNodeId)
+    }
+
+    @Test
+    fun previewRejectsDuplicateNodeMetaSyncPrefsBadSchemaAndZipBombOver16MiB() {
+        val manifest = """{"schema":"catcloud-share/v1","name":"sec","created_at":"","node_count":0,"relay_count":0}""".toByteArray()
+
+        // 1. Duplicate node_meta.json entry rejected
+        val dupNodeMetaZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to manifest,
+                "node_meta.json" to """{"schema":"catcloud-node-meta/v1","entries":[]}""".toByteArray(),
+                "wrapper/node_meta.json" to """{"schema":"catcloud-node-meta/v1","entries":[]}""".toByteArray(),
+            )
+        )
+        assertThrowsSecurity("Duplicate node_meta.json must be rejected") {
+            ShareBundleCodec.previewShareBundleZip(dupNodeMetaZip)
+        }
+
+        // 2. Duplicate sync_prefs.json entry rejected
+        val dupSyncPrefsZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to manifest,
+                "sync_prefs.json" to """{"schema":"catcloud-sync-prefs/v1"}""".toByteArray(),
+                "wrapper/sync_prefs.json" to """{"schema":"catcloud-sync-prefs/v1"}""".toByteArray(),
+            )
+        )
+        assertThrowsSecurity("Duplicate sync_prefs.json must be rejected") {
+            ShareBundleCodec.previewShareBundleZip(dupSyncPrefsZip)
+        }
+
+        // 3. Invalid node_meta.json and sync_prefs.json schemas rejected
+        val badNodeMetaZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to manifest,
+                "relays.mmrelay.json" to ShareBundleCodec.serializeMmRelayJson(listOf(demoRelay())).toByteArray(),
+                "node_meta.json" to """{"schema":"catcloud-node-meta/v99","entries":[]}""".toByteArray(),
+            )
+        )
+        assertThrowsIllegalArg("Invalid node_meta.json schema must be rejected") {
+            ShareBundleCodec.previewShareBundleZip(badNodeMetaZip)
+        }
+
+        val badSyncPrefsZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to manifest,
+                "relays.mmrelay.json" to ShareBundleCodec.serializeMmRelayJson(listOf(demoRelay())).toByteArray(),
+                "sync_prefs.json" to """{"schema":"catcloud-sync-prefs/v99"}""".toByteArray(),
+            )
+        )
+        assertThrowsIllegalArg("Invalid sync_prefs.json schema must be rejected") {
+            ShareBundleCodec.previewShareBundleZip(badSyncPrefsZip)
+        }
+
+        // 4. Zip bomb (> 16 MiB uncompressed payload inside node_meta.json) rejected despite tiny compressed size
+        val bombZip = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                zos.putNextEntry(ZipEntry("manifest.json"))
+                zos.write(manifest)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("node_meta.json"))
+                val chunk = ByteArray(64 * 1024) { 'A'.code.toByte() }
+                var written = 0
+                while (written <= ShareBundleCodec.MAX_ZIP_UNCOMPRESSED_BYTES) {
+                    zos.write(chunk)
+                    written += chunk.size
+                }
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        assertTrue("Compressed zip bomb must stay compact before decompression", bombZip.size < 256 * 1024)
+        assertThrowsSecurity("Zip bomb exceeding 16 MiB uncompressed limit must be rejected") {
+            ShareBundleCodec.previewShareBundleZip(bombZip)
+        }
+    }
+
+    @Test
+    fun contradictorySyncRoleEntriesAreRejectedBeforePreviewNodesGroupsAndBindings() {
+        val hkFront = demoNode("n-hk", "HK-Front", "203.0.113.81", "00000000-0000-4000-8000-000000000081")
+        val twBadCloneVar = demoNode("n-tw1", "TW-Bad-CloneVar", "203.0.113.82", "00000000-0000-4000-8000-000000000082")
+        val jpBadRegId = demoNode("n-jp1", "JP-Bad-RegId", "203.0.113.83", "00000000-0000-4000-8000-000000000083")
+        val sgBadRegLegacy = demoNode("n-sg1", "SG-Bad-RegLegacy", "203.0.113.84", "00000000-0000-4000-8000-000000000084")
+        val usGood = demoNode("n-us", "US-Good", "203.0.113.85", "00000000-0000-4000-8000-000000000085")
+
+        val badKeyCloneVar = "${twBadCloneVar.fingerprint}#var-111122223333"
+        val badKeyRegId = "${jpBadRegId.fingerprint}#id-444455556666"
+        val badKeyRegLegacy = "${sgBadRegLegacy.fingerprint}#clone:777788889999"
+
+        val nodesYaml = """
+            proxies:
+              - name: "HK-Front"
+                type: vless
+                server: 203.0.113.81
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000081
+                tls: true
+                servername: demo.example.invalid
+              - name: "TW-Bad-CloneVar"
+                type: vless
+                server: 203.0.113.82
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000082
+                tls: true
+                servername: demo.example.invalid
+              - name: "JP-Bad-RegId"
+                type: vless
+                server: 203.0.113.83
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000083
+                tls: true
+                servername: demo.example.invalid
+              - name: "SG-Bad-RegLegacy"
+                type: vless
+                server: 203.0.113.84
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000084
+                tls: true
+                servername: demo.example.invalid
+              - name: "US-Good"
+                type: vless
+                server: 203.0.113.85
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000085
+                tls: true
+                servername: demo.example.invalid
+        """.trimIndent()
+
+        val nodeMetaJson = """
+            {
+              "schema": "catcloud-node-meta/v1",
+              "entries": [
+                {
+                  "index": 0,
+                  "exported_name": "HK-Front",
+                  "fingerprint": "${hkFront.fingerprint}",
+                  "sync_key": "${hkFront.fingerprint}"
+                },
+                {
+                  "index": 1,
+                  "exported_name": "TW-Bad-CloneVar",
+                  "fingerprint": "${twBadCloneVar.fingerprint}",
+                  "sync_key": "$badKeyCloneVar",
+                  "is_local_clone": true
+                },
+                {
+                  "index": 2,
+                  "exported_name": "JP-Bad-RegId",
+                  "fingerprint": "${jpBadRegId.fingerprint}",
+                  "sync_key": "$badKeyRegId",
+                  "is_local_clone": false
+                },
+                {
+                  "index": 3,
+                  "exported_name": "SG-Bad-RegLegacy",
+                  "fingerprint": "${sgBadRegLegacy.fingerprint}",
+                  "sync_key": "$badKeyRegLegacy",
+                  "is_local_clone": false
+                },
+                {
+                  "index": 4,
+                  "exported_name": "US-Good",
+                  "fingerprint": "${usGood.fingerprint}",
+                  "sync_key": "${usGood.fingerprint}",
+                  "chain_dialer": {
+                    "kind": "node",
+                    "target_sync_key": "$badKeyRegId",
+                    "target_exported_name": "JP-Bad-RegId"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val groupsJson = """
+            {
+              "schema": "catcloud-groups/v1",
+              "groups": [
+                {
+                  "name": "Mixed-Pool",
+                  "mode": "sticky_best",
+                  "member_fingerprints": ["${hkFront.fingerprint}", "${twBadCloneVar.fingerprint}", "${jpBadRegId.fingerprint}"],
+                  "member_sync_keys": ["${hkFront.fingerprint}", "$badKeyCloneVar", "$badKeyRegId", "$badKeyRegLegacy"],
+                  "active_node_fingerprint": "${jpBadRegId.fingerprint}",
+                  "active_node_sync_key": "$badKeyRegId"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val zip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to """{"schema":"catcloud-share/v1","name":"Contradictory","created_at":"2026-12-19T00:00:00Z","node_count":5,"relay_count":0}""".toByteArray(),
+                "nodes.yaml" to nodesYaml.toByteArray(),
+                "node_meta.json" to nodeMetaJson.toByteArray(),
+                "groups.json" to groupsJson.toByteArray(),
+            )
+        )
+
+        val preview = ShareBundleCodec.previewShareBundleZip(zip)
+        // Only HK-Front and US-Good survive; all 3 contradictory entries are stripped from preview.nodes
+        assertEquals(listOf("HK-Front", "US-Good"), preview.nodes.map { it.name })
+        assertNotNull(preview.nodeMetaBundle)
+        assertEquals(2, preview.nodeMetaBundle!!.entries.size)
+        assertTrue(preview.nodeMetaBundle!!.entries.none { it.syncKey in setOf(badKeyCloneVar, badKeyRegId, badKeyRegLegacy) })
+
+        // US-Good's chainDialer targeting rejected sync_key is stripped
+        val usMeta = preview.nodeMetaBundle!!.entries.first { it.exportedName == "US-Good" }
+        assertNull(usMeta.chainDialer)
+
+        // Contradictory keys and exclusively-rejected fingerprints are excluded from groupsDoc
+        val mixedGroup = preview.groupsDoc!!.groups.first { it.name == "Mixed-Pool" }
+        assertEquals(listOf(hkFront.fingerprint), mixedGroup.memberSyncKeys)
+        assertEquals(listOf(hkFront.fingerprint), mixedGroup.memberFingerprints)
+        assertNull(mixedGroup.activeNodeSyncKey)
+        assertNull(mixedGroup.activeNodeFingerprint)
+
+        // Clear Chinese warnings recorded for contradictory entries
+        assertTrue(preview.warnings.count { it.contains("语义矛盾") } >= 3)
+
+        // Direct resolveImportedChainBindings call also rejects contradictory entries defensively
+        val directRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = listOf(hkFront, jpBadRegId),
+            allGroups = emptyList(),
+            nodeMeta = ShareNodeMetaBundle(
+                entries = listOf(
+                    ShareNodeMetaRecord(
+                        index = 0,
+                        exportedName = jpBadRegId.name,
+                        fingerprint = jpBadRegId.fingerprint,
+                        syncKey = badKeyRegId,
+                        isLocalClone = false,
+                        preaccelOverride = false,
+                        chainDialer = ShareChainDialerRef.Node(hkFront.fingerprint, hkFront.name),
+                    )
+                )
+            ),
+            syncKeyToNodeId = mapOf(hkFront.fingerprint to hkFront.id, badKeyRegId to jpBadRegId.id),
+            fpToNodeId = mapOf(hkFront.fingerprint to hkFront.id, jpBadRegId.fingerprint to jpBadRegId.id),
+        )
+        assertEquals(0, directRes.appliedCount)
+        assertTrue(directRes.changedNodeIds.isEmpty())
+        assertTrue(directRes.warnings.any { it.contains("语义矛盾") })
+    }
+
+    @Test
+    fun unpairedNodeMetaAndAllowedSourceNodeIdsProtectExistingInventoryRows() {
+        val inventoryOld = demoNode("inv-old", "Inventory-Old", "203.0.113.91", "00000000-0000-4000-8000-000000000091")
+        val importedNew = demoNode("imp-new", "Imported-New", "203.0.113.92", "00000000-0000-4000-8000-000000000092")
+
+        // 1. Preview drops unpaired node_meta entries with warnings (including relay-only bundles)
+        val nodesYaml = """
+            proxies:
+              - name: "Imported-New"
+                type: vless
+                server: 203.0.113.92
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000092
+                tls: true
+                servername: demo.example.invalid
+        """.trimIndent()
+        val nodeMetaJson = """
+            {
+              "schema": "catcloud-node-meta/v1",
+              "entries": [
+                {
+                  "index": 0,
+                  "exported_name": "Imported-New",
+                  "fingerprint": "${importedNew.fingerprint}",
+                  "sync_key": "${importedNew.fingerprint}",
+                  "entry_direct_verified": true
+                },
+                {
+                  "index": 1,
+                  "exported_name": "Inventory-Old",
+                  "fingerprint": "${inventoryOld.fingerprint}",
+                  "sync_key": "${inventoryOld.fingerprint}",
+                  "preaccel_override": false,
+                  "chain_dialer": {
+                    "kind": "node",
+                    "target_sync_key": "${importedNew.fingerprint}",
+                    "target_exported_name": "Imported-New"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val zipWithUnpaired = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to """{"schema":"catcloud-share/v1","name":"Unpaired","created_at":"2026-12-19T00:00:00Z","node_count":1,"relay_count":0}""".toByteArray(),
+                "nodes.yaml" to nodesYaml.toByteArray(),
+                "node_meta.json" to nodeMetaJson.toByteArray(),
+            )
+        )
+        val preview = ShareBundleCodec.previewShareBundleZip(zipWithUnpaired)
+        assertEquals(1, preview.nodes.size)
+        assertNotNull(preview.nodeMetaBundle)
+        assertEquals(1, preview.nodeMetaBundle!!.entries.size)
+        assertEquals("Imported-New", preview.nodeMetaBundle!!.entries[0].exportedName)
+        assertTrue(preview.warnings.any { it.contains("未与本次导入节点配对") })
+
+        // Relay-only bundle smuggling node_meta targeting inventory nodes must drop all meta entries
+        val relayOnlySmuggleZip = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to """{"schema":"catcloud-share/v1","name":"RelayOnly","created_at":"2026-12-19T00:00:00Z","node_count":0,"relay_count":1}""".toByteArray(),
+                "relays.mmrelay.json" to ShareBundleCodec.serializeMmRelayJson(listOf(demoRelay())).toByteArray(),
+                "node_meta.json" to nodeMetaJson.toByteArray(),
+            )
+        )
+        val relayPreview = ShareBundleCodec.previewShareBundleZip(relayOnlySmuggleZip)
+        assertNull(relayPreview.nodeMetaBundle)
+        assertTrue(relayPreview.warnings.any { it.contains("未与本次导入节点配对") })
+
+        // 2. allowedSourceNodeIds gate refuses mutating inventoryOld while allowing importedNew to read inventoryOld as upstream
+        val allNodes = listOf(inventoryOld, importedNew)
+        val syncMap = mapOf(
+            inventoryOld.fingerprint to inventoryOld.id,
+            importedNew.fingerprint to importedNew.id,
+        )
+        val directMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = "Inventory-Old",
+                    fingerprint = inventoryOld.fingerprint,
+                    syncKey = inventoryOld.fingerprint,
+                    preaccelOverride = false,
+                    entryDirectVerified = true,
+                    chainDialer = ShareChainDialerRef.Node(importedNew.fingerprint, importedNew.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = "Imported-New",
+                    fingerprint = importedNew.fingerprint,
+                    syncKey = importedNew.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(inventoryOld.fingerprint, inventoryOld.name),
+                ),
+            )
+        )
+        val res = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = emptyList(),
+            nodeMeta = directMeta,
+            syncKeyToNodeId = syncMap,
+            fpToNodeId = syncMap,
+            allowedSourceNodeIds = setOf(importedNew.id),
+        )
+        assertEquals(1, res.appliedCount)
+        assertEquals(setOf(importedNew.id), res.changedNodeIds)
+        val byId = res.updatedNodes.associateBy { it.id }
+        // Inventory-Old is completely untouched
+        assertNull(byId[inventoryOld.id]!!.preaccelOverride)
+        assertFalse(byId[inventoryOld.id]!!.entryDirectVerified)
+        assertNull(byId[inventoryOld.id]!!.chainDialerTarget)
+        // Imported-New successfully resolves Inventory-Old as read-only upstream
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(inventoryOld.id), byId[importedNew.id]!!.chainDialerTarget)
+        assertTrue(res.warnings.any { it.contains("禁止修改既有库存节点") })
+    }
+
+    @Test
+    fun disambiguatedSyncKeyMissNeverFallsBackToSiblingCloneAndPublicShortSha256HexWorks() {
+        val hash12 = ShareBundleCodec.shortSha256Hex("node-clone-alpha", 12)
+        assertEquals(12, hash12.length)
+        assertTrue(hash12.all { it in '0'..'9' || it in 'a'..'f' })
+
+        val base = demoNode("n-tw-base", "TW-Landing", "203.0.113.101", "00000000-0000-4000-8000-000000000101")
+        val fpTw = base.fingerprint
+        val cloneAKey = "$fpTw#id-${ShareBundleCodec.shortSha256Hex("n-tw-clone-a", 12)}"
+        val cloneBKey = "$fpTw#id-${ShareBundleCodec.shortSha256Hex("n-tw-clone-b", 12)}"
+        val missingKey = "$fpTw#id-deadbeefcafe"
+
+        val cloneA = base.copy(id = "n-tw-clone-a", subId = LOCAL_CHAIN_CLONES_SUB_ID, name = "TW-Landing", cloneKey = cloneAKey)
+        val cloneB = base.copy(id = "n-tw-clone-b", subId = LOCAL_CHAIN_CLONES_SUB_ID, name = "TW-Landing", cloneKey = cloneBKey)
+        val usExit1 = demoNode("n-us-1", "US-Exit-1", "203.0.113.102", "00000000-0000-4000-8000-000000000102")
+        val usExit2 = demoNode("n-us-2", "US-Exit-2", "203.0.113.103", "00000000-0000-4000-8000-000000000103")
+        val usExit3 = demoNode("n-us-3", "US-Exit-3", "203.0.113.104", "00000000-0000-4000-8000-000000000104")
+
+        val allNodes = listOf(base, cloneA, cloneB, usExit1, usExit2, usExit3)
+        val syncMap = mapOf(
+            fpTw to base.id,
+            cloneAKey to cloneA.id,
+            cloneBKey to cloneB.id,
+            usExit1.fingerprint to usExit1.id,
+            usExit2.fingerprint to usExit2.id,
+            usExit3.fingerprint to usExit3.id,
+        )
+        val fpMap = mapOf(
+            fpTw to base.id,
+            usExit1.fingerprint to usExit1.id,
+            usExit2.fingerprint to usExit2.id,
+            usExit3.fingerprint to usExit3.id,
+        )
+
+        // Case 1: usExit1 references a missing #id- key with same fingerprint & name as cloneA/cloneB/base -> MUST stay null
+        // Case 2: usExit2 references #var-<cloneA's id hash> -> role mismatch (clone vs variant) -> MUST stay null
+        // Case 3: usExit3 references cloneBKey accurately -> MUST match cloneB only
+        val wrongRoleVarKey = "$fpTw#var-${ShareBundleCodec.shortSha256Hex(cloneA.id, 12)}"
+        val meta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = usExit1.name,
+                    fingerprint = usExit1.fingerprint,
+                    syncKey = usExit1.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(missingKey, "TW-Landing"),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = usExit2.name,
+                    fingerprint = usExit2.fingerprint,
+                    syncKey = usExit2.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(wrongRoleVarKey, "TW-Landing"),
+                ),
+                ShareNodeMetaRecord(
+                    index = 2,
+                    exportedName = usExit3.name,
+                    fingerprint = usExit3.fingerprint,
+                    syncKey = usExit3.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(cloneBKey, "TW-Landing"),
+                ),
+            )
+        )
+
+        val res = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = emptyList(),
+            nodeMeta = meta,
+            syncKeyToNodeId = syncMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(1, res.appliedCount)
+        val byId = res.updatedNodes.associateBy { it.id }
+        assertNull(byId[usExit1.id]!!.chainDialerTarget)
+        assertNull(byId[usExit2.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(cloneB.id), byId[usExit3.id]!!.chainDialerTarget)
+        assertTrue(res.warnings.size >= 2)
+
+        // Case 4: Bare fp lookup when ONLY two sibling clones exist (no ordinary node) must be rejected as ambiguous
+        val clonesOnlyRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = listOf(cloneA, cloneB, usExit1),
+            allGroups = emptyList(),
+            nodeMeta = ShareNodeMetaBundle(
+                entries = listOf(
+                    ShareNodeMetaRecord(
+                        index = 0,
+                        exportedName = usExit1.name,
+                        fingerprint = usExit1.fingerprint,
+                        syncKey = usExit1.fingerprint,
+                        chainDialer = ShareChainDialerRef.Node(fpTw, "TW-Landing"),
+                    )
+                )
+            ),
+            syncKeyToNodeId = mapOf(cloneAKey to cloneA.id, cloneBKey to cloneB.id, usExit1.fingerprint to usExit1.id),
+            fpToNodeId = mapOf(fpTw to cloneA.id, usExit1.fingerprint to usExit1.id),
+        )
+        assertEquals(0, clonesOnlyRes.appliedCount)
+        assertNull(clonesOnlyRes.updatedNodes.first { it.id == usExit1.id }.chainDialerTarget)
+        assertTrue(clonesOnlyRes.warnings.any { it.contains("歧义") })
+    }
+
+    @Test
+    fun duplicateNamedOrdinaryNodesPreserveRawNameAndLegacyRawDialerProxyExportsWithoutLoss() {
+        // 1. Two distinct physical nodes sharing the same display name must emit node_meta.json and restore rawName
+        val jpA = demoNode("n-jp-a", "🇯🇵 东京 0.5x", "203.0.113.111", "00000000-0000-4000-8000-000000000111")
+        val jpB = demoNode("n-jp-b", "🇯🇵 东京 0.5x", "203.0.113.112", "00000000-0000-4000-8000-000000000112")
+
+        val (dupNameZip, _) = ShareBundleCodec.exportShareBundleZip(
+            name = "DupName-Ordinary",
+            nodes = listOf(jpA, jpB),
+            relays = emptyList(),
+        )
+        val dupPreview = ShareBundleCodec.previewShareBundleZip(dupNameZip)
+        assertNotNull("Duplicate-named ordinary nodes must emit node_meta.json for rawName recovery", dupPreview.nodeMetaBundle)
+        assertEquals(2, dupPreview.nodes.size)
+        assertEquals("🇯🇵 东京 0.5x", dupPreview.nodes[0].name)
+        assertEquals("🇯🇵 东京 0.5x", dupPreview.nodes[1].name)
+        assertEquals("🇯🇵 东京 0.5x", dupPreview.nodeMetaBundle!!.entries[1].rawName)
+
+        // 2. Legacy rawConfigJson `dialer-proxy` (without structured chainDialerTarget) exports to node_meta.json cleanly
+        val hkFront = demoNode("n-hk-f", "HK-Front", "203.0.113.113", "00000000-0000-4000-8000-000000000113")
+        val sgFront = demoNode("n-sg-f", "SG-Front", "203.0.113.114", "00000000-0000-4000-8000-000000000114")
+        val legacyByNodeRaw = JSONObject(
+            demoNode("n-leg-1", "TW-Legacy-Node", "203.0.113.115", "00000000-0000-4000-8000-000000000115").rawConfigJson
+        ).apply { put("dialer-proxy", "HK-Front") }.toString()
+        val legacyByGroupRaw = JSONObject(
+            demoNode("n-leg-2", "TW-Legacy-Group", "203.0.113.116", "00000000-0000-4000-8000-000000000116").rawConfigJson
+        ).apply { put("dialer-proxy", "Front-Pool") }.toString()
+
+        val legacyNode1 = demoNode("n-leg-1", "TW-Legacy-Node", "203.0.113.115", "00000000-0000-4000-8000-000000000115")
+            .copy(rawConfigJson = legacyByNodeRaw, chainDialerTarget = null)
+        val legacyNode2 = demoNode("n-leg-2", "TW-Legacy-Group", "203.0.113.116", "00000000-0000-4000-8000-000000000116")
+            .copy(rawConfigJson = legacyByGroupRaw, chainDialerTarget = null)
+        val frontPool = MultiGroupRecord(
+            id = "g-front-pool",
+            name = "Front-Pool",
+            memberNodeIds = listOf(hkFront.id, sgFront.id),
+            activeNodeId = hkFront.id,
+        )
+
+        val (legacyZip, _) = ShareBundleCodec.exportShareBundleZip(
+            name = "Legacy-Chain-Export",
+            nodes = listOf(hkFront, sgFront, legacyNode1, legacyNode2),
+            relays = emptyList(),
+            groups = listOf(frontPool),
+        )
+        val legPreview = ShareBundleCodec.previewShareBundleZip(legacyZip)
+        assertTrue(legPreview.nodes.none { it.rawConfigJson.contains("dialer-proxy") })
+        assertNotNull(legPreview.nodeMetaBundle)
+        val metaByName = legPreview.nodeMetaBundle!!.entries.associateBy { it.exportedName }
+        assertEquals(
+            ShareChainDialerRef.Node(targetSyncKey = hkFront.fingerprint, targetExportedName = "HK-Front"),
+            metaByName["TW-Legacy-Node"]!!.chainDialer,
+        )
+        assertEquals(
+            ShareChainDialerRef.Group(groupName = "Front-Pool"),
+            metaByName["TW-Legacy-Group"]!!.chainDialer,
+        )
+
+        val fpMap = legPreview.nodes.associate { it.fingerprint to it.id }
+        val groupMerge = ShareBundleCodec.mergeImportedGroups(
+            existingGroups = emptyList(),
+            importedDoc = legPreview.groupsDoc!!,
+            fingerprintToNodeId = fpMap,
+            syncKeyToNodeId = fpMap,
+        )
+        val chainRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = legPreview.nodes,
+            allGroups = groupMerge.mergedGroups,
+            nodeMeta = legPreview.nodeMetaBundle!!,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(2, chainRes.appliedCount)
+        val restoredByName = chainRes.updatedNodes.associateBy { it.name }
+        assertEquals(
+            ProxyNodeRecord.encodeNodeChainTarget(restoredByName["HK-Front"]!!.id),
+            restoredByName["TW-Legacy-Node"]!!.chainDialerTarget,
+        )
+        assertEquals(
+            ProxyNodeRecord.encodeGroupChainTarget(groupMerge.mergedGroups.first { it.name == "Front-Pool" }.id),
+            restoredByName["TW-Legacy-Group"]!!.chainDialerTarget,
+        )
+    }
+
+    @Test
+    fun mergeImportedGroupsBackfillsFallbackPoolNameOnSameNameGroupWithoutOverwritingLocal() {
+        val n1 = demoNode("n1", "JP-1", "203.0.113.121", "00000000-0000-4000-8000-000000000121")
+        val n2 = demoNode("n2", "SG-2", "203.0.113.122", "00000000-0000-4000-8000-000000000122")
+        val fpMap = mapOf(n1.fingerprint to n1.id, n2.fingerprint to n2.id)
+
+        val existing = listOf(
+            MultiGroupRecord(
+                id = "g-existing-backup",
+                name = "Existing-Backup",
+                memberNodeIds = listOf(n1.id),
+            ),
+            MultiGroupRecord(
+                id = "g-ai-no-fb",
+                name = "AI-Main",
+                memberNodeIds = listOf(n1.id),
+                fallbackPoolId = null,
+            ),
+            MultiGroupRecord(
+                id = "g-keep-local-fb",
+                name = "Keep-Local-Fb",
+                memberNodeIds = listOf(n1.id),
+                fallbackPoolId = "g-existing-backup",
+            ),
+        )
+        val importedDoc = ShareGroupsDocument(
+            groups = listOf(
+                ShareGroupRecord(
+                    name = "AI-Main",
+                    memberFingerprints = listOf(n2.fingerprint),
+                    fallbackPoolName = "New-Backup",
+                ),
+                ShareGroupRecord(
+                    name = "Keep-Local-Fb",
+                    memberFingerprints = listOf(n2.fingerprint),
+                    fallbackPoolName = "New-Backup",
+                ),
+                ShareGroupRecord(
+                    name = "New-Backup",
+                    memberFingerprints = listOf(n2.fingerprint),
+                ),
+            )
+        )
+
+        val merged = ShareBundleCodec.mergeImportedGroups(existing, importedDoc, fpMap, fpMap)
+        val newBackup = merged.mergedGroups.first { it.name == "New-Backup" }
+        val aiMain = merged.mergedGroups.first { it.name == "AI-Main" }
+        val keepLocal = merged.mergedGroups.first { it.name == "Keep-Local-Fb" }
+
+        // Blank existing fallbackPoolId is backfilled from imported fallback_pool_name
+        assertEquals(newBackup.id, aiMain.fallbackPoolId)
+        // Non-blank local fallbackPoolId is preserved
+        assertEquals("g-existing-backup", keepLocal.fallbackPoolId)
+    }
+
+    @Test
+    fun chainDepthCheckTraversesFallbackPoolIdAndParseNodeMetaHandlesJsonNullSafely() {
+        val nEntry = demoNode("n-entry", "Entry", "203.0.113.131", "00000000-0000-4000-8000-000000000131")
+        val nDirect = demoNode("n-direct", "Direct", "203.0.113.132", "00000000-0000-4000-8000-000000000132")
+        val nMid = demoNode("n-mid", "Mid", "203.0.113.133", "00000000-0000-4000-8000-000000000133")
+        val nHop2 = demoNode("n-hop2", "Hop2", "203.0.113.134", "00000000-0000-4000-8000-000000000134")
+        val nBase = demoNode("n-base", "Base", "203.0.113.135", "00000000-0000-4000-8000-000000000135")
+
+        val allNodes = listOf(nEntry, nDirect, nMid, nHop2, nBase)
+        val fpMap = allNodes.associate { it.fingerprint to it.id }
+
+        val gFallback = MultiGroupRecord(id = "g-fb", name = "FallbackPool", memberNodeIds = listOf(nMid.id))
+        val gFront = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf(nDirect.id),
+            fallbackPoolId = gFallback.id,
+        )
+
+        // 1. Cross-fallback 3-hop chain: nEntry -> group:FrontPool ->(fallback, 0 hop) FallbackPool(nMid) -> nHop2 -> nBase
+        val threeHopMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = nEntry.name,
+                    fingerprint = nEntry.fingerprint,
+                    syncKey = nEntry.fingerprint,
+                    chainDialer = ShareChainDialerRef.Group("FrontPool"),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = nMid.name,
+                    fingerprint = nMid.fingerprint,
+                    syncKey = nMid.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(nHop2.fingerprint, nHop2.name),
+                ),
+                ShareNodeMetaRecord(
+                    index = 2,
+                    exportedName = nHop2.name,
+                    fingerprint = nHop2.fingerprint,
+                    syncKey = nHop2.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(nBase.fingerprint, nBase.name),
+                ),
+            )
+        )
+        val threeHopRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = listOf(gFront, gFallback),
+            nodeMeta = threeHopMeta,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(2, threeHopRes.appliedCount)
+        val byId = threeHopRes.updatedNodes.associateBy { it.id }
+        assertNull("3-hop cross-fallback chain must be rejected", byId[nEntry.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(nHop2.id), byId[nMid.id]!!.chainDialerTarget)
+        assertEquals(ProxyNodeRecord.encodeNodeChainTarget(nBase.id), byId[nHop2.id]!!.chainDialerTarget)
+        assertTrue(threeHopRes.warnings.any { it.contains("跳数") })
+
+        // 2. Cross-fallback 2-hop chain (nEntry -> FrontPool ->(fallback 0 hop) FallbackPool(nMid) -> nBase) is allowed
+        val twoHopMeta = ShareNodeMetaBundle(
+            entries = listOf(
+                ShareNodeMetaRecord(
+                    index = 0,
+                    exportedName = nEntry.name,
+                    fingerprint = nEntry.fingerprint,
+                    syncKey = nEntry.fingerprint,
+                    chainDialer = ShareChainDialerRef.Group("FrontPool"),
+                ),
+                ShareNodeMetaRecord(
+                    index = 1,
+                    exportedName = nMid.name,
+                    fingerprint = nMid.fingerprint,
+                    syncKey = nMid.fingerprint,
+                    chainDialer = ShareChainDialerRef.Node(nBase.fingerprint, nBase.name),
+                ),
+            )
+        )
+        val twoHopRes = ShareBundleCodec.resolveImportedChainBindings(
+            allNodes = allNodes,
+            allGroups = listOf(gFront, gFallback),
+            nodeMeta = twoHopMeta,
+            syncKeyToNodeId = fpMap,
+            fpToNodeId = fpMap,
+        )
+        assertEquals(2, twoHopRes.appliedCount)
+        assertTrue(twoHopRes.warnings.isEmpty())
+
+        // 3. parseNodeMetaJson safely handles explicit JSON null values (never literal "null")
+        val jsonWithNulls = """
+            {
+              "schema": null,
+              "entries": [
+                {
+                  "index": null,
+                  "exported_name": null,
+                  "raw_name": null,
+                  "fingerprint": null,
+                  "sync_key": null,
+                  "is_local_clone": null,
+                  "preaccel_override": null,
+                  "entry_direct_verified": null,
+                  "chain_dialer": {
+                    "kind": "node",
+                    "target_sync_key": "${nBase.fingerprint}",
+                    "target_exported_name": null
+                  }
+                },
+                {
+                  "index": 1,
+                  "exported_name": "NullGroupRef",
+                  "fingerprint": "${nMid.fingerprint}",
+                  "sync_key": "${nMid.fingerprint}",
+                  "chain_dialer": {
+                    "kind": "group",
+                    "group_name": null
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedNulls = ShareBundleCodec.parseNodeMetaJson(jsonWithNulls)
+        assertEquals(ShareBundleCodec.NODE_META_SCHEMA_V1, parsedNulls.schema)
+        assertEquals(2, parsedNulls.entries.size)
+        val e0 = parsedNulls.entries[0]
+        assertEquals(0, e0.index)
+        assertEquals("", e0.exportedName)
+        assertNull(e0.rawName)
+        assertEquals("", e0.fingerprint)
+        assertEquals("", e0.syncKey)
+        assertFalse(e0.isLocalClone)
+        assertNull(e0.preaccelOverride)
+        assertFalse(e0.entryDirectVerified)
+        assertEquals(ShareChainDialerRef.Node(targetSyncKey = nBase.fingerprint, targetExportedName = ""), e0.chainDialer)
+        assertNull(parsedNulls.entries[1].chainDialer)
+    }
+
+    private fun buildMultiEntryZip(entries: Map<String, ByteArray>): ByteArray =
+        ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                for ((name, body) in entries) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(body)
+                    zos.closeEntry()
+                }
+            }
+        }.toByteArray()
 
     private fun findEocdOffset(zipBytes: ByteArray): Int {
         for (i in (zipBytes.size - 22) downTo maxOf(0, zipBytes.size - 65557)) {

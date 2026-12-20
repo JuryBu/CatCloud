@@ -1,6 +1,7 @@
 package io.github.jurybu.catcloud.engine
 
 import io.github.jurybu.catcloud.data.AppSettings
+import io.github.jurybu.catcloud.data.CHAIN_DIALER_CLEARED_SENTINEL
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
@@ -15,6 +16,7 @@ import org.yaml.snakeyaml.Yaml
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URI
+import java.util.Base64
 
 data class CompiledAndroidConfig(
     val yaml: String,
@@ -31,6 +33,10 @@ data class CompiledAndroidConfig(
     val multiCloudLbActive: Boolean = false,
     val distinctRelayHosts: Int = 0,
     val compiledNodeNameById: Map<String, String> = emptyMap(),
+    val compiledGroupNameById: Map<String, String> = emptyMap(),
+    val chainOnlyGroupIds: Set<String> = emptySet(),
+    val chainGroupNames: List<String> = emptyList(),
+    val fallbackPoolMap: Map<String, String> = emptyMap(),
 )
 
 /** Alias matching cross-module contract naming. */
@@ -63,6 +69,7 @@ object ConfigCompiler {
     const val ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC = 10
     const val ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC = 15
     const val MAX_DYNAMIC_EXCLUDE_CIDRS = 16
+    const val MAX_EXPLICIT_CHAIN_DIALER_HOPS = 2
     const val DOUBLE_HOP_TUN_MTU = 1320
     const val DEFAULT_TUN_MTU = 1500
 
@@ -228,6 +235,8 @@ object ConfigCompiler {
         "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        "AND,((NETWORK,TCP),(IP-CIDR,224.0.0.0/4,no-resolve)),REJECT",
+        "AND,((NETWORK,TCP),(IP-CIDR6,ff00::/8,no-resolve)),REJECT",
         "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
         "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
         "IP-CIDR6,::1/128,DIRECT,no-resolve",
@@ -349,20 +358,113 @@ object ConfigCompiler {
             .filter { it.isNotEmpty() }
             .toSet()
 
-        val (selectedNodes, allowedGroupIds, pruned) = selectNodesAndGroups(
+        val chainIndex = ChainResolutionIndex(nodes, groups)
+        val selection = selectNodesAndGroups(
             settings = settings,
             nodes = nodes,
             groups = groups,
             extraPrependRules = extraPrependRules,
             compileAllNodes = compileAllNodes,
             extraIncludedNodeIds = normalizedExtraNodeIds,
+            chainIndex = chainIndex,
         )
+        val selectedNodes = selection.nodes
+        val allowedGroupIds = selection.allowedGroupIds
+        val pruned = selection.pruned
+        val chainOnlyGroupIds = selection.chainOnlyGroupIds
 
-        val selectedNodeIdSet = selectedNodes.map { it.id }.toHashSet()
-        val proxyOnlyNodes = if (normalizedProxyOnlyNodeIds.isEmpty()) {
+        val visibleGroups = groups.filter { g ->
+            (allowedGroupIds == null || allowedGroupIds.contains(g.id.trim())) &&
+                canonicalGroupName(g).isNotEmpty()
+        }
+        val selectedNodeIdSet = selectedNodes.map { it.id.trim() }.toHashSet()
+        val visibleGroupIdSet = visibleGroups.map { it.id.trim() }.toHashSet()
+
+        val enabledNodeByTrimmedId = HashMap<String, ProxyNodeRecord>(nodes.size)
+        for (n in nodes) {
+            if (n.enabled) {
+                val nid = n.id.trim()
+                if (nid.isNotEmpty()) enabledNodeByTrimmedId[nid] = n
+            }
+        }
+        val allGroupByTrimmedId = LinkedHashMap<String, MultiGroupRecord>(groups.size)
+        for (g in groups) {
+            val gid = g.id.trim()
+            if (gid.isNotEmpty() && canonicalGroupName(g).isNotEmpty()) {
+                allGroupByTrimmedId[gid] = g
+            }
+        }
+
+        // Expand temporary latency-probe nodes along transitive chain dialer dependencies
+        // (pulling in required upstream nodes and uncompiled relay groups) while keeping
+        // them strictly isolated from active groups and effective TUN MTU.
+        val proxyOnlyNodeIdSet = LinkedHashSet<String>()
+        val extraProxyOnlyGroupIdSet = LinkedHashSet<String>()
+        if (normalizedProxyOnlyNodeIds.isNotEmpty()) {
+            val probeNodeQueue = ArrayDeque<String>()
+            val probeGroupQueue = ArrayDeque<String>()
+            val processedProbeNodes = HashSet<String>()
+            val processedProbeGroups = HashSet<String>()
+
+            for (rawId in normalizedProxyOnlyNodeIds) {
+                if (rawId in enabledNodeByTrimmedId && rawId !in selectedNodeIdSet) {
+                    if (proxyOnlyNodeIdSet.add(rawId)) {
+                        probeNodeQueue.addLast(rawId)
+                    }
+                }
+            }
+
+            while (probeNodeQueue.isNotEmpty() || probeGroupQueue.isNotEmpty()) {
+                while (probeNodeQueue.isNotEmpty()) {
+                    val nid = probeNodeQueue.removeFirst()
+                    if (!processedProbeNodes.add(nid)) continue
+                    val node = enabledNodeByTrimmedId[nid] ?: continue
+                    val target = chainIndex.resolveEffectiveTarget(node) ?: continue
+                    when (target) {
+                        is ChainTarget.Node -> {
+                            val tid = target.nodeId
+                            if (tid in enabledNodeByTrimmedId && tid !in selectedNodeIdSet) {
+                                if (proxyOnlyNodeIdSet.add(tid)) {
+                                    probeNodeQueue.addLast(tid)
+                                }
+                            }
+                        }
+                        is ChainTarget.Group -> {
+                            val tgid = target.groupId
+                            if (tgid in allGroupByTrimmedId && tgid !in visibleGroupIdSet) {
+                                if (extraProxyOnlyGroupIdSet.add(tgid)) {
+                                    probeGroupQueue.addLast(tgid)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                while (probeGroupQueue.isNotEmpty()) {
+                    val gid = probeGroupQueue.removeFirst()
+                    if (!processedProbeGroups.add(gid)) continue
+                    val g = allGroupByTrimmedId[gid] ?: continue
+                    for (rawMemberId in g.memberNodeIds) {
+                        val mid = rawMemberId.trim()
+                        if (mid in enabledNodeByTrimmedId && mid !in selectedNodeIdSet) {
+                            if (proxyOnlyNodeIdSet.add(mid)) {
+                                probeNodeQueue.addLast(mid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val proxyOnlyNodes = if (proxyOnlyNodeIdSet.isEmpty()) {
             emptyList()
         } else {
-            nodes.filter { it.enabled && it.id in normalizedProxyOnlyNodeIds && it.id !in selectedNodeIdSet }
+            nodes.filter { it.enabled && it.id.trim() in proxyOnlyNodeIdSet }
+        }
+        val extraProxyOnlyGroups = if (extraProxyOnlyGroupIdSet.isEmpty()) {
+            emptyList()
+        } else {
+            groups.filter { it.id.trim() in extraProxyOnlyGroupIdSet && canonicalGroupName(it).isNotEmpty() }
         }
 
         val effectiveMixedPort = if (localMixedPort in 1..65535) localMixedPort else 0
@@ -463,7 +565,8 @@ object ConfigCompiler {
         // DNS section: campus pure-IP DoH + `+.edu.cn` system DNS + AI overseas DoH policy
         root["dns"] = buildDnsSection(settings, antiLoopFakeIp)
 
-        // Proxies section (pre-reserve built-in action & preaccel group names to avoid collisions)
+        // Phase 1: Pre-reserve built-in names + all visible group names before allocating relay
+        // and node names so a proxy and proxy-group can never collide in Mihomo's namespace.
         val usedNames = hashSetOf(
             "DIRECT",
             "REJECT",
@@ -471,7 +574,21 @@ object ConfigCompiler {
             PREACCEL_SELECT_GROUP,
             PREACCEL_FALLBACK_GROUP,
             PREACCEL_LB_GROUP,
+            SINGLE_NODE_GROUP,
+            DEFAULT_FALLBACK_GROUP,
         )
+        val groupIdToName = LinkedHashMap<String, String>(visibleGroups.size + extraProxyOnlyGroups.size)
+        val compiledGroupNameById = LinkedHashMap<String, String>(visibleGroups.size)
+        for (group in visibleGroups) {
+            val gid = group.id.trim()
+            val baseName = canonicalGroupName(group)
+            val uniqueName = makeUniqueName(baseName, usedNames)
+            groupIdToName[gid] = uniqueName
+            if (gid.isNotEmpty()) {
+                compiledGroupNameById[gid] = uniqueName
+            }
+        }
+
         val compiledProxies = ArrayList<MutableMap<String, Any?>>()
         val relayIdToName = HashMap<String, String>()
         val relayNamesOrdered = ArrayList<String>()
@@ -497,13 +614,363 @@ object ConfigCompiler {
         }
         val allRelaysSupportIpv6 = preaccelActive && NodeFingerprint.relaysSupportIpv6(enabledRelays)
 
-        val nodeIdToName = HashMap<String, String>()
-        val compiledNodeNameById = LinkedHashMap<String, String>()
-        val allCompiledNodeNames = ArrayList<String>()
-        val activeBusinessProxies = ArrayList<MutableMap<String, Any?>>(selectedNodes.size)
+        val nodeIdToName = LinkedHashMap<String, String>(selectedNodes.size)
+        val selectedNodeNameByTrimmedId = LinkedHashMap<String, String>(selectedNodes.size)
+        val compiledNodeNameById = LinkedHashMap<String, String>(selectedNodes.size + proxyOnlyNodes.size)
+        val compiledNodeNameByTrimmedId = LinkedHashMap<String, String>(selectedNodes.size + proxyOnlyNodes.size)
+        val allCompiledNodeNames = ArrayList<String>(selectedNodes.size)
+        val allCompiledNodeByTrimmedId = LinkedHashMap<String, ProxyNodeRecord>(selectedNodes.size + proxyOnlyNodes.size)
 
-        fun compileBusinessProxyMap(node: ProxyNodeRecord, uniqueName: String): MutableMap<String, Any?> {
-            val proxyMap = buildNodeProxyMap(node, uniqueName)
+        for (node in selectedNodes) {
+            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
+            val uniqueName = makeUniqueName(baseName, usedNames)
+            val trimmedId = node.id.trim()
+            nodeIdToName[node.id] = uniqueName
+            selectedNodeNameByTrimmedId[trimmedId] = uniqueName
+            compiledNodeNameById[node.id] = uniqueName
+            compiledNodeNameByTrimmedId[trimmedId] = uniqueName
+            allCompiledNodeNames.add(uniqueName)
+            allCompiledNodeByTrimmedId[trimmedId] = node
+        }
+
+        // Reserve temporary relay group names strictly after selectedNodes so active node names
+        // remain invariant during temporary latency-probe compilations.
+        for (group in extraProxyOnlyGroups) {
+            val gid = group.id.trim()
+            val baseName = canonicalGroupName(group)
+            groupIdToName[gid] = makeUniqueName(baseName, usedNames)
+        }
+
+        for (node in proxyOnlyNodes) {
+            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
+            val uniqueName = makeUniqueName(baseName, usedNames)
+            val trimmedId = node.id.trim()
+            compiledNodeNameById[node.id] = uniqueName
+            compiledNodeNameByTrimmedId[trimmedId] = uniqueName
+            allCompiledNodeByTrimmedId[trimmedId] = node
+        }
+
+        val allCompiledNodes = ArrayList<ProxyNodeRecord>(selectedNodes.size + proxyOnlyNodes.size).apply {
+            addAll(selectedNodes)
+            addAll(proxyOnlyNodes)
+        }
+        val allCompiledGroups = ArrayList<MultiGroupRecord>(visibleGroups.size + extraProxyOnlyGroups.size).apply {
+            addAll(visibleGroups)
+            addAll(extraProxyOnlyGroups)
+        }
+
+        // Phase 1.5: Compile user multi-groups (plus temporary probe relay groups) first so we know
+        // each group's cycle-safe real member IDs, chain validity, and cross-pool fallback edges.
+        val upstreamDependentsByGroup = computeUpstreamChainDependentsByGroup(
+            compiledNodes = allCompiledNodes,
+            compiledGroups = allCompiledGroups,
+            chainIndex = chainIndex,
+        )
+
+        val effectiveRequestedActiveGroupId = if (settings.routeMode == RouteMode.GROUP) {
+            settings.activeGroupId?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val effectiveActiveGroupId: String? = if (settings.routeMode == RouteMode.GROUP) {
+            visibleGroups
+                .firstOrNull { it.id.trim() == effectiveRequestedActiveGroupId }
+                ?.id?.trim()
+                ?: visibleGroups.firstOrNull { it.id.trim() !in chainOnlyGroupIds }?.id?.trim()
+        } else {
+            null
+        }
+
+        var defaultMatchTarget: String? = null
+        val compiledGroupMemberNodeIds = LinkedHashMap<String, List<String>>(allCompiledGroups.size)
+        val chainValidGroupIds = HashSet<String>()
+
+        val preparedVisibleGroups = ArrayList<PreparedGroupDraft>(visibleGroups.size)
+        for (group in visibleGroups) {
+            val gid = group.id.trim()
+            val gName = groupIdToName[gid] ?: canonicalGroupName(group)
+            val isChainOnly = gid in chainOnlyGroupIds
+            val isChainReferenced = upstreamDependentsByGroup.containsKey(gid)
+            val isEffectiveActive = gid == effectiveActiveGroupId
+            if (isEffectiveActive) {
+                defaultMatchTarget = gName
+            }
+
+            val excludedUpstreamIds = upstreamDependentsByGroup[gid]
+            val members = ArrayList<String>()
+            val realMemberNodeIds = ArrayList<String>()
+            var hasValidStaticMember = false
+            var hadStaticCyclicExclusion = false
+            if (group.memberNodeIds.isNotEmpty()) {
+                for (rawNid in group.memberNodeIds) {
+                    val nid = rawNid.trim()
+                    val proxyName = nodeIdToName[rawNid] ?: selectedNodeNameByTrimmedId[nid] ?: continue
+                    if (excludedUpstreamIds != null && nid in excludedUpstreamIds) {
+                        hadStaticCyclicExclusion = true
+                        warnings.add("前置组「$gName」已剔除反引自身的落地节点「$proxyName」以防循环依赖")
+                        continue
+                    }
+                    pushUnique(members, proxyName)
+                    pushUnique(realMemberNodeIds, nid)
+                    hasValidStaticMember = true
+                }
+            } else if (group.mode == "conditional_pool" && !isChainOnly) {
+                for (node in selectedNodes) {
+                    val nid = node.id.trim()
+                    val proxyName = nodeIdToName[node.id] ?: continue
+                    if (excludedUpstreamIds != null && nid in excludedUpstreamIds) continue
+                    pushUnique(members, proxyName)
+                    pushUnique(realMemberNodeIds, nid)
+                }
+            }
+            if (isEffectiveActive && settings.routeMode == RouteMode.GROUP && normalizedExtraNodeIds.isNotEmpty()) {
+                for (extraId in normalizedExtraNodeIds) {
+                    val proxyName = nodeIdToName[extraId] ?: selectedNodeNameByTrimmedId[extraId] ?: continue
+                    if (excludedUpstreamIds != null && extraId in excludedUpstreamIds) continue
+                    pushUnique(members, proxyName)
+                    pushUnique(realMemberNodeIds, extraId)
+                }
+            }
+
+            if (group.mode == "conditional_pool" &&
+                (isChainOnly || isChainReferenced) &&
+                !hasValidStaticMember &&
+                !hadStaticCyclicExclusion
+            ) {
+                warnings.add("前置池「$gName」为 conditional_pool 且缺少有效静态启用成员，已按无效空前置池处理")
+            }
+
+            compiledGroupMemberNodeIds[gid] = realMemberNodeIds
+            val canServeAsChainTarget = if (group.mode == "conditional_pool") {
+                hasValidStaticMember
+            } else {
+                realMemberNodeIds.isNotEmpty()
+            }
+            if (canServeAsChainTarget) {
+                chainValidGroupIds.add(gid)
+            }
+            preparedVisibleGroups.add(
+                PreparedGroupDraft(
+                    group = group,
+                    gid = gid,
+                    groupName = gName,
+                    isChainOnly = isChainOnly,
+                    isExtraProxyOnly = false,
+                    members = members,
+                )
+            )
+        }
+
+        val preparedExtraProxyOnlyGroups = ArrayList<PreparedGroupDraft>(extraProxyOnlyGroups.size)
+        for (group in extraProxyOnlyGroups) {
+            val gid = group.id.trim()
+            val gName = groupIdToName[gid] ?: canonicalGroupName(group)
+            val excludedUpstreamIds = upstreamDependentsByGroup[gid]
+            val members = ArrayList<String>()
+            val realMemberNodeIds = ArrayList<String>()
+            var hadStaticCyclicExclusion = false
+            for (rawNid in group.memberNodeIds) {
+                val nid = rawNid.trim()
+                val proxyName = compiledNodeNameByTrimmedId[nid] ?: continue
+                if (excludedUpstreamIds != null && nid in excludedUpstreamIds) {
+                    hadStaticCyclicExclusion = true
+                    continue
+                }
+                pushUnique(members, proxyName)
+                pushUnique(realMemberNodeIds, nid)
+            }
+            if (group.mode == "conditional_pool" && realMemberNodeIds.isEmpty() && !hadStaticCyclicExclusion) {
+                warnings.add("前置池「$gName」为 conditional_pool 且缺少有效静态启用成员，已按无效空前置池处理")
+            }
+            compiledGroupMemberNodeIds[gid] = realMemberNodeIds
+            if (realMemberNodeIds.isNotEmpty()) {
+                chainValidGroupIds.add(gid)
+            }
+            preparedExtraProxyOnlyGroups.add(
+                PreparedGroupDraft(
+                    group = group,
+                    gid = gid,
+                    groupName = gName,
+                    isChainOnly = true,
+                    isExtraProxyOnly = true,
+                    members = members,
+                )
+            )
+        }
+
+        // Validate cross-pool fallback edges on non-chain-only select business groups using 3-color DFS
+        // so fallbackPoolId can be appended cleanly at the tail without ever introducing a cycle.
+        val candidateFallbackPoolId = LinkedHashMap<String, String>()
+        for (draft in preparedVisibleGroups) {
+            val isLoadBalance = draft.group.mode == "load_balance_consistent_hash" ||
+                draft.group.mode == "load_balance_round_robin"
+            if (draft.isChainOnly || isLoadBalance) continue
+            val fbId = draft.group.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (fbId == draft.gid) {
+                warnings.add("业务组「${draft.groupName}」的兜底池不能指向自身，已跳过挂接")
+                continue
+            }
+            if (fbId in visibleGroupIdSet) {
+                candidateFallbackPoolId[draft.gid] = fbId
+            }
+        }
+        val candidateFallbackGraph = CompiledChainGraph(
+            nodesById = allCompiledNodeByTrimmedId,
+            groupMemberNodeIds = compiledGroupMemberNodeIds,
+            groupFallbackPoolId = candidateFallbackPoolId,
+            chainIndex = chainIndex,
+            chainValidGroupIds = chainValidGroupIds,
+        )
+        val acceptedFallbackPoolId = LinkedHashMap<String, String>()
+        for ((gid, fbId) in candidateFallbackPoolId) {
+            if (candidateFallbackGraph.hasCycleFromGroupFallback(gid, fbId)) {
+                val gName = groupIdToName[gid] ?: gid
+                val fbName = groupIdToName[fbId] ?: fbId
+                warnings.add("业务组「$gName」的兜底池「$fbName」构成循环依赖，已跳过挂接")
+            } else {
+                acceptedFallbackPoolId[gid] = fbId
+            }
+        }
+
+        val fallbackPoolMap = LinkedHashMap<String, String>()
+        val chainGroupNames = ArrayList<String>()
+
+        fun finalizeGroupDraft(draft: PreparedGroupDraft): Map<String, Any> {
+            val group = draft.group
+            val gName = draft.groupName
+            val members = draft.members
+
+            val activeLookup = if (draft.isExtraProxyOnly) compiledNodeNameByTrimmedId else selectedNodeNameByTrimmedId
+            val activeMember = group.activeNodeId?.trim()?.let { activeLookup[it] }
+                ?.takeIf { members.contains(it) }
+            if (activeMember != null && (group.mode == "sticky_best" || group.mode == "conditional_pool")) {
+                members.remove(activeMember)
+                members.add(0, activeMember)
+            }
+
+            if (!draft.isExtraProxyOnly) {
+                val fbId = acceptedFallbackPoolId[draft.gid]
+                if (fbId != null) {
+                    val fbName = groupIdToName[fbId]
+                    if (!fbName.isNullOrEmpty()) {
+                        pushUnique(members, fbName)
+                        fallbackPoolMap[gName] = fbName
+                    }
+                }
+            }
+
+            if (members.isEmpty()) members.add("DIRECT")
+
+            val groupMap = LinkedHashMap<String, Any>()
+            groupMap["name"] = gName
+            when (group.mode) {
+                "load_balance_consistent_hash" -> {
+                    groupMap["type"] = "load-balance"
+                    groupMap["strategy"] = "consistent-hashing"
+                    groupMap["url"] = DEFAULT_LOAD_BALANCE_URL
+                    groupMap["interval"] = 300
+                    groupMap["lazy"] = true
+                    groupMap["proxies"] = members
+                }
+                "load_balance_round_robin" -> {
+                    groupMap["type"] = "load-balance"
+                    groupMap["strategy"] = "round-robin"
+                    groupMap["url"] = DEFAULT_LOAD_BALANCE_URL
+                    groupMap["interval"] = 300
+                    groupMap["lazy"] = true
+                    groupMap["proxies"] = members
+                }
+                else -> {
+                    groupMap["type"] = "select"
+                    groupMap["proxies"] = members
+                    if (!draft.isExtraProxyOnly) {
+                        applyPreferredSelection(groupMap, members, preferredSelectedByGroup)
+                    }
+                }
+            }
+            if (!draft.isExtraProxyOnly && draft.isChainOnly) {
+                pushUnique(chainGroupNames, gName)
+            }
+            return groupMap
+        }
+
+        val userProxyGroups = ArrayList<Map<String, Any>>(preparedVisibleGroups.size)
+        for (draft in preparedVisibleGroups) {
+            userProxyGroups.add(finalizeGroupDraft(draft))
+        }
+        val extraProxyOnlyProxyGroups = ArrayList<Map<String, Any>>(preparedExtraProxyOnlyGroups.size)
+        for (draft in preparedExtraProxyOnlyGroups) {
+            extraProxyOnlyProxyGroups.add(finalizeGroupDraft(draft))
+        }
+
+        // Phase 2: Compile business proxies and temporary probe proxies with structured/legacy
+        // chain resolution, global 3-color DFS cycle detection, explicit hop limit (<= 2),
+        // fail-closed stripping on invalid chains, and 3-hop non-nesting pre-acceleration.
+        val chainGraph = CompiledChainGraph(
+            nodesById = allCompiledNodeByTrimmedId,
+            groupMemberNodeIds = compiledGroupMemberNodeIds,
+            groupFallbackPoolId = acceptedFallbackPoolId,
+            chainIndex = chainIndex,
+            chainValidGroupIds = chainValidGroupIds,
+        )
+
+        fun validateResolvedChainTarget(
+            node: ProxyNodeRecord,
+            target: ChainTarget,
+        ): Pair<String?, String?> {
+            val ownerId = node.id.trim()
+            return when (target) {
+                is ChainTarget.Node -> {
+                    val tid = target.nodeId.trim()
+                    when {
+                        tid.isEmpty() -> null to "前置节点 ID 为空"
+                        tid == ownerId -> null to "不能将节点自身设为前置接力"
+                        else -> {
+                            val targetName = compiledNodeNameByTrimmedId[tid]
+                            when {
+                                targetName == null -> null to "前置节点 `$tid` 未启用或未进入编译集"
+                                chainGraph.hasCycleFromNode(ownerId, target) ->
+                                    null to "指向前置节点「$targetName」会形成循环依赖"
+                                else -> {
+                                    val depth = chainGraph.computeExplicitHopDepth(ownerId, target)
+                                    if (depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS) {
+                                        null to "显式前置接力跳数（${depth} 跳）超过上限（最多允许 ${MAX_EXPLICIT_CHAIN_DIALER_HOPS} 跳）"
+                                    } else {
+                                        targetName to null
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                is ChainTarget.Group -> {
+                    val tgid = target.groupId.trim()
+                    when {
+                        tgid.isEmpty() -> null to "前置多选组 ID 为空"
+                        else -> {
+                            val targetGroupName = groupIdToName[tgid]
+                            when {
+                                targetGroupName == null -> null to "前置多选组 `$tgid` 不存在或未进入编译集"
+                                tgid !in chainValidGroupIds ->
+                                    null to "前置多选组「$targetGroupName」无可用代理成员"
+                                chainGraph.hasCycleFromNode(ownerId, target) ->
+                                    null to "指向前置多选组「$targetGroupName」会形成循环依赖"
+                                else -> {
+                                    val depth = chainGraph.computeExplicitHopDepth(ownerId, target)
+                                    if (depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS) {
+                                        null to "显式前置接力跳数（${depth} 跳）超过上限（最多允许 ${MAX_EXPLICIT_CHAIN_DIALER_HOPS} 跳）"
+                                    } else {
+                                        targetGroupName to null
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun applyDomesticPreAccelIfEligible(node: ProxyNodeRecord, proxyMap: MutableMap<String, Any?>) {
             val wantsPreAccel = preaccelActive && node.shouldApplyPreaccel(settings.preaccelSkip443Native)
             val skipForIpv6 = wantsPreAccel &&
                 !allRelaysSupportIpv6 &&
@@ -511,34 +978,86 @@ object ConfigCompiler {
                 node.preaccelOverride != true
             if (wantsPreAccel && !skipForIpv6) {
                 proxyMap["dialer-proxy"] = PREACCEL_SELECT_GROUP
-            } else if (proxyMap["dialer-proxy"] == PREACCEL_SELECT_GROUP) {
-                proxyMap.remove("dialer-proxy")
+            } else {
+                val existing = (proxyMap["dialer-proxy"] as? String)?.trim()
+                if (existing != null && isPreaccelDialerGroupName(existing)) {
+                    proxyMap.remove("dialer-proxy")
+                }
             }
+        }
+
+        fun compileBusinessProxyMap(node: ProxyNodeRecord, uniqueName: String): MutableMap<String, Any?> {
+            val proxyMap = buildNodeProxyMap(node, uniqueName)
+            proxyMap.remove("dialer_proxy")
+
+            if (isChainDialerCleared(node)) {
+                // Explicit sentinel `"none"` strips any legacy dialer-proxy from rawConfigJson
+                // and restores ordinary domestic pre-acceleration eligibility.
+                proxyMap.remove("dialer-proxy")
+                applyDomesticPreAccelIfEligible(node, proxyMap)
+                return proxyMap
+            }
+
+            val structuredTarget = parseStructuredChainTarget(node)
+            if (structuredTarget != null) {
+                val (resolvedName, errReason) = validateResolvedChainTarget(node, structuredTarget)
+                if (resolvedName != null) {
+                    proxyMap["dialer-proxy"] = resolvedName
+                } else {
+                    proxyMap.remove("dialer-proxy")
+                    warnings.add("链式节点「$uniqueName」的前置接力目标无效，已清除 dialer-proxy：$errReason")
+                }
+                return proxyMap
+            }
+
+            if (hasInvalidStructuredChainDialer(node)) {
+                proxyMap.remove("dialer-proxy")
+                warnings.add("链式节点「$uniqueName」的前置接力目标格式无效，已清除 dialer-proxy")
+                return proxyMap
+            }
+
+            val rawLegacyDp = node.legacyRawDialerProxy()
+            if (rawLegacyDp != null) {
+                if (preaccelActive && relayNamesOrdered.contains(rawLegacyDp)) {
+                    proxyMap["dialer-proxy"] = rawLegacyDp
+                } else {
+                    val (resolvedName, errReason) = when (val res = chainIndex.resolveLegacyName(node, rawLegacyDp)) {
+                        is LegacyDialerResolveResult.Resolved -> validateResolvedChainTarget(node, res.target)
+                        LegacyDialerResolveResult.SelfReference -> null to "不能将节点自身设为前置接力"
+                        is LegacyDialerResolveResult.Ambiguous -> null to res.reason
+                        LegacyDialerResolveResult.NotFound -> null to "旧式 dialer-proxy 目标「$rawLegacyDp」未找到或已禁用"
+                    }
+                    if (resolvedName != null) {
+                        proxyMap["dialer-proxy"] = resolvedName
+                    } else {
+                        proxyMap.remove("dialer-proxy")
+                        warnings.add("链式节点「$uniqueName」的旧式 dialer-proxy 前置目标无效，已清除 dialer-proxy：$errReason")
+                    }
+                }
+                return proxyMap
+            }
+
+            applyDomesticPreAccelIfEligible(node, proxyMap)
             return proxyMap
         }
 
+        val activeBusinessProxies = ArrayList<MutableMap<String, Any?>>(selectedNodes.size)
         for (node in selectedNodes) {
-            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
-            val uniqueName = makeUniqueName(baseName, usedNames)
+            val uniqueName = nodeIdToName[node.id] ?: continue
             val proxyMap = compileBusinessProxyMap(node, uniqueName)
             compiledProxies.add(proxyMap)
             activeBusinessProxies.add(proxyMap)
-            nodeIdToName[node.id] = uniqueName
-            compiledNodeNameById[node.id] = uniqueName
-            allCompiledNodeNames.add(uniqueName)
         }
 
         // Three-way isolated temporary latency probe nodes: compiled ONLY into top-level `proxies`
-        // and `compiledNodeNameById`; NEVER enter any proxy-group or `effectiveTunMtu` calculation.
+        // and `compiledNodeNameById`; NEVER enter any active proxy-group or `effectiveTunMtu` calculation.
         for (node in proxyOnlyNodes) {
-            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
-            val uniqueName = makeUniqueName(baseName, usedNames)
+            val uniqueName = compiledNodeNameById[node.id] ?: continue
             val proxyMap = compileBusinessProxyMap(node, uniqueName)
             compiledProxies.add(proxyMap)
-            compiledNodeNameById[node.id] = uniqueName
         }
 
-        // Proxy-groups section
+        // Proxy-groups section: pre-acceleration -> visible user groups -> temporary probe relay groups -> match selector
         val proxyGroups = ArrayList<Map<String, Any>>()
         var multiCloudLbActive = false
         val distinctRelayHosts = relaySelection?.distinctHostCount ?: 0
@@ -647,79 +1166,34 @@ object ConfigCompiler {
             }
         }
 
-        val preferredActiveGroupId = settings.activeGroupId?.trim()?.takeIf { it.isNotEmpty() }
-        val visibleGroups = groups.filter { g ->
-            (allowedGroupIds == null || allowedGroupIds.contains(g.id.trim())) &&
-                g.name.trim().ifEmpty { g.id.trim() }.isNotEmpty()
+        proxyGroups.addAll(userProxyGroups)
+        proxyGroups.addAll(extraProxyOnlyProxyGroups)
+
+        // Identify nodes belonging exclusively to pure chain-only relay groups so fallback lists
+        // in single-node or default-group modes prioritize regular/landing nodes first.
+        val chainOnlyMemberIds = HashSet<String>()
+        val nonChainGroupMemberIds = HashSet<String>()
+        for (g in visibleGroups) {
+            val gid = g.id.trim()
+            if (gid in chainOnlyGroupIds) {
+                g.memberNodeIds.forEach { chainOnlyMemberIds.add(it.trim()) }
+            } else {
+                g.memberNodeIds.forEach { nonChainGroupMemberIds.add(it.trim()) }
+            }
         }
-        val effectiveActiveGroupId: String? = visibleGroups
-            .firstOrNull { it.id.trim() == preferredActiveGroupId }
-            ?.id?.trim()
-            ?: visibleGroups.firstOrNull()?.id?.trim()
-
-        var defaultMatchTarget: String? = null
-
-        for (group in visibleGroups) {
-            val gid = group.id.trim()
-            val gName = group.name.trim().ifEmpty { gid }
-            val isEffectiveActive = gid == effectiveActiveGroupId
-            if (isEffectiveActive) {
-                defaultMatchTarget = gName
+        val exclusiveChainRelayNodeNames = HashSet<String>()
+        for (node in selectedNodes) {
+            val nid = node.id.trim()
+            if (nid in chainOnlyMemberIds && nid !in nonChainGroupMemberIds) {
+                nodeIdToName[node.id]?.let { exclusiveChainRelayNodeNames.add(it) }
             }
-
-            val members = ArrayList<String>()
-            if (group.memberNodeIds.isNotEmpty()) {
-                for (nid in group.memberNodeIds) {
-                    nodeIdToName[nid]?.let { pushUnique(members, it) }
-                }
-            } else if (group.mode == "conditional_pool") {
-                allCompiledNodeNames.forEach { pushUnique(members, it) }
-            }
-            if (isEffectiveActive && settings.routeMode == RouteMode.GROUP && normalizedExtraNodeIds.isNotEmpty()) {
-                for (extraId in normalizedExtraNodeIds) {
-                    nodeIdToName[extraId]?.let { pushUnique(members, it) }
-                }
-            }
-            if (members.isEmpty()) members.add("DIRECT")
-
-            val activeMember = group.activeNodeId?.let { nodeIdToName[it] }
-                ?.takeIf { members.contains(it) }
-            if (activeMember != null && (group.mode == "sticky_best" || group.mode == "conditional_pool")) {
-                members.remove(activeMember)
-                members.add(0, activeMember)
-            }
-
-            val groupMap = LinkedHashMap<String, Any>()
-            groupMap["name"] = gName
-            when (group.mode) {
-                "load_balance_consistent_hash" -> {
-                    groupMap["type"] = "load-balance"
-                    groupMap["strategy"] = "consistent-hashing"
-                    groupMap["url"] = DEFAULT_LOAD_BALANCE_URL
-                    groupMap["interval"] = 300
-                    groupMap["lazy"] = true
-                    groupMap["proxies"] = members
-                }
-                "load_balance_round_robin" -> {
-                    groupMap["type"] = "load-balance"
-                    groupMap["strategy"] = "round-robin"
-                    groupMap["url"] = DEFAULT_LOAD_BALANCE_URL
-                    groupMap["interval"] = 300
-                    groupMap["lazy"] = true
-                    groupMap["proxies"] = members
-                }
-                else -> {
-                    groupMap["type"] = "select"
-                    groupMap["proxies"] = members
-                    applyPreferredSelection(groupMap, members, preferredSelectedByGroup)
-                }
-            }
-            proxyGroups.add(groupMap)
         }
+        val preferredNonChainNodeNames = allCompiledNodeNames.filter { it !in exclusiveChainRelayNodeNames }
 
         val singleModeActive = settings.routeMode == RouteMode.SINGLE
         val resolvedSingleProxy = if (singleModeActive) {
-            settings.activeSingleNodeId?.trim()?.let { nodeIdToName[it] }
+            settings.activeSingleNodeId?.trim()?.let { nodeIdToName[it] ?: selectedNodeNameByTrimmedId[it] }
+                ?: preferredNonChainNodeNames.firstOrNull()
                 ?: allCompiledNodeNames.firstOrNull()
         } else {
             null
@@ -727,9 +1201,10 @@ object ConfigCompiler {
         val matchTarget = if (singleModeActive) {
             val singleMembers = ArrayList<String>()
             resolvedSingleProxy?.let { pushUnique(singleMembers, it) }
+            preferredNonChainNodeNames.forEach { pushUnique(singleMembers, it) }
             allCompiledNodeNames.forEach { pushUnique(singleMembers, it) }
             for (extraId in normalizedExtraNodeIds) {
-                nodeIdToName[extraId]?.let { pushUnique(singleMembers, it) }
+                (nodeIdToName[extraId] ?: selectedNodeNameByTrimmedId[extraId])?.let { pushUnique(singleMembers, it) }
             }
             if (singleMembers.isEmpty()) singleMembers.add("DIRECT")
             val singleGroupMap = linkedMapOf<String, Any>(
@@ -742,9 +1217,11 @@ object ConfigCompiler {
             SINGLE_NODE_GROUP
         } else {
             defaultMatchTarget ?: run {
-                val defaultMembers = ArrayList<String>(allCompiledNodeNames)
+                val defaultMembers = ArrayList<String>(
+                    if (preferredNonChainNodeNames.isNotEmpty()) preferredNonChainNodeNames else allCompiledNodeNames
+                )
                 for (extraId in normalizedExtraNodeIds) {
-                    nodeIdToName[extraId]?.let { pushUnique(defaultMembers, it) }
+                    (nodeIdToName[extraId] ?: selectedNodeNameByTrimmedId[extraId])?.let { pushUnique(defaultMembers, it) }
                 }
                 if (defaultMembers.isEmpty()) defaultMembers.add("DIRECT")
                 val defaultGroupMap = linkedMapOf<String, Any>(
@@ -765,6 +1242,7 @@ object ConfigCompiler {
             proxyGroups.forEach { (it["name"] as? String)?.let { n -> add(n) } }
         }
         for (p in compiledProxies) {
+            p.remove("dialer_proxy")
             val dp = (p["dialer-proxy"] as? String)?.trim() ?: continue
             val selfName = (p["name"] as? String)?.trim()
             if (dp.isEmpty() || dp == selfName || !validTargets.contains(dp)) {
@@ -788,7 +1266,7 @@ object ConfigCompiler {
         val knownRuleTargets = HashSet<String>(allCompiledNodeNames.size + visibleGroups.size + 4).apply {
             addAll(allCompiledNodeNames)
             visibleGroups.forEach { g ->
-                val gn = g.name.trim().ifEmpty { g.id.trim() }
+                val gn = groupIdToName[g.id.trim()] ?: canonicalGroupName(g)
                 if (gn.isNotEmpty()) add(gn)
             }
             add(SINGLE_NODE_GROUP)
@@ -817,6 +1295,11 @@ object ConfigCompiler {
         }
 
         if (!settings.customRulesOnly) {
+            // Block non-LAN / Fake-IP NetBIOS Name & Datagram probes (UDP 137/138) strictly AFTER
+            // private LAN direct rules and user prepend rules, and BEFORE domestic/business rules.
+            pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,137)),REJECT")
+            pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,138)),REJECT")
+
             if (settings.blockQuicUdp443) {
                 if (settings.domesticDirectEnabled) {
                     for (dom in DOMESTIC_QUIC_DIRECT_DOMAINS) {
@@ -827,10 +1310,13 @@ object ConfigCompiler {
             }
 
             if (!singleModeActive) {
-                val orderedGroups = visibleGroups.filter { it.id.trim() == effectiveActiveGroupId } +
-                    visibleGroups.filter { it.id.trim() != effectiveActiveGroupId && it.independentRouting }
+                val orderedGroups = visibleGroups.filter {
+                    it.id.trim() == effectiveActiveGroupId && it.id.trim() !in chainOnlyGroupIds
+                } + visibleGroups.filter {
+                    it.id.trim() != effectiveActiveGroupId && it.independentRouting && it.id.trim() !in chainOnlyGroupIds
+                }
                 for (g in orderedGroups) {
-                    val target = g.name.trim().ifEmpty { g.id.trim() }
+                    val target = groupIdToName[g.id.trim()] ?: canonicalGroupName(g)
                     if (target.isEmpty()) continue
                     for (rawRule in g.matchRules) {
                         for (expanded in expandGroupMatchRule(rawRule, target, knownRuleTargets)) {
@@ -902,6 +1388,12 @@ object ConfigCompiler {
                 append("# catcloud-preaccel-failover: ").append(if (settings.preaccelAutoFailover) "1" else "0").append('\n')
                 append("# catcloud-preaccel-pinned: ").append(if (preaccelManualPinned) "1" else "0").append('\n')
             }
+            if (chainGroupNames.isNotEmpty()) {
+                append("# catcloud-chain-groups: ").append(encodeBase64JsonStringList(chainGroupNames)).append('\n')
+            }
+            if (fallbackPoolMap.isNotEmpty()) {
+                append("# catcloud-fallback-pool: ").append(encodeBase64JsonStringMap(fallbackPoolMap)).append('\n')
+            }
         }
         val yamlStr = headerComments + Yaml(opts).dump(root)
 
@@ -921,13 +1413,461 @@ object ConfigCompiler {
             multiCloudLbActive = multiCloudLbActive,
             distinctRelayHosts = distinctRelayHosts,
             compiledNodeNameById = compiledNodeNameById,
+            compiledGroupNameById = compiledGroupNameById,
+            chainOnlyGroupIds = chainOnlyGroupIds,
+            chainGroupNames = chainGroupNames,
+            fallbackPoolMap = fallbackPoolMap,
         )
+    }
+
+    private data class PreparedGroupDraft(
+        val group: MultiGroupRecord,
+        val gid: String,
+        val groupName: String,
+        val isChainOnly: Boolean,
+        val isExtraProxyOnly: Boolean,
+        val members: ArrayList<String>,
+    )
+
+    private sealed class ChainTarget {
+        data class Node(val nodeId: String) : ChainTarget()
+        data class Group(val groupId: String) : ChainTarget()
+    }
+
+    private sealed class LegacyDialerResolveResult {
+        data class Resolved(val target: ChainTarget) : LegacyDialerResolveResult()
+        data object SelfReference : LegacyDialerResolveResult()
+        data class Ambiguous(val reason: String) : LegacyDialerResolveResult()
+        data object NotFound : LegacyDialerResolveResult()
+    }
+
+    private sealed class ChainGraphVertex {
+        data class Node(val nodeId: String) : ChainGraphVertex()
+        data class Group(val groupId: String) : ChainGraphVertex()
+    }
+
+    private fun isPreaccelDialerGroupName(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed == PREACCEL_SELECT_GROUP ||
+            trimmed == PREACCEL_FALLBACK_GROUP ||
+            trimmed == PREACCEL_LB_GROUP
+    }
+
+    private fun canonicalGroupName(group: MultiGroupRecord): String {
+        val trimmed = group.name.trim()
+        return if (trimmed.isNotEmpty()) trimmed else group.id.trim()
+    }
+
+    private fun isChainDialerCleared(node: ProxyNodeRecord): Boolean =
+        node.chainDialerTarget?.trim()?.equals(CHAIN_DIALER_CLEARED_SENTINEL, ignoreCase = true) == true
+
+    private fun parseStructuredChainTarget(node: ProxyNodeRecord): ChainTarget? {
+        node.parsedChainDialerNodeId()?.let { return ChainTarget.Node(it) }
+        node.parsedChainDialerGroupId()?.let { return ChainTarget.Group(it) }
+        return null
+    }
+
+    private fun hasInvalidStructuredChainDialer(node: ProxyNodeRecord): Boolean {
+        val raw = node.chainDialerTarget?.trim() ?: return false
+        if (raw.isEmpty()) return false
+        if (raw.equals(CHAIN_DIALER_CLEARED_SENTINEL, ignoreCase = true)) return false
+        return parseStructuredChainTarget(node) == null
+    }
+
+    private fun encodeBase64JsonStringList(items: List<String>): String {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(item)
+        }
+        return Base64.getEncoder().encodeToString(arr.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun encodeBase64JsonStringMap(entries: Map<String, String>): String {
+        val obj = JSONObject()
+        for ((k, v) in entries) {
+            obj.put(k, v)
+        }
+        return Base64.getEncoder().encodeToString(obj.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private class ChainResolutionIndex(
+        allNodes: List<ProxyNodeRecord>,
+        allGroups: List<MultiGroupRecord>,
+    ) {
+        val nodesById: Map<String, ProxyNodeRecord>
+        val groupsById: Map<String, MultiGroupRecord>
+        private val nodesByName: Map<String, List<ProxyNodeRecord>>
+        private val groupsByName: Map<String, List<MultiGroupRecord>>
+
+        init {
+            val nById = LinkedHashMap<String, ProxyNodeRecord>(allNodes.size)
+            for (n in allNodes) {
+                val nid = n.id.trim()
+                if (nid.isNotEmpty()) nById[nid] = n
+            }
+            nodesById = nById
+
+            val gById = LinkedHashMap<String, MultiGroupRecord>(allGroups.size)
+            for (g in allGroups) {
+                val gid = g.id.trim()
+                if (gid.isNotEmpty() && canonicalGroupName(g).isNotEmpty()) {
+                    gById[gid] = g
+                }
+            }
+            groupsById = gById
+
+            val nByName = HashMap<String, MutableList<ProxyNodeRecord>>()
+            for (n in nById.values) {
+                val nm = n.name.trim()
+                if (nm.isNotEmpty()) {
+                    nByName.getOrPut(nm) { ArrayList() }.add(n)
+                }
+            }
+            nByName.values.forEach { list -> list.sortBy { it.id } }
+            nodesByName = nByName
+
+            val gByName = HashMap<String, MutableList<MultiGroupRecord>>()
+            for (g in gById.values) {
+                val gn = canonicalGroupName(g)
+                if (gn.isNotEmpty()) {
+                    gByName.getOrPut(gn) { ArrayList() }.add(g)
+                }
+            }
+            gByName.values.forEach { list -> list.sortBy { it.id } }
+            groupsByName = gByName
+        }
+
+        fun resolveLegacyName(owner: ProxyNodeRecord, rawTarget: String): LegacyDialerResolveResult {
+            val target = rawTarget.trim()
+            if (target.isEmpty() || isPreaccelDialerGroupName(target)) {
+                return LegacyDialerResolveResult.NotFound
+            }
+            val upper = target.uppercase()
+            if (upper == "DIRECT" || upper == "REJECT" || upper == "REJECT-DROP" ||
+                upper == "PASS" || upper == "COMPATIBLE" || upper == "GLOBAL"
+            ) {
+                return LegacyDialerResolveResult.NotFound
+            }
+            val ownerName = owner.name.trim()
+            if (ownerName.isNotEmpty() && ownerName == target) {
+                return LegacyDialerResolveResult.SelfReference
+            }
+
+            val ownerId = owner.id.trim()
+            val ownerSubId = owner.subId.trim()
+            val allNamedNodes = nodesByName[target].orEmpty()
+            val matchedGroups = groupsByName[target].orEmpty()
+
+            if (ownerSubId.isNotEmpty()) {
+                val sameSubEnabled = ArrayList<ProxyNodeRecord>()
+                var sameSubDisabled = 0
+                for (cand in allNamedNodes) {
+                    if (cand.id.trim() == ownerId) continue
+                    if (cand.subId.trim() == ownerSubId) {
+                        if (cand.enabled) sameSubEnabled.add(cand) else sameSubDisabled++
+                    }
+                }
+                if (sameSubEnabled.size == 1) {
+                    if (matchedGroups.isNotEmpty()) {
+                        return LegacyDialerResolveResult.Ambiguous(
+                            "前置名称「$target」同时命中同订阅节点与 ${matchedGroups.size} 个多选组，存在歧义"
+                        )
+                    }
+                    return LegacyDialerResolveResult.Resolved(ChainTarget.Node(sameSubEnabled[0].id.trim()))
+                }
+                if (sameSubEnabled.size > 1) {
+                    if (matchedGroups.size == 1) {
+                        return LegacyDialerResolveResult.Resolved(ChainTarget.Group(matchedGroups[0].id.trim()))
+                    }
+                    return LegacyDialerResolveResult.Ambiguous(
+                        "同订阅内存在 ${sameSubEnabled.size} 个同名启用前置节点「$target」"
+                    )
+                }
+                if (sameSubDisabled > 0) {
+                    return LegacyDialerResolveResult.NotFound
+                }
+            }
+
+            val enabledNodes = allNamedNodes.filter { it.enabled && it.id.trim() != ownerId }
+            return when {
+                enabledNodes.size == 1 && matchedGroups.isEmpty() ->
+                    LegacyDialerResolveResult.Resolved(ChainTarget.Node(enabledNodes[0].id.trim()))
+                enabledNodes.isEmpty() && matchedGroups.size == 1 ->
+                    LegacyDialerResolveResult.Resolved(ChainTarget.Group(matchedGroups[0].id.trim()))
+                enabledNodes.size >= 2 && matchedGroups.size == 1 ->
+                    LegacyDialerResolveResult.Resolved(ChainTarget.Group(matchedGroups[0].id.trim()))
+                enabledNodes.isEmpty() && matchedGroups.isEmpty() ->
+                    LegacyDialerResolveResult.NotFound
+                enabledNodes.isNotEmpty() && matchedGroups.isNotEmpty() ->
+                    LegacyDialerResolveResult.Ambiguous(
+                        "前置名称「$target」同时命中 ${enabledNodes.size} 个启用节点与 ${matchedGroups.size} 个多选组，存在歧义"
+                    )
+                enabledNodes.size > 1 ->
+                    LegacyDialerResolveResult.Ambiguous(
+                        "跨订阅存在 ${enabledNodes.size} 个同名启用前置节点「$target」，存在歧义"
+                    )
+                else ->
+                    LegacyDialerResolveResult.Ambiguous(
+                        "存在 ${matchedGroups.size} 个同名多选组「$target」，存在歧义"
+                    )
+            }
+        }
+
+        fun resolveEffectiveTarget(node: ProxyNodeRecord): ChainTarget? {
+            parseStructuredChainTarget(node)?.let { return it }
+            val rawLegacy = node.legacyRawDialerProxy() ?: return null
+            return (resolveLegacyName(node, rawLegacy) as? LegacyDialerResolveResult.Resolved)?.target
+        }
+    }
+
+    private fun computeUpstreamChainDependentsByGroup(
+        compiledNodes: List<ProxyNodeRecord>,
+        compiledGroups: List<MultiGroupRecord>,
+        chainIndex: ChainResolutionIndex,
+    ): Map<String, Set<String>> {
+        val compiledNodeIds = HashSet<String>(compiledNodes.size)
+        for (n in compiledNodes) {
+            val nid = n.id.trim()
+            if (nid.isNotEmpty()) compiledNodeIds.add(nid)
+        }
+        val compiledGroupIds = HashSet<String>(compiledGroups.size)
+        for (g in compiledGroups) {
+            val gid = g.id.trim()
+            if (gid.isNotEmpty()) compiledGroupIds.add(gid)
+        }
+
+        val revAdj = HashMap<ChainGraphVertex, MutableList<ChainGraphVertex>>()
+        val referencedGroups = HashSet<String>()
+
+        for (node in compiledNodes) {
+            val nid = node.id.trim()
+            if (nid.isEmpty()) continue
+            val target = chainIndex.resolveEffectiveTarget(node) ?: continue
+            when (target) {
+                is ChainTarget.Node -> {
+                    if (target.nodeId != nid && target.nodeId in compiledNodeIds) {
+                        revAdj.getOrPut(ChainGraphVertex.Node(target.nodeId)) { ArrayList() }
+                            .add(ChainGraphVertex.Node(nid))
+                    }
+                }
+                is ChainTarget.Group -> {
+                    if (target.groupId in compiledGroupIds) {
+                        referencedGroups.add(target.groupId)
+                        revAdj.getOrPut(ChainGraphVertex.Group(target.groupId)) { ArrayList() }
+                            .add(ChainGraphVertex.Node(nid))
+                    }
+                }
+            }
+        }
+
+        if (referencedGroups.isEmpty()) return emptyMap()
+
+        for (group in compiledGroups) {
+            val gid = group.id.trim()
+            if (gid.isEmpty()) continue
+            for (rawMemberId in group.memberNodeIds) {
+                val mid = rawMemberId.trim()
+                if (mid in compiledNodeIds) {
+                    revAdj.getOrPut(ChainGraphVertex.Node(mid)) { ArrayList() }
+                        .add(ChainGraphVertex.Group(gid))
+                }
+            }
+            val fbId = group.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() }
+            if (fbId != null && fbId != gid && fbId in compiledGroupIds) {
+                revAdj.getOrPut(ChainGraphVertex.Group(fbId)) { ArrayList() }
+                    .add(ChainGraphVertex.Group(gid))
+            }
+        }
+
+        val result = HashMap<String, Set<String>>(referencedGroups.size)
+        for (targetGid in referencedGroups) {
+            val upstreamNodes = HashSet<String>()
+            val visited = HashSet<ChainGraphVertex>()
+            val queue = ArrayDeque<ChainGraphVertex>()
+            val start = ChainGraphVertex.Group(targetGid)
+            visited.add(start)
+            queue.addLast(start)
+
+            while (queue.isNotEmpty()) {
+                val curr = queue.removeFirst()
+                val parents = revAdj[curr] ?: continue
+                for (parent in parents) {
+                    if (visited.add(parent)) {
+                        if (parent is ChainGraphVertex.Node) {
+                            upstreamNodes.add(parent.nodeId)
+                        }
+                        queue.addLast(parent)
+                    }
+                }
+            }
+            if (upstreamNodes.isNotEmpty()) {
+                result[targetGid] = upstreamNodes
+            }
+        }
+        return result
+    }
+
+    private class CompiledChainGraph(
+        private val nodesById: Map<String, ProxyNodeRecord>,
+        private val groupMemberNodeIds: Map<String, List<String>>,
+        private val groupFallbackPoolId: Map<String, String>,
+        private val chainIndex: ChainResolutionIndex,
+        private val chainValidGroupIds: Set<String>,
+    ) {
+        companion object {
+            private const val WHITE = 0
+            private const val GRAY = 1
+            private const val BLACK = 2
+            private const val CYCLE_DEPTH_SENTINEL = Int.MAX_VALUE / 2
+        }
+
+        fun hasCycleFromNode(startNodeId: String, target: ChainTarget): Boolean {
+            val color = HashMap<ChainGraphVertex, Int>()
+            color[ChainGraphVertex.Node(startNodeId)] = GRAY
+            val firstVertex = when (target) {
+                is ChainTarget.Node -> ChainGraphVertex.Node(target.nodeId)
+                is ChainTarget.Group -> ChainGraphVertex.Group(target.groupId)
+            }
+            return dfsCycle(firstVertex, color)
+        }
+
+        fun hasCycleFromGroupFallback(startGroupId: String, fallbackGroupId: String): Boolean {
+            if (startGroupId == fallbackGroupId) return true
+            val color = HashMap<ChainGraphVertex, Int>()
+            color[ChainGraphVertex.Group(startGroupId)] = GRAY
+            return dfsCycle(ChainGraphVertex.Group(fallbackGroupId), color)
+        }
+
+        private fun dfsCycle(vertex: ChainGraphVertex, color: MutableMap<ChainGraphVertex, Int>): Boolean {
+            when (color[vertex] ?: WHITE) {
+                GRAY -> return true
+                BLACK -> return false
+            }
+            color[vertex] = GRAY
+            when (vertex) {
+                is ChainGraphVertex.Node -> {
+                    val node = nodesById[vertex.nodeId]
+                    if (node != null) {
+                        val nextTarget = chainIndex.resolveEffectiveTarget(node)
+                        if (nextTarget != null) {
+                            val nextVertex = when (nextTarget) {
+                                is ChainTarget.Node ->
+                                    if (nextTarget.nodeId in nodesById) ChainGraphVertex.Node(nextTarget.nodeId) else null
+                                is ChainTarget.Group ->
+                                    if (nextTarget.groupId in groupMemberNodeIds) ChainGraphVertex.Group(nextTarget.groupId) else null
+                            }
+                            if (nextVertex != null && dfsCycle(nextVertex, color)) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                is ChainGraphVertex.Group -> {
+                    val members = groupMemberNodeIds[vertex.groupId].orEmpty()
+                    for (memberId in members) {
+                        if (memberId in nodesById && dfsCycle(ChainGraphVertex.Node(memberId), color)) {
+                            return true
+                        }
+                    }
+                    val fbId = groupFallbackPoolId[vertex.groupId]
+                    if (fbId != null && dfsCycle(ChainGraphVertex.Group(fbId), color)) {
+                        return true
+                    }
+                }
+            }
+            color[vertex] = BLACK
+            return false
+        }
+
+        fun computeExplicitHopDepth(startNodeId: String, target: ChainTarget): Int {
+            val visitingNodes = HashSet<String>().apply { add(startNodeId) }
+            val visitingGroups = HashSet<String>()
+            val memoNodeDepth = HashMap<String, Int>()
+            val memoGroupDepth = HashMap<String, Int>()
+            val childDepth = depthOfTarget(target, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+            return if (childDepth >= CYCLE_DEPTH_SENTINEL) Int.MAX_VALUE else 1 + childDepth
+        }
+
+        private fun depthOfTarget(
+            target: ChainTarget,
+            visitingNodes: MutableSet<String>,
+            visitingGroups: MutableSet<String>,
+            memoNodeDepth: MutableMap<String, Int>,
+            memoGroupDepth: MutableMap<String, Int>,
+        ): Int = when (target) {
+            is ChainTarget.Node -> depthOfNode(target.nodeId, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+            is ChainTarget.Group -> depthOfGroup(target.groupId, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+        }
+
+        private fun depthOfNode(
+            nid: String,
+            visitingNodes: MutableSet<String>,
+            visitingGroups: MutableSet<String>,
+            memoNodeDepth: MutableMap<String, Int>,
+            memoGroupDepth: MutableMap<String, Int>,
+        ): Int {
+            if (nid in visitingNodes) return CYCLE_DEPTH_SENTINEL
+            memoNodeDepth[nid]?.let { return it }
+            val node = nodesById[nid] ?: return 0
+            val nextTarget = chainIndex.resolveEffectiveTarget(node)
+            if (nextTarget == null) {
+                memoNodeDepth[nid] = 0
+                return 0
+            }
+            val nextTargetAvailable = when (nextTarget) {
+                is ChainTarget.Node -> nextTarget.nodeId != nid && nextTarget.nodeId in nodesById
+                is ChainTarget.Group -> nextTarget.groupId in chainValidGroupIds
+            }
+            if (!nextTargetAvailable) {
+                memoNodeDepth[nid] = 0
+                return 0
+            }
+            visitingNodes.add(nid)
+            val childDepth = depthOfTarget(nextTarget, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+            visitingNodes.remove(nid)
+            val total = if (childDepth >= CYCLE_DEPTH_SENTINEL) CYCLE_DEPTH_SENTINEL else 1 + childDepth
+            if (total < CYCLE_DEPTH_SENTINEL) {
+                memoNodeDepth[nid] = total
+            }
+            return total
+        }
+
+        private fun depthOfGroup(
+            gid: String,
+            visitingNodes: MutableSet<String>,
+            visitingGroups: MutableSet<String>,
+            memoNodeDepth: MutableMap<String, Int>,
+            memoGroupDepth: MutableMap<String, Int>,
+        ): Int {
+            if (gid in visitingGroups) return CYCLE_DEPTH_SENTINEL
+            memoGroupDepth[gid]?.let { return it }
+            visitingGroups.add(gid)
+            var maxDepth = 0
+            for (memberId in groupMemberNodeIds[gid].orEmpty()) {
+                val d = depthOfNode(memberId, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+                if (d > maxDepth) maxDepth = d
+                if (maxDepth >= CYCLE_DEPTH_SENTINEL) break
+            }
+            if (maxDepth < CYCLE_DEPTH_SENTINEL) {
+                val fbId = groupFallbackPoolId[gid]
+                if (fbId != null && fbId != gid && fbId in groupMemberNodeIds) {
+                    val fbDepth = depthOfGroup(fbId, visitingNodes, visitingGroups, memoNodeDepth, memoGroupDepth)
+                    if (fbDepth > maxDepth) maxDepth = fbDepth
+                }
+            }
+            visitingGroups.remove(gid)
+            if (maxDepth < CYCLE_DEPTH_SENTINEL) {
+                memoGroupDepth[gid] = maxDepth
+            }
+            return maxDepth
+        }
     }
 
     private data class SelectionResult(
         val nodes: List<ProxyNodeRecord>,
         val allowedGroupIds: Set<String>?,
         val pruned: Boolean,
+        val chainOnlyGroupIds: Set<String>,
     )
 
     private fun selectNodesAndGroups(
@@ -937,60 +1877,104 @@ object ConfigCompiler {
         extraPrependRules: List<String>,
         compileAllNodes: Boolean,
         extraIncludedNodeIds: Set<String> = emptySet(),
+        chainIndex: ChainResolutionIndex = ChainResolutionIndex(nodes, groups),
     ): SelectionResult {
         val enabledNodes = nodes.filter { it.enabled }
-        val shouldPrune = !compileAllNodes &&
-            settings.proxyMode != ProxyMode.GLOBAL &&
-            nodes.size > 32
-        if (!shouldPrune || enabledNodes.isEmpty()) {
-            return SelectionResult(enabledNodes, null, pruned = false)
+        if (enabledNodes.isEmpty()) {
+            return SelectionResult(emptyList(), null, pruned = false, chainOnlyGroupIds = emptySet())
         }
 
-        val enabledIds = enabledNodes.map { it.id }.toHashSet()
+        val enabledNodeById = HashMap<String, ProxyNodeRecord>(enabledNodes.size)
+        val enabledIds = HashSet<String>(enabledNodes.size)
         val nodesByName = HashMap<String, MutableList<String>>()
         for (n in enabledNodes) {
+            val nid = n.id.trim()
+            if (nid.isEmpty()) continue
+            enabledNodeById[nid] = n
+            enabledIds.add(nid)
             val nm = n.name.trim()
-            if (nm.isNotEmpty()) nodesByName.getOrPut(nm) { ArrayList() }.add(n.id)
+            if (nm.isNotEmpty()) nodesByName.getOrPut(nm) { ArrayList() }.add(nid)
         }
 
-        val groupById = HashMap<String, MultiGroupRecord>()
+        val groupById = LinkedHashMap<String, MultiGroupRecord>(groups.size)
         val groupIdsByName = HashMap<String, MutableList<String>>()
-        var effectiveActiveGroupId: String? = null
-        val prefGroupId = settings.activeGroupId?.trim()?.takeIf { it.isNotEmpty() }
         for (g in groups) {
             val gid = g.id.trim()
-            val gName = g.name.trim().ifEmpty { gid }
-            if (gName.isEmpty()) continue
+            val gName = canonicalGroupName(g)
+            if (gid.isEmpty() || gName.isEmpty()) continue
             groupById[gid] = g
             groupIdsByName.getOrPut(gName) { ArrayList() }.add(gid)
-            if (prefGroupId == gid) {
-                effectiveActiveGroupId = gid
-            } else if (effectiveActiveGroupId == null) {
-                effectiveActiveGroupId = gid
+        }
+
+        // Discover groups directly referenced by enabled nodes as chain relays, then close over fallbackPoolId.
+        val directChainGroupIds = HashSet<String>()
+        for (n in enabledNodes) {
+            val structGid = n.parsedChainDialerGroupId()
+            if (structGid != null) {
+                if (groupById.containsKey(structGid)) directChainGroupIds.add(structGid)
+            } else if (!n.hasStructuredChainDialer()) {
+                val rawDp = n.legacyRawDialerProxy()
+                if (rawDp != null) {
+                    val resolvedTarget = (chainIndex.resolveLegacyName(n, rawDp) as? LegacyDialerResolveResult.Resolved)?.target
+                    if (resolvedTarget is ChainTarget.Group && groupById.containsKey(resolvedTarget.groupId)) {
+                        directChainGroupIds.add(resolvedTarget.groupId)
+                    }
+                }
             }
         }
 
-        val activeNodeIds = HashSet<String>()
-        val activeGroupIds = HashSet<String>()
-        val queue = ArrayDeque<String>()
+        val chainReachableGroupIds = HashSet<String>()
+        val chainSeedQueue = ArrayDeque<String>(directChainGroupIds)
+        while (chainSeedQueue.isNotEmpty()) {
+            val gid = chainSeedQueue.removeFirst()
+            if (!chainReachableGroupIds.add(gid)) continue
+            val fbId = groupById[gid]?.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (groupById.containsKey(fbId) && fbId !in chainReachableGroupIds) {
+                chainSeedQueue.addLast(fbId)
+            }
+        }
 
-        val singleNodeId = if (settings.routeMode == RouteMode.SINGLE) {
+        val isSingleRouteMode = settings.routeMode == RouteMode.SINGLE
+        val effectiveRequestedActiveGroupId = if (!isSingleRouteMode) {
+            settings.activeGroupId?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val effectiveActiveGroupId: String? = if (!isSingleRouteMode) {
+            effectiveRequestedActiveGroupId?.takeIf { groupById.containsKey(it) }
+                ?: groupById.keys.firstOrNull { it !in chainReachableGroupIds }
+        } else {
+            null
+        }
+
+        val singleNodeId = if (isSingleRouteMode) {
             settings.activeSingleNodeId?.trim()?.takeIf { enabledIds.contains(it) }
         } else {
             null
         }
 
-        if (singleNodeId != null) {
-            activeNodeIds.add(singleNodeId)
+        val activeNodeIds = HashSet<String>()
+        val nodeQueue = ArrayDeque<String>()
+        val routingGroupQueue = ArrayDeque<String>()
+
+        if (isSingleRouteMode) {
+            if (singleNodeId != null && activeNodeIds.add(singleNodeId)) {
+                nodeQueue.addLast(singleNodeId)
+            }
         } else {
-            effectiveActiveGroupId?.let { queue.add(it) }
-            groups.filter { it.independentRouting && it.id.isNotBlank() }.forEach { queue.add(it.id.trim()) }
+            effectiveActiveGroupId?.let { routingGroupQueue.addLast(it) }
+            for (g in groups) {
+                val gid = g.id.trim()
+                if (g.independentRouting && groupById.containsKey(gid)) {
+                    routingGroupQueue.addLast(gid)
+                }
+            }
         }
 
         // Force-retain explicitly requested nodes (e.g., temporarily included for serial throughput test)
         for (extraId in extraIncludedNodeIds) {
-            if (enabledIds.contains(extraId)) {
-                activeNodeIds.add(extraId)
+            if (enabledIds.contains(extraId) && activeNodeIds.add(extraId)) {
+                nodeQueue.addLast(extraId)
             }
         }
 
@@ -1008,8 +1992,10 @@ object ConfigCompiler {
 
         for (rawRule in allGlobalRules) {
             val target = extractRuleTarget(rawRule) ?: continue
-            groupIdsByName[target]?.forEach { queue.add(it) }
-            nodesByName[target]?.forEach { activeNodeIds.add(it) }
+            groupIdsByName[target]?.forEach { routingGroupQueue.addLast(it) }
+            nodesByName[target]?.forEach { nid ->
+                if (activeNodeIds.add(nid)) nodeQueue.addLast(nid)
+            }
         }
 
         val knownTargets = HashSet<String>(groupIdsByName.size + nodesByName.size + 2).apply {
@@ -1019,69 +2005,196 @@ object ConfigCompiler {
             add(DEFAULT_FALLBACK_GROUP)
         }
 
-        while (queue.isNotEmpty()) {
-            val gid = queue.removeFirst()
-            if (!activeGroupIds.add(gid)) continue
-            val g = groupById[gid] ?: continue
-            g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() && !activeGroupIds.contains(it) }?.let {
-                queue.add(it)
+        fun isPureChainOnlyCandidate(gid: String, routingGroupIds: Set<String>): Boolean {
+            if (gid in routingGroupIds) return false
+            if (gid == effectiveRequestedActiveGroupId) return false
+            if (groupById[gid]?.independentRouting == true) return false
+            return true
+        }
+
+        val shouldPrune = !compileAllNodes &&
+            settings.proxyMode != ProxyMode.GLOBAL &&
+            nodes.size > 32
+
+        if (!shouldPrune) {
+            val routingGroupIds = HashSet<String>()
+            val processedRouting = HashSet<String>()
+            while (routingGroupQueue.isNotEmpty()) {
+                val gid = routingGroupQueue.removeFirst()
+                if (!processedRouting.add(gid)) continue
+                routingGroupIds.add(gid)
+                val g = groupById[gid] ?: continue
+                g.fallbackPoolId?.trim()?.takeIf {
+                    it.isNotEmpty() && groupById.containsKey(it) && it !in processedRouting
+                }?.let { routingGroupQueue.addLast(it) }
+                if (!isSingleRouteMode &&
+                    !settings.customRulesOnly &&
+                    (effectiveActiveGroupId == gid || g.independentRouting)
+                ) {
+                    val gName = canonicalGroupName(g)
+                    for (r in g.matchRules) {
+                        for (exp in expandGroupMatchRule(r, gName, knownTargets)) {
+                            val target = extractRuleTarget(exp) ?: continue
+                            groupIdsByName[target]?.filter { it !in processedRouting }?.forEach {
+                                routingGroupQueue.addLast(it)
+                            }
+                        }
+                    }
+                }
             }
-            if (singleNodeId == null &&
-                !settings.customRulesOnly &&
-                (effectiveActiveGroupId == gid || g.independentRouting)
-            ) {
-                val gName = g.name.trim().ifEmpty { gid }
-                for (r in g.matchRules) {
-                    for (exp in expandGroupMatchRule(r, gName, knownTargets)) {
-                        val target = extractRuleTarget(exp) ?: continue
-                        groupIdsByName[target]?.filter { !activeGroupIds.contains(it) }?.forEach { queue.add(it) }
-                        nodesByName[target]?.forEach { activeNodeIds.add(it) }
+            val chainOnly = chainReachableGroupIds
+                .filter { isPureChainOnlyCandidate(it, routingGroupIds) }
+                .toSet()
+            return SelectionResult(enabledNodes, null, pruned = false, chainOnlyGroupIds = chainOnly)
+        }
+
+        // Joint group <-> node worklist fixed-point expansion
+        val routingGroupIds = HashSet<String>()
+        val activeGroupIds = HashSet<String>()
+        val chainOnlyGroupIds = HashSet<String>()
+        val chainGroupQueue = ArrayDeque<String>()
+        val processedRoutingGroups = HashSet<String>()
+        val processedChainGroups = HashSet<String>()
+        val processedNodes = HashSet<String>()
+        var needAll = false
+
+        while (routingGroupQueue.isNotEmpty() || chainGroupQueue.isNotEmpty() || nodeQueue.isNotEmpty()) {
+            // A. Normal routing groups: expand fallbackPoolId, emitted matchRules, and enabled members
+            while (routingGroupQueue.isNotEmpty()) {
+                val gid = routingGroupQueue.removeFirst()
+                if (!processedRoutingGroups.add(gid)) continue
+                routingGroupIds.add(gid)
+                chainOnlyGroupIds.remove(gid)
+                activeGroupIds.add(gid)
+
+                val g = groupById[gid] ?: continue
+                g.fallbackPoolId?.trim()?.takeIf {
+                    it.isNotEmpty() && groupById.containsKey(it) && it !in processedRoutingGroups
+                }?.let { routingGroupQueue.addLast(it) }
+                if (!isSingleRouteMode &&
+                    !settings.customRulesOnly &&
+                    (effectiveActiveGroupId == gid || g.independentRouting)
+                ) {
+                    val gName = canonicalGroupName(g)
+                    for (r in g.matchRules) {
+                        for (exp in expandGroupMatchRule(r, gName, knownTargets)) {
+                            val target = extractRuleTarget(exp) ?: continue
+                            groupIdsByName[target]?.filter { it !in processedRoutingGroups }?.forEach {
+                                routingGroupQueue.addLast(it)
+                            }
+                            nodesByName[target]?.forEach { nid ->
+                                if (activeNodeIds.add(nid)) nodeQueue.addLast(nid)
+                            }
+                        }
+                    }
+                }
+
+                if (g.memberNodeIds.isNotEmpty()) {
+                    for (rawNid in g.memberNodeIds) {
+                        val nid = rawNid.trim()
+                        if (enabledIds.contains(nid) && activeNodeIds.add(nid)) {
+                            nodeQueue.addLast(nid)
+                        }
+                    }
+                } else if (g.mode == "conditional_pool") {
+                    needAll = true
+                }
+            }
+
+            if (needAll) break
+
+            // B. Chain-only relay groups: expand fallbackPoolId & enabled static members only;
+            //    never expand matchRules and never trigger needAll on empty conditional_pool.
+            while (chainGroupQueue.isNotEmpty()) {
+                val gid = chainGroupQueue.removeFirst()
+                if (!processedChainGroups.add(gid)) continue
+                activeGroupIds.add(gid)
+                if (isPureChainOnlyCandidate(gid, routingGroupIds)) {
+                    chainOnlyGroupIds.add(gid)
+                }
+                val g = groupById[gid] ?: continue
+                g.fallbackPoolId?.trim()?.takeIf {
+                    it.isNotEmpty() &&
+                        groupById.containsKey(it) &&
+                        it !in processedChainGroups &&
+                        it !in processedRoutingGroups
+                }?.let { chainGroupQueue.addLast(it) }
+
+                if (g.memberNodeIds.isNotEmpty()) {
+                    for (rawNid in g.memberNodeIds) {
+                        val nid = rawNid.trim()
+                        if (enabledIds.contains(nid) && activeNodeIds.add(nid)) {
+                            nodeQueue.addLast(nid)
+                        }
+                    }
+                }
+            }
+
+            // C. Active nodes: follow structured chainDialerTarget and legacy raw dialer-proxy
+            while (nodeQueue.isNotEmpty()) {
+                val nid = nodeQueue.removeFirst()
+                if (!processedNodes.add(nid)) continue
+                val node = enabledNodeById[nid] ?: continue
+
+                val structNodeId = node.parsedChainDialerNodeId()
+                val structGroupId = node.parsedChainDialerGroupId()
+                if (structNodeId != null) {
+                    if (enabledIds.contains(structNodeId) && activeNodeIds.add(structNodeId)) {
+                        nodeQueue.addLast(structNodeId)
+                    }
+                } else if (structGroupId != null) {
+                    if (groupById.containsKey(structGroupId) &&
+                        structGroupId !in processedChainGroups &&
+                        structGroupId !in processedRoutingGroups
+                    ) {
+                        chainGroupQueue.addLast(structGroupId)
+                    }
+                } else if (!node.hasStructuredChainDialer()) {
+                    val rawDp = node.legacyRawDialerProxy()
+                    if (rawDp != null) {
+                        val resolved = chainIndex.resolveLegacyName(node, rawDp)
+                        if (resolved is LegacyDialerResolveResult.Resolved) {
+                            when (val target = resolved.target) {
+                                is ChainTarget.Node -> {
+                                    if (enabledIds.contains(target.nodeId) && activeNodeIds.add(target.nodeId)) {
+                                        nodeQueue.addLast(target.nodeId)
+                                    }
+                                }
+                                is ChainTarget.Group -> {
+                                    if (groupById.containsKey(target.groupId) &&
+                                        target.groupId !in processedChainGroups &&
+                                        target.groupId !in processedRoutingGroups
+                                    ) {
+                                        chainGroupQueue.addLast(target.groupId)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        var needAll = false
-        for (g in groups) {
-            if (!activeGroupIds.contains(g.id.trim())) continue
-            if (g.memberNodeIds.isNotEmpty()) {
-                g.memberNodeIds.filter { enabledIds.contains(it) }.forEach { activeNodeIds.add(it) }
-            } else if (g.mode == "conditional_pool") {
-                needAll = true
-                break
-            }
-        }
-
         if (needAll || activeNodeIds.isEmpty()) {
-            return SelectionResult(enabledNodes, null, pruned = false)
+            val chainOnlyUnpruned = chainReachableGroupIds
+                .filter { isPureChainOnlyCandidate(it, routingGroupIds) }
+                .toSet()
+            return SelectionResult(enabledNodes, null, pruned = false, chainOnlyGroupIds = chainOnlyUnpruned)
         }
 
-        // Expand chained `dialer-proxy` node references transitively
-        val nodeByNameObj = HashMap<String, MutableList<ProxyNodeRecord>>()
-        for (n in enabledNodes) {
-            val nm = n.name.trim()
-            if (nm.isNotEmpty()) nodeByNameObj.getOrPut(nm) { ArrayList() }.add(n)
-        }
-        while (true) {
-            var added = false
-            val snap = activeNodeIds.toSet()
-            for (n in enabledNodes) {
-                if (!snap.contains(n.id)) continue
-                val obj = runCatching { JSONObject(n.rawConfigJson) }.getOrNull() ?: continue
-                val dp = obj.optString("dialer-proxy", "").trim()
-                if (dp.isEmpty() || dp == PREACCEL_SELECT_GROUP) continue
-                nodeByNameObj[dp]?.forEach { target ->
-                    if (activeNodeIds.add(target.id)) added = true
-                }
-            }
-            if (!added) break
-        }
-
-        val prunedNodes = enabledNodes.filter { activeNodeIds.contains(it.id) }
+        val prunedNodes = enabledNodes.filter { activeNodeIds.contains(it.id.trim()) }
         return if (prunedNodes.isEmpty()) {
-            SelectionResult(enabledNodes, null, pruned = false)
+            val chainOnlyUnpruned = chainReachableGroupIds
+                .filter { isPureChainOnlyCandidate(it, routingGroupIds) }
+                .toSet()
+            SelectionResult(enabledNodes, null, pruned = false, chainOnlyGroupIds = chainOnlyUnpruned)
         } else {
-            SelectionResult(prunedNodes, activeGroupIds, pruned = prunedNodes.size < enabledNodes.size)
+            SelectionResult(
+                nodes = prunedNodes,
+                allowedGroupIds = activeGroupIds,
+                pruned = prunedNodes.size < enabledNodes.size,
+                chainOnlyGroupIds = chainOnlyGroupIds,
+            )
         }
     }
 
@@ -1095,6 +2208,7 @@ object ConfigCompiler {
             "+.nt.qq.com.cn", "+.weixin.qq.com", "+.wechat.com", "+.wechatpay.com", "+.tenpay.com",
             "+.tencent.com", "+.qcloud.com", "+.myqcloud.com",
             "+.qcloudimg.com", "+.tencentcs.com", "+.tencent-cloud.net",
+            "+.argotunnel.com", "+.cftunnel.com",
         ).forEach { pushUnique(fakeIpFilter, it) }
         antiLoopFakeIp.forEach { pushUnique(fakeIpFilter, it) }
 

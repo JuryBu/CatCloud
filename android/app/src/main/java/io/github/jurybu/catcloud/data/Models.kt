@@ -95,6 +95,10 @@ enum class PreAccelLbStrategy(val wireValue: String) {
     }
 }
 
+const val LOCAL_CHAIN_CLONES_SUB_ID = "sub-local-chain-clones"
+const val LOCAL_CHAIN_CLONES_SUB_NAME = "链式节点副本"
+const val CHAIN_DIALER_CLEARED_SENTINEL = "none"
+
 @Immutable
 data class ProxyNodeRecord(
     val id: String,
@@ -119,18 +123,72 @@ data class ProxyNodeRecord(
     val ipClean: Boolean? = null,
     val ipRiskLevel: String? = null,
     val ipAsn: String? = null,
+    val chainDialerTarget: String? = null,
+    val cloneKey: String? = null,
+    val entryDirectVerified: Boolean = false,
 ) {
     fun isUdpOnlyTransport(): Boolean = when (protocol.trim().lowercase()) {
         "hysteria2", "hy2", "hysteria", "tuic", "wireguard" -> true
         else -> false
     }
 
+    fun isLocalChainClone(): Boolean =
+        subId == LOCAL_CHAIN_CLONES_SUB_ID ||
+            (!cloneKey.isNullOrBlank() && (cloneKey.contains("#id-") || cloneKey.contains("#clone:")))
+
+    fun parsedChainDialerNodeId(): String? {
+        val raw = chainDialerTarget?.trim() ?: return null
+        if (!raw.startsWith("node:")) return null
+        return raw.removePrefix("node:").trim().takeIf { it.isNotEmpty() }
+    }
+
+    fun parsedChainDialerGroupId(): String? {
+        val raw = chainDialerTarget?.trim() ?: return null
+        if (!raw.startsWith("group:")) return null
+        return raw.removePrefix("group:").trim().takeIf { it.isNotEmpty() }
+    }
+
+    fun hasStructuredChainDialer(): Boolean =
+        parsedChainDialerNodeId() != null || parsedChainDialerGroupId() != null
+
+    fun legacyRawDialerProxy(): String? {
+        if (hasStructuredChainDialer()) return null
+        if (chainDialerTarget?.trim()?.equals(CHAIN_DIALER_CLEARED_SENTINEL, ignoreCase = true) == true) {
+            return null
+        }
+        val raw = rawConfigJson.trim()
+        if (!raw.contains("dialer-proxy") && !raw.contains("dialer_proxy")) return null
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
+        val cand = obj.optString("dialer-proxy", "").trim()
+            .ifEmpty { obj.optString("dialer_proxy", "").trim() }
+        if (cand.isEmpty()) return null
+        if (cand.equals("DIRECT", ignoreCase = true) ||
+            cand.equals("REJECT", ignoreCase = true) ||
+            cand.equals("PASS", ignoreCase = true) ||
+            cand == "⚡ 国内预加速入口" ||
+            cand == "🔄 预加速自动双活" ||
+            cand == "⚖️ 预加速多云均衡"
+        ) {
+            return null
+        }
+        return cand
+    }
+
+    fun hasEffectiveChainDialer(): Boolean =
+        hasStructuredChainDialer() || legacyRawDialerProxy() != null
+
     fun shouldApplyPreaccel(globalSkip443Native: Boolean): Boolean {
+        if (hasEffectiveChainDialer()) return false
         preaccelOverride?.let { return it }
         if (!preaccelEligible) return false
         if (isUdpOnlyTransport()) return false
         if (globalSkip443Native && is443Native) return false
         return true
+    }
+
+    companion object {
+        fun encodeNodeChainTarget(nodeId: String): String = "node:${nodeId.trim()}"
+        fun encodeGroupChainTarget(groupId: String): String = "group:${groupId.trim()}"
     }
 }
 

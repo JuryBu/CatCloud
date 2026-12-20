@@ -62,12 +62,14 @@ import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
+import io.github.jurybu.catcloud.data.ShareBundleCodec
 import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
 import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
 import java.util.Locale
 
 private const val NODES_QUICK_REGION_LIMIT = 6
+private const val CHAIN_TARGET_KEEP_LEGACY_SENTINEL = "__keep_legacy_raw__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,6 +91,8 @@ fun NodesTab(
     onDeleteRelay: (String) -> Unit,
     onProbeRelaysLatency: () -> Unit,
     onOpenImportSheet: () -> Unit,
+    onSetNodeChainDialer: (nodeId: String, chainTarget: String?) -> Unit = { _, _ -> },
+    onCloneNodeWithChain: (sourceNodeId: String, chainTarget: String?, customName: String?) -> Unit = { _, _, _ -> },
 ) {
     val palette = LocalCatPalette.current
     val bottomBarClearance = FloatingNavBarBottomClearance +
@@ -107,10 +111,28 @@ fun NodesTab(
     var checkedIds by remember { mutableStateOf(setOf<String>()) }
     var throughputWithPreAccel by remember { mutableStateOf(state.settings.preaccelEnabled) }
     var pendingDeleteNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
+    var pendingChainEditNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
     var pendingDeleteRelay by remember { mutableStateOf<PreAccelRelayRecord?>(null) }
-    var expandedGroupId by remember(state.settings.activeGroupId, state.groups) {
+    val allNodeById = remember(state.nodes) { state.nodes.associateBy { it.id } }
+    val allGroupById = remember(state.groups) { state.groups.associateBy { it.id } }
+    val effectiveActiveGroupId = if (state.settings.routeMode == RouteMode.GROUP) {
+        state.settings.activeGroupId
+    } else {
+        null
+    }
+    val chainOnlyGroupIds = remember(state.groups, state.nodes, effectiveActiveGroupId) {
+        ShareBundleCodec.identifyChainOnlyGroupIds(
+            groups = state.groups,
+            nodes = state.nodes,
+            activeGroupId = effectiveActiveGroupId,
+        )
+    }
+    var expandedGroupId by remember(effectiveActiveGroupId, state.groups, chainOnlyGroupIds) {
         mutableStateOf(
-            state.settings.activeGroupId?.takeIf { id -> state.groups.any { it.id == id } }
+            effectiveActiveGroupId?.takeIf { id ->
+                state.groups.any { it.id == id } && !chainOnlyGroupIds.contains(id)
+            }
+                ?: state.groups.firstOrNull { !chainOnlyGroupIds.contains(it.id) }?.id
                 ?: state.groups.firstOrNull()?.id,
         )
     }
@@ -516,6 +538,17 @@ fun NodesTab(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        val chainFront = resolveChainHopDisplayName(node, allNodeById, allGroupById)
+                                        if (!chainFront.isNullOrBlank()) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "🔗 经 $chainFront",
+                                                color = palette.accentStarBlue,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
@@ -529,6 +562,16 @@ fun NodesTab(
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     if (!multiSelectMode) {
+                                        TextButton(
+                                            onClick = { pendingChainEditNode = node },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        ) {
+                                            Text(
+                                                text = if (node.hasEffectiveChainDialer()) "链式" else "接力",
+                                                color = if (node.hasEffectiveChainDialer()) palette.accentStarBlue else palette.textSecondary,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
                                         IconButton(onClick = { pendingDeleteNode = node }) {
                                             Icon(
                                                 CatIcons.Delete,
@@ -714,15 +757,14 @@ fun NodesTab(
 
             2 -> {
                 // Smart multi-select groups with expandable member switching & per-group latency probe
-                val orderedGroups = remember(state.groups, state.settings.activeGroupId) {
-                    val activeId = state.settings.activeGroupId
-                    if (activeId.isNullOrBlank()) {
-                        state.groups
-                    } else {
-                        state.groups.filter { it.id == activeId } + state.groups.filterNot { it.id == activeId }
-                    }
+                val orderedGroups = remember(state.groups, effectiveActiveGroupId, chainOnlyGroupIds) {
+                    val activeId = effectiveActiveGroupId?.takeUnless { chainOnlyGroupIds.contains(it) }
+                    val active = if (activeId.isNullOrBlank()) emptyList() else state.groups.filter { it.id == activeId }
+                    val businessRest = state.groups.filter { it.id != activeId && !chainOnlyGroupIds.contains(it.id) }
+                    val chainPools = state.groups.filter { it.id != activeId && chainOnlyGroupIds.contains(it.id) }
+                    active + businessRest + chainPools
                 }
-                val nodeById = remember(state.nodes) { state.nodes.associateBy { it.id } }
+                val nodeById = allNodeById
 
                 if (orderedGroups.isEmpty()) {
                     EmptyPlaceholder("暂无智能多选组，从桌面端扫码同步即可自动增量合并") {
@@ -734,7 +776,8 @@ fun NodesTab(
                         contentPadding = PaddingValues(bottom = bottomBarClearance),
                     ) {
                         items(orderedGroups, key = { it.id }) { group ->
-                            val isActive = state.settings.routeMode == RouteMode.GROUP &&
+                            val isChainPool = chainOnlyGroupIds.contains(group.id)
+                            val isActive = !isChainPool && state.settings.routeMode == RouteMode.GROUP &&
                                 state.settings.activeGroupId == group.id
                             val isExpanded = expandedGroupId == group.id
                             val isLbGroup = group.mode.trim().lowercase().startsWith("load_balance")
@@ -780,6 +823,20 @@ fun NodesTab(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f, fill = false),
                                                 )
+                                                if (isChainPool) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = palette.accentStarBlue.copy(alpha = 0.16f),
+                                                    ) {
+                                                        Text(
+                                                            text = "前置池",
+                                                            color = palette.accentStarBlue,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
                                                 if (group.independentRouting) {
                                                     Surface(
                                                         shape = RoundedCornerShape(6.dp),
@@ -804,7 +861,11 @@ fun NodesTab(
                                         }
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            text = "活跃节点：$activeNodeName · 模式：${friendlyGroupModeLabel(group.mode)}",
+                                            text = when {
+                                                isChainPool && isLbGroup -> "均衡前置池（自动分发 ${members.size} 个成员） · 模式：${friendlyGroupModeLabel(group.mode)}"
+                                                isLbGroup -> "均衡自动分发（${members.size} 个成员） · 模式：${friendlyGroupModeLabel(group.mode)}"
+                                                else -> "活跃节点：$activeNodeName · 模式：${friendlyGroupModeLabel(group.mode)}"
+                                            },
                                             color = palette.textSecondary,
                                             fontSize = 12.sp,
                                             maxLines = 2,
@@ -817,7 +878,7 @@ fun NodesTab(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                if (!isActive) {
+                                                if (!isActive && !isChainPool) {
                                                     OutlinedButton(
                                                         onClick = { onSelectGroup(group.id) },
                                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -867,16 +928,30 @@ fun NodesTab(
                                                     modifier = Modifier.padding(14.dp),
                                                 )
                                             } else {
+                                                if (isChainPool && isLbGroup) {
+                                                    Text(
+                                                        text = "该前置池为均衡模式，由均衡策略自动分发全部成员，不支持手动固定单个节点",
+                                                        color = palette.textSecondary,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                    )
+                                                    HorizontalDivider(
+                                                        color = palette.border.copy(alpha = 0.45f),
+                                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                                    )
+                                                }
                                                 members.forEachIndexed { idx, member ->
-                                                    val isSelectedMember = isActive && (
+                                                    val isSelectedMember = !isLbGroup && (isActive || isChainPool) && (
                                                         group.activeNodeId == member.id ||
                                                             (group.activeNodeId.isNullOrBlank() && idx == 0)
                                                         )
+                                                    val canClickMember = !(isChainPool && isLbGroup)
+                                                    val memberChainFront = resolveChainHopDisplayName(member, allNodeById, allGroupById)
                                                     Row(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .clickable {
-                                                                if (isLbGroup) {
+                                                            .clickable(enabled = canClickMember) {
+                                                                if (isLbGroup && !isChainPool) {
                                                                     onSelectGroup(group.id)
                                                                 } else {
                                                                     onSelectNodeInsideGroup(group.id, member.id)
@@ -884,7 +959,7 @@ fun NodesTab(
                                                             }
                                                             .background(
                                                                 if (isSelectedMember) {
-                                                                    palette.warmGoldGroup.copy(alpha = 0.12f)
+                                                                    (if (isChainPool) palette.accentStarBlue else palette.warmGoldGroup).copy(alpha = 0.12f)
                                                                 } else {
                                                                     Color.Transparent
                                                                 },
@@ -907,6 +982,15 @@ fun NodesTab(
                                                                 color = palette.textSecondary,
                                                                 fontSize = 11.sp,
                                                             )
+                                                            if (!memberChainFront.isNullOrBlank()) {
+                                                                Text(
+                                                                    text = "🔗 经 $memberChainFront",
+                                                                    color = palette.accentStarBlue,
+                                                                    fontSize = 10.sp,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                            }
                                                         }
                                                         Spacer(Modifier.width(8.dp))
                                                         Text(
@@ -924,7 +1008,7 @@ fun NodesTab(
                                                             Icon(
                                                                 imageVector = CatIcons.Check,
                                                                 contentDescription = "当前组内活跃",
-                                                                tint = palette.warmGoldGroup,
+                                                                tint = if (isChainPool) palette.accentStarBlue else palette.warmGoldGroup,
                                                                 modifier = Modifier.size(16.dp),
                                                             )
                                                         }
@@ -958,6 +1042,191 @@ fun NodesTab(
                 showAllRegionsDialog = false
             },
             onDismiss = { showAllRegionsDialog = false },
+        )
+    }
+
+    pendingChainEditNode?.let { target ->
+        var frontFilter by remember(target.id) { mutableStateOf("") }
+        val legacyRawFront = remember(target.id, target.chainDialerTarget, target.rawConfigJson) {
+            target.legacyRawDialerProxy()
+        }
+        var selectedTarget by remember(target.id, legacyRawFront) {
+            mutableStateOf(
+                target.parsedChainDialerGroupId()?.let { ProxyNodeRecord.encodeGroupChainTarget(it) }
+                    ?: target.parsedChainDialerNodeId()?.let { ProxyNodeRecord.encodeNodeChainTarget(it) }
+                    ?: if (legacyRawFront != null) CHAIN_TARGET_KEEP_LEGACY_SENTINEL else null,
+            )
+        }
+        val currentFrontLabel = resolveChainHopDisplayName(target, allNodeById, allGroupById)
+        val candidateGroups = remember(state.groups, frontFilter) {
+            val q = frontFilter.trim().lowercase()
+            state.groups.filter { g ->
+                g.memberNodeIds.isNotEmpty() && (q.isEmpty() || g.name.lowercase().contains(q))
+            }.take(12)
+        }
+        val candidateNodes = remember(state.nodes, target.id, frontFilter) {
+            val q = frontFilter.trim().lowercase()
+            state.nodes.filter { n ->
+                n.enabled && n.id != target.id && !n.hasEffectiveChainDialer() &&
+                    (q.isEmpty() || n.name.lowercase().contains(q))
+            }.take(20)
+        }
+        AlertDialog(
+            onDismissRequest = { pendingChainEditNode = null },
+            title = {
+                Text(
+                    text = "链式前置接力",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "落地节点：${target.name}",
+                        color = palette.textPrimary,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (currentFrontLabel != null) "当前前置：$currentFrontLabel" else "当前：直连（未绑定前置）",
+                        color = palette.accentStarBlue,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = frontFilter,
+                        onValueChange = { frontFilter = it },
+                        placeholder = { Text("筛选前置组或前置节点名", fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(190.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (legacyRawFront != null) {
+                            item(key = "__keep_legacy__") {
+                                val isSel = selectedTarget == CHAIN_TARGET_KEEP_LEGACY_SENTINEL
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selectedTarget = CHAIN_TARGET_KEEP_LEGACY_SENTINEL },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSel) palette.accentStarBlue.copy(alpha = 0.14f) else palette.surfaceElevated,
+                                    border = BorderStroke(1.dp, if (isSel) palette.accentStarBlue else palette.border),
+                                ) {
+                                    Text(
+                                        text = "保持现有旧式前置 · $legacyRawFront",
+                                        color = palette.textPrimary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                        }
+                        item(key = "__direct__") {
+                            val isSel = selectedTarget == null
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedTarget = null },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSel) palette.mintSingleBg else palette.surfaceElevated,
+                                border = BorderStroke(1.dp, if (isSel) palette.mintSingle else palette.border),
+                            ) {
+                                Text(
+                                    text = "直连（无前置接力）",
+                                    color = palette.textPrimary,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                        items(candidateGroups, key = { "grp:${it.id}" }) { grp ->
+                            val encoded = ProxyNodeRecord.encodeGroupChainTarget(grp.id)
+                            val isSel = selectedTarget == encoded
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedTarget = encoded },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSel) palette.warmGoldGroupBg else palette.surfaceElevated,
+                                border = BorderStroke(1.dp, if (isSel) palette.warmGoldGroup else palette.border),
+                            ) {
+                                Text(
+                                    text = "前置组 · ${grp.name} (${grp.memberNodeIds.size})",
+                                    color = palette.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                        items(candidateNodes, key = { "node:${it.id}" }) { fn ->
+                            val encoded = ProxyNodeRecord.encodeNodeChainTarget(fn.id)
+                            val isSel = selectedTarget == encoded
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedTarget = encoded },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSel) palette.accentStarBlue.copy(alpha = 0.14f) else palette.surfaceElevated,
+                                border = BorderStroke(1.dp, if (isSel) palette.accentStarBlue else palette.border),
+                            ) {
+                                Text(
+                                    text = fn.name,
+                                    color = palette.textPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = {
+                        val id = target.id
+                        val chosen = if (selectedTarget == CHAIN_TARGET_KEEP_LEGACY_SENTINEL) {
+                            legacyRawFront?.let { rawName ->
+                                state.groups.firstOrNull { it.name.trim() == rawName }
+                                    ?.let { ProxyNodeRecord.encodeGroupChainTarget(it.id) }
+                                    ?: state.nodes.firstOrNull { it.id != id && it.name.trim() == rawName }
+                                        ?.let { ProxyNodeRecord.encodeNodeChainTarget(it.id) }
+                            }
+                        } else {
+                            selectedTarget
+                        }
+                        pendingChainEditNode = null
+                        onCloneNodeWithChain(id, chosen, null)
+                    }) {
+                        Text("克隆副本", fontSize = 12.sp)
+                    }
+                    Button(onClick = {
+                        val id = target.id
+                        val chosen = selectedTarget
+                        pendingChainEditNode = null
+                        if (chosen != CHAIN_TARGET_KEEP_LEGACY_SENTINEL) {
+                            onSetNodeChainDialer(id, chosen)
+                        }
+                    }) {
+                        Text("保存前置", fontSize = 12.sp)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingChainEditNode = null }) { Text("取消") }
+            },
         )
     }
 

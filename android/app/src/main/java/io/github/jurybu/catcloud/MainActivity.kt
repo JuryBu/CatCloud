@@ -388,6 +388,8 @@ private fun CatCloudRootScreen(
                         onDeleteRelay = viewModel::deleteRelay,
                         onProbeRelaysLatency = viewModel::probeAllRelaysLatency,
                         onOpenImportSheet = { showImportSheet = true },
+                        onSetNodeChainDialer = viewModel::setNodeChainDialer,
+                        onCloneNodeWithChain = viewModel::cloneNodeWithChain,
                     )
                     2 -> AppearanceTab(
                         settings = state.settings,
@@ -569,7 +571,9 @@ private fun CatCloudRootScreen(
     state.pendingImportBundle?.let { bundle ->
         var saveToBox by remember { mutableStateOf(true) }
         AlertDialog(
-            onDismissRequest = viewModel::dismissPendingImport,
+            onDismissRequest = {
+                if (!state.busy) viewModel.dismissPendingImport()
+            },
             title = { Text("确认导入配置包") },
             text = {
                 Column {
@@ -579,6 +583,22 @@ private fun CatCloudRootScreen(
                         "包含 ${bundle.preview.nodes.size} 个节点、${bundle.preview.relays.size} 条国内中转、${bundle.preview.groupsDoc?.groups?.size ?: 0} 个多选组",
                         fontSize = 13.sp,
                     )
+                    val chainEntryCount = bundle.preview.nodeMetaBundle?.entries?.count { it.chainDialer != null } ?: 0
+                    val cloneEntryCount = bundle.preview.nodeMetaBundle?.entries?.count { it.isLocalClone } ?: 0
+                    if (chainEntryCount > 0 || cloneEntryCount > 0) {
+                        Text(
+                            "含 $chainEntryCount 条落地链式绑定（其中 $cloneEntryCount 个独立链式副本）",
+                            fontSize = 12.sp,
+                            color = palette.accentStarBlue,
+                        )
+                    }
+                    if (bundle.preview.syncPrefsBundle != null) {
+                        Text(
+                            "含便携网络偏好（自动同步提速策略与直连规则，不改动外观壁纸）",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary,
+                        )
+                    }
                     Text("来源：${bundle.sourceLabel}", fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -588,12 +608,18 @@ private fun CatCloudRootScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = { viewModel.confirmImportPendingBundle(saveToBox) }) {
-                    Text("增量合并导入")
+                Button(
+                    enabled = !state.busy,
+                    onClick = { viewModel.confirmImportPendingBundle(saveToBox) },
+                ) {
+                    Text(if (state.busy) "导入中…" else "增量合并导入")
                 }
             },
             dismissButton = {
-                TextButton(onClick = viewModel::dismissPendingImport) { Text("取消") }
+                TextButton(
+                    enabled = !state.busy,
+                    onClick = viewModel::dismissPendingImport,
+                ) { Text("取消") }
             },
         )
     }

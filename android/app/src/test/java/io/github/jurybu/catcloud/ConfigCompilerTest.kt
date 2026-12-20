@@ -1,6 +1,7 @@
 package io.github.jurybu.catcloud
 
 import io.github.jurybu.catcloud.data.AppSettings
+import io.github.jurybu.catcloud.data.CHAIN_DIALER_CLEARED_SENTINEL
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelLbStrategy
@@ -10,6 +11,7 @@ import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
 import io.github.jurybu.catcloud.engine.ConfigCompiler
 import io.github.jurybu.catcloud.vpn.CatCloudVpnService
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +21,7 @@ import org.junit.Test
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
+import java.util.Base64
 
 class ConfigCompilerTest {
 
@@ -29,6 +32,9 @@ class ConfigCompilerTest {
         is443: Boolean = false,
         server: String = "203.0.113.50",
         dialerProxy: String? = null,
+        chainDialerTarget: String? = null,
+        enabled: Boolean = true,
+        rawExtra: Map<String, Any?> = emptyMap(),
     ): ProxyNodeRecord {
         val raw = JSONObject().apply {
             put("name", name)
@@ -38,6 +44,9 @@ class ConfigCompilerTest {
             put("password", "demo-password")
             put("udp", true)
             if (dialerProxy != null) put("dialer-proxy", dialerProxy)
+            for ((k, v) in rawExtra) {
+                put(k, v)
+            }
         }
         return ProxyNodeRecord(
             id = id,
@@ -47,7 +56,8 @@ class ConfigCompilerTest {
             port = port,
             rawConfigJson = raw.toString(),
             is443Native = is443,
-            enabled = true,
+            enabled = enabled,
+            chainDialerTarget = chainDialerTarget,
         )
     }
 
@@ -1237,5 +1247,967 @@ class ConfigCompilerTest {
                 elapsedSinceStartMs = 1_500L,
             ),
         )
+    }
+
+    @Test
+    fun threeHopChainCompilesCleanlyWithoutNestingPreaccelClearsSentinelAndReservesGroupNames() {
+        val relay = sampleRelay("r-cn", "CN-Relay", "anytls", "198.51.100.10")
+        val frontNode = sampleNode("n-front", "HK-Entry", port = 8443)
+        // Intentionally collide node name with visible group name "FrontPool"
+        val collidingFrontNode = sampleNode("n-front-dup", "FrontPool", port = 8443)
+        val landingViaNode = sampleNode(
+            id = "n-exit-node",
+            name = "US-Exit-Node",
+            port = 8443,
+            chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-front"),
+        )
+        val landingViaGroup = sampleNode(
+            id = "n-exit-group",
+            name = "US-Exit-Group",
+            port = 8443,
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"),
+        )
+        val landingViaCollidingNode = sampleNode(
+            id = "n-exit-dup",
+            name = "US-Exit-DupNode",
+            port = 8443,
+            chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-front-dup"),
+        )
+        val clearedLegacyNode = sampleNode(
+            id = "n-cleared",
+            name = "Cleared-Legacy",
+            port = 443,
+            is443 = true,
+            dialerProxy = "HK-Entry",
+            chainDialerTarget = CHAIN_DIALER_CLEARED_SENTINEL,
+            rawExtra = mapOf("dialer_proxy" to "OldUnderscoreProxy"),
+        )
+
+        val frontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf("n-front", "n-front-dup"),
+            activeNodeId = "n-front",
+        )
+        val bizGroup = MultiGroupRecord(
+            id = "g-biz",
+            name = "BizPool",
+            memberNodeIds = listOf("n-exit-node", "n-exit-group", "n-exit-dup", "n-cleared"),
+            activeNodeId = "n-exit-group",
+        )
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = "g-biz",
+                preaccelEnabled = true,
+                preaccelSkip443Native = true,
+            ),
+            nodes = listOf(
+                frontNode,
+                collidingFrontNode,
+                landingViaNode,
+                landingViaGroup,
+                landingViaCollidingNode,
+                clearedLegacyNode,
+            ),
+            groups = listOf(frontGroup, bizGroup),
+            relays = listOf(relay),
+        )
+
+        assertEquals(ConfigCompiler.DOUBLE_HOP_TUN_MTU, compiled.effectiveTunMtu)
+        // Only the two non-chained 8443 front nodes consume PREACCEL_SELECT_GROUP;
+        // landing nodes bind their upstream relay and cleared 443-native node skips preaccel.
+        assertEquals(2, compiled.dialerWrappedCount)
+        assertEquals(setOf("g-front"), compiled.chainOnlyGroupIds)
+        assertEquals(listOf("FrontPool"), compiled.chainGroupNames)
+        assertTrue(compiled.warnings.isEmpty())
+
+        // Group name "FrontPool" is pre-reserved; colliding node receives disambiguated suffix
+        assertEquals("FrontPool (2)", compiled.compiledNodeNameById["n-front-dup"])
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        val frontProxy = proxies.first { it["name"] == "HK-Entry" }
+        val collidingProxy = proxies.first { it["name"] == "FrontPool (2)" }
+        val exitNodeProxy = proxies.first { it["name"] == "US-Exit-Node" }
+        val exitGroupProxy = proxies.first { it["name"] == "US-Exit-Group" }
+        val exitDupProxy = proxies.first { it["name"] == "US-Exit-DupNode" }
+        val clearedProxy = proxies.first { it["name"] == "Cleared-Legacy" }
+
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, frontProxy["dialer-proxy"])
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, collidingProxy["dialer-proxy"])
+        assertEquals("HK-Entry", exitNodeProxy["dialer-proxy"])
+        assertEquals("FrontPool", exitGroupProxy["dialer-proxy"])
+        assertEquals("FrontPool (2)", exitDupProxy["dialer-proxy"])
+        assertFalse(clearedProxy.containsKey("dialer-proxy"))
+        assertFalse(clearedProxy.containsKey("dialer_proxy"))
+
+        @Suppress("UNCHECKED_CAST")
+        val compiledGroups = doc["proxy-groups"] as List<Map<String, Any?>>
+        val compiledFrontGroup = compiledGroups.first { it["name"] == "FrontPool" }
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(listOf("HK-Entry", "FrontPool (2)"), compiledFrontGroup["proxies"] as List<String>)
+    }
+
+    @Test
+    fun jointFixedPointPruningRetainsChainedFrontGroupNodesAndFallbackPoolOver32Nodes() {
+        val nodes = (1..60).map { i ->
+            when (i) {
+                1 -> sampleNode(
+                    id = "n-1",
+                    name = "Landing-1",
+                    server = "node1.example.invalid",
+                    chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"),
+                )
+                20 -> sampleNode(
+                    id = "n-20",
+                    name = "MidRelay-20",
+                    server = "node20.example.invalid",
+                    chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-30"),
+                )
+                40 -> sampleNode(
+                    id = "n-40",
+                    name = "BackupLanding-40",
+                    server = "node40.example.invalid",
+                    dialerProxy = "Node-41",
+                )
+                else -> sampleNode(
+                    id = "n-$i",
+                    name = "Node-$i",
+                    server = "node$i.example.invalid",
+                )
+            }
+        }
+        val frontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf("n-20"),
+            activeNodeId = "n-20",
+        )
+        val backupGroup = MultiGroupRecord(
+            id = "g-backup",
+            name = "BackupPool",
+            memberNodeIds = listOf("n-40"),
+            activeNodeId = "n-40",
+        )
+        val mainGroup = MultiGroupRecord(
+            id = "g-main",
+            name = "MainPool",
+            memberNodeIds = listOf("n-1"),
+            activeNodeId = "n-1",
+            fallbackPoolId = "g-backup",
+        )
+        val unrelatedGroup = MultiGroupRecord(
+            id = "g-unused",
+            name = "UnusedPool",
+            memberNodeIds = listOf("n-55"),
+        )
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = "g-main",
+            ),
+            nodes = nodes,
+            groups = listOf(frontGroup, mainGroup, backupGroup, unrelatedGroup),
+            relays = emptyList(),
+        )
+
+        assertTrue(compiled.pruned)
+        // Surviving nodes: n-1 (main), n-20 (front group member), n-30 (n-20's upstream),
+        // n-40 (backup pool member), n-41 (n-40's legacy dialer-proxy) = 5 / 60
+        assertEquals(5, compiled.activeNodeCount)
+        assertEquals(setOf("n-1", "n-20", "n-30", "n-40", "n-41"), compiled.compiledNodeNameById.keys)
+        assertEquals(setOf("g-front"), compiled.chainOnlyGroupIds)
+        assertEquals(listOf("FrontPool"), compiled.chainGroupNames)
+        assertEquals(mapOf("MainPool" to "BackupPool"), compiled.fallbackPoolMap)
+        assertFalse(compiled.yaml.contains("node55.example.invalid"))
+        assertFalse(compiled.yaml.contains("UnusedPool"))
+    }
+
+    @Test
+    fun chainOnlyGroupNeverHijacksDefaultMatchTargetOrEmitsMatchRules() {
+        val frontNode = sampleNode("n-front", "Front-1")
+        val exitNode = sampleNode(
+            id = "n-exit",
+            name = "Exit-1",
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"),
+        )
+        val frontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf("n-front"),
+            matchRules = listOf("DOMAIN-SUFFIX,must-not-emit.example.invalid"),
+        )
+        val bizGroup = MultiGroupRecord(
+            id = "g-biz",
+            name = "BizPool",
+            memberNodeIds = listOf("n-exit"),
+        )
+
+        // Case 1: FrontPool appears first in group list and activeGroupId is null -> BizPool wins MATCH
+        val compiledWithBiz = ConfigCompiler.compile(
+            settings = AppSettings(proxyMode = ProxyMode.RULE, routeMode = RouteMode.GROUP, activeGroupId = null),
+            nodes = listOf(frontNode, exitNode),
+            groups = listOf(frontGroup, bizGroup),
+            relays = emptyList(),
+        )
+        assertEquals("BizPool", compiledWithBiz.controllerGroupName)
+        assertEquals(setOf("g-front"), compiledWithBiz.chainOnlyGroupIds)
+        val docWithBiz = parseYaml(compiledWithBiz.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val rulesWithBiz = docWithBiz["rules"] as List<String>
+        assertEquals("MATCH,BizPool", rulesWithBiz.last())
+        assertTrue(rulesWithBiz.none { it.contains("must-not-emit.example.invalid") })
+
+        // Case 2: Only chain-only group exists and activeGroupId is null -> falls back to DEFAULT_FALLBACK_GROUP
+        // and prioritizes non-chain-exclusive landing node over chain-only member
+        val compiledOnlyChainGroup = ConfigCompiler.compile(
+            settings = AppSettings(proxyMode = ProxyMode.RULE, routeMode = RouteMode.GROUP, activeGroupId = null),
+            nodes = listOf(frontNode, exitNode),
+            groups = listOf(frontGroup),
+            relays = emptyList(),
+        )
+        assertEquals(ConfigCompiler.DEFAULT_FALLBACK_GROUP, compiledOnlyChainGroup.controllerGroupName)
+        val docOnlyChain = parseYaml(compiledOnlyChainGroup.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val fallbackGroups = docOnlyChain["proxy-groups"] as List<Map<String, Any?>>
+        val defaultGroup = fallbackGroups.first { it["name"] == ConfigCompiler.DEFAULT_FALLBACK_GROUP }
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(listOf("Exit-1"), defaultGroup["proxies"] as List<String>)
+        @Suppress("UNCHECKED_CAST")
+        assertEquals("MATCH,${ConfigCompiler.DEFAULT_FALLBACK_GROUP}", (docOnlyChain["rules"] as List<String>).last())
+
+        // Case 3: Explicit activeGroupId pointing to FrontPool with no other business groups honors user choice
+        val compiledExplicitFront = ConfigCompiler.compile(
+            settings = AppSettings(proxyMode = ProxyMode.RULE, routeMode = RouteMode.GROUP, activeGroupId = "g-front"),
+            nodes = listOf(frontNode, exitNode),
+            groups = listOf(frontGroup),
+            relays = emptyList(),
+        )
+        assertEquals("FrontPool", compiledExplicitFront.controllerGroupName)
+        assertTrue(compiledExplicitFront.chainOnlyGroupIds.isEmpty())
+    }
+
+    @Test
+    fun failClosedStripsCyclicChainsOverMaxHopsAndInvalidTargetsWithWarnings() {
+        // 1. Direct 2-node cycle A -> B -> A
+        val nodeA = sampleNode("n-a", "Node-A", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-b"))
+        val nodeB = sampleNode("n-b", "Node-B", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-a"))
+        // 2. Node -> Group -> Node cycle where group contains only that landing node
+        val nodeLoopOnly = sampleNode("n-gloop", "Loop-Only", chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-loop"))
+        val loopGroup = MultiGroupRecord(id = "g-loop", name = "LoopGroup", memberNodeIds = listOf("n-gloop"))
+        // 3. Mixed group containing healthy front + reverse-dependent landing -> landing stripped from group
+        val healthyFront = sampleNode("n-ok-front", "Healthy-Front")
+        val mixedLanding = sampleNode("n-mixed-exit", "Mixed-Exit", chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-mixed"))
+        val mixedGroup = MultiGroupRecord(id = "g-mixed", name = "MixedGroup", memberNodeIds = listOf("n-ok-front", "n-mixed-exit"))
+        // 4. 3 explicit hops (H3 -> H2 -> H1 -> H0) exceeds MAX_EXPLICIT_CHAIN_DIALER_HOPS (2)
+        val hop0 = sampleNode("n-h0", "Hop-0")
+        val hop1 = sampleNode("n-h1", "Hop-1", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-h0"))
+        val hop2 = sampleNode("n-h2", "Hop-2", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-h1"))
+        val hop3 = sampleNode("n-h3", "Hop-3", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-h2"))
+        // 5. Self-reference and disabled target
+        val selfNode = sampleNode("n-self", "Self-Loop", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-self"))
+        val disabledTarget = sampleNode("n-disabled", "Disabled-Front", enabled = false)
+        val pointingToDisabled = sampleNode("n-bad-ref", "Bad-Ref", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-disabled"))
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(proxyMode = ProxyMode.RULE, routeMode = RouteMode.SINGLE, activeSingleNodeId = "n-h0"),
+            nodes = listOf(
+                nodeA,
+                nodeB,
+                nodeLoopOnly,
+                healthyFront,
+                mixedLanding,
+                hop0,
+                hop1,
+                hop2,
+                hop3,
+                selfNode,
+                disabledTarget,
+                pointingToDisabled,
+            ),
+            groups = listOf(loopGroup, mixedGroup),
+            relays = emptyList(),
+        )
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        fun proxyByName(name: String) = proxies.first { it["name"] == name }
+
+        // A <-> B stripped
+        assertFalse(proxyByName("Node-A").containsKey("dialer-proxy"))
+        assertFalse(proxyByName("Node-B").containsKey("dialer-proxy"))
+        // Loop-Only stripped; LoopGroup stripped of Loop-Only so it falls back to DIRECT
+        assertFalse(proxyByName("Loop-Only").containsKey("dialer-proxy"))
+        @Suppress("UNCHECKED_CAST")
+        val compiledGroups = doc["proxy-groups"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(
+            listOf("DIRECT"),
+            compiledGroups.first { it["name"] == "LoopGroup" }["proxies"] as List<String>,
+        )
+        // MixedGroup keeps Healthy-Front and excludes Mixed-Exit, allowing Mixed-Exit -> MixedGroup
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(
+            listOf("Healthy-Front"),
+            compiledGroups.first { it["name"] == "MixedGroup" }["proxies"] as List<String>,
+        )
+        assertEquals("MixedGroup", proxyByName("Mixed-Exit")["dialer-proxy"])
+        // Hop-1 (1 hop) and Hop-2 (2 hops) allowed; Hop-3 (3 hops > 2) stripped
+        assertEquals("Hop-0", proxyByName("Hop-1")["dialer-proxy"])
+        assertEquals("Hop-1", proxyByName("Hop-2")["dialer-proxy"])
+        assertFalse(proxyByName("Hop-3").containsKey("dialer-proxy"))
+        // Self-loop and disabled target stripped
+        assertFalse(proxyByName("Self-Loop").containsKey("dialer-proxy"))
+        assertFalse(proxyByName("Bad-Ref").containsKey("dialer-proxy"))
+
+        assertTrue(compiled.warnings.any { it.contains("Node-A") && it.contains("循环依赖") })
+        assertTrue(compiled.warnings.any { it.contains("Node-B") && it.contains("循环依赖") })
+        assertTrue(compiled.warnings.any { it.contains("Loop-Only") })
+        assertTrue(compiled.warnings.any { it.contains("Hop-3") && it.contains("超过上限") })
+        assertTrue(compiled.warnings.any { it.contains("Self-Loop") })
+        assertTrue(compiled.warnings.any { it.contains("Bad-Ref") })
+    }
+
+    @Test
+    fun extraProxyOnlyNodeIdsPullChainDependenciesWithoutPollutingTunMtuOrActiveGroups() {
+        val nodes = (1..45).map { i ->
+            when (i) {
+                1 -> sampleNode("n-1", "Active-443", port = 443, is443 = true, server = "active1.example.invalid")
+                35 -> sampleNode(
+                    id = "n-35",
+                    name = "Probe-Landing-Node",
+                    port = 8443,
+                    server = "probe35.example.invalid",
+                    chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-36"),
+                )
+                36 -> sampleNode("n-36", "Probe-Front-Node", port = 8443, server = "probe36.example.invalid")
+                38 -> sampleNode(
+                    id = "n-38",
+                    name = "Probe-Landing-Group",
+                    port = 8443,
+                    server = "probe38.example.invalid",
+                    chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-probe-front"),
+                )
+                39 -> sampleNode("n-39", "Probe-Group-Front", port = 8443, server = "probe39.example.invalid")
+                else -> sampleNode("n-$i", "Node-$i", port = 8443, server = "node$i.example.invalid")
+            }
+        }
+        val probeFrontGroup = MultiGroupRecord(
+            id = "g-probe-front",
+            name = "ProbeFrontPool",
+            memberNodeIds = listOf("n-39"),
+            activeNodeId = "n-39",
+        )
+        val relay = sampleRelay("r-1", "CN-Relay", "anytls", "198.51.100.10")
+        val settings = AppSettings(
+            proxyMode = ProxyMode.RULE,
+            routeMode = RouteMode.SINGLE,
+            activeSingleNodeId = "n-1",
+            preaccelEnabled = true,
+            preaccelSkip443Native = true,
+        )
+
+        val compiled = ConfigCompiler.compile(
+            settings = settings,
+            nodes = nodes,
+            groups = listOf(probeFrontGroup),
+            relays = listOf(relay),
+            extraProxyOnlyNodeIds = setOf("n-35", "n-38"),
+        )
+
+        // Strict three-way isolation preserved despite pulling chain relay dependencies
+        assertEquals(1, compiled.activeNodeCount)
+        assertEquals(0, compiled.dialerWrappedCount)
+        assertEquals(ConfigCompiler.DEFAULT_TUN_MTU, compiled.effectiveTunMtu)
+        assertTrue(compiled.chainGroupNames.isEmpty())
+
+        assertEquals("Active-443", compiled.compiledNodeNameById["n-1"])
+        assertEquals("Probe-Landing-Node", compiled.compiledNodeNameById["n-35"])
+        assertEquals("Probe-Front-Node", compiled.compiledNodeNameById["n-36"])
+        assertEquals("Probe-Landing-Group", compiled.compiledNodeNameById["n-38"])
+        assertEquals("Probe-Group-Front", compiled.compiledNodeNameById["n-39"])
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        assertEquals("Probe-Front-Node", proxies.first { it["name"] == "Probe-Landing-Node" }["dialer-proxy"])
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, proxies.first { it["name"] == "Probe-Front-Node" }["dialer-proxy"])
+        assertEquals("ProbeFrontPool", proxies.first { it["name"] == "Probe-Landing-Group" }["dialer-proxy"])
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, proxies.first { it["name"] == "Probe-Group-Front" }["dialer-proxy"])
+
+        @Suppress("UNCHECKED_CAST")
+        val compiledGroups = doc["proxy-groups"] as List<Map<String, Any?>>
+        val singleGroup = compiledGroups.first { it["name"] == ConfigCompiler.SINGLE_NODE_GROUP }
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(listOf("Active-443"), singleGroup["proxies"] as List<String>)
+        val tempFrontGroup = compiledGroups.first { it["name"] == "ProbeFrontPool" }
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(listOf("Probe-Group-Front"), tempFrontGroup["proxies"] as List<String>)
+    }
+
+    @Test
+    fun headerCommentsEncodeChainGroupsAndFallbackPoolAsStandardBase64JsonAndAppendFallbackTail() {
+        val frontNode = sampleNode("n-front", "Front-HK")
+        val mainNode1 = sampleNode("n-m1", "Main-US-1", chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"))
+        val mainNode2 = sampleNode("n-m2", "Main-US-2")
+        val backupNode = sampleNode("n-b1", "Backup-JP")
+
+        val frontGroupName = "前置池, \"HK\" 🚀"
+        val mainGroupName = "业务主组, \"主力\""
+        val backupGroupName = "兜底池·备用"
+
+        val frontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = frontGroupName,
+            memberNodeIds = listOf("n-front"),
+            fallbackPoolId = "g-backup", // Pure chain-only group must NOT attach fallbackPoolMap
+        )
+        val mainGroup = MultiGroupRecord(
+            id = "g-main",
+            name = mainGroupName,
+            memberNodeIds = listOf("n-m1", "n-m2"),
+            activeNodeId = "n-m2",
+            fallbackPoolId = "g-backup",
+        )
+        val backupGroup = MultiGroupRecord(
+            id = "g-backup",
+            name = backupGroupName,
+            memberNodeIds = listOf("n-b1"),
+        )
+        // Mutual fallback cycle should be rejected fail-closed with warning
+        val loopA = MultiGroupRecord(
+            id = "g-loop-a",
+            name = "LoopA",
+            memberNodeIds = listOf("n-m2"),
+            fallbackPoolId = "g-loop-b",
+            independentRouting = true,
+        )
+        val loopB = MultiGroupRecord(
+            id = "g-loop-b",
+            name = "LoopB",
+            memberNodeIds = listOf("n-b1"),
+            fallbackPoolId = "g-loop-a",
+            independentRouting = true,
+        )
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = "g-main",
+            ),
+            nodes = listOf(frontNode, mainNode1, mainNode2, backupNode),
+            groups = listOf(frontGroup, mainGroup, backupGroup, loopA, loopB),
+            relays = emptyList(),
+        )
+
+        assertEquals(listOf(frontGroupName), compiled.chainGroupNames)
+        assertEquals(mapOf(mainGroupName to backupGroupName), compiled.fallbackPoolMap)
+        assertTrue(compiled.warnings.any { it.contains("LoopA") && it.contains("循环依赖") })
+        assertTrue(compiled.warnings.any { it.contains("LoopB") && it.contains("循环依赖") })
+
+        // Verify fallbackPool group name is appended at the very tail of mainGroup proxies
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val compiledGroups = doc["proxy-groups"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        val mainProxies = compiledGroups.first { it["name"] == mainGroupName }["proxies"] as List<String>
+        assertEquals("Main-US-2", mainProxies.first())
+        assertEquals(backupGroupName, mainProxies.last())
+        assertEquals(listOf("Main-US-2", "Main-US-1", backupGroupName), mainProxies)
+
+        @Suppress("UNCHECKED_CAST")
+        val loopAProxies = compiledGroups.first { it["name"] == "LoopA" }["proxies"] as List<String>
+        assertFalse(loopAProxies.contains("LoopB"))
+
+        // Verify zero-AIDL header comments count <= 20 and exact Base64-Standard-UTF8 JSON decoding
+        val headerLines = compiled.yaml.lineSequence().takeWhile { it.trimStart().startsWith("#") }.toList()
+        assertTrue("Header comments must stay within 20 lines", headerLines.size <= 20)
+
+        val chainLine = headerLines.first { it.startsWith("# catcloud-chain-groups:") }
+        val chainB64 = chainLine.substringAfter("# catcloud-chain-groups:").trim()
+        assertFalse(chainB64.contains('\n'))
+        val decodedChainJson = String(Base64.getDecoder().decode(chainB64), Charsets.UTF_8)
+        val chainArr = JSONArray(decodedChainJson)
+        assertEquals(1, chainArr.length())
+        assertEquals(frontGroupName, chainArr.getString(0))
+
+        val fbLine = headerLines.first { it.startsWith("# catcloud-fallback-pool:") }
+        val fbB64 = fbLine.substringAfter("# catcloud-fallback-pool:").trim()
+        assertFalse(fbB64.contains('\n'))
+        val decodedFbJson = String(Base64.getDecoder().decode(fbB64), Charsets.UTF_8)
+        val fbObj = JSONObject(decodedFbJson)
+        assertEquals(1, fbObj.length())
+        assertEquals(backupGroupName, fbObj.getString(mainGroupName))
+
+        // End-to-end verification against CatCloudVpnService zero-AIDL header parser
+        val headerMeta = CatCloudVpnService.extractYamlHeaderMeta(compiled.yaml)
+        assertEquals(listOf(frontGroupName), headerMeta.chainGroups)
+        assertEquals(mapOf(mainGroupName to backupGroupName), headerMeta.fallbackPoolMap)
+    }
+
+    @Test
+    fun alignsDesktopV0317ToV0318NetbiosMulticastTcpAndCloudflareTunnelFakeIpRules() {
+        val node = sampleNode("n1", "DemoNode")
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.SINGLE,
+                activeSingleNodeId = "n1",
+                domesticDirectEnabled = true,
+                customRulesOnly = false,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val rules = doc["rules"] as List<String>
+
+        // 1. Multicast TCP reject rules precede IP-CIDR,224.0.0.0/4,DIRECT,no-resolve
+        val mcastTcpV4 = "AND,((NETWORK,TCP),(IP-CIDR,224.0.0.0/4,no-resolve)),REJECT"
+        val mcastTcpV6 = "AND,((NETWORK,TCP),(IP-CIDR6,ff00::/8,no-resolve)),REJECT"
+        val mcastDirect = "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve"
+        val idxMcastV4 = rules.indexOf(mcastTcpV4)
+        val idxMcastV6 = rules.indexOf(mcastTcpV6)
+        val idxMcastDirect = rules.indexOf(mcastDirect)
+        assertTrue("Missing IPv4 multicast TCP REJECT", idxMcastV4 >= 0)
+        assertTrue("Missing IPv6 multicast TCP REJECT", idxMcastV6 >= 0)
+        assertTrue("IPv4 multicast TCP REJECT must precede 224.0.0.0/4 DIRECT", idxMcastV4 < idxMcastDirect)
+        assertTrue("IPv6 multicast TCP REJECT must precede 224.0.0.0/4 DIRECT", idxMcastV6 < idxMcastDirect)
+
+        // 2. NetBIOS UDP 137/138 reject rules sit after PRIVATE_LAN_DIRECT_RULES and before domesticDirectEnabled
+        val netbios137 = "AND,((NETWORK,UDP),(DST-PORT,137)),REJECT"
+        val netbios138 = "AND,((NETWORK,UDP),(DST-PORT,138)),REJECT"
+        val idxLanLast = rules.indexOf("DOMAIN-SUFFIX,internal,DIRECT")
+        val idxNetbios137 = rules.indexOf(netbios137)
+        val idxNetbios138 = rules.indexOf(netbios138)
+        val idxCnDirect = rules.indexOf("DOMAIN-SUFFIX,cn,DIRECT")
+        assertTrue("Missing NetBIOS UDP 137 REJECT", idxNetbios137 > idxLanLast)
+        assertTrue("Missing NetBIOS UDP 138 REJECT", idxNetbios138 > idxLanLast)
+        assertTrue("NetBIOS UDP 137 REJECT must precede domestic DIRECT", idxNetbios137 < idxCnDirect)
+        assertTrue("NetBIOS UDP 138 REJECT must precede domestic DIRECT", idxNetbios138 < idxCnDirect)
+
+        // 3. Cloudflare Tunnel domains excluded from Fake-IP
+        @Suppress("UNCHECKED_CAST")
+        val dns = doc["dns"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val fakeIpFilter = dns["fake-ip-filter"] as List<String>
+        assertTrue(fakeIpFilter.contains("+.argotunnel.com"))
+        assertTrue(fakeIpFilter.contains("+.cftunnel.com"))
+
+        // 4. customRulesOnly omits NetBIOS UDP 137/138 while keeping mandatory multicast TCP safety rules
+        val customOnly = ConfigCompiler.compile(
+            settings = AppSettings(activeSingleNodeId = "n1", customRulesOnly = true),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        @Suppress("UNCHECKED_CAST")
+        val customRules = parseYaml(customOnly.yaml)["rules"] as List<String>
+        assertFalse(customRules.contains(netbios137))
+        assertFalse(customRules.contains(netbios138))
+        assertTrue(customRules.contains(mcastTcpV4))
+        assertTrue(customRules.contains(mcastTcpV6))
+    }
+
+    @Test
+    fun reservesBuiltinSingleAndDefaultGroupNamesAndExposesCompiledGroupNameById() {
+        val singleCollidingNode = sampleNode("n-single-dup", ConfigCompiler.SINGLE_NODE_GROUP)
+        val defaultCollidingNode = sampleNode("n-cat-dup", ConfigCompiler.DEFAULT_FALLBACK_GROUP)
+        val singleCollidingGroup = MultiGroupRecord(
+            id = "g-single-dup",
+            name = ConfigCompiler.SINGLE_NODE_GROUP,
+            memberNodeIds = listOf("n-single-dup"),
+        )
+        val defaultCollidingGroup1 = MultiGroupRecord(
+            id = "g-cat-dup-1",
+            name = ConfigCompiler.DEFAULT_FALLBACK_GROUP,
+            memberNodeIds = listOf("n-cat-dup"),
+        )
+        val defaultCollidingGroup2 = MultiGroupRecord(
+            id = "g-cat-dup-2",
+            name = ConfigCompiler.DEFAULT_FALLBACK_GROUP,
+            memberNodeIds = listOf("n-cat-dup"),
+        )
+
+        val compiledSingle = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.SINGLE,
+                activeSingleNodeId = "n-single-dup",
+            ),
+            nodes = listOf(singleCollidingNode, defaultCollidingNode),
+            groups = listOf(singleCollidingGroup, defaultCollidingGroup1, defaultCollidingGroup2),
+            relays = emptyList(),
+        )
+
+        assertEquals(ConfigCompiler.SINGLE_NODE_GROUP, compiledSingle.controllerGroupName)
+        assertEquals("${ConfigCompiler.SINGLE_NODE_GROUP} (2)", compiledSingle.compiledGroupNameById["g-single-dup"])
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (2)", compiledSingle.compiledGroupNameById["g-cat-dup-1"])
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (3)", compiledSingle.compiledGroupNameById["g-cat-dup-2"])
+        assertEquals("${ConfigCompiler.SINGLE_NODE_GROUP} (3)", compiledSingle.compiledNodeNameById["n-single-dup"])
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (4)", compiledSingle.compiledNodeNameById["n-cat-dup"])
+        assertEquals("${ConfigCompiler.SINGLE_NODE_GROUP} (3)", compiledSingle.activeGroupOrNodeName)
+
+        val singleDoc = parseYaml(compiledSingle.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val singleProxies = singleDoc["proxies"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        val singleGroups = singleDoc["proxy-groups"] as List<Map<String, Any?>>
+        val allSingleNames = singleProxies.map { it["name"] as String } + singleGroups.map { it["name"] as String }
+        assertEquals("Proxy and proxy-group names must be globally unique", allSingleNames.size, allSingleNames.toSet().size)
+        val builtinSingleGroup = singleGroups.first { it["name"] == ConfigCompiler.SINGLE_NODE_GROUP }
+        @Suppress("UNCHECKED_CAST")
+        assertEquals("${ConfigCompiler.SINGLE_NODE_GROUP} (3)", (builtinSingleGroup["proxies"] as List<String>).first())
+
+        // RouteMode.GROUP falling back to DEFAULT_FALLBACK_GROUP also avoids collisions with user groups and nodes
+        val frontNode = sampleNode("n-front", "Front-Base")
+        val exitCollidingNode = sampleNode(
+            id = "n-exit-cat",
+            name = ConfigCompiler.DEFAULT_FALLBACK_GROUP,
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front-cat"),
+        )
+        val frontCollidingGroup = MultiGroupRecord(
+            id = "g-front-cat",
+            name = ConfigCompiler.DEFAULT_FALLBACK_GROUP,
+            memberNodeIds = listOf("n-front"),
+        )
+        val compiledFallback = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = null,
+            ),
+            nodes = listOf(frontNode, exitCollidingNode),
+            groups = listOf(frontCollidingGroup),
+            relays = emptyList(),
+        )
+
+        assertEquals(ConfigCompiler.DEFAULT_FALLBACK_GROUP, compiledFallback.controllerGroupName)
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (2)", compiledFallback.compiledGroupNameById["g-front-cat"])
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (3)", compiledFallback.compiledNodeNameById["n-exit-cat"])
+
+        val fallbackDoc = parseYaml(compiledFallback.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val fallbackProxies = fallbackDoc["proxies"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        val fallbackGroups = fallbackDoc["proxy-groups"] as List<Map<String, Any?>>
+        val allFallbackNames = fallbackProxies.map { it["name"] as String } + fallbackGroups.map { it["name"] as String }
+        assertEquals("Fallback mode names must be globally unique", allFallbackNames.size, allFallbackNames.toSet().size)
+        val exitProxy = fallbackProxies.first { it["name"] == "${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (3)" }
+        assertEquals("${ConfigCompiler.DEFAULT_FALLBACK_GROUP} (2)", exitProxy["dialer-proxy"])
+    }
+
+    @Test
+    fun singleRouteModeIgnoresStaleActiveGroupIdPointingToChainOnlyPool() {
+        val frontNode = sampleNode("n-front", "Front-Node")
+        val exitNode = sampleNode(
+            id = "n-exit",
+            name = "Exit-Node",
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"),
+        )
+        val backupNode = sampleNode("n-backup", "Backup-Node")
+        val frontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf("n-front"),
+            fallbackPoolId = "g-backup",
+            matchRules = listOf("DOMAIN-SUFFIX,stale-leak.example.invalid"),
+        )
+        val backupGroup = MultiGroupRecord(
+            id = "g-backup",
+            name = "BackupPool",
+            memberNodeIds = listOf("n-backup"),
+        )
+
+        // Unpruned (<=32 nodes): stale activeGroupId pointing to g-front must NOT break chain-only isolation
+        val compiledSmall = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.SINGLE,
+                activeSingleNodeId = "n-exit",
+                activeGroupId = "g-front",
+            ),
+            nodes = listOf(frontNode, exitNode, backupNode),
+            groups = listOf(frontGroup, backupGroup),
+            relays = emptyList(),
+        )
+        assertFalse(compiledSmall.pruned)
+        assertEquals(ConfigCompiler.SINGLE_NODE_GROUP, compiledSmall.controllerGroupName)
+        assertTrue(compiledSmall.chainOnlyGroupIds.contains("g-front"))
+        assertTrue(compiledSmall.chainGroupNames.contains("FrontPool"))
+        assertTrue(compiledSmall.fallbackPoolMap.isEmpty())
+        assertEquals("FrontPool", compiledSmall.compiledGroupNameById["g-front"])
+
+        val smallDoc = parseYaml(compiledSmall.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val smallRules = smallDoc["rules"] as List<String>
+        assertTrue(smallRules.none { it.contains("stale-leak.example.invalid") })
+        @Suppress("UNCHECKED_CAST")
+        val smallGroups = smallDoc["proxy-groups"] as List<Map<String, Any?>>
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(listOf("Front-Node"), smallGroups.first { it["name"] == "FrontPool" }["proxies"] as List<String>)
+        @Suppress("UNCHECKED_CAST")
+        val smallProxies = smallDoc["proxies"] as List<Map<String, Any?>>
+        assertEquals("FrontPool", smallProxies.first { it["name"] == "Exit-Node" }["dialer-proxy"])
+
+        // Pruned (>32 nodes): stale activeGroupId pointing to g-front is ignored for both chained & plain single nodes
+        val manyNodes = (1..45).map { i ->
+            when (i) {
+                1 -> sampleNode("n-1", "Exit-Node", server = "node1.example.invalid", chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-front"))
+                2 -> sampleNode("n-2", "Plain-Node", server = "node2.example.invalid")
+                20 -> sampleNode("n-20", "Front-Node", server = "node20.example.invalid")
+                30 -> sampleNode("n-30", "Backup-Node", server = "node30.example.invalid")
+                else -> sampleNode("n-$i", "Node-$i", server = "node$i.example.invalid")
+            }
+        }
+        val prunedFrontGroup = MultiGroupRecord(
+            id = "g-front",
+            name = "FrontPool",
+            memberNodeIds = listOf("n-20"),
+            fallbackPoolId = "g-backup",
+            matchRules = listOf("DOMAIN-SUFFIX,stale-leak.example.invalid"),
+        )
+        val prunedBackupGroup = MultiGroupRecord(
+            id = "g-backup",
+            name = "BackupPool",
+            memberNodeIds = listOf("n-30"),
+        )
+
+        val prunedChained = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.SINGLE,
+                activeSingleNodeId = "n-1",
+                activeGroupId = "g-front",
+            ),
+            nodes = manyNodes,
+            groups = listOf(prunedFrontGroup, prunedBackupGroup),
+            relays = emptyList(),
+        )
+        assertTrue(prunedChained.pruned)
+        assertTrue(prunedChained.chainOnlyGroupIds.contains("g-front"))
+        assertTrue(prunedChained.chainGroupNames.contains("FrontPool"))
+        assertTrue(prunedChained.fallbackPoolMap.isEmpty())
+
+        val prunedPlain = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.SINGLE,
+                activeSingleNodeId = "n-2",
+                activeGroupId = "g-front",
+            ),
+            nodes = manyNodes,
+            groups = listOf(prunedFrontGroup, prunedBackupGroup),
+            relays = emptyList(),
+        )
+        assertTrue(prunedPlain.pruned)
+        assertEquals(1, prunedPlain.activeNodeCount)
+        assertTrue(prunedPlain.compiledGroupNameById.isEmpty())
+        assertFalse(prunedPlain.yaml.contains("FrontPool"))
+    }
+
+    @Test
+    fun explicitChainHopLimitIncludesFallbackPoolDepthAndStripsOverTwoHops() {
+        val hop0 = sampleNode("n-h0", "Hop-0")
+        val hop1 = sampleNode("n-h1", "Hop-1", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-h0"))
+        val hop2 = sampleNode("n-h2", "Hop-2", chainDialerTarget = ProxyNodeRecord.encodeNodeChainTarget("n-h1"))
+        val plain = sampleNode("n-plain", "Plain-0")
+        val exitOverViaFallback = sampleNode(
+            id = "n-over-fb",
+            name = "Exit-Over-Via-Fallback",
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-main-2hop"),
+        )
+        val exitOkViaFallback = sampleNode(
+            id = "n-ok-fb",
+            name = "Exit-Ok-Via-Fallback",
+            chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-main-1hop"),
+        )
+
+        val backup2Hop = MultiGroupRecord(
+            id = "g-backup-2hop",
+            name = "Backup-2Hop",
+            memberNodeIds = listOf("n-h2"),
+        )
+        val mainVia2Hop = MultiGroupRecord(
+            id = "g-main-2hop",
+            name = "Main-Via-2Hop",
+            memberNodeIds = listOf("n-plain"),
+            fallbackPoolId = "g-backup-2hop",
+        )
+        val backup1Hop = MultiGroupRecord(
+            id = "g-backup-1hop",
+            name = "Backup-1Hop",
+            memberNodeIds = listOf("n-h1"),
+        )
+        val mainVia1Hop = MultiGroupRecord(
+            id = "g-main-1hop",
+            name = "Main-Via-1Hop",
+            memberNodeIds = listOf("n-plain"),
+            fallbackPoolId = "g-backup-1hop",
+            independentRouting = true,
+        )
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = "g-main-2hop",
+            ),
+            nodes = listOf(hop0, hop1, hop2, plain, exitOverViaFallback, exitOkViaFallback),
+            groups = listOf(mainVia2Hop, backup2Hop, mainVia1Hop, backup1Hop),
+            relays = emptyList(),
+        )
+
+        assertEquals("Backup-2Hop", compiled.fallbackPoolMap["Main-Via-2Hop"])
+        assertEquals("Backup-1Hop", compiled.fallbackPoolMap["Main-Via-1Hop"])
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        fun proxyByName(name: String) = proxies.first { it["name"] == name }
+
+        // 1-hop and 2-hop base chain nodes stay valid
+        assertEquals("Hop-0", proxyByName("Hop-1")["dialer-proxy"])
+        assertEquals("Hop-1", proxyByName("Hop-2")["dialer-proxy"])
+        // Referencing a group whose fallback pool has max depth 1 -> total 2 hops (allowed)
+        assertEquals("Main-Via-1Hop", proxyByName("Exit-Ok-Via-Fallback")["dialer-proxy"])
+        // Referencing a group whose fallback pool has max depth 2 -> total 3 hops > 2 (stripped fail-closed)
+        assertFalse(proxyByName("Exit-Over-Via-Fallback").containsKey("dialer-proxy"))
+        assertTrue(compiled.warnings.any { it.contains("Exit-Over-Via-Fallback") && it.contains("超过上限") })
+    }
+
+    @Test
+    fun emptyConditionalPoolChainFrontFailsClosedConsistentlyBelowAndAbove32Nodes() {
+        fun runScenario(totalEnabledNodes: Int) = run {
+            val enabledNodes = (1..totalEnabledNodes).map { i ->
+                when (i) {
+                    1 -> sampleNode(
+                        id = "n-1",
+                        name = "Landing-Empty-Cond",
+                        server = "node1.example.invalid",
+                        chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-cond-empty"),
+                    )
+                    2 -> sampleNode(
+                        id = "n-2",
+                        name = "Landing-Disabled-Cond",
+                        server = "node2.example.invalid",
+                        chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-cond-disabled"),
+                    )
+                    3 -> sampleNode(
+                        id = "n-3",
+                        name = "Landing-Valid-Cond",
+                        server = "node3.example.invalid",
+                        chainDialerTarget = ProxyNodeRecord.encodeGroupChainTarget("g-cond-valid"),
+                    )
+                    4 -> sampleNode(
+                        id = "n-4",
+                        name = "Static-Front-Node",
+                        server = "node4.example.invalid",
+                    )
+                    else -> sampleNode(
+                        id = "n-$i",
+                        name = "Node-$i",
+                        server = "node$i.example.invalid",
+                    )
+                }
+            }
+            val disabledNode = sampleNode("n-disabled", "Disabled-Front", enabled = false)
+            val emptyCondFront = MultiGroupRecord(
+                id = "g-cond-empty",
+                name = "EmptyCondFront",
+                mode = "conditional_pool",
+                memberNodeIds = emptyList(),
+            )
+            val disabledCondFront = MultiGroupRecord(
+                id = "g-cond-disabled",
+                name = "DisabledCondFront",
+                mode = "conditional_pool",
+                memberNodeIds = listOf("n-disabled"),
+            )
+            val validCondFront = MultiGroupRecord(
+                id = "g-cond-valid",
+                name = "ValidCondFront",
+                mode = "conditional_pool",
+                memberNodeIds = listOf("n-4"),
+            )
+            val bizGroup = MultiGroupRecord(
+                id = "g-biz",
+                name = "BizPool",
+                mode = "sticky_best",
+                memberNodeIds = listOf("n-1", "n-2", "n-3"),
+                activeNodeId = "n-1",
+            )
+
+            ConfigCompiler.compile(
+                settings = AppSettings(
+                    proxyMode = ProxyMode.RULE,
+                    routeMode = RouteMode.GROUP,
+                    activeGroupId = "g-biz",
+                ),
+                nodes = enabledNodes + disabledNode,
+                groups = listOf(emptyCondFront, disabledCondFront, validCondFront, bizGroup),
+                relays = emptyList(),
+            )
+        }
+
+        val belowThreshold = runScenario(totalEnabledNodes = 8)
+        val aboveThreshold = runScenario(totalEnabledNodes = 45)
+        assertFalse(belowThreshold.pruned)
+        assertTrue(aboveThreshold.pruned)
+
+        for ((label, compiled) in listOf("<=32" to belowThreshold, ">32" to aboveThreshold)) {
+            assertEquals(
+                "[$label] chainOnlyGroupIds mismatch",
+                setOf("g-cond-empty", "g-cond-disabled", "g-cond-valid"),
+                compiled.chainOnlyGroupIds,
+            )
+            assertEquals("[$label] EmptyCondFront compiledGroupNameById", "EmptyCondFront", compiled.compiledGroupNameById["g-cond-empty"])
+            assertEquals("[$label] DisabledCondFront compiledGroupNameById", "DisabledCondFront", compiled.compiledGroupNameById["g-cond-disabled"])
+            assertEquals("[$label] ValidCondFront compiledGroupNameById", "ValidCondFront", compiled.compiledGroupNameById["g-cond-valid"])
+
+            val doc = parseYaml(compiled.yaml)
+            @Suppress("UNCHECKED_CAST")
+            val groups = doc["proxy-groups"] as List<Map<String, Any?>>
+            @Suppress("UNCHECKED_CAST")
+            assertEquals(
+                "[$label] Empty conditional_pool front must NOT expand to all selectedNodes",
+                listOf("DIRECT"),
+                groups.first { it["name"] == "EmptyCondFront" }["proxies"] as List<String>,
+            )
+            @Suppress("UNCHECKED_CAST")
+            assertEquals(
+                "[$label] Disabled-only conditional_pool front must stay empty (DIRECT)",
+                listOf("DIRECT"),
+                groups.first { it["name"] == "DisabledCondFront" }["proxies"] as List<String>,
+            )
+            @Suppress("UNCHECKED_CAST")
+            assertEquals(
+                "[$label] Static conditional_pool front must keep enabled static member",
+                listOf("Static-Front-Node"),
+                groups.first { it["name"] == "ValidCondFront" }["proxies"] as List<String>,
+            )
+
+            @Suppress("UNCHECKED_CAST")
+            val proxies = doc["proxies"] as List<Map<String, Any?>>
+            assertFalse("[$label] EmptyCondFront landing must strip dialer-proxy", proxies.first { it["name"] == "Landing-Empty-Cond" }.containsKey("dialer-proxy"))
+            assertFalse("[$label] DisabledCondFront landing must strip dialer-proxy", proxies.first { it["name"] == "Landing-Disabled-Cond" }.containsKey("dialer-proxy"))
+            assertEquals("[$label] ValidCondFront landing must keep dialer-proxy", "ValidCondFront", proxies.first { it["name"] == "Landing-Valid-Cond" }["dialer-proxy"])
+
+            assertTrue("[$label] missing EmptyCondFront warning", compiled.warnings.any { it.contains("EmptyCondFront") && it.contains("conditional_pool") })
+            assertTrue("[$label] missing DisabledCondFront warning", compiled.warnings.any { it.contains("DisabledCondFront") && it.contains("conditional_pool") })
+            assertTrue("[$label] missing Landing-Empty-Cond strip warning", compiled.warnings.any { it.contains("Landing-Empty-Cond") && it.contains("无可用代理成员") })
+            assertTrue("[$label] missing Landing-Disabled-Cond strip warning", compiled.warnings.any { it.contains("Landing-Disabled-Cond") && it.contains("无可用代理成员") })
+        }
     }
 }

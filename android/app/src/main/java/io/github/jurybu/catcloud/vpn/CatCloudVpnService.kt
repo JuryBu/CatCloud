@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileDescriptor
@@ -52,6 +53,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -516,6 +518,10 @@ class CatCloudVpnService : VpnService() {
             autoFailover = headerMeta.preaccelAutoFailover,
             manualPinned = headerMeta.preaccelManualPinned,
         )
+        watchdogRunner.updateChainTopology(
+            chainGroups = headerMeta.chainGroups,
+            fallbackPoolMap = headerMeta.fallbackPoolMap,
+        )
         watchdogRunner.start(
             restPort = port,
             restSecret = secret,
@@ -585,6 +591,10 @@ class CatCloudVpnService : VpnService() {
             enabled = headerMeta.preaccelEnabled,
             autoFailover = headerMeta.preaccelAutoFailover,
             manualPinned = headerMeta.preaccelManualPinned,
+        )
+        watchdogRunner.updateChainTopology(
+            chainGroups = headerMeta.chainGroups,
+            fallbackPoolMap = headerMeta.fallbackPoolMap,
         )
 
         // Seamlessly rebuild TUN FD when effective MTU, TUN stack, CatLink lifeline, domestic app bypass, or dynamic exclude CIDRs change
@@ -1543,7 +1553,11 @@ class CatCloudVpnService : VpnService() {
             val preaccelEnabled: Boolean = false,
             val preaccelAutoFailover: Boolean = true,
             val preaccelManualPinned: Boolean = false,
+            val chainGroups: List<String> = emptyList(),
+            val fallbackPoolMap: Map<String, String> = emptyMap(),
         )
+
+        private const val MAX_YAML_HEADER_SCAN_LINES = 24
 
         private val MIXED_PORT_LINE_RE = Regex("^mixed-port:\\s*['\"]?(\\d{1,5})['\"]?(?:\\s+#.*)?$")
         private val AUTH_INLINE_RE = Regex("catcloud:([^\\s'\",\\]]+)")
@@ -1554,9 +1568,50 @@ class CatCloudVpnService : VpnService() {
         private val PREACCEL_ENABLED_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-enabled:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
         private val PREACCEL_FAILOVER_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-failover:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
         private val PREACCEL_PINNED_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-pinned:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
+        private val CHAIN_GROUPS_COMMENT_RE = Regex("^#\\s*catcloud-chain-groups:\\s*(.*?)\\s*$", RegexOption.IGNORE_CASE)
+        private val FALLBACK_POOL_COMMENT_RE = Regex("^#\\s*catcloud-fallback-pool:\\s*(.*?)\\s*$", RegexOption.IGNORE_CASE)
 
         private fun parseHeaderBool(raw: String): Boolean =
             raw.equals("true", ignoreCase = true) || raw == "1"
+
+        private fun parseBase64JsonStringList(rawBase64: String): List<String> {
+            val encoded = rawBase64.trim()
+            if (encoded.isEmpty()) return emptyList()
+            return runCatching {
+                val decoded = String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+                val arr = JSONArray(decoded)
+                val out = LinkedHashSet<String>()
+                for (i in 0 until arr.length()) {
+                    if (arr.isNull(i)) continue
+                    val item = (arr.opt(i) as? String)?.trim().orEmpty()
+                    if (item.isNotEmpty()) {
+                        out.add(item)
+                    }
+                }
+                out.toList()
+            }.getOrDefault(emptyList())
+        }
+
+        private fun parseBase64JsonStringMap(rawBase64: String): Map<String, String> {
+            val encoded = rawBase64.trim()
+            if (encoded.isEmpty()) return emptyMap()
+            return runCatching {
+                val decoded = String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+                val obj = JSONObject(decoded)
+                val out = LinkedHashMap<String, String>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val rawKey = keys.next()
+                    if (rawKey == null || obj.isNull(rawKey)) continue
+                    val key = rawKey.trim()
+                    val value = (obj.opt(rawKey) as? String)?.trim().orEmpty()
+                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                        out[key] = value
+                    }
+                }
+                out.toMap()
+            }.getOrDefault(emptyMap())
+        }
 
         /**
          * Parse zero-AIDL header metadata comments emitted at the top of `runtime_config.yaml`.
@@ -1569,13 +1624,15 @@ class CatCloudVpnService : VpnService() {
             var preaccelEnabled = false
             var preaccelAutoFailover = true
             var preaccelManualPinned = false
+            var chainGroups: List<String> = emptyList()
+            var fallbackPoolMap: Map<String, String> = emptyMap()
             var scannedLines = 0
             for (rawLine in yamlText.lineSequence()) {
                 val trimmed = rawLine.trim()
                 if (trimmed.isEmpty()) continue
                 if (!trimmed.startsWith("#")) break
                 scannedLines++
-                if (scannedLines > 16) break
+                if (scannedLines > MAX_YAML_HEADER_SCAN_LINES) break
                 TUN_STACK_COMMENT_RE.matchEntire(trimmed)?.let { m ->
                     stack = ConfigCompiler.normalizeTunStack(m.groupValues[1])
                 }
@@ -1601,6 +1658,12 @@ class CatCloudVpnService : VpnService() {
                 PREACCEL_PINNED_COMMENT_RE.matchEntire(trimmed)?.let { m ->
                     preaccelManualPinned = parseHeaderBool(m.groupValues[1])
                 }
+                CHAIN_GROUPS_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    chainGroups = parseBase64JsonStringList(m.groupValues[1])
+                }
+                FALLBACK_POOL_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    fallbackPoolMap = parseBase64JsonStringMap(m.groupValues[1])
+                }
             }
             return YamlHeaderMeta(
                 tunStack = stack,
@@ -1610,6 +1673,8 @@ class CatCloudVpnService : VpnService() {
                 preaccelEnabled = preaccelEnabled,
                 preaccelAutoFailover = preaccelAutoFailover,
                 preaccelManualPinned = preaccelManualPinned,
+                chainGroups = chainGroups,
+                fallbackPoolMap = fallbackPoolMap,
             )
         }
 

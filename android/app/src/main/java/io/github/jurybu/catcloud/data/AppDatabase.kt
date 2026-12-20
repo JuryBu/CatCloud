@@ -9,6 +9,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
+
+/**
+ * Detailed result of [AppDatabase.upsertNodesForSync] providing full mapping tables for
+ * cross-device chain-proxy binding and clone-aware group synchronization.
+ */
+data class SyncNodesUpsertResult(
+    val count: Int,
+    val fpToNodeId: Map<String, String>,
+    val syncKeyToNodeId: Map<String, String>,
+    val nodeIdByIncomingIndex: Map<Int, String>,
+)
 
 /**
  * Single-writer SQLite store exclusively owned by the `:ui` process.
@@ -48,11 +60,15 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 windsurf_unlocked INTEGER,
                 ip_clean INTEGER,
                 ip_risk_level TEXT,
-                ip_asn TEXT
+                ip_asn TEXT,
+                chain_dialer_target TEXT,
+                clone_key TEXT,
+                entry_direct_verified INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_nodes_fp ON nodes(fingerprint)")
+        ensureCloneKeyIndexIfColumnExists(db)
 
         db.execSQL(
             """
@@ -137,29 +153,45 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             ensureColumnExists(db, "nodes", "ip_risk_level", "TEXT")
             ensureColumnExists(db, "nodes", "ip_asn", "TEXT")
         }
+        if (oldVersion < 3) {
+            ensureColumnExists(db, "nodes", "chain_dialer_target", "TEXT")
+            ensureColumnExists(db, "nodes", "clone_key", "TEXT")
+            ensureColumnExists(db, "nodes", "entry_direct_verified", "INTEGER NOT NULL DEFAULT 0")
+            ensureCloneKeyIndexIfColumnExists(db)
+        }
     }
 
-    private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, definition: String) {
-        var exists = false
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
         db.rawQuery("PRAGMA table_info($table)", null).use { c ->
             val nameIdx = c.getColumnIndex("name")
             while (c.moveToNext()) {
                 if (nameIdx >= 0 && c.getString(nameIdx).equals(column, ignoreCase = true)) {
-                    exists = true
-                    break
+                    return true
                 }
             }
         }
-        if (!exists) {
+        return false
+    }
+
+    private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, definition: String) {
+        if (!hasColumn(db, table, column)) {
             db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+        }
+    }
+
+    private fun ensureCloneKeyIndexIfColumnExists(db: SQLiteDatabase) {
+        if (hasColumn(db, "nodes", "clone_key")) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_nodes_clone_key ON nodes(clone_key)")
         }
     }
 
     // ---- Nodes ----
 
-    fun listNodes(): List<ProxyNodeRecord> {
+    fun listNodes(): List<ProxyNodeRecord> = listNodesFromDb(readableDatabase)
+
+    private fun listNodesFromDb(db: SQLiteDatabase): List<ProxyNodeRecord> {
         val out = ArrayList<ProxyNodeRecord>()
-        readableDatabase.rawQuery("SELECT * FROM nodes ORDER BY rowid ASC", null).use { c ->
+        db.rawQuery("SELECT * FROM nodes ORDER BY rowid ASC", null).use { c ->
             while (c.moveToNext()) {
                 val overrideIdx = c.getColumnIndexOrThrow("preaccel_override")
                 val latIdx = c.getColumnIndexOrThrow("last_latency_ms")
@@ -169,6 +201,9 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 val ipCleanIdx = c.getColumnIndex("ip_clean")
                 val ipRiskIdx = c.getColumnIndex("ip_risk_level")
                 val ipAsnIdx = c.getColumnIndex("ip_asn")
+                val chainIdx = c.getColumnIndex("chain_dialer_target")
+                val cloneKeyIdx = c.getColumnIndex("clone_key")
+                val directVerifiedIdx = c.getColumnIndex("entry_direct_verified")
                 out.add(
                     ProxyNodeRecord(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
@@ -193,6 +228,9 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                         ipClean = if (ipCleanIdx < 0 || c.isNull(ipCleanIdx)) null else c.getInt(ipCleanIdx) != 0,
                         ipRiskLevel = if (ipRiskIdx < 0 || c.isNull(ipRiskIdx)) null else c.getString(ipRiskIdx),
                         ipAsn = if (ipAsnIdx < 0 || c.isNull(ipAsnIdx)) null else c.getString(ipAsnIdx),
+                        chainDialerTarget = if (chainIdx < 0 || c.isNull(chainIdx)) null else c.getString(chainIdx)?.trim()?.takeIf { it.isNotEmpty() },
+                        cloneKey = if (cloneKeyIdx < 0 || c.isNull(cloneKeyIdx)) null else c.getString(cloneKeyIdx)?.trim()?.takeIf { it.isNotEmpty() },
+                        entryDirectVerified = directVerifiedIdx >= 0 && !c.isNull(directVerifiedIdx) && c.getInt(directVerifiedIdx) != 0,
                     )
                 )
             }
@@ -201,49 +239,395 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
     }
 
     /**
-     * Upsert nodes deduplicated by `catcloud-node-fp-v1` fingerprint while preserving
-     * existing node IDs and local probe metrics. Returns map `fingerprint -> nodeId`.
+     * Upsert nodes deduplicated by `catcloud-node-fp-v1` fingerprint while keeping chain-proxy
+     * clones and disambiguated variants strictly isolated from ordinary nodes and from each other.
+     * Preserves existing node IDs and local probe metrics. Returns `(count, fpToNodeId)`.
      */
     fun upsertNodesDedup(incoming: List<ProxyNodeRecord>): Pair<Int, Map<String, String>> {
-        val existing = listNodes()
-        val fpToExisting = HashMap<String, ProxyNodeRecord>(existing.size)
-        for (n in existing) {
-            val fp = n.fingerprint.ifBlank { NodeFingerprint.computeNodeFingerprint(n) }
-            fpToExisting[fp] = n
+        val result = upsertNodesForSync(incoming)
+        return result.count to result.fpToNodeId
+    }
+
+    /**
+     * Clone-aware transactional upsert returning full fingerprint, sync-key, and incoming-index
+     * ID maps for cross-device chain-proxy synchronization.
+     *
+     * Isolation guarantees:
+     * - Ordinary nodes (`!isLocalChainClone() && cloneKey.isNullOrBlank()`) match ONLY existing
+     *   ordinary non-clone rows by physical fingerprint, preserving local probe metrics, `enabled`,
+     *   `preaccelOverride`, and existing `chainDialerTarget` / `entryDirectVerified` when omitted.
+     * - Nodes carrying a disambiguated `cloneKey` or `isLocalChainClone()` match strictly by
+     *   `cloneKey`, then immutable `#id-`/`#var-` hash lookup, then `(fp, name)` inside
+     *   [LOCAL_CHAIN_CLONES_SUB_ID] (never matching rows bound to a different `cloneKey`, and
+     *   NEVER swallowing an ordinary node).
+     */
+    fun upsertNodesForSync(incoming: List<ProxyNodeRecord>): SyncNodesUpsertResult {
+        // Pre-scan incoming batch for duplicate disambiguated cloneKeys (#id- / #var- / #clone:)
+        val incomingDisambKeyCounts = HashMap<String, Int>()
+        for (raw in incoming) {
+            val rawCleanKey = raw.cloneKey?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (ShareBundleCodec.isDisambiguatedSyncKey(rawCleanKey)) {
+                val lower = rawCleanKey.lowercase()
+                incomingDisambKeyCounts[lower] = (incomingDisambKeyCounts[lower] ?: 0) + 1
+            }
         }
+        val duplicateDisambKeysLower = incomingDisambKeyCounts
+            .filterValues { it >= 2 }
+            .keys
+
         val db = writableDatabase
         var insertedOrUpdated = 0
+        val fpToNodeId = LinkedHashMap<String, String>()
+        val syncKeyToNodeId = LinkedHashMap<String, String>()
+        val nodeIdByIncomingIndex = LinkedHashMap<Int, String>(incoming.size)
+
         db.beginTransaction()
         try {
-            for (raw in incoming) {
-                val fp = raw.fingerprint.ifBlank { NodeFingerprint.computeNodeFingerprint(raw) }
-                val prev = fpToExisting[fp]
-                val finalNode = if (prev != null) {
-                    raw.copy(
-                        id = prev.id,
-                        fingerprint = fp,
-                        enabled = prev.enabled,
-                        preaccelOverride = prev.preaccelOverride,
-                        lastLatencyMs = prev.lastLatencyMs,
-                        lastDownMbps = prev.lastDownMbps,
-                        lastUpMbps = prev.lastUpMbps,
-                        windsurfUnlocked = prev.windsurfUnlocked,
-                        ipClean = prev.ipClean,
-                        ipRiskLevel = prev.ipRiskLevel,
-                        ipAsn = prev.ipAsn,
-                    )
-                } else {
-                    raw.copy(fingerprint = fp)
+            val existing = listNodesFromDb(db)
+            val occupiedIds = HashSet<String>(existing.size + incoming.size)
+            val allExistingNodes = ArrayList<ProxyNodeRecord>(existing.size + incoming.size)
+            val existingById = HashMap<String, ProxyNodeRecord>(existing.size)
+            val regularFpToExisting = HashMap<String, ProxyNodeRecord>(existing.size)
+            val cloneKeyToExisting = HashMap<String, ProxyNodeRecord>()
+            val cloneFpNameToExisting = HashMap<Pair<String, String>, MutableList<ProxyNodeRecord>>()
+            val claimedCloneIds = HashSet<String>()
+
+            for (n in existing) {
+                val fp = n.fingerprint.trim().lowercase().ifBlank { NodeFingerprint.computeNodeFingerprint(n) }
+                val normalizedExisting = if (n.fingerprint == fp) n else n.copy(fingerprint = fp)
+                occupiedIds.add(normalizedExisting.id)
+                allExistingNodes.add(normalizedExisting)
+                existingById[normalizedExisting.id] = normalizedExisting
+                val cleanKey = normalizedExisting.cloneKey?.trim()?.takeIf { it.isNotEmpty() }
+                val hasDisambKey = isDisambiguatedCloneKey(cleanKey, fp)
+                if (cleanKey != null && ShareBundleCodec.syncKeyMatchesFingerprint(cleanKey, fp)) {
+                    val cleanKeyLower = cleanKey.lowercase()
+                    cloneKeyToExisting[cleanKeyLower] = normalizedExisting
+                    if (cleanKeyLower !in duplicateDisambKeysLower) {
+                        syncKeyToNodeId[cleanKey] = normalizedExisting.id
+                    }
                 }
+                if (normalizedExisting.subId == LOCAL_CHAIN_CLONES_SUB_ID) {
+                    cloneFpNameToExisting
+                        .getOrPut(fp to normalizedExisting.name.trim()) { ArrayList() }
+                        .add(normalizedExisting)
+                }
+                if (!normalizedExisting.isLocalChainClone() && !hasDisambKey) {
+                    regularFpToExisting[fp] = normalizedExisting
+                    fpToNodeId[fp] = normalizedExisting.id
+                    syncKeyToNodeId[fp] = normalizedExisting.id
+                } else {
+                    fpToNodeId.putIfAbsent(fp, normalizedExisting.id)
+                }
+            }
+
+            for ((idx, raw) in incoming.withIndex()) {
+                val fp = raw.fingerprint.trim().lowercase().ifBlank { NodeFingerprint.computeNodeFingerprint(raw) }
+                val rawCleanKey = raw.cloneKey?.trim()?.takeIf { it.isNotEmpty() }
+                if (rawCleanKey != null &&
+                    ShareBundleCodec.isDisambiguatedSyncKey(rawCleanKey) &&
+                    rawCleanKey.lowercase() in duplicateDisambKeysLower
+                ) {
+                    continue
+                }
+                val hasDisambKey = isDisambiguatedCloneKey(rawCleanKey, fp)
+                val isCloneOrVariant = raw.isLocalChainClone() || hasDisambKey
+
+                val finalNode: ProxyNodeRecord = if (!isCloneOrVariant) {
+                    val prev = regularFpToExisting[fp]
+                    val incomingChain = raw.chainDialerTarget?.trim()?.takeIf { it.isNotEmpty() }
+                    if (prev != null) {
+                        raw.copy(
+                            id = prev.id,
+                            fingerprint = fp,
+                            enabled = prev.enabled,
+                            preaccelOverride = raw.preaccelOverride ?: prev.preaccelOverride,
+                            chainDialerTarget = incomingChain ?: prev.chainDialerTarget,
+                            cloneKey = prev.cloneKey,
+                            entryDirectVerified = raw.entryDirectVerified || prev.entryDirectVerified,
+                            lastLatencyMs = prev.lastLatencyMs,
+                            lastDownMbps = prev.lastDownMbps,
+                            lastUpMbps = prev.lastUpMbps,
+                            windsurfUnlocked = prev.windsurfUnlocked,
+                            ipClean = prev.ipClean,
+                            ipRiskLevel = prev.ipRiskLevel,
+                            ipAsn = prev.ipAsn,
+                        )
+                    } else {
+                        val chosenId = if (raw.id.isNotBlank() && !occupiedIds.contains(raw.id)) {
+                            raw.id
+                        } else {
+                            allocateUniqueNodeId("node-${fp.take(12)}", occupiedIds)
+                        }
+                        raw.copy(
+                            id = chosenId,
+                            fingerprint = fp,
+                            chainDialerTarget = incomingChain,
+                            cloneKey = null,
+                        )
+                    }
+                } else {
+                    val effectiveCloneKey = rawCleanKey?.takeIf {
+                        ShareBundleCodec.syncKeyMatchesFingerprint(it, fp)
+                    }
+                    val rawIsCloneRole = raw.isLocalChainClone()
+                    var prev: ProxyNodeRecord? = null
+
+                    // 1. Exact cloneKey match (isolated from ordinary nodes, other cloneKeys, and opposite role)
+                    if (effectiveCloneKey != null) {
+                        val hit = cloneKeyToExisting[effectiveCloneKey.lowercase()]
+                        if (hit != null &&
+                            hit.id !in claimedCloneIds &&
+                            hit.fingerprint.equals(fp, ignoreCase = true)
+                        ) {
+                            val hitIsCloneRole = hit.subId == LOCAL_CHAIN_CLONES_SUB_ID || hit.isLocalChainClone()
+                            if (rawIsCloneRole == hitIsCloneRole) {
+                                prev = hit
+                            }
+                        }
+                    }
+
+                    // 2. Immutable #id- / #var- hash match for stable A -> B -> A roundtrips
+                    if (prev == null && effectiveCloneKey != null) {
+                        val parsedImm = ShareBundleCodec.parseImmutableSyncKey(effectiveCloneKey)
+                        if (parsedImm != null) {
+                            prev = findUniqueImmutableExistingMatch(
+                                candidates = allExistingNodes,
+                                baseFp = parsedImm.baseFp,
+                                idHex = parsedImm.idHex,
+                                preferCloneSub = parsedImm.isCloneId,
+                                effectiveCloneKey = effectiveCloneKey,
+                                claimedIds = claimedCloneIds,
+                            )
+                        }
+                    }
+
+                    // 3. Fallback for LOCAL_CHAIN_CLONES_SUB_ID by (fp, name), strictly refusing
+                    //    ordinary rows and refusing rows already bound to a different cloneKey.
+                    if (prev == null && raw.subId == LOCAL_CHAIN_CLONES_SUB_ID) {
+                        val byFpName = cloneFpNameToExisting[fp to raw.name.trim()]
+                        if (byFpName != null) {
+                            prev = byFpName.firstOrNull { cand ->
+                                if (cand.id in claimedCloneIds) return@firstOrNull false
+                                val candKey = cand.cloneKey?.trim()?.takeIf { it.isNotEmpty() }
+                                candKey == null || (effectiveCloneKey != null && candKey.equals(effectiveCloneKey, ignoreCase = true))
+                            }
+                        }
+                    }
+
+                    val matchedPrev = prev
+                    val incomingChain = raw.chainDialerTarget?.trim()?.takeIf { it.isNotEmpty() }
+                    val targetSubId = when {
+                        raw.isLocalChainClone() -> LOCAL_CHAIN_CLONES_SUB_ID
+                        matchedPrev != null && matchedPrev.subId != LOCAL_CHAIN_CLONES_SUB_ID -> matchedPrev.subId
+                        else -> raw.subId
+                    }
+                    if (matchedPrev != null) {
+                        raw.copy(
+                            id = matchedPrev.id,
+                            subId = targetSubId,
+                            fingerprint = fp,
+                            enabled = matchedPrev.enabled,
+                            preaccelOverride = raw.preaccelOverride ?: matchedPrev.preaccelOverride,
+                            chainDialerTarget = incomingChain ?: matchedPrev.chainDialerTarget,
+                            cloneKey = effectiveCloneKey ?: matchedPrev.cloneKey,
+                            entryDirectVerified = raw.entryDirectVerified || matchedPrev.entryDirectVerified,
+                            lastLatencyMs = matchedPrev.lastLatencyMs,
+                            lastDownMbps = matchedPrev.lastDownMbps,
+                            lastUpMbps = matchedPrev.lastUpMbps,
+                            windsurfUnlocked = matchedPrev.windsurfUnlocked,
+                            ipClean = matchedPrev.ipClean,
+                            ipRiskLevel = matchedPrev.ipRiskLevel,
+                            ipAsn = matchedPrev.ipAsn,
+                        )
+                    } else {
+                        val chosenId = if (raw.id.isNotBlank() && !occupiedIds.contains(raw.id)) {
+                            raw.id
+                        } else {
+                            allocateUniqueNodeId("node-clone", occupiedIds)
+                        }
+                        raw.copy(
+                            id = chosenId,
+                            subId = targetSubId,
+                            fingerprint = fp,
+                            chainDialerTarget = incomingChain,
+                            cloneKey = effectiveCloneKey,
+                        )
+                    }
+                }
+
                 db.insertWithOnConflict("nodes", null, nodeToContentValues(finalNode), SQLiteDatabase.CONFLICT_REPLACE)
-                fpToExisting[fp] = finalNode
+                occupiedIds.add(finalNode.id)
+                val oldSnapshot = existingById.put(finalNode.id, finalNode)
+                if (oldSnapshot != null) {
+                    val idxExisting = allExistingNodes.indexOfFirst { it.id == finalNode.id }
+                    if (idxExisting >= 0) allExistingNodes[idxExisting] = finalNode else allExistingNodes.add(finalNode)
+                    if (oldSnapshot.subId == LOCAL_CHAIN_CLONES_SUB_ID) {
+                        cloneFpNameToExisting[oldSnapshot.fingerprint to oldSnapshot.name.trim()]
+                            ?.removeAll { it.id == finalNode.id }
+                    }
+                } else {
+                    allExistingNodes.add(finalNode)
+                }
+
+                if (!isCloneOrVariant) {
+                    regularFpToExisting[fp] = finalNode
+                    fpToNodeId[fp] = finalNode.id
+                    syncKeyToNodeId[fp] = finalNode.id
+                } else {
+                    claimedCloneIds.add(finalNode.id)
+                    finalNode.cloneKey?.trim()?.takeIf { it.isNotEmpty() }?.let { key ->
+                        val keyLower = key.lowercase()
+                        cloneKeyToExisting[keyLower] = finalNode
+                        if (keyLower !in duplicateDisambKeysLower) {
+                            syncKeyToNodeId[key] = finalNode.id
+                        }
+                    }
+                    if (finalNode.subId == LOCAL_CHAIN_CLONES_SUB_ID) {
+                        val bucket = cloneFpNameToExisting.getOrPut(fp to finalNode.name.trim()) { ArrayList() }
+                        bucket.removeAll { it.id == finalNode.id }
+                        bucket.add(finalNode)
+                    }
+                    fpToNodeId.putIfAbsent(fp, finalNode.id)
+                }
+
+                nodeIdByIncomingIndex[idx] = finalNode.id
                 insertedOrUpdated++
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return insertedOrUpdated to fpToExisting.mapValues { it.value.id }
+
+        return SyncNodesUpsertResult(
+            count = insertedOrUpdated,
+            fpToNodeId = fpToNodeId,
+            syncKeyToNodeId = syncKeyToNodeId,
+            nodeIdByIncomingIndex = nodeIdByIncomingIndex,
+        )
+    }
+
+    fun upsertSingleNode(node: ProxyNodeRecord) {
+        val fp = node.fingerprint.trim().lowercase().ifBlank { NodeFingerprint.computeNodeFingerprint(node) }
+        val finalNode = node.copy(
+            fingerprint = fp,
+            chainDialerTarget = node.chainDialerTarget?.trim()?.takeIf { it.isNotEmpty() },
+            cloneKey = node.cloneKey?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        writableDatabase.insertWithOnConflict("nodes", null, nodeToContentValues(finalNode), SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun updateNodeChainDialer(nodeId: String, chainDialerTarget: String?) {
+        val cleanId = nodeId.trim()
+        if (cleanId.isEmpty()) return
+        val cleanTarget = chainDialerTarget?.trim()?.takeIf { it.isNotEmpty() }
+        val cv = ContentValues().apply {
+            if (cleanTarget != null) put("chain_dialer_target", cleanTarget) else putNull("chain_dialer_target")
+        }
+        writableDatabase.update("nodes", cv, "id = ?", arrayOf(cleanId))
+    }
+
+    /**
+     * Atomically delete [nodeId] and cascade-clean all surviving references:
+     * 1. Clears `chain_dialer_target` on any other node pointing to `"node:<nodeId>"`.
+     * 2. Removes [nodeId] from every group's `member_node_ids_json` and resets `active_node_id`
+     *    if it pointed to [nodeId].
+     *
+     * @return count of surviving nodes whose `chain_dialer_target` reference was cleared.
+     */
+    fun deleteNodeWithChainCleanup(nodeId: String): Int {
+        val cleanId = nodeId.trim()
+        if (cleanId.isEmpty()) return 0
+        val db = writableDatabase
+        var clearedChainCount = 0
+        db.beginTransaction()
+        try {
+            val deleted = db.delete("nodes", "id = ?", arrayOf(cleanId))
+            if (deleted > 0) {
+                val encodedTarget = ProxyNodeRecord.encodeNodeChainTarget(cleanId)
+                val affectedDownstreams = ArrayList<Pair<String, String>>()
+                db.rawQuery(
+                    "SELECT id, raw_config_json FROM nodes WHERE chain_dialer_target = ?",
+                    arrayOf(encodedTarget),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        affectedDownstreams.add(c.getString(0) to c.getString(1))
+                    }
+                }
+                for ((downId, rawJson) in affectedDownstreams) {
+                    val strippedRaw = ShareBundleCodec.stripLegacyDialerProxyFromRawJson(rawJson)
+                    val clearCv = ContentValues().apply {
+                        put("chain_dialer_target", CHAIN_DIALER_CLEARED_SENTINEL)
+                        if (strippedRaw != rawJson) {
+                            put("raw_config_json", strippedRaw)
+                        }
+                    }
+                    clearedChainCount += db.update("nodes", clearCv, "id = ?", arrayOf(downId))
+                }
+
+                val groupUpdates = ArrayList<Triple<String, List<String>, String?>>()
+                db.rawQuery("SELECT id, member_node_ids_json, active_node_id FROM groups", null).use { c ->
+                    while (c.moveToNext()) {
+                        val gid = c.getString(0)
+                        val members = parseJsonStringList(c.getString(1))
+                        val active = if (c.isNull(2)) null else c.getString(2)?.trim()?.takeIf { it.isNotEmpty() }
+                        val hasMember = members.any { it == cleanId }
+                        val hasActive = active == cleanId
+                        if (hasMember || hasActive) {
+                            val nextMembers = members.filterNot { it == cleanId }
+                            val nextActive = if (hasActive) nextMembers.firstOrNull() else active
+                            groupUpdates.add(Triple(gid, nextMembers, nextActive))
+                        }
+                    }
+                }
+                for ((gid, nextMembers, nextActive) in groupUpdates) {
+                    val gcv = ContentValues().apply {
+                        put("member_node_ids_json", JSONArray(nextMembers).toString())
+                        if (nextActive != null) put("active_node_id", nextActive) else putNull("active_node_id")
+                    }
+                    db.update("groups", gcv, "id = ?", arrayOf(gid))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return clearedChainCount
+    }
+
+    private fun isDisambiguatedCloneKey(cloneKey: String?, fp: String): Boolean {
+        val clean = cloneKey?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return ShareBundleCodec.isDisambiguatedSyncKey(clean) || !clean.equals(fp, ignoreCase = true)
+    }
+
+    private fun allocateUniqueNodeId(prefix: String, occupiedIds: MutableSet<String>): String {
+        while (true) {
+            val cand = "$prefix-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            if (occupiedIds.add(cand)) return cand
+        }
+    }
+
+    private fun findUniqueImmutableExistingMatch(
+        candidates: List<ProxyNodeRecord>,
+        baseFp: String,
+        idHex: String,
+        preferCloneSub: Boolean,
+        effectiveCloneKey: String,
+        claimedIds: Set<String>,
+    ): ProxyNodeRecord? {
+        val matched = ArrayList<ProxyNodeRecord>()
+        for (cand in candidates) {
+            val nid = cand.id.trim()
+            if (nid.isEmpty() || nid in claimedIds) continue
+            val candKey = cand.cloneKey?.trim()?.takeIf { it.isNotEmpty() }
+            if (candKey != null && !candKey.equals(effectiveCloneKey, ignoreCase = true)) continue
+            if (!cand.fingerprint.equals(baseFp, ignoreCase = true)) continue
+            if (!ShareBundleCodec.shortSha256Hex(nid, idHex.length).equals(idHex, ignoreCase = true)) continue
+            val isCloneSub = cand.subId == LOCAL_CHAIN_CLONES_SUB_ID
+            if (isCloneSub != preferCloneSub) continue
+            matched.add(cand)
+        }
+        return if (matched.size == 1) matched[0] else null
     }
 
     fun updateNodeMetrics(
@@ -282,7 +666,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
     }
 
     fun deleteNode(nodeId: String) {
-        writableDatabase.delete("nodes", "id = ?", arrayOf(nodeId))
+        deleteNodeWithChainCleanup(nodeId)
     }
 
     fun clearAllNodes() {
@@ -633,6 +1017,11 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         if (n.ipClean != null) put("ip_clean", if (n.ipClean) 1 else 0) else putNull("ip_clean")
         if (n.ipRiskLevel != null) put("ip_risk_level", n.ipRiskLevel) else putNull("ip_risk_level")
         if (n.ipAsn != null) put("ip_asn", n.ipAsn) else putNull("ip_asn")
+        val cleanChain = n.chainDialerTarget?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanChain != null) put("chain_dialer_target", cleanChain) else putNull("chain_dialer_target")
+        val cleanCloneKey = n.cloneKey?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanCloneKey != null) put("clone_key", cleanCloneKey) else putNull("clone_key")
+        put("entry_direct_verified", if (n.entryDirectVerified) 1 else 0)
     }
 
     private fun relayToContentValues(r: PreAccelRelayRecord) = ContentValues().apply {
@@ -676,7 +1065,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "catcloud_ui.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         private const val SETTINGS_KEY = "app_settings_v1"
         const val RUNTIME_CONFIG_FILENAME = "runtime_config.yaml"
         const val TEMP_PROBE_CONFIG_FILENAME = "runtime_probe_temp.yaml"

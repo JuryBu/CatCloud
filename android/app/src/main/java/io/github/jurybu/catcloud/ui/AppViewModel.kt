@@ -13,8 +13,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import io.github.jurybu.catcloud.BuildConfig
 import io.github.jurybu.catcloud.data.AppDatabase
 import io.github.jurybu.catcloud.data.AppSettings
+import io.github.jurybu.catcloud.data.CHAIN_DIALER_CLEARED_SENTINEL
 import io.github.jurybu.catcloud.data.DiagnosticExportHelper
 import io.github.jurybu.catcloud.data.InstalledAppInfo
+import io.github.jurybu.catcloud.data.LOCAL_CHAIN_CLONES_SUB_ID
 import io.github.jurybu.catcloud.data.LogRingStore
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
@@ -41,7 +43,9 @@ import io.github.jurybu.catcloud.ui.theme.WallpaperStorage
 import io.github.jurybu.catcloud.update.AndroidUpdateManifest
 import io.github.jurybu.catcloud.update.AppUpdateManager
 import io.github.jurybu.catcloud.update.UpdateUiState
+import io.github.jurybu.catcloud.vpn.ActiveConnectionInfo
 import io.github.jurybu.catcloud.vpn.VpnServiceController
+import io.github.jurybu.catcloud.vpn.selectChainRelaySwitchConnectionIds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,12 +78,14 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 
 @Immutable
 data class PendingImportBundle(
@@ -120,6 +126,10 @@ class AppViewModel(private val appContext: Context) {
     private val vpnController = VpnServiceController(appContext)
     private val syncClient = LanSyncClient()
     private val speedTester = SpeedTester()
+    private val controllerHttpClient = OkHttpClient.Builder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(3500, TimeUnit.MILLISECONDS)
+        .build()
     private val updateManager = AppUpdateManager(appContext)
     private val vpnConfigMutex = Mutex()
     private val appearanceWriteMutex = Mutex()
@@ -449,15 +459,27 @@ class AppViewModel(private val appContext: Context) {
     }
 
     fun selectMultiGroup(groupId: String) {
+        val cur = _state.value
+        val chainOnlyIds = ShareBundleCodec.identifyChainOnlyGroupIds(
+            groups = cur.groups,
+            nodes = cur.nodes,
+            activeGroupId = if (cur.settings.routeMode == RouteMode.GROUP) cur.settings.activeGroupId else null,
+        )
+        if (chainOnlyIds.contains(groupId)) {
+            showToast("该组为链式前置池，仅供落地节点接力，请展开组内切换前置节点")
+            return
+        }
         updateSettingsAndMaybeReload {
             it.copy(routeMode = RouteMode.GROUP, activeGroupId = groupId)
         }
     }
 
     /**
-     * Switch the active member node inside a smart multi-select group while preserving RouteMode.GROUP.
-     * Uses zero-disruption REST PUT `/proxies/<group>` when already running on that group, and persists
-     * `active_node_id` + `runtime_config.yaml` for cold-boot consistency.
+     * Switch the active member node inside a smart multi-select group while preserving RouteMode.GROUP
+     * (or for a chain-only front pool, switch its active relay member without hijacking the primary route).
+     * Uses zero-disruption REST PUT `/proxies/<group>` when already running on that group, drains stale
+     * chain-front connections on front-pool switches, and persists `active_node_id` + `runtime_config.yaml`
+     * for cold-boot consistency.
      */
     fun selectNodeInsideGroup(groupId: String, nodeId: String) {
         cancelActiveSpeedTestInternal()
@@ -468,15 +490,34 @@ class AppViewModel(private val appContext: Context) {
                 val group = cur.groups.firstOrNull { it.id == groupId } ?: return@withLock
                 val node = cur.nodes.firstOrNull { it.id == nodeId && it.enabled } ?: return@withLock
 
+                val chainOnlyIds = ShareBundleCodec.identifyChainOnlyGroupIds(
+                    groups = cur.groups,
+                    nodes = cur.nodes,
+                    activeGroupId = if (cur.settings.routeMode == RouteMode.GROUP) cur.settings.activeGroupId else null,
+                )
+                val isChainFrontPool = chainOnlyIds.contains(groupId)
+                val isLbGroup = group.mode.trim().lowercase().startsWith("load_balance")
+                if (isChainFrontPool && isLbGroup) {
+                    showToast("前置池「${group.name}」为均衡模式，由均衡策略自动分发，无需手动固定单节点")
+                    return@withLock
+                }
+
+                val prevActiveNodeId = group.activeNodeId
                 val updatedGroups = cur.groups.map { g ->
                     if (g.id == groupId) g.copy(activeNodeId = nodeId) else g
                 }
-                val alreadyOnThisGroup = cur.settings.routeMode == RouteMode.GROUP &&
-                    cur.settings.activeGroupId == groupId
-                val nextSettings = cur.settings.copy(
-                    routeMode = RouteMode.GROUP,
-                    activeGroupId = groupId,
-                )
+                val alreadyOnThisGroup = isChainFrontPool || (
+                    cur.settings.routeMode == RouteMode.GROUP &&
+                        cur.settings.activeGroupId == groupId
+                    )
+                val nextSettings = if (isChainFrontPool) {
+                    cur.settings
+                } else {
+                    cur.settings.copy(
+                        routeMode = RouteMode.GROUP,
+                        activeGroupId = groupId,
+                    )
+                }
 
                 _state.update {
                     it.copy(
@@ -490,7 +531,9 @@ class AppViewModel(private val appContext: Context) {
 
                 val outcome = withContext(Dispatchers.IO) {
                     db.updateGroupActiveNode(groupId, nodeId)
-                    db.saveSettings(nextSettings)
+                    if (!isChainFrontPool) {
+                        db.saveSettings(nextSettings)
+                    }
                     if (cur.nodes.none { it.enabled }) return@withContext "OK_NO_NODES"
 
                     runCatching {
@@ -520,15 +563,66 @@ class AppViewModel(private val appContext: Context) {
                             return@runCatching "OK_OFFLINE"
                         }
                         val compiledProxyName = compiled.compiledNodeNameById[nodeId] ?: node.name
-                        val isLbGroup = group.mode.trim().lowercase().startsWith("load_balance")
+                        val targetGroupName = compiled.compiledGroupNameById[groupId]
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: if (isChainFrontPool) {
+                                group.name.trim().ifEmpty { group.id }
+                            } else {
+                                compiled.controllerGroupName
+                            }
                         if (alreadyOnThisGroup && !isLbGroup && liveStatus.restPort in 1..65535 && liveStatus.restSecret.isNotBlank()) {
+                            val liveOldFront = if (isChainFrontPool) {
+                                speedTester.queryGroupCurrentSelection(
+                                    restPort = liveStatus.restPort,
+                                    restSecret = liveStatus.restSecret,
+                                    groupName = targetGroupName,
+                                )?.trim()?.takeIf { it.isNotEmpty() }
+                                    ?: prevActiveNodeId?.let { compiled.compiledNodeNameById[it] }
+                            } else {
+                                null
+                            }
+                            val shouldDrainOldFront = isChainFrontPool &&
+                                !liveOldFront.isNullOrBlank() &&
+                                liveOldFront != compiledProxyName
+                            val connsBeforeSwitch = if (shouldDrainOldFront) {
+                                fetchControllerConnections(liveStatus.restPort, liveStatus.restSecret)
+                            } else {
+                                emptyList()
+                            }
+
                             val switched = speedTester.selectProxyInGroup(
                                 restPort = liveStatus.restPort,
                                 restSecret = liveStatus.restSecret,
-                                groupName = compiled.controllerGroupName,
+                                groupName = targetGroupName,
                                 proxyName = compiledProxyName,
                             )
                             if (switched) {
+                                if (shouldDrainOldFront && liveOldFront != null) {
+                                    val verifiedNow = speedTester.queryGroupCurrentSelection(
+                                        restPort = liveStatus.restPort,
+                                        restSecret = liveStatus.restSecret,
+                                        groupName = targetGroupName,
+                                    )?.trim()
+                                    if (verifiedNow == compiledProxyName) {
+                                        val staleIds = selectChainRelaySwitchConnectionIds(
+                                            connectionsBeforeSwitch = connsBeforeSwitch,
+                                            oldFrontNodeName = liveOldFront,
+                                            newFrontNodeName = compiledProxyName,
+                                            chainGroupName = targetGroupName,
+                                        )
+                                        var closed = 0
+                                        for (connId in staleIds) {
+                                            if (closeControllerConnection(liveStatus.restPort, liveStatus.restSecret, connId)) {
+                                                closed++
+                                            }
+                                        }
+                                        logStore.append(
+                                            "UI",
+                                            "Chain front switch [$targetGroupName]: $liveOldFront -> $compiledProxyName (drained $closed stale connection(s))",
+                                        )
+                                    }
+                                }
                                 return@runCatching "OK_INSTANT"
                             }
                         }
@@ -543,6 +637,7 @@ class AppViewModel(private val appContext: Context) {
                     }.getOrElse { "ERR:${it.message}" }
                 }
 
+                val prefixLabel = if (isChainFrontPool) "已切前置池「${group.name}」→ ${node.name}" else "已切至「${group.name}」· ${node.name}"
                 when (outcome) {
                     "OK_INSTANT", "OK" -> {
                         val st = vpnController.pollStatusIfRunning()
@@ -550,12 +645,12 @@ class AppViewModel(private val appContext: Context) {
                         _state.update {
                             it.copy(
                                 vpnStatus = st,
-                                toastMessage = "已切至「${group.name}」· ${node.name}",
+                                toastMessage = prefixLabel,
                             )
                         }
                     }
                     "OK_OFFLINE" -> {
-                        showToast("已选中「${group.name}」· ${node.name}")
+                        showToast(if (isChainFrontPool) "已设前置池「${group.name}」→ ${node.name}" else "已选中「${group.name}」· ${node.name}")
                     }
                     "OK_NOT_RUNNING", "OK_NO_NODES" -> Unit
                     else -> showToast("组内切换提示：$outcome")
@@ -1043,6 +1138,359 @@ class AppViewModel(private val appContext: Context) {
         ) { it.copy(logLevel = normalized) }
     }
 
+    fun setNodeChainDialer(nodeId: String, chainTarget: String?) {
+        scope.launch {
+            val cur = _state.value
+            val node = cur.nodes.firstOrNull { it.id == nodeId } ?: return@launch
+            val cleanTarget = chainTarget?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanTarget != null) {
+                if (cleanTarget == ProxyNodeRecord.encodeNodeChainTarget(nodeId)) {
+                    showToast("不能将节点自身设为前置接力")
+                    return@launch
+                }
+                if (wouldChainBindingCreateCycle(nodeId, cleanTarget, cur.nodes, cur.groups)) {
+                    showToast("该前置设置会形成循环引用，已拦截")
+                    return@launch
+                }
+                if (exceedsMaxExplicitChainHops(nodeId, cleanTarget, cur.nodes, cur.groups)) {
+                    showToast("显式链式跳数不能超过 ${ConfigCompiler.MAX_EXPLICIT_CHAIN_DIALER_HOPS} 跳，已拦截")
+                    return@launch
+                }
+            }
+            val dbValue = cleanTarget ?: CHAIN_DIALER_CLEARED_SENTINEL
+            withContext(Dispatchers.IO) {
+                db.updateNodeChainDialer(nodeId, dbValue)
+            }
+            reloadInventoryFromDb()
+            val label = if (cleanTarget == null) "已清除「${node.name}」的前置接力" else "已更新「${node.name}」前置接力"
+            if (cur.vpnStatus.running) {
+                cancelActiveSpeedTestInternal()
+                reloadOrStopAfterInventoryMutation(
+                    stoppedToast = label,
+                    reloadedToast = "$label（已热重载）",
+                )
+            } else {
+                showToast(label)
+            }
+        }
+    }
+
+    fun cloneNodeWithChain(sourceNodeId: String, chainTarget: String?, customName: String? = null) {
+        scope.launch {
+            val cur = _state.value
+            val src = cur.nodes.firstOrNull { it.id == sourceNodeId } ?: return@launch
+            val cleanTarget = chainTarget?.trim()?.takeIf { it.isNotEmpty() }
+            val fp = src.fingerprint.ifBlank { NodeFingerprint.computeNodeFingerprint(src) }
+            val shortHex = UUID.randomUUID().toString().replace("-", "").take(12)
+            val newId = "node-clone-$shortHex"
+            if (cleanTarget != null) {
+                if (cleanTarget == ProxyNodeRecord.encodeNodeChainTarget(sourceNodeId)) {
+                    showToast("不能将源节点自身设为前置接力")
+                    return@launch
+                }
+                if (wouldChainBindingCreateCycle(sourceNodeId, cleanTarget, cur.nodes, cur.groups) ||
+                    wouldChainBindingCreateCycle(newId, cleanTarget, cur.nodes, cur.groups)
+                ) {
+                    showToast("该前置设置会形成循环引用，已拦截")
+                    return@launch
+                }
+                if (exceedsMaxExplicitChainHops(newId, cleanTarget, cur.nodes, cur.groups) ||
+                    exceedsMaxExplicitChainHops(sourceNodeId, cleanTarget, cur.nodes, cur.groups)
+                ) {
+                    showToast("显式链式跳数不能超过 ${ConfigCompiler.MAX_EXPLICIT_CHAIN_DIALER_HOPS} 跳，已拦截")
+                    return@launch
+                }
+            }
+            val cloneKey = "$fp#id-${ShareBundleCodec.shortSha256Hex(newId, 12)}"
+            val rawObj = runCatching { JSONObject(src.rawConfigJson) }.getOrNull()
+            if (rawObj != null) {
+                rawObj.remove("dialer-proxy")
+                rawObj.remove("dialer_proxy")
+            }
+            val cloneName = customName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "${src.name} · 链式副本"
+            rawObj?.put("name", cloneName)
+            val cloned = src.copy(
+                id = newId,
+                subId = LOCAL_CHAIN_CLONES_SUB_ID,
+                name = cloneName,
+                rawConfigJson = rawObj?.toString() ?: src.rawConfigJson,
+                fingerprint = fp,
+                chainDialerTarget = cleanTarget,
+                cloneKey = cloneKey,
+                lastLatencyMs = null,
+                lastDownMbps = null,
+                lastUpMbps = null,
+            )
+            withContext(Dispatchers.IO) {
+                db.upsertSingleNode(cloned)
+            }
+            reloadInventoryFromDb()
+            showToast("已创建链式副本「$cloneName」")
+        }
+    }
+
+    private fun resolveNodeOutgoingChainTargets(
+        node: ProxyNodeRecord,
+        groupIdsByName: Map<String, List<String>>,
+        nodeIdsByName: Map<String, List<String>>,
+    ): List<String> {
+        val structured = node.chainDialerTarget?.trim()
+        if (!structured.isNullOrEmpty() && (structured.startsWith("node:") || structured.startsWith("group:"))) {
+            return listOf(structured)
+        }
+        val legacyRaw = node.legacyRawDialerProxy()?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        val out = ArrayList<String>()
+        groupIdsByName[legacyRaw]?.forEach { gid -> out.add(ProxyNodeRecord.encodeGroupChainTarget(gid)) }
+        nodeIdsByName[legacyRaw]?.forEach { nid -> out.add(ProxyNodeRecord.encodeNodeChainTarget(nid)) }
+        return out
+    }
+
+    private fun wouldChainBindingCreateCycle(
+        sourceNodeId: String,
+        candidateTarget: String,
+        allNodes: List<ProxyNodeRecord>,
+        allGroups: List<MultiGroupRecord>,
+    ): Boolean {
+        val cleanSource = sourceNodeId.trim()
+        val cleanCandidate = candidateTarget.trim()
+        if (cleanCandidate.isEmpty()) return false
+        if (cleanCandidate == ProxyNodeRecord.encodeNodeChainTarget(cleanSource)) return true
+
+        val nodeById = allNodes.associateBy { it.id }
+        val groupById = allGroups.associateBy { it.id }
+        val groupIdsByName = HashMap<String, MutableList<String>>(allGroups.size)
+        for (g in allGroups) {
+            val gn = g.name.trim()
+            if (gn.isNotEmpty()) {
+                groupIdsByName.getOrPut(gn) { ArrayList() }.add(g.id)
+            }
+        }
+        val nodeIdsByName = HashMap<String, MutableList<String>>(allNodes.size)
+        for (n in allNodes) {
+            val nn = n.name.trim()
+            if (nn.isNotEmpty()) {
+                nodeIdsByName.getOrPut(nn) { ArrayList() }.add(n.id)
+            }
+        }
+
+        // Standard 3-color DFS over visitedNodes / visitedGroups (no artificial hop limit that
+        // falsely rejects wide groups with >64 ordinary members).
+        // color: 0 = unvisited, 1 = on active recursion stack, 2 = verified acyclic.
+        val nodeColor = HashMap<String, Int>()
+        val groupColor = HashMap<String, Int>()
+        nodeColor[cleanSource] = 1
+
+        fun dfsTarget(target: String): Boolean {
+            val cur = target.trim()
+            if (cur.startsWith("node:")) {
+                val tid = cur.removePrefix("node:").trim()
+                if (tid.isEmpty()) return false
+                when (nodeColor[tid] ?: 0) {
+                    1 -> return true
+                    2 -> return false
+                }
+                nodeColor[tid] = 1
+                val n = nodeById[tid]
+                if (n != null) {
+                    val outgoing = resolveNodeOutgoingChainTargets(n, groupIdsByName, nodeIdsByName)
+                    for (next in outgoing) {
+                        if (dfsTarget(next)) return true
+                    }
+                }
+                nodeColor[tid] = 2
+                return false
+            } else if (cur.startsWith("group:")) {
+                val gid = cur.removePrefix("group:").trim()
+                if (gid.isEmpty()) return false
+                when (groupColor[gid] ?: 0) {
+                    1 -> return true
+                    2 -> return false
+                }
+                groupColor[gid] = 1
+                val g = groupById[gid]
+                if (g != null) {
+                    for (mid in g.memberNodeIds) {
+                        if (dfsTarget(ProxyNodeRecord.encodeNodeChainTarget(mid))) return true
+                    }
+                    g.activeNodeId?.trim()?.takeIf { it.isNotEmpty() }?.let { aid ->
+                        if (dfsTarget(ProxyNodeRecord.encodeNodeChainTarget(aid))) return true
+                    }
+                    g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { fbId ->
+                        if (dfsTarget(ProxyNodeRecord.encodeGroupChainTarget(fbId))) return true
+                    }
+                }
+                groupColor[gid] = 2
+                return false
+            }
+            return false
+        }
+
+        return dfsTarget(cleanCandidate)
+    }
+
+    private fun exceedsMaxExplicitChainHops(
+        sourceNodeId: String,
+        candidateTarget: String,
+        allNodes: List<ProxyNodeRecord>,
+        allGroups: List<MultiGroupRecord>,
+    ): Boolean {
+        val cleanSource = sourceNodeId.trim()
+        val cleanCandidate = candidateTarget.trim()
+        if (cleanCandidate.isEmpty()) return false
+
+        val nodeById = allNodes.associateBy { it.id }
+        val groupById = allGroups.associateBy { it.id }
+        val groupIdsByName = HashMap<String, MutableList<String>>(allGroups.size)
+        for (g in allGroups) {
+            val gn = g.name.trim()
+            if (gn.isNotEmpty()) {
+                groupIdsByName.getOrPut(gn) { ArrayList() }.add(g.id)
+            }
+        }
+        val nodeIdsByName = HashMap<String, MutableList<String>>(allNodes.size)
+        for (n in allNodes) {
+            val nn = n.name.trim()
+            if (nn.isNotEmpty()) {
+                nodeIdsByName.getOrPut(nn) { ArrayList() }.add(n.id)
+            }
+        }
+
+        val maxAllowed = ConfigCompiler.MAX_EXPLICIT_CHAIN_DIALER_HOPS
+
+        fun computeNodeDepths(overrideSourceId: String?, overrideTarget: String?): Map<String, Int> {
+            val nodeColor = HashMap<String, Int>()
+            val groupColor = HashMap<String, Int>()
+            val nodeDepthMemo = HashMap<String, Int>()
+            val groupDepthMemo = HashMap<String, Int>()
+
+            fun groupDepth(gid: String): Int {
+                groupDepthMemo[gid]?.let { return it }
+                if ((groupColor[gid] ?: 0) == 1) return maxAllowed + 1
+                val g = groupById[gid] ?: return 0
+                groupColor[gid] = 1
+                var best = 0
+                for (mid in g.memberNodeIds) {
+                    val d = nodeDepth(mid)
+                    if (d > best) best = d
+                }
+                g.activeNodeId?.trim()?.takeIf { it.isNotEmpty() }?.let { aid ->
+                    val d = nodeDepth(aid)
+                    if (d > best) best = d
+                }
+                g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() }?.let { fbId ->
+                    val d = groupDepth(fbId)
+                    if (d > best) best = d
+                }
+                groupColor[gid] = 2
+                groupDepthMemo[gid] = best
+                return best
+            }
+
+            fun nodeDepth(nid: String): Int {
+                nodeDepthMemo[nid]?.let { return it }
+                if ((nodeColor[nid] ?: 0) == 1) return maxAllowed + 1
+                val outgoing = if (overrideSourceId != null && nid == overrideSourceId) {
+                    if (overrideTarget.isNullOrBlank()) emptyList() else listOf(overrideTarget)
+                } else {
+                    val n = nodeById[nid]
+                    if (n != null) resolveNodeOutgoingChainTargets(n, groupIdsByName, nodeIdsByName) else emptyList()
+                }
+                if (outgoing.isEmpty()) {
+                    nodeColor[nid] = 2
+                    nodeDepthMemo[nid] = 0
+                    return 0
+                }
+                nodeColor[nid] = 1
+                var maxChild = 0
+                for (edge in outgoing) {
+                    val cur = edge.trim()
+                    val childDepth = when {
+                        cur.startsWith("node:") -> {
+                            val tid = cur.removePrefix("node:").trim()
+                            if (tid.isNotEmpty()) nodeDepth(tid) else 0
+                        }
+                        cur.startsWith("group:") -> {
+                            val gid = cur.removePrefix("group:").trim()
+                            if (gid.isNotEmpty()) groupDepth(gid) else 0
+                        }
+                        else -> 0
+                    }
+                    if (childDepth > maxChild) maxChild = childDepth
+                }
+                val total = 1 + maxChild
+                nodeColor[nid] = 2
+                nodeDepthMemo[nid] = total
+                return total
+            }
+
+            if (overrideSourceId != null) {
+                nodeDepth(overrideSourceId)
+            }
+            for (n in allNodes) {
+                nodeDepth(n.id)
+            }
+            return nodeDepthMemo
+        }
+
+        val beforeDepths = computeNodeDepths(overrideSourceId = null, overrideTarget = null)
+        val afterDepths = computeNodeDepths(overrideSourceId = cleanSource, overrideTarget = cleanCandidate)
+        if ((afterDepths[cleanSource] ?: 0) > maxAllowed) {
+            return true
+        }
+        for ((nid, newDepth) in afterDepths) {
+            if (newDepth > maxAllowed && newDepth > (beforeDepths[nid] ?: 0)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun fetchControllerConnections(restPort: Int, restSecret: String): List<ActiveConnectionInfo> {
+        if (restPort !in 1..65535 || restSecret.isBlank()) return emptyList()
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$restPort/connections")
+            .header("Authorization", "Bearer $restSecret")
+            .get()
+            .build()
+        return runCatching {
+            controllerHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val arr = root.optJSONArray("connections") ?: return@use emptyList()
+                val out = ArrayList<ActiveConnectionInfo>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    val chainsArr = item.optJSONArray("chains")
+                    val chains = ArrayList<String>()
+                    if (chainsArr != null) {
+                        for (j in 0 until chainsArr.length()) {
+                            val c = chainsArr.optString(j, "").trim()
+                            if (c.isNotEmpty()) chains.add(c)
+                        }
+                    }
+                    out.add(ActiveConnectionInfo(id = id, chains = chains))
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun closeControllerConnection(restPort: Int, restSecret: String, connId: String): Boolean {
+        if (restPort !in 1..65535 || restSecret.isBlank() || connId.isBlank()) return false
+        val encId = URLEncoder.encode(connId, "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$restPort/connections/$encId")
+            .header("Authorization", "Bearer $restSecret")
+            .delete()
+            .build()
+        return runCatching {
+            controllerHttpClient.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
     fun deleteNode(nodeId: String) {
         scope.launch {
             val prev = _state.value
@@ -1053,17 +1501,33 @@ class AppViewModel(private val appContext: Context) {
                 prev.groups.firstOrNull { it.id == prev.settings.activeGroupId }?.let { g ->
                     g.activeNodeId == nodeId || g.memberNodeIds.contains(nodeId)
                 } == true
+            val wasInAnyGroup = prev.groups.any { g ->
+                g.activeNodeId == nodeId || g.memberNodeIds.contains(nodeId)
+            }
+            val deletedNodeName = prev.nodes.firstOrNull { it.id == nodeId }?.name?.trim()?.takeIf { it.isNotEmpty() }
+            val wasReferencedAsFront = prev.nodes.any { n ->
+                n.id != nodeId && (
+                    n.parsedChainDialerNodeId() == nodeId ||
+                        (deletedNodeName != null && n.legacyRawDialerProxy() == deletedNodeName)
+                    )
+            }
 
-            withContext(Dispatchers.IO) { db.deleteNode(nodeId) }
+            val cleanedRefs = withContext(Dispatchers.IO) { db.deleteNodeWithChainCleanup(nodeId) }
             reloadInventoryFromDb()
 
             if (wasRunning) {
                 val after = _state.value
-                if (after.nodes.none { it.enabled } || wasActiveSingle || wasInActiveGroup) {
+                if (after.nodes.none { it.enabled } ||
+                    wasActiveSingle ||
+                    wasInActiveGroup ||
+                    wasInAnyGroup ||
+                    wasReferencedAsFront ||
+                    cleanedRefs > 0
+                ) {
                     cancelActiveSpeedTestInternal()
                     reloadOrStopAfterInventoryMutation(
                         stoppedToast = "已删除最后一个可用节点，隧道已自动断开",
-                        reloadedToast = "活跃节点已删除，已自动切换路线并重载",
+                        reloadedToast = "节点已删除并同步更新路线",
                     )
                 }
             }
@@ -1639,6 +2103,7 @@ class AppViewModel(private val appContext: Context) {
                             ?: throw IllegalStateException("随身接力箱中找不到目标包裹")
                     } else {
                         val activeGroupName = cur.groups.firstOrNull { it.id == cur.settings.activeGroupId }?.name
+                        val syncPrefs = ShareBundleCodec.buildSyncPrefsBundle(cur.settings, cur.relays)
                         ShareBundleCodec.exportShareBundleZip(
                             name = "CatCloud-Android-Export",
                             nodes = cur.nodes,
@@ -1646,6 +2111,7 @@ class AppViewModel(private val appContext: Context) {
                             groups = cur.groups,
                             activeGroupName = activeGroupName,
                             routeMode = cur.settings.routeMode.wireValue,
+                            syncPrefs = syncPrefs,
                         ).first
                     }
                     syncClient.pushBySyncUri(parsedPushUri, payloadZip)
@@ -1677,6 +2143,7 @@ class AppViewModel(private val appContext: Context) {
     }
 
     fun confirmImportPendingBundle(alsoSaveToRelayBox: Boolean) {
+        if (_state.value.busy) return
         val pending = _state.value.pendingImportBundle ?: return
         val zipBytes = pendingZipBytesById[pending.pendingId]
         scope.launch {
@@ -1684,34 +2151,103 @@ class AppViewModel(private val appContext: Context) {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val wasEmptyInventory = db.listNodes().isEmpty() && db.listGroups().isEmpty()
-                    val (_, fpToNodeId) = db.upsertNodesDedup(pending.preview.nodes)
+                    val syncUpsert = db.upsertNodesForSync(pending.preview.nodes)
                     val relayCount = if (pending.preview.relays.isNotEmpty()) {
                         db.upsertRelaysDedup(pending.preview.relays)
                     } else 0
                     var groupMsg = ""
+                    var chainMsg = ""
+                    var prefsMsg = ""
                     var adoptedSettings: AppSettings? = null
+                    var workingSettings = db.loadSettings()
+
+                    // Apply whitelisted portable network preferences (never touches theme/wallpaper/paths)
+                    pending.preview.syncPrefsBundle?.let { prefsBundle ->
+                        val curRelays = db.listRelays()
+                        val prefsRes = ShareBundleCodec.applyImportedSyncPrefs(
+                            current = workingSettings,
+                            prefs = prefsBundle,
+                            relays = curRelays,
+                        )
+                        if (prefsRes.updatedRelays.isNotEmpty() && prefsRes.matchedActiveRelayId != null) {
+                            db.upsertRelaysDedup(prefsRes.updatedRelays)
+                        }
+                        if (prefsRes.changed) {
+                            workingSettings = prefsRes.settings
+                            db.saveSettings(workingSettings)
+                            adoptedSettings = workingSettings
+                            prefsMsg = "，同步网络偏好 ${prefsRes.updatedFields.size} 项"
+                        }
+                    }
+
+                    var finalGroups = db.listGroups()
                     pending.preview.groupsDoc?.let { gDoc ->
-                        val existing = db.listGroups()
-                        val merged = ShareBundleCodec.mergeImportedGroups(existing, gDoc, fpToNodeId)
+                        val merged = ShareBundleCodec.mergeImportedGroups(
+                            existingGroups = finalGroups,
+                            importedDoc = gDoc,
+                            fingerprintToNodeId = syncUpsert.fpToNodeId,
+                            syncKeyToNodeId = syncUpsert.syncKeyToNodeId,
+                        )
                         db.replaceAllGroups(merged.mergedGroups)
+                        finalGroups = merged.mergedGroups
                         groupMsg = "，多选组 +${merged.importedCount}/合并 ${merged.mergedCount}"
+                    }
+
+                    // Restore chain-proxy bindings & local clones metadata after both nodes and groups exist
+                    pending.preview.nodeMetaBundle?.let { metaBundle ->
+                        val allNodesNow = db.listNodes()
+                        val chainRes = ShareBundleCodec.resolveImportedChainBindings(
+                            allNodes = allNodesNow,
+                            allGroups = finalGroups,
+                            nodeMeta = metaBundle,
+                            syncKeyToNodeId = syncUpsert.syncKeyToNodeId,
+                            fpToNodeId = syncUpsert.fpToNodeId,
+                            allowedSourceNodeIds = syncUpsert.nodeIdByIncomingIndex.values.toSet(),
+                        )
+                        if (chainRes.changedNodeIds.isNotEmpty()) {
+                            val updatedById = chainRes.updatedNodes.associateBy { it.id }
+                            for (cid in chainRes.changedNodeIds) {
+                                updatedById[cid]?.let { db.upsertSingleNode(it) }
+                            }
+                        }
+                        if (chainRes.appliedCount > 0) {
+                            chainMsg = "，链式绑定 ${chainRes.appliedCount} 条"
+                        }
+                        for (w in chainRes.warnings) {
+                            logStore.append("SYNC", "Chain import warning: $w")
+                        }
+                    }
+
+                    pending.preview.groupsDoc?.let { gDoc ->
+                        val allNodesAfterChain = db.listNodes()
+                        val chainOnlyIds = ShareBundleCodec.identifyChainOnlyGroupIds(
+                            groups = finalGroups,
+                            nodes = allNodesAfterChain,
+                            activeGroupId = if (workingSettings.routeMode == RouteMode.GROUP) {
+                                workingSettings.activeGroupId
+                            } else {
+                                null
+                            },
+                        )
+                        val businessGroups = finalGroups.filterNot { chainOnlyIds.contains(it.id) }
                         if (wasEmptyInventory &&
                             gDoc.routeMode.equals("group", ignoreCase = true) &&
-                            merged.mergedGroups.isNotEmpty()
+                            businessGroups.isNotEmpty()
                         ) {
                             val targetGroup = gDoc.activeGroupName
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() }
-                                ?.let { name -> merged.mergedGroups.firstOrNull { it.name.trim() == name } }
-                                ?: merged.mergedGroups.first()
-                            val nextSettings = db.loadSettings().copy(
+                                ?.let { name -> businessGroups.firstOrNull { it.name.trim() == name } }
+                                ?: businessGroups.first()
+                            workingSettings = workingSettings.copy(
                                 routeMode = RouteMode.GROUP,
                                 activeGroupId = targetGroup.id,
                             )
-                            db.saveSettings(nextSettings)
-                            adoptedSettings = nextSettings
+                            db.saveSettings(workingSettings)
+                            adoptedSettings = workingSettings
                         }
                     }
+
                     if (alsoSaveToRelayBox && zipBytes != null && zipBytes.size <= AppDatabase.MAX_RELAY_BOX_ITEM_BYTES) {
                         db.saveRelayBoxEntry(
                             id = "box-${UUID.randomUUID().toString().replace("-", "").take(10)}",
@@ -1723,7 +2259,7 @@ class AppViewModel(private val appContext: Context) {
                             groupCount = pending.preview.groupsDoc?.groups?.size ?: 0,
                         )
                     }
-                    Pair("已导入 ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg", adoptedSettings)
+                    Pair("已导入 ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg$chainMsg$prefsMsg", adoptedSettings)
                 }
             }
             res.getOrNull()?.second?.let { adopted ->
@@ -2935,12 +3471,27 @@ class AppViewModel(private val appContext: Context) {
                 next = next.copy(activeSingleNodeId = smartDefaultId)
             }
         } else {
-            val valid = next.activeGroupId?.let { id -> groups.any { it.id == id } } == true
+            val chainOnlyIds = ShareBundleCodec.identifyChainOnlyGroupIds(
+                groups = groups,
+                nodes = nodes,
+                activeGroupId = null,
+            )
+            val businessGroups = groups.filterNot { chainOnlyIds.contains(it.id) }
+            val valid = next.activeGroupId?.let { id ->
+                businessGroups.any { it.id == id }
+            } == true
             if (!valid) {
-                next = if (groups.isNotEmpty()) {
-                    next.copy(activeGroupId = groups.first().id)
+                val fallbackGroup = businessGroups.firstOrNull()
+                next = if (fallbackGroup != null) {
+                    next.copy(activeGroupId = fallbackGroup.id)
                 } else {
-                    next.copy(routeMode = RouteMode.SINGLE, activeSingleNodeId = smartDefaultId)
+                    next.copy(
+                        routeMode = RouteMode.SINGLE,
+                        activeGroupId = null,
+                        activeSingleNodeId = next.activeSingleNodeId
+                            ?.takeIf { sid -> enabledNodes.any { it.id == sid } }
+                            ?: smartDefaultId,
+                    )
                 }
             }
         }
