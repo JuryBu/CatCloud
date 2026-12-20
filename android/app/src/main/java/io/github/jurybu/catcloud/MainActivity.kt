@@ -377,6 +377,7 @@ private fun CatCloudRootScreen(
                         onSelectSingleNode = viewModel::selectSingleNode,
                         onSelectGroup = viewModel::selectMultiGroup,
                         onSelectNodeInsideGroup = viewModel::selectNodeInsideGroup,
+                        onDeleteGroup = viewModel::deleteMultiGroup,
                         onDeleteNode = viewModel::deleteNode,
                         onTestTargetedLatencies = viewModel::testNodesLatency,
                         onStartThroughputTest = viewModel::startSerialThroughputTest,
@@ -569,7 +570,9 @@ private fun CatCloudRootScreen(
     }
 
     state.pendingImportBundle?.let { bundle ->
-        var saveToBox by remember { mutableStateOf(true) }
+        var saveToBox by remember(bundle.pendingId) { mutableStateOf(true) }
+        var overwriteExistingConfig by remember(bundle.pendingId) { mutableStateOf(false) }
+        val hasGroupsInBundle = bundle.preview.groupsDoc != null && bundle.preview.groupsDoc.groups.isNotEmpty()
         AlertDialog(
             onDismissRequest = {
                 if (!state.busy) viewModel.dismissPendingImport()
@@ -601,8 +604,25 @@ private fun CatCloudRootScreen(
                     }
                     Text("来源：${bundle.sourceLabel}", fontSize = 12.sp)
                     Spacer(Modifier.height(8.dp))
+                    if (hasGroupsInBundle) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = overwriteExistingConfig,
+                                onCheckedChange = { overwriteExistingConfig = it },
+                                enabled = !state.busy,
+                            )
+                            Text(
+                                "以来源端为准覆盖同名分组与路线（同步最新成员、规则、兜底策略和生效组；保留手机主题、壁纸与分应用）",
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = saveToBox, onCheckedChange = { saveToBox = it })
+                        Checkbox(
+                            checked = saveToBox,
+                            onCheckedChange = { saveToBox = it },
+                            enabled = !state.busy,
+                        )
                         Text("同时暂存到随身接力箱（传输端到端加密，7天有效，方便推给另一台电脑）", fontSize = 12.sp)
                     }
                 }
@@ -610,9 +630,15 @@ private fun CatCloudRootScreen(
             confirmButton = {
                 Button(
                     enabled = !state.busy,
-                    onClick = { viewModel.confirmImportPendingBundle(saveToBox) },
+                    onClick = { viewModel.confirmImportPendingBundle(saveToBox, overwriteExistingConfig) },
                 ) {
-                    Text(if (state.busy) "导入中…" else "增量合并导入")
+                    Text(
+                        when {
+                            state.busy -> "导入中…"
+                            overwriteExistingConfig -> "覆盖同步导入"
+                            else -> "增量合并导入"
+                        },
+                    )
                 }
             },
             dismissButton = {

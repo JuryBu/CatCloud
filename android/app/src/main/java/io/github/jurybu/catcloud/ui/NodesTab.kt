@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
@@ -80,6 +81,7 @@ fun NodesTab(
     onSelectSingleNode: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
     onSelectNodeInsideGroup: (groupId: String, nodeId: String) -> Unit,
+    onDeleteGroup: (String) -> Unit = {},
     onDeleteNode: (String) -> Unit,
     onTestTargetedLatencies: (nodeIds: List<String>, scopeLabel: String) -> Unit,
     onStartThroughputTest: (Set<String>, Boolean) -> Unit,
@@ -111,6 +113,7 @@ fun NodesTab(
     var checkedIds by remember { mutableStateOf(setOf<String>()) }
     var throughputWithPreAccel by remember { mutableStateOf(state.settings.preaccelEnabled) }
     var pendingDeleteNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
+    var pendingDeleteGroup by remember { mutableStateOf<MultiGroupRecord?>(null) }
     var pendingChainEditNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
     var pendingDeleteRelay by remember { mutableStateOf<PreAccelRelayRecord?>(null) }
     val allNodeById = remember(state.nodes) { state.nodes.associateBy { it.id } }
@@ -852,12 +855,28 @@ fun NodesTab(
                                                     }
                                                 }
                                             }
-                                            Text(
-                                                text = if (isActive) "当前生效" else "${members.size} 个成员",
-                                                color = if (isActive) palette.warmGoldGroup else palette.textSecondary,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (isActive) "当前生效" else "${members.size} 个成员",
+                                                    color = if (isActive) palette.warmGoldGroup else palette.textSecondary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                                )
+                                                IconButton(
+                                                    onClick = { pendingDeleteGroup = group },
+                                                    modifier = Modifier.size(30.dp),
+                                                ) {
+                                                    Icon(
+                                                        CatIcons.Delete,
+                                                        contentDescription = "删除多选组",
+                                                        tint = palette.textSecondary,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                            }
                                         }
                                         Spacer(Modifier.height(4.dp))
                                         Text(
@@ -1226,6 +1245,28 @@ fun NodesTab(
             },
             dismissButton = {
                 TextButton(onClick = { pendingChainEditNode = null }) { Text("取消") }
+            },
+        )
+    }
+
+    pendingDeleteGroup?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteGroup = null },
+            title = { Text("确认删除多选组？") },
+            text = {
+                Text(
+                    "将从本地移除多选组「${target.name}」。若该组被用作链式前置池或兜底池，关联节点的引用也会一并解除（不会删除普通节点本身）。",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val id = target.id
+                    pendingDeleteGroup = null
+                    onDeleteGroup(id)
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteGroup = null }) { Text("取消") }
             },
         )
     }

@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -36,15 +38,18 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-app APK update manager with strict SSRF & integrity enforcement:
@@ -83,16 +88,16 @@ class AppUpdateManager(
 
     private val probeDirectClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(2_500, TimeUnit.MILLISECONDS)
-        .readTimeout(2_500, TimeUnit.MILLISECONDS)
+        .readTimeout(3_500, TimeUnit.MILLISECONDS)
         .writeTimeout(2_500, TimeUnit.MILLISECONDS)
-        .callTimeout(3_500, TimeUnit.MILLISECONDS)
+        .callTimeout(4_500, TimeUnit.MILLISECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .proxy(Proxy.NO_PROXY)
         .dns(PublicOnlyDns())
         .build()
 
-    private val activeCall = AtomicReference<Call?>(null)
+    private val activeCalls = CopyOnWriteArraySet<Call>()
     private val downloadCancelled = AtomicBoolean(false)
 
     fun updatesDir(): File = File(appContext.cacheDir, UPDATES_SUBDIR)
@@ -263,11 +268,12 @@ class AppUpdateManager(
             }
 
             onChannelProgress?.invoke(0L, manifest.sizeBytes, "正在多通道测速择优…", 0L)
-            val rankedChannels = probeFastestApkChannels(rawChannels, proxyProbeClient)
+            val rankedChannels = probeFastestApkChannels(rawChannels, proxyProbeClient, manifest.sizeBytes)
 
             var lastError: Throwable? = null
             var downloadedOk = false
-            for (channel in rankedChannels) {
+            for (ranked in rankedChannels) {
+                val channel = ranked.channel
                 if (downloadCancelled.get()) {
                     throw CancellationException("已取消下载")
                 }
@@ -280,6 +286,7 @@ class AppUpdateManager(
                         channelLabel = channel.label,
                         manifest = manifest,
                         partFile = tmpPart,
+                        supportsRange206 = ranked.supportsRange206,
                         onProgress = onProgress,
                         onChannelProgress = onChannelProgress,
                     )
@@ -317,7 +324,11 @@ class AppUpdateManager(
 
     fun cancelActiveDownload() {
         downloadCancelled.set(true)
-        activeCall.getAndSet(null)?.cancel()
+        val snapshot = activeCalls.toList()
+        activeCalls.clear()
+        for (c in snapshot) {
+            runCatching { c.cancel() }
+        }
     }
 
     fun canRequestPackageInstalls(): Boolean {
@@ -364,10 +375,16 @@ class AppUpdateManager(
         val error: Throwable?,
     )
 
+    private data class RankedApkChannel(
+        val channel: TransportChannel,
+        val supportsRange206: Boolean,
+    )
+
     private data class ApkProbeSample(
         val channel: TransportChannel,
         val originalIndex: Int,
         val reachable: Boolean,
+        val supportsRange206: Boolean,
         val throughputBps: Long,
         val ttfbMs: Long,
     )
@@ -483,8 +500,11 @@ class AppUpdateManager(
     private suspend fun probeFastestApkChannels(
         channels: List<TransportChannel>,
         proxyProbeClient: OkHttpClient?,
-    ): List<TransportChannel> {
-        if (channels.size <= 1) return channels
+        expectedTotalBytes: Long,
+    ): List<RankedApkChannel> {
+        if (channels.size <= 1) {
+            return channels.map { RankedApkChannel(it, supportsRange206 = expectedTotalBytes > 0L) }
+        }
         return coroutineScope {
             val probeJob = SupervisorJob(coroutineContext[Job])
             val ch = Channel<ApkProbeSample>(capacity = channels.size)
@@ -494,6 +514,7 @@ class AppUpdateManager(
                         channel = channel,
                         originalIndex = idx,
                         client = if (channel.viaProxy) proxyProbeClient!! else probeDirectClient,
+                        expectedTotalBytes = expectedTotalBytes,
                     )
                     ch.trySend(sample)
                 }
@@ -518,6 +539,7 @@ class AppUpdateManager(
                     channel = channel,
                     originalIndex = idx,
                     reachable = false,
+                    supportsRange206 = false,
                     throughputBps = 0L,
                     ttfbMs = Long.MAX_VALUE,
                 )
@@ -525,9 +547,10 @@ class AppUpdateManager(
             allSamples.sortedWith(
                 compareByDescending<ApkProbeSample> { it.reachable }
                     .thenByDescending { it.throughputBps }
+                    .thenByDescending { it.supportsRange206 }
                     .thenBy { it.ttfbMs }
                     .thenBy { it.originalIndex },
-            ).map { it.channel }
+            ).map { RankedApkChannel(it.channel, it.supportsRange206) }
         }
     }
 
@@ -535,6 +558,7 @@ class AppUpdateManager(
         channel: TransportChannel,
         originalIndex: Int,
         client: OkHttpClient,
+        expectedTotalBytes: Long,
     ): ApkProbeSample {
         val startedMs = SystemClock.elapsedRealtime()
         return try {
@@ -549,7 +573,10 @@ class AppUpdateManager(
                 ),
             ) { resp ->
                 val body = resp.body ?: throw IOException("empty probe body")
-                val buf = ByteArray(8 * 1024)
+                val rangeTotal = parseContentRangeTotal(resp.header("Content-Range"))
+                val range206Ok = resp.code == 206 &&
+                    (expectedTotalBytes <= 0L || rangeTotal == expectedTotalBytes)
+                val buf = ByteArray(16 * 1024)
                 val magic = ByteArray(4)
                 var magicFilled = 0
                 var readTotal = 0L
@@ -578,13 +605,22 @@ class AppUpdateManager(
                     throw IOException("incomplete APK probe")
                 }
                 val elapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
-                val bps = (readTotal * 1000L) / elapsedMs
+                val effectiveTtfb = if (ttfbMs > 0L) ttfbMs else elapsedMs
+                val bodyMs = (elapsedMs - effectiveTtfb).coerceAtLeast(20L)
+                // Prefer sustained body transfer rate over pure TTFB so short-burst domestic mirrors
+                // that throttle below 500 KB/s after the first window do not outrank fast proxy/official CDN.
+                val bps = if (readTotal >= 64L * 1024L && elapsedMs > effectiveTtfb) {
+                    (readTotal * 1000L) / bodyMs
+                } else {
+                    (readTotal * 1000L) / elapsedMs
+                }
                 ApkProbeSample(
                     channel = channel,
                     originalIndex = originalIndex,
                     reachable = true,
+                    supportsRange206 = range206Ok,
                     throughputBps = bps,
-                    ttfbMs = if (ttfbMs > 0L) ttfbMs else elapsedMs,
+                    ttfbMs = effectiveTtfb,
                 )
             }
         } catch (ce: CancellationException) {
@@ -594,10 +630,18 @@ class AppUpdateManager(
                 channel = channel,
                 originalIndex = originalIndex,
                 reachable = false,
+                supportsRange206 = false,
                 throughputBps = 0L,
                 ttfbMs = Long.MAX_VALUE,
             )
         }
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        val raw = header?.trim() ?: return null
+        val slash = raw.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= raw.length) return null
+        return raw.substring(slash + 1).trim().toLongOrNull()
     }
 
     private fun isZipMagic(header: ByteArray): Boolean =
@@ -608,6 +652,161 @@ class AppUpdateManager(
             header[3] == 0x04.toByte()
 
     private suspend fun downloadAndVerifyPart(
+        client: OkHttpClient,
+        downloadUrl: String,
+        channelLabel: String,
+        manifest: AndroidUpdateManifest,
+        partFile: File,
+        supportsRange206: Boolean,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onChannelProgress: ((downloadedBytes: Long, totalBytes: Long, channelLabel: String, speedBytesPerSec: Long) -> Unit)? = null,
+    ) {
+        val canUseSegmented = supportsRange206 &&
+            manifest.sizeBytes >= SEGMENTED_MIN_BYTES &&
+            manifest.sizeBytes <= AppUpdateValidator.MAX_APK_BYTES
+        if (canUseSegmented) {
+            try {
+                downloadSegmentedRangePart(
+                    client = client,
+                    downloadUrl = downloadUrl,
+                    channelLabel = "$channelLabel · ${SEGMENT_CONCURRENCY}线程",
+                    manifest = manifest,
+                    partFile = partFile,
+                    onProgress = onProgress,
+                    onChannelProgress = onChannelProgress,
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Mirror or upstream may reject concurrent Range requests (e.g. 429/200);
+                // clean partial file and fall back seamlessly to single-stream download.
+                runCatching { if (partFile.exists()) partFile.delete() }
+                if (downloadCancelled.get()) {
+                    throw CancellationException("已取消下载")
+                }
+            }
+        }
+        downloadSingleStreamPart(
+            client = client,
+            downloadUrl = downloadUrl,
+            channelLabel = channelLabel,
+            manifest = manifest,
+            partFile = partFile,
+            onProgress = onProgress,
+            onChannelProgress = onChannelProgress,
+        )
+    }
+
+    private suspend fun downloadSegmentedRangePart(
+        client: OkHttpClient,
+        downloadUrl: String,
+        channelLabel: String,
+        manifest: AndroidUpdateManifest,
+        partFile: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onChannelProgress: ((downloadedBytes: Long, totalBytes: Long, channelLabel: String, speedBytesPerSec: Long) -> Unit)?,
+    ) {
+        val totalBytes = manifest.sizeBytes
+        val chunkCount = SEGMENT_CONCURRENCY
+        val chunkSize = (totalBytes + chunkCount - 1L) / chunkCount
+        val ranges = ArrayList<Pair<Long, Long>>(chunkCount)
+        var cursor = 0L
+        while (cursor < totalBytes) {
+            val end = minOf(totalBytes - 1L, cursor + chunkSize - 1L)
+            ranges.add(cursor to end)
+            cursor = end + 1L
+        }
+
+        val downloadedTotal = AtomicLong(0L)
+        val lastNotifyMs = AtomicLong(0L)
+        val startedMs = SystemClock.elapsedRealtime()
+        onProgress(0L, totalBytes)
+        onChannelProgress?.invoke(0L, totalBytes, channelLabel, 0L)
+
+        RandomAccessFile(partFile, "rw").use { raf ->
+            raf.setLength(totalBytes)
+            val fc = raf.channel
+            coroutineScope {
+                val jobs = ranges.map { (start, end) ->
+                    val expectedLen = end - start + 1L
+                    async(Dispatchers.IO) {
+                        val ctx = currentCoroutineContext()
+                        executeWithManualRedirects(
+                            client = client,
+                            initialUrl = downloadUrl,
+                            acceptHeader = "application/octet-stream",
+                            trackAsActiveDownload = true,
+                            extraHeaders = mapOf(
+                                "Range" to "bytes=$start-$end",
+                                "Accept-Encoding" to "identity",
+                            ),
+                        ) { resp ->
+                            if (resp.code != 206) {
+                                throw IOException("通道不支持并发分片 (HTTP ${resp.code})")
+                            }
+                            val body = resp.body ?: throw IOException("分片响应体为空")
+                            val buf = ByteArray(STREAM_BUFFER_BYTES)
+                            var writePos = start
+                            var chunkRead = 0L
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    if (downloadCancelled.get()) {
+                                        throw CancellationException("已取消下载")
+                                    }
+                                    ctx.ensureActive()
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    chunkRead += n.toLong()
+                                    if (chunkRead > expectedLen) {
+                                        throw IOException("分片字节数超出请求范围")
+                                    }
+                                    val bb = ByteBuffer.wrap(buf, 0, n)
+                                    while (bb.hasRemaining()) {
+                                        val w = fc.write(bb, writePos)
+                                        if (w <= 0) throw IOException("分片写盘失败")
+                                        writePos += w.toLong()
+                                    }
+                                    val curDownloaded = downloadedTotal.addAndGet(n.toLong())
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    val prevMs = lastNotifyMs.get()
+                                    if (nowMs - prevMs >= PROGRESS_NOTIFY_INTERVAL_MS &&
+                                        lastNotifyMs.compareAndSet(prevMs, nowMs)
+                                    ) {
+                                        val elapsedMs = (nowMs - startedMs).coerceAtLeast(1L)
+                                        val speedBps = (curDownloaded * 1000L) / elapsedMs
+                                        onProgress(curDownloaded, totalBytes)
+                                        onChannelProgress?.invoke(curDownloaded, totalBytes, channelLabel, speedBps)
+                                    }
+                                }
+                            }
+                            if (chunkRead != expectedLen) {
+                                throw IOException("分片未完整到达（期望 $expectedLen，实收 $chunkRead）")
+                            }
+                        }
+                    }
+                }
+                jobs.awaitAll()
+            }
+            runCatching { fc.force(true) }
+        }
+
+        val finalElapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+        val finalSpeed = (totalBytes * 1000L) / finalElapsedMs
+        onProgress(totalBytes, totalBytes)
+        onChannelProgress?.invoke(totalBytes, totalBytes, channelLabel, finalSpeed)
+
+        if (partFile.length() != totalBytes) {
+            throw IOException("安装包大小与清单不一致（期望 $totalBytes 字节，实际 ${partFile.length()} 字节）")
+        }
+        val actualSha = computeFileSha256(partFile)
+        if (!actualSha.equals(manifest.sha256, ignoreCase = true)) {
+            throw SecurityException("安装包 SHA-256 校验失败，已自动丢弃（防止中间人篡改或损坏）")
+        }
+    }
+
+    private suspend fun downloadSingleStreamPart(
         client: OkHttpClient,
         downloadUrl: String,
         channelLabel: String,
@@ -635,7 +834,7 @@ class AppUpdateManager(
             }
 
             val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(16 * 1024)
+            val buffer = ByteArray(STREAM_BUFFER_BYTES)
             var downloaded = 0L
             var lastNotifyBytes = 0L
             var lastNotifyMs = 0L
@@ -735,10 +934,10 @@ class AppUpdateManager(
 
             val call = client.newCall(request)
             if (trackAsActiveDownload) {
-                activeCall.set(call)
+                activeCalls.add(call)
                 if (downloadCancelled.get()) {
                     call.cancel()
-                    activeCall.compareAndSet(call, null)
+                    activeCalls.remove(call)
                     throw CancellationException("已取消下载")
                 }
             }
@@ -782,7 +981,7 @@ class AppUpdateManager(
             } finally {
                 cancelHandle?.dispose()
                 if (trackAsActiveDownload) {
-                    activeCall.compareAndSet(call, null)
+                    activeCalls.remove(call)
                 }
             }
         }
@@ -795,7 +994,7 @@ class AppUpdateManager(
         buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 4_500, readMs = 7_500, callMs = 10_000)
 
     private fun buildProbeProxyClient(proxyPort: Int, proxySecret: String): OkHttpClient =
-        buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 2_500, readMs = 2_500, callMs = 3_500)
+        buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 2_500, readMs = 3_500, callMs = 4_500)
 
     private fun buildConfiguredProxyClient(
         proxyPort: Int,
@@ -968,8 +1167,11 @@ class AppUpdateManager(
         private const val PROGRESS_NOTIFY_STEP_BYTES = 64L * 1024L
         private const val PROGRESS_NOTIFY_INTERVAL_MS = 80L
         private const val MANIFEST_STALE_GRACE_MS = 1_500L
-        private const val APK_PROBE_BUDGET_MS = 3_500L
-        private const val APK_PROBE_BYTES = 64 * 1024
+        private const val APK_PROBE_BUDGET_MS = 4_500L
+        private const val APK_PROBE_BYTES = 256 * 1024
+        private const val SEGMENT_CONCURRENCY = 4
+        private const val SEGMENTED_MIN_BYTES = 2L * 1024L * 1024L
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
     }
 }

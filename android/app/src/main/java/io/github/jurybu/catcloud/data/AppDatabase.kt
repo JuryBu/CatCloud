@@ -800,6 +800,53 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         }
     }
 
+    /**
+     * Atomically deletes a multi-group while clearing any node chain references (`group:<id>`)
+     * and other groups' `fallback_pool_id` references pointing to the removed group.
+     *
+     * @return pair of `(clearedChainNodes, clearedFallbackGroups)`.
+     */
+    fun deleteGroupWithChainCleanup(groupId: String): Pair<Int, Int> {
+        val cleanId = groupId.trim()
+        if (cleanId.isEmpty()) return 0 to 0
+        val db = writableDatabase
+        var clearedChainNodes = 0
+        var clearedFallbackGroups = 0
+        db.beginTransaction()
+        try {
+            val deleted = db.delete("groups", "id = ?", arrayOf(cleanId))
+            if (deleted > 0) {
+                val encodedTarget = ProxyNodeRecord.encodeGroupChainTarget(cleanId)
+                val affectedDownstreams = ArrayList<Pair<String, String>>()
+                db.rawQuery(
+                    "SELECT id, raw_config_json FROM nodes WHERE chain_dialer_target = ?",
+                    arrayOf(encodedTarget),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        affectedDownstreams.add(c.getString(0) to c.getString(1))
+                    }
+                }
+                for ((downId, rawJson) in affectedDownstreams) {
+                    val strippedRaw = ShareBundleCodec.stripLegacyDialerProxyFromRawJson(rawJson)
+                    val clearCv = ContentValues().apply {
+                        put("chain_dialer_target", CHAIN_DIALER_CLEARED_SENTINEL)
+                        if (strippedRaw != rawJson) {
+                            put("raw_config_json", strippedRaw)
+                        }
+                    }
+                    clearedChainNodes += db.update("nodes", clearCv, "id = ?", arrayOf(downId))
+                }
+
+                val fbCv = ContentValues().apply { putNull("fallback_pool_id") }
+                clearedFallbackGroups = db.update("groups", fbCv, "fallback_pool_id = ?", arrayOf(cleanId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return clearedChainNodes to clearedFallbackGroups
+    }
+
     fun updateGroupActiveNode(groupId: String, nodeId: String?) {
         val cleanGroupId = groupId.trim()
         if (cleanGroupId.isEmpty()) return

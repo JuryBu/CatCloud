@@ -1536,6 +1536,50 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
+    fun deleteMultiGroup(groupId: String) {
+        val cleanGroupId = groupId.trim()
+        if (cleanGroupId.isEmpty()) return
+        scope.launch {
+            val prev = _state.value
+            val targetGroup = prev.groups.firstOrNull { it.id == cleanGroupId } ?: return@launch
+            val wasRunning = prev.vpnStatus.running
+            val wasActiveGroup = prev.settings.routeMode == RouteMode.GROUP &&
+                prev.settings.activeGroupId == cleanGroupId
+
+            val (clearedChainNodes, clearedFallbackGroups) = withContext(Dispatchers.IO) {
+                db.deleteGroupWithChainCleanup(cleanGroupId)
+            }
+            reloadInventoryFromDb()
+
+            val detail = buildString {
+                append("已删除多选组「").append(targetGroup.name).append("」")
+                if (clearedChainNodes > 0) {
+                    append("（已解除 ").append(clearedChainNodes).append(" 个节点的链式前置引用）")
+                } else if (clearedFallbackGroups > 0) {
+                    append("（已清理 ").append(clearedFallbackGroups).append(" 个组的兜底引用）")
+                }
+            }
+
+            if (wasRunning) {
+                val shouldReload = wasActiveGroup ||
+                    targetGroup.independentRouting ||
+                    clearedChainNodes > 0 ||
+                    clearedFallbackGroups > 0
+                if (shouldReload) {
+                    cancelActiveSpeedTestInternal()
+                    reloadOrStopAfterInventoryMutation(
+                        stoppedToast = "$detail，当前无可用路线已自动断开",
+                        reloadedToast = "$detail，隧道已热重载",
+                    )
+                } else {
+                    showToast(detail)
+                }
+            } else {
+                showToast(detail)
+            }
+        }
+    }
+
     fun deleteRelay(relayId: String) {
         scope.launch {
             val prev = _state.value
@@ -2144,7 +2188,10 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
-    fun confirmImportPendingBundle(alsoSaveToRelayBox: Boolean) {
+    fun confirmImportPendingBundle(
+        alsoSaveToRelayBox: Boolean,
+        overwriteExistingConfig: Boolean = false,
+    ) {
         if (_state.value.busy) return
         val pending = _state.value.pendingImportBundle ?: return
         val zipBytes = pendingZipBytesById[pending.pendingId]
@@ -2189,10 +2236,12 @@ class AppViewModel(private val appContext: Context) {
                             importedDoc = gDoc,
                             fingerprintToNodeId = syncUpsert.fpToNodeId,
                             syncKeyToNodeId = syncUpsert.syncKeyToNodeId,
+                            overwriteExistingByName = overwriteExistingConfig,
                         )
                         db.replaceAllGroups(merged.mergedGroups)
                         finalGroups = merged.mergedGroups
-                        groupMsg = "，多选组 +${merged.importedCount}/合并 ${merged.mergedCount}"
+                        val mergeWord = if (overwriteExistingConfig) "覆盖同步" else "合并"
+                        groupMsg = "，多选组 +${merged.importedCount}/$mergeWord ${merged.mergedCount}"
                     }
 
                     // Restore chain-proxy bindings & local clones metadata after both nodes and groups exist
@@ -2232,7 +2281,7 @@ class AppViewModel(private val appContext: Context) {
                             },
                         )
                         val businessGroups = finalGroups.filterNot { chainOnlyIds.contains(it.id) }
-                        if (wasEmptyInventory &&
+                        if ((wasEmptyInventory || overwriteExistingConfig) &&
                             gDoc.routeMode.equals("group", ignoreCase = true) &&
                             businessGroups.isNotEmpty()
                         ) {
@@ -2247,6 +2296,21 @@ class AppViewModel(private val appContext: Context) {
                             )
                             db.saveSettings(workingSettings)
                             adoptedSettings = workingSettings
+                        } else if (overwriteExistingConfig &&
+                            gDoc.routeMode.equals("single", ignoreCase = true) &&
+                            workingSettings.routeMode != RouteMode.SINGLE
+                        ) {
+                            val fallbackNode = allNodesAfterChain.firstOrNull {
+                                it.id == workingSettings.activeSingleNodeId && it.enabled
+                            } ?: allNodesAfterChain.firstOrNull { it.enabled }
+                            if (fallbackNode != null) {
+                                workingSettings = workingSettings.copy(
+                                    routeMode = RouteMode.SINGLE,
+                                    activeSingleNodeId = fallbackNode.id,
+                                )
+                                db.saveSettings(workingSettings)
+                                adoptedSettings = workingSettings
+                            }
                         }
                     }
 
@@ -2261,7 +2325,8 @@ class AppViewModel(private val appContext: Context) {
                             groupCount = pending.preview.groupsDoc?.groups?.size ?: 0,
                         )
                     }
-                    Pair("已导入 ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg$chainMsg$prefsMsg", adoptedSettings)
+                    val actionPrefix = if (overwriteExistingConfig) "已覆盖同步" else "已导入"
+                    Pair("$actionPrefix ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg$chainMsg$prefsMsg", adoptedSettings)
                 }
             }
             res.getOrNull()?.second?.let { adopted ->

@@ -1630,6 +1630,112 @@ class ShareBundleCodecTest {
     }
 
     @Test
+    fun overwriteExistingByNameReplacesSameNameGroupConfigWhilePreservingGroupIdAndChainRefs() {
+        val oldNode = demoNode("n-old", "TW-Old-Stale", "203.0.113.201", "00000000-0000-4000-8000-000000000201")
+        val newNodeA = demoNode("n-new-a", "TW-New-A", "203.0.113.202", "00000000-0000-4000-8000-000000000202")
+        val newNodeB = demoNode("n-new-b", "TW-New-B", "203.0.113.203", "00000000-0000-4000-8000-000000000203")
+        val jpFallback = demoNode("n-jp-fb", "JP-Home-Fb", "203.0.113.204", "00000000-0000-4000-8000-000000000204")
+        val fpMap = mapOf(
+            oldNode.fingerprint to oldNode.id,
+            newNodeA.fingerprint to newNodeA.id,
+            newNodeB.fingerprint to newNodeB.id,
+            jpFallback.fingerprint to jpFallback.id,
+        )
+
+        val existing = listOf(
+            MultiGroupRecord(
+                id = "grp-tw-stable-id",
+                name = "TW-Group",
+                mode = "conditional_pool",
+                matchRules = listOf("DOMAIN-SUFFIX,old.example"),
+                memberNodeIds = listOf(oldNode.id, newNodeA.id),
+                primaryProbeId = "old_probe",
+                hardGates = listOf("old_gate"),
+                formulaExpr = "up_mbps",
+                fallbackPolicy = "degrade_best_warn",
+                fallbackPoolId = null,
+                recoverProbeIntervalSec = 30L,
+                switchMode = "graceful_new_only",
+                cooldownSec = 15L,
+                hysteresisPct = 10.0,
+                activeNodeId = oldNode.id,
+                independentRouting = false,
+            ),
+            MultiGroupRecord(
+                id = "grp-old-fb-holder",
+                name = "Clear-Fb-Group",
+                memberNodeIds = listOf(oldNode.id),
+                fallbackPoolId = "grp-tw-stable-id",
+            ),
+        )
+        val importedDoc = ShareGroupsDocument(
+            activeGroupName = "TW-Group",
+            routeMode = "group",
+            groups = listOf(
+                ShareGroupRecord(
+                    name = "TW-Group",
+                    mode = "sticky_best",
+                    matchRules = listOf("DOMAIN-SUFFIX,new.example"),
+                    memberFingerprints = listOf(newNodeA.fingerprint, newNodeB.fingerprint),
+                    memberSyncKeys = listOf(newNodeA.fingerprint, newNodeB.fingerprint),
+                    primaryProbeId = "builtin_google_cn",
+                    hardGates = listOf("builtin_google_cn", "builtin_unlock_gemini"),
+                    formulaExpr = "up_mbps * 35 - ping_ms * 0.08",
+                    fallbackPolicy = "cross_pool_escalate",
+                    fallbackPoolName = "JP-Fallback-Pool",
+                    recoverProbeIntervalSec = 120L,
+                    switchMode = "force_close_old",
+                    cooldownSec = 60L,
+                    hysteresisPct = 20.0,
+                    activeNodeFingerprint = newNodeB.fingerprint,
+                    activeNodeSyncKey = newNodeB.fingerprint,
+                    independentRouting = true,
+                ),
+                ShareGroupRecord(
+                    name = "JP-Fallback-Pool",
+                    memberFingerprints = listOf(jpFallback.fingerprint),
+                    memberSyncKeys = listOf(jpFallback.fingerprint),
+                ),
+                ShareGroupRecord(
+                    name = "Clear-Fb-Group",
+                    memberFingerprints = listOf(newNodeA.fingerprint),
+                    fallbackPoolName = null,
+                ),
+            ),
+        )
+
+        val res = ShareBundleCodec.mergeImportedGroups(
+            existingGroups = existing,
+            importedDoc = importedDoc,
+            fingerprintToNodeId = fpMap,
+            syncKeyToNodeId = fpMap,
+            overwriteExistingByName = true,
+        )
+        val byName = res.mergedGroups.associateBy { it.name }
+        val tw = byName["TW-Group"]!!
+        val jp = byName["JP-Fallback-Pool"]!!
+        val cleared = byName["Clear-Fb-Group"]!!
+
+        assertEquals("stable group id must be preserved on overwrite", "grp-tw-stable-id", tw.id)
+        assertEquals(listOf(newNodeA.id, newNodeB.id), tw.memberNodeIds)
+        assertEquals(newNodeB.id, tw.activeNodeId)
+        assertEquals("sticky_best", tw.mode)
+        assertEquals(listOf("DOMAIN-SUFFIX,new.example"), tw.matchRules)
+        assertEquals("builtin_google_cn", tw.primaryProbeId)
+        assertEquals(listOf("builtin_google_cn", "builtin_unlock_gemini"), tw.hardGates)
+        assertEquals("up_mbps * 35 - ping_ms * 0.08", tw.formulaExpr)
+        assertEquals("cross_pool_escalate", tw.fallbackPolicy)
+        assertEquals(jp.id, tw.fallbackPoolId)
+        assertEquals(120L, tw.recoverProbeIntervalSec)
+        assertEquals("force_close_old", tw.switchMode)
+        assertEquals(60L, tw.cooldownSec)
+        assertEquals(20.0, tw.hysteresisPct, 0.001)
+        assertTrue(tw.independentRouting)
+        assertEquals("clearing fallbackPoolName in overwrite mode must clear fallbackPoolId", null, cleared.fallbackPoolId)
+        assertEquals(listOf(newNodeA.id), cleared.memberNodeIds)
+    }
+
+    @Test
     fun chainDepthCheckTraversesFallbackPoolIdAndParseNodeMetaHandlesJsonNullSafely() {
         val nEntry = demoNode("n-entry", "Entry", "203.0.113.131", "00000000-0000-4000-8000-000000000131")
         val nDirect = demoNode("n-direct", "Direct", "203.0.113.132", "00000000-0000-4000-8000-000000000132")

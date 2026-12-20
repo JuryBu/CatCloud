@@ -617,6 +617,7 @@ object ShareBundleCodec {
         importedDoc: ShareGroupsDocument,
         fingerprintToNodeId: Map<String, String>,
         syncKeyToNodeId: Map<String, String> = emptyMap(),
+        overwriteExistingByName: Boolean = false,
     ): GroupMergeResult {
         val warnings = ArrayList<String>()
         val resultByName = LinkedHashMap<String, MultiGroupRecord>()
@@ -695,18 +696,45 @@ object ShareBundleCodec {
 
             val existing = resultByName[cleanName]
             if (existing != null) {
-                val unionMembers = LinkedHashSet<String>(existing.memberNodeIds)
-                unionMembers.addAll(mappedMemberIds)
-                val keptActive = existing.activeNodeId?.takeIf { unionMembers.contains(it) }
-                    ?: resolveActiveCandidate()?.takeIf { unionMembers.contains(it) }
-                    ?: unionMembers.firstOrNull()
+                if (overwriteExistingByName) {
+                    val mappedActive = resolveActiveCandidate()
+                        ?.takeIf { hasDynamic || mappedMemberIds.contains(it) }
+                        ?: mappedMemberIds.firstOrNull()
+                    resultByName[cleanName] = existing.copy(
+                        mode = rec.mode.ifBlank { "sticky_best" },
+                        matchRules = rec.matchRules,
+                        memberNodeIds = mappedMemberIds,
+                        dynamicFilterJson = rec.dynamicFilterJson,
+                        primaryProbeId = rec.primaryProbeId,
+                        hardGates = rec.hardGates,
+                        triggerRulesJson = rec.triggerRulesJson,
+                        formulaExpr = rec.formulaExpr.ifBlank { MultiGroupRecord.DEFAULT_FORMULA_EXPR },
+                        fallbackPolicy = rec.fallbackPolicy.ifBlank { "degrade_best_warn" },
+                        fallbackPoolId = null,
+                        recoverProbeIntervalSec = rec.recoverProbeIntervalSec,
+                        switchMode = rec.switchMode.ifBlank { "force_close_old" },
+                        cooldownSec = rec.cooldownSec,
+                        hysteresisPct = rec.hysteresisPct,
+                        activeNodeId = mappedActive,
+                        independentRouting = rec.independentRouting,
+                    )
+                    rec.fallbackPoolName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                        pendingFallbackNames[cleanName] = it
+                    }
+                } else {
+                    val unionMembers = LinkedHashSet<String>(existing.memberNodeIds)
+                    unionMembers.addAll(mappedMemberIds)
+                    val keptActive = existing.activeNodeId?.takeIf { unionMembers.contains(it) }
+                        ?: resolveActiveCandidate()?.takeIf { unionMembers.contains(it) }
+                        ?: unionMembers.firstOrNull()
 
-                resultByName[cleanName] = existing.copy(
-                    memberNodeIds = unionMembers.toList(),
-                    activeNodeId = keptActive,
-                )
-                if (existing.fallbackPoolId.isNullOrBlank() && !rec.fallbackPoolName.isNullOrBlank()) {
-                    pendingFallbackNames[cleanName] = rec.fallbackPoolName.trim()
+                    resultByName[cleanName] = existing.copy(
+                        memberNodeIds = unionMembers.toList(),
+                        activeNodeId = keptActive,
+                    )
+                    if (existing.fallbackPoolId.isNullOrBlank() && !rec.fallbackPoolName.isNullOrBlank()) {
+                        pendingFallbackNames[cleanName] = rec.fallbackPoolName.trim()
+                    }
                 }
                 mergedCount++
             } else {
