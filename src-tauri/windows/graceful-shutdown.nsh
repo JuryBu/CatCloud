@@ -442,3 +442,28 @@
   Pop $0
   !undef CATCLOUD_UHS_UID
 !macroend
+
+!macro CatCloudEnsureLanSyncFirewallRule
+  ; Best-effort silent LocalSubnet TCP inbound allow rule for LAN device sync.
+  ; Succeeds automatically when installed with administrator privileges; silently no-ops
+  ; under per-user non-elevated installs without blocking setup or prompting UAC.
+  nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="CatCloud LAN Sync"'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="CatCloud LAN Sync" dir=in action=allow protocol=TCP remoteip=localsubnet profile=any program="$INSTDIR\${MAINBINARYNAME}.exe"'
+  Pop $0
+  Pop $1
+!macroend
+
+!macro CatCloudRemoveLanSyncFirewallRule
+  Push $0
+  Push $1
+  !insertmacro _CatCloudCheckSilentOrUpdate $0
+  ${If} $0 == "0"
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="CatCloud LAN Sync" program="$INSTDIR\${MAINBINARYNAME}.exe"'
+    Pop $0
+    Pop $1
+  ${EndIf}
+  Pop $1
+  Pop $0
+!macroend

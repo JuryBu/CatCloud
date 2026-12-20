@@ -25,7 +25,12 @@
   !insertmacro CatCloudGracefulShutdownRunning "INSTALL"
 !macroend
 
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro CatCloudEnsureLanSyncFirewallRule
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CatCloudGracefulShutdownRunning "UNINSTALL"
   !insertmacro CatCloudUninstallHelperService
+  !insertmacro CatCloudRemoveLanSyncFirewallRule
 !macroend

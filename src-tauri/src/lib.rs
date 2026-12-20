@@ -660,6 +660,8 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::cancel_sync_receive_session,
             commands::preview_sync_source,
             commands::apply_sync_import,
+            commands::get_lan_sync_firewall_status,
+            commands::allow_lan_sync_firewall,
             commands::refresh_subscription,
             commands::refresh_all_subscriptions,
             commands::refresh_subscription_traffic,

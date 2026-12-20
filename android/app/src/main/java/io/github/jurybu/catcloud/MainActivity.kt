@@ -570,22 +570,33 @@ private fun CatCloudRootScreen(
     }
 
     state.pendingImportBundle?.let { bundle ->
+        val incomingGroups = bundle.preview.groupsDoc?.groups.orEmpty()
+        val hasGroupsInBundle = incomingGroups.isNotEmpty()
         var saveToBox by remember(bundle.pendingId) { mutableStateOf(true) }
-        var overwriteExistingConfig by remember(bundle.pendingId) { mutableStateOf(false) }
-        val hasGroupsInBundle = bundle.preview.groupsDoc != null && bundle.preview.groupsDoc.groups.isNotEmpty()
+        var overwriteExistingConfig by remember(bundle.pendingId) { mutableStateOf(hasGroupsInBundle) }
         AlertDialog(
             onDismissRequest = {
                 if (!state.busy) viewModel.dismissPendingImport()
             },
-            title = { Text("确认导入配置包") },
+            title = { Text(if (hasGroupsInBundle) "确认同步设备配置" else "确认导入配置包") },
             text = {
                 Column {
-                    Text("包名：${bundle.preview.manifest.name}", fontSize = 14.sp)
-                    Spacer(Modifier.height(4.dp))
                     Text(
-                        "包含 ${bundle.preview.nodes.size} 个节点、${bundle.preview.relays.size} 条国内中转、${bundle.preview.groupsDoc?.groups?.size ?: 0} 个多选组",
+                        "包含 ${bundle.preview.nodes.size} 个节点、${bundle.preview.relays.size} 条国内中转、${incomingGroups.size} 个多选组",
                         fontSize = 13.sp,
                     )
+                    if (hasGroupsInBundle) {
+                        Spacer(Modifier.height(4.dp))
+                        val groupPreviewText = incomingGroups.take(6).joinToString(" · ") { g ->
+                            val count = maxOf(g.memberSyncKeys.size, g.memberFingerprints.size)
+                            if (count > 0) "${g.name}($count)" else g.name
+                        } + if (incomingGroups.size > 6) " 等 ${incomingGroups.size} 组" else ""
+                        Text(
+                            "将独立保留多选组：$groupPreviewText（不会合并成一个包）",
+                            fontSize = 12.sp,
+                            color = palette.accentStarBlue,
+                        )
+                    }
                     val chainEntryCount = bundle.preview.nodeMetaBundle?.entries?.count { it.chainDialer != null } ?: 0
                     val cloneEntryCount = bundle.preview.nodeMetaBundle?.entries?.count { it.isLocalClone } ?: 0
                     if (chainEntryCount > 0 || cloneEntryCount > 0) {
@@ -597,12 +608,13 @@ private fun CatCloudRootScreen(
                     }
                     if (bundle.preview.syncPrefsBundle != null) {
                         Text(
-                            "含便携网络偏好（自动同步提速策略与直连规则，不改动外观壁纸）",
+                            "含便携网络偏好（自动同步提速策略与直连规则，保留手机主题、壁纸与分应用）",
                             fontSize = 12.sp,
                             color = palette.textSecondary,
                         )
                     }
-                    Text("来源：${bundle.sourceLabel}", fontSize = 12.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text("来源：${bundle.sourceLabel} · 包名：${bundle.preview.manifest.name}", fontSize = 11.sp, color = palette.textSecondary)
                     Spacer(Modifier.height(8.dp))
                     if (hasGroupsInBundle) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -612,8 +624,15 @@ private fun CatCloudRootScreen(
                                 enabled = !state.busy,
                             )
                             Text(
-                                "以来源端为准覆盖同名分组与路线（同步最新成员、规则、兜底策略和生效组；保留手机主题、壁纸与分应用）",
+                                "以来源端为准完整对齐分组与路线（推荐，保留手机外观、壁纸与分应用）",
                                 fontSize = 12.sp,
+                            )
+                        }
+                        if (!overwriteExistingConfig) {
+                            Text(
+                                "取消勾选将仅做增量追加，不改动手机现有多选组和当前路线",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
                             )
                         }
                     }
@@ -623,7 +642,7 @@ private fun CatCloudRootScreen(
                             onCheckedChange = { saveToBox = it },
                             enabled = !state.busy,
                         )
-                        Text("同时暂存到随身接力箱（传输端到端加密，7天有效，方便推给另一台电脑）", fontSize = 12.sp)
+                        Text("同时暂存到随身接力箱（端到端加密 7 天有效，方便再推给其他设备）", fontSize = 12.sp)
                     }
                 }
             },
@@ -634,8 +653,8 @@ private fun CatCloudRootScreen(
                 ) {
                     Text(
                         when {
-                            state.busy -> "导入中…"
-                            overwriteExistingConfig -> "覆盖同步导入"
+                            state.busy -> "同步导入中…"
+                            overwriteExistingConfig -> "完整对齐同步"
                             else -> "增量合并导入"
                         },
                     )

@@ -79,6 +79,7 @@ import type {
   SyncPreviewDto,
   SyncReceivedEvent,
   SyncSessionUpdatedEvent,
+  LanSyncFirewallStatusDto,
   ExportAgentDocOutcome,
   AgentBootstrapPromptDto,
   GithubIssueDraftDto,
@@ -686,6 +687,22 @@ export const catcloudApi = {
     if (isTauriEnv()) return tauriInvokeOrThrow<boolean>("cancel_sync_receive_session", { sessionId });
     const { previewApi } = await loadPreviewMock();
     return previewApi.cancelSyncReceiveSession(sessionId);
+  },
+
+  async getLanSyncFirewallStatus(): Promise<LanSyncFirewallStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<LanSyncFirewallStatusDto>("get_lan_sync_firewall_status");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getLanSyncFirewallStatus();
+  },
+
+  async allowLanSyncFirewall(): Promise<LanSyncFirewallStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<LanSyncFirewallStatusDto>("allow_lan_sync_firewall");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.allowLanSyncFirewall();
   },
 
   async previewSyncSource(params: {

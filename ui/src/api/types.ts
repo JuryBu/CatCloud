@@ -1067,7 +1067,15 @@ export interface SyncSessionUpdatedEvent {
   session_id: string;
   role: string;
   status: string;
-  message: string;
+  message: string | null;
+}
+
+export interface LanSyncFirewallStatusDto {
+  supported: boolean;
+  allowed: boolean;
+  rule_name: string;
+  exe_path: string | null;
+  detail: string | null;
 }
 
 export interface ExportAgentDocOutcome {

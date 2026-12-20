@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -19,6 +21,7 @@ import {
   Search,
   Server,
   ShieldAlert,
+  ShieldCheck,
   StopCircle,
   Upload,
   Wifi,
@@ -28,6 +31,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  type LanSyncFirewallStatusDto,
   type ShareBundlePreview,
   type SubscriptionUpdateMode,
   type SyncEncryptedFileExportDto,
@@ -159,6 +163,10 @@ export function ShareBundleModal({
   const [includeGroups, setIncludeGroups] = useState<boolean>(true);
   const [allowMultipleSend, setAllowMultipleSend] = useState<boolean>(false);
   const [sendCustomEndpoint, setSendCustomEndpoint] = useState<string>("");
+  const [showCustomizeExport, setShowCustomizeExport] = useState<boolean>(false);
+  const [firewallStatus, setFirewallStatus] = useState<LanSyncFirewallStatusDto | null>(null);
+  const [checkingFirewall, setCheckingFirewall] = useState<boolean>(false);
+  const [allowingFirewall, setAllowingFirewall] = useState<boolean>(false);
   const [startingSend, setStartingSend] = useState<boolean>(false);
   const [sendSession, setSendSession] = useState<SyncSendSessionDto | null>(null);
   const [sendSessionStatus, setSendSessionStatus] = useState<{
@@ -345,12 +353,19 @@ export function ShareBundleModal({
     setExportTransport(nextExportTransport);
     setImportTransport(nextImportTransport);
     setExportTab(defaultTab);
-    setPackName(defaultPackName?.trim() || dict.share.defaultPackName);
+    const isSyncQuickExport =
+      mode === "export" &&
+      (nextExportTransport === "lan_send" || nextExportTransport === "relay_file");
+    setPackName(
+      defaultPackName?.trim() ||
+        (isSyncQuickExport ? dict.sync.defaultSyncPackName : dict.share.defaultPackName)
+    );
     setPackDesc("");
     setExportSubFilter("all");
     setExportRegionFilter("all");
     setExportNodeSearch("");
     setExportError(null);
+    setShowCustomizeExport(false);
 
     setIncludeGroups(true);
     setAllowMultipleSend(false);
@@ -364,9 +379,6 @@ export function ShareBundleModal({
     const hasExplicitSelection =
       (Array.isArray(initialNodeIds) && initialNodeIds.length > 0) ||
       (Array.isArray(initialRelayIds) && initialRelayIds.length > 0);
-    const isSyncQuickExport =
-      mode === "export" &&
-      (nextExportTransport === "lan_send" || nextExportTransport === "relay_file");
 
     if (Array.isArray(initialNodeIds)) {
       for (const id of initialNodeIds) {
@@ -505,18 +517,19 @@ export function ShareBundleModal({
     const unsubUpdated = catcloudApi.subscribeSyncSessionUpdated((ev) => {
       if (!modalOpenRef.current || !ev) return;
       if (ev.session_id && ev.session_id === activeSendSessionRef.current) {
-        setSendSessionStatus({ status: ev.status, message: ev.message });
+        setSendSessionStatus({ status: ev.status, message: ev.message ?? "" });
         if (
           ev.status === "expired" ||
           ev.status === "destroyed" ||
           ev.status === "cancelled" ||
           ev.status === "closed" ||
+          ev.status === "write_failed" ||
           (ev.status === "completed" && !activeSendAllowMultiRef.current)
         ) {
           activeSendSessionRef.current = null;
         }
       } else if (ev.session_id && ev.session_id === activeReceiveSessionRef.current) {
-        setReceiveSessionStatus({ status: ev.status, message: ev.message });
+        setReceiveSessionStatus({ status: ev.status, message: ev.message ?? "" });
         if (
           ev.status === "expired" ||
           ev.status === "destroyed" ||
@@ -533,6 +546,52 @@ export function ShareBundleModal({
       unsubUpdated();
     };
   }, [open, applySyncPreviewState, dict.sync.receivedTitle]);
+
+  const needsLanFirewallCheck =
+    open &&
+    ((activeMode === "export" && exportTransport === "lan_send") ||
+      (activeMode === "import" && importTransport === "listen_qr"));
+
+  const refreshFirewallStatus = useCallback(async () => {
+    setCheckingFirewall(true);
+    try {
+      const st = await catcloudApi.getLanSyncFirewallStatus();
+      if (modalOpenRef.current) {
+        setFirewallStatus(st);
+      }
+    } catch {
+      /* non-fatal best-effort check */
+    } finally {
+      if (modalOpenRef.current) {
+        setCheckingFirewall(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!needsLanFirewallCheck) return;
+    void refreshFirewallStatus();
+  }, [needsLanFirewallCheck, refreshFirewallStatus]);
+
+  const handleAllowLanFirewall = async () => {
+    if (allowingFirewall) return;
+    setAllowingFirewall(true);
+    try {
+      const next = await catcloudApi.allowLanSyncFirewall();
+      if (modalOpenRef.current) {
+        setFirewallStatus(next);
+      }
+      if (next.allowed) {
+        appActions.showToast(dict.sync.firewallAllowedToast, "ok", 4000);
+      }
+    } catch (err) {
+      appActions.showToast(formatErrorMessage(err), "warn", 4500);
+    } finally {
+      if (modalOpenRef.current) {
+        setAllowingFirewall(false);
+      }
+    }
+  };
 
   const subNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -669,6 +728,18 @@ export function ShareBundleModal({
     }
     if (next !== "relay_file") {
       setRelayExportResult(null);
+    }
+    if (next === "lan_send" || next === "relay_file") {
+      setShowCustomizeExport(false);
+      if (selectedNodeIds.size === 0 && selectedRelayIds.size === 0) {
+        setSelectedNodeIds(new Set(nodes.map((n) => n.id)));
+        setSelectedRelayIds(new Set(relays.filter((r) => r.enabled).map((r) => r.id)));
+      }
+      if (!packName.trim() || packName.trim() === dict.share.defaultPackName) {
+        setPackName(dict.sync.defaultSyncPackName);
+      }
+    } else if (next === "zip" && packName.trim() === dict.sync.defaultSyncPackName) {
+      setPackName(dict.share.defaultPackName);
     }
     setExportError(null);
     setExportTransport(next);
@@ -1192,21 +1263,6 @@ export function ShareBundleModal({
               <button
                 type="button"
                 role="tab"
-                aria-selected={exportTransport === "zip"}
-                disabled={busy}
-                onClick={() => handleSwitchExportTransport("zip")}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  exportTransport === "zip"
-                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:text-[var(--text)]"
-                }`}
-              >
-                <FileArchive className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{dict.sync.modeZipExport}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={exportTransport === "lan_send"}
                 disabled={busy}
                 onClick={() => handleSwitchExportTransport("lan_send")}
@@ -1233,6 +1289,21 @@ export function ShareBundleModal({
               >
                 <KeyRound className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{dict.sync.modeRelayExport}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={exportTransport === "zip"}
+                disabled={busy}
+                onClick={() => handleSwitchExportTransport("zip")}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  exportTransport === "zip"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:text-[var(--text)]"
+                }`}
+              >
+                <FileArchive className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{dict.sync.modeZipExport}</span>
               </button>
             </div>
           ) : (
@@ -1328,17 +1399,24 @@ export function ShareBundleModal({
                         sendSessionStatus.status === "completed"
                           ? "bg-[var(--green-soft)] text-[var(--green)]"
                           : sendSessionStatus.status === "expired" ||
-                              sendSessionStatus.status === "destroyed"
+                              sendSessionStatus.status === "destroyed" ||
+                              sendSessionStatus.status === "write_failed"
                             ? "bg-[var(--red-soft)] text-[var(--red)]"
                             : "bg-[var(--amber-soft)] text-[var(--amber)]"
                       }`}
                     >
-                      <CheckCircle2 className="h-3 w-3" />
+                      {sendSessionStatus.status === "write_failed" ? (
+                        <AlertTriangle className="h-3 w-3" />
+                      ) : (
+                        <CheckCircle2 className="h-3 w-3" />
+                      )}
                       <span>
                         {sendSessionStatus.message ||
                           (sendSessionStatus.status === "completed"
                             ? dict.sync.statusCompleted
-                            : dict.sync.statusEnded)}
+                            : sendSessionStatus.status === "write_failed"
+                              ? dict.sync.statusWriteFailed
+                              : dict.sync.statusEnded)}
                       </span>
                     </span>
                   )}
@@ -1467,11 +1545,48 @@ export function ShareBundleModal({
                   </div>
                 </div>
 
-                {/* Firewall & TTL Hints */}
-                <div className="space-y-1.5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)]/50 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--amber)]">
-                  <p>{dict.sync.firewallHint}</p>
-                  <p className="text-[11px] opacity-90">{dict.sync.ttlHint}</p>
-                </div>
+                {/* Live Windows Firewall Status & TTL Hints */}
+                {firewallStatus?.supported ? (
+                  firewallStatus.allowed ? (
+                    <div className="space-y-1 rounded-xl border border-[var(--green)]/35 bg-[var(--green-soft)]/45 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--green)]">
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                        <span>{dict.sync.firewallAllowed}</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)]">{dict.sync.ttlHint}</p>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--amber)]/45 bg-[var(--amber-soft)]/55 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--amber)]">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5 font-medium">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{dict.sync.firewallBlocked}</span>
+                        </div>
+                        <p className="text-[11px] opacity-90">{dict.sync.ttlHint}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={allowingFirewall}
+                        onClick={() => void handleAllowLanFirewall()}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
+                      >
+                        {allowingFirewall ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="h-3 w-3" />
+                        )}
+                        <span>
+                          {allowingFirewall ? dict.sync.firewallAllowing : dict.sync.firewallAllowBtn}
+                        </span>
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <div className="space-y-1.5 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)]/50 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--amber)]">
+                    <p>{dict.sync.firewallHint}</p>
+                    <p className="text-[11px] opacity-90">{dict.sync.ttlHint}</p>
+                  </div>
+                )}
               </div>
             ) : exportTransport === "relay_file" && relayExportResult ? (
               /* ======================== ENCRYPTED RELAY KEY QR VIEW ======================== */
@@ -1548,12 +1663,147 @@ export function ShareBundleModal({
             ) : (
               /* ======================== SHARED EXPORT SELECTION VIEW ======================== */
               <>
-                {/* Warm Amber Privacy Notice */}
-                <div className="flex items-start gap-2.5 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)]/70 px-3.5 py-2.5 text-xs text-[var(--amber)]">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                  <p className="leading-relaxed">{dict.share.privacyWarn}</p>
-                </div>
+                {isSyncExportTab ? (
+                  /* Clean One-Click Device Sync Overview Card (separates personal device mirror from friend sharing) */
+                  <div className="space-y-3 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/25 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text)]">
+                          <QrCode className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                          <span>{dict.sync.deviceSyncOverviewTitle}</span>
+                        </div>
+                        <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                          {dict.sync.deviceSyncOverviewPromise}
+                        </p>
+                      </div>
+                    </div>
 
+                    {/* At-a-glance Counters */}
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="rounded-xl border border-[var(--line)] bg-[var(--card)]/90 px-2.5 py-2">
+                        <div className="cc-mono text-base font-bold text-[var(--accent)]">
+                          {selectedNodeIds.size}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          {dict.share.selectNodesTab}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-[var(--line)] bg-[var(--card)]/90 px-2.5 py-2">
+                        <div className="cc-mono text-base font-bold text-[var(--accent)]">
+                          {includeGroups ? groups.length : 0}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          {dict.sync.groupsTabBadge}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-[var(--line)] bg-[var(--card)]/90 px-2.5 py-2">
+                        <div className="cc-mono text-base font-bold text-[var(--accent)]">
+                          {selectedRelayIds.size}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          {dict.share.selectRelaysTab}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Explicit Group Name Pills so users know all groups stay separate */}
+                    {includeGroups && groups.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          {dict.sync.deviceSyncGroupsKept}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {groups.slice(0, 6).map((g) => (
+                            <span
+                              key={g.id}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)]"
+                            >
+                              <Layers className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                              <span className="max-w-[160px] truncate">{g.name}</span>
+                              {g.member_node_ids.length > 0 && (
+                                <span className="cc-mono text-[10px] text-[var(--muted)]">
+                                  ({g.member_node_ids.length})
+                                </span>
+                              )}
+                            </span>
+                          ))}
+                          {groups.length > 6 && (
+                            <span className="inline-flex items-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
+                              +{groups.length - 6}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Windows Firewall Pre-Check Strip for LAN Sync */}
+                    {exportTransport === "lan_send" &&
+                      (checkingFirewall && !firewallStatus ? (
+                        <div className="flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)]/80 px-3 py-2 text-[11px] text-[var(--muted)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                          <span>{dict.sync.firewallChecking}</span>
+                        </div>
+                      ) : firewallStatus?.supported ? (
+                        firewallStatus.allowed ? (
+                          <div className="flex items-center gap-2 rounded-xl border border-[var(--green)]/35 bg-[var(--green-soft)]/50 px-3 py-2 text-[11px] font-medium text-[var(--green)]">
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span>{dict.sync.firewallAllowed}</span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--amber)]/45 bg-[var(--amber-soft)]/60 px-3 py-2 text-[11px] text-[var(--amber)]">
+                            <div className="flex min-w-0 items-center gap-1.5 font-medium">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span className="break-words">{dict.sync.firewallBlocked}</span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={allowingFirewall}
+                              onClick={() => void handleAllowLanFirewall()}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
+                            >
+                              {allowingFirewall ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="h-3 w-3" />
+                              )}
+                              <span>
+                                {allowingFirewall
+                                  ? dict.sync.firewallAllowing
+                                  : dict.sync.firewallAllowBtn}
+                              </span>
+                            </button>
+                          </div>
+                        )
+                      ) : null)}
+
+                    {/* Collapsible Toggle for Optional Fine-Grained Selection */}
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomizeExport((v) => !v)}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--accent)] transition-opacity hover:opacity-80"
+                    >
+                      {showCustomizeExport ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {showCustomizeExport
+                          ? dict.sync.deviceSyncHideCustomize
+                          : dict.sync.deviceSyncCustomizeToggle}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  /* Warm Amber Privacy Notice (shown only when packing a .zip bundle to share with friends) */
+                  <div className="flex items-start gap-2.5 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)]/70 px-3.5 py-2.5 text-xs text-[var(--amber)]">
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                    <p className="leading-relaxed">{dict.share.privacyWarn}</p>
+                  </div>
+                )}
+
+                {(!isSyncExportTab || showCustomizeExport) && (
+                  <>
                 {/* Pack Name & Optional Description */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
                   <label className="block text-[11px] font-medium text-[var(--text-secondary)] sm:col-span-5">
@@ -1870,6 +2120,8 @@ export function ShareBundleModal({
                       </div>
                     )}
                   </div>
+                )}
+                  </>
                 )}
 
                 {/* Sync-Specific Compact Options Card */}

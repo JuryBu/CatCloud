@@ -9,7 +9,11 @@ import io.github.jurybu.catcloud.engine.ThroughputResult
 import io.github.jurybu.catcloud.sync.LanSyncClient
 import io.github.jurybu.catcloud.sync.ParsedSyncUri
 import io.github.jurybu.catcloud.sync.PublicOnlyDns
+import io.github.jurybu.catcloud.sync.SyncDiagnosticException
+import io.github.jurybu.catcloud.sync.SyncDiagnostics
+import io.github.jurybu.catcloud.sync.SyncPullStage
 import io.github.jurybu.catcloud.sync.SyncRole
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -501,6 +505,57 @@ class LanSyncClientSecurityTest {
             }
         }
         return TinyLanPushServer(ss, exec, running)
+    }
+
+    @Test
+    fun syncDiagnosticsNeverRendersNullRedactsSecretsAndPropagatesCancellation() {
+        // 1. Null-message EOFException / NullPointerException never outputs bare "null"
+        val nullEof = SyncDiagnosticException(
+            stage = SyncPullStage.BUNDLE_READ,
+            attemptId = "a1b2c3d4",
+            userMessage = "局域网传输连接异常中断（EOFException）",
+            detailMeta = "http=200 declared=36226 read=16384",
+            cause = java.io.EOFException(),
+        )
+        val toast1 = SyncDiagnostics.formatUserFacingMessage(nullEof, "拉取同步失败")
+        assertTrue(toast1.contains("读取加密同步包"))
+        assertTrue(toast1.contains("a1b2c3d4"))
+        assertFalse(toast1.lowercase().contains("null"))
+
+        val rawNullNpe = NullPointerException()
+        val toast2 = SyncDiagnostics.formatUserFacingMessage(rawNullNpe, "拉取同步失败")
+        assertTrue(toast2.contains("NullPointerException"))
+        assertFalse(toast2.lowercase().contains(": null"))
+        assertFalse(toast2.endsWith("null"))
+
+        // 2. Credential-bearing YAML/URI exception messages are redacted in both toast and sanitized log
+        val secretErr = IllegalArgumentException("failed near vless://secret-uuid-999@203.0.113.9:443?password=mySecretPass#node")
+        val logLine = SyncDiagnostics.formatSanitizedLogLine("pull_uri", secretErr)
+        assertTrue(logLine.contains("op=pull_uri"))
+        assertTrue(logLine.contains("redacted("))
+        assertTrue(logLine.contains("frames=["))
+        assertFalse(logLine.contains("secret-uuid-999"))
+        assertFalse(logLine.contains("mySecretPass"))
+        val secretToast = SyncDiagnostics.formatUserFacingMessage(secretErr, "拉取同步失败")
+        assertFalse(secretToast.contains("secret-uuid-999"))
+        assertFalse(secretToast.contains("mySecretPass"))
+
+        // 3. CancellationException must propagate from LanSyncClient without being swallowed
+        val cancelClient = LanSyncClient(
+            raceClient = OkHttpClient.Builder()
+                .addInterceptor { throw CancellationException("caller cancelled") }
+                .build(),
+        )
+        val parsed = ParsedSyncUri(
+            role = SyncRole.PULL,
+            keyBytes = ByteArray(32) { 7 },
+            sid = "0123456789abcdef",
+            hosts = listOf("127.0.0.1"),
+            port = 28999,
+        )
+        assertThrows<CancellationException>("CancellationException must not be wrapped or swallowed") {
+            runBlocking { cancelClient.pullBySyncUri(parsed) }
+        }
     }
 
     private inline fun <reified T : Throwable> assertThrows(msg: String, block: () -> Unit) {

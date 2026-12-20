@@ -1956,3 +1956,433 @@ pub async fn apply_sync_import(
     })
 }
 
+const LAN_SYNC_FIREWALL_RULE_NAME: &str = "CatCloud LAN Sync";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanSyncFirewallStatusDto {
+    pub supported: bool,
+    pub allowed: bool,
+    pub rule_name: String,
+    pub exe_path: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[cfg(windows)]
+mod lan_firewall_win {
+    use super::{LAN_SYNC_FIREWALL_RULE_NAME, LanSyncFirewallStatusDto};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+        GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumValueW,
+        RegOpenKeyExW,
+    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const FIREWALL_RULES_SUBKEY: &str =
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn normalize_win_path_for_cmp(raw: &str) -> String {
+        let mut s = raw.trim().trim_matches('"').replace('/', "\\");
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s.to_ascii_lowercase()
+    }
+
+    fn resolve_current_exe_clean() -> Result<PathBuf, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前 CatCloud 程序路径：{e}"))?;
+        let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let s = canon.to_string_lossy();
+        let cleaned = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let p = PathBuf::from(cleaned);
+        if !p.is_file() {
+            return Err(format!("当前可执行文件不存在：{}", p.display()));
+        }
+        let path_str = p.to_string_lossy();
+        if path_str.contains('"') || path_str.contains('\r') || path_str.contains('\n') {
+            return Err("当前可执行文件路径包含非法字符，拒绝写入防火墙规则".to_string());
+        }
+        Ok(p)
+    }
+
+    fn parse_firewall_rule_value(val: &str, target_exe_lower: &str) -> (bool, bool) {
+        let mut action = "";
+        let mut active = "";
+        let mut dir = "";
+        let mut protocol: Option<&str> = None;
+        let mut app = "";
+        let mut name = "";
+        let mut profiles: Vec<&str> = Vec::new();
+
+        for part in val.split('|') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.eq_ignore_ascii_case("Action") {
+                    action = v;
+                } else if k.eq_ignore_ascii_case("Active") {
+                    active = v;
+                } else if k.eq_ignore_ascii_case("Dir") {
+                    dir = v;
+                } else if k.eq_ignore_ascii_case("Protocol") {
+                    protocol = Some(v);
+                } else if k.eq_ignore_ascii_case("App") {
+                    app = v;
+                } else if k.eq_ignore_ascii_case("Name") {
+                    name = v;
+                } else if k.eq_ignore_ascii_case("Profile") {
+                    profiles.push(v);
+                }
+            }
+        }
+
+        let is_named_rule = name.eq_ignore_ascii_case(LAN_SYNC_FIREWALL_RULE_NAME);
+        let app_matches = !app.is_empty() && normalize_win_path_for_cmp(app) == target_exe_lower;
+        let proto_ok = protocol.is_none() || protocol == Some("6");
+        let profile_ok = profiles.is_empty()
+            || (profiles.iter().any(|p| p.eq_ignore_ascii_case("Public"))
+                && profiles.iter().any(|p| p.eq_ignore_ascii_case("Private")));
+
+        let allows_lan_tcp = action.eq_ignore_ascii_case("Allow")
+            && active.eq_ignore_ascii_case("TRUE")
+            && dir.eq_ignore_ascii_case("In")
+            && proto_ok
+            && app_matches
+            && profile_ok;
+
+        (allows_lan_tcp, is_named_rule)
+    }
+
+    fn inspect_registry_rules(target_exe: &Path) -> Result<(bool, bool), String> {
+        let target_lower = normalize_win_path_for_cmp(&target_exe.to_string_lossy());
+        let subkey_w = to_wide_null(FIREWALL_RULES_SUBKEY);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("读取 Windows 防火墙规则注册表失败（错误码 {rc}）"));
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let mut allowed = false;
+        let mut named_rule_exists = false;
+        let mut index: u32 = 0;
+        let mut name_buf: Vec<u16> = vec![0u16; 256];
+        let mut data_buf: Vec<u8> = vec![0u8; 4096];
+
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut val_type: u32 = 0;
+            let status = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_MORE_DATA {
+                if name_len as usize >= name_buf.len() {
+                    name_buf.resize(name_len as usize + 64, 0);
+                }
+                if data_len as usize >= data_buf.len() {
+                    data_buf.resize(data_len as usize + 1024, 0);
+                }
+                continue;
+            }
+            index += 1;
+            if status != ERROR_SUCCESS {
+                continue;
+            }
+            if (val_type == REG_SZ || val_type == REG_EXPAND_SZ) && data_len >= 2 {
+                let u16_count = (data_len as usize) / 2;
+                let mut wide = Vec::with_capacity(u16_count);
+                for chunk in data_buf[..u16_count * 2].chunks_exact(2) {
+                    let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if v == 0 {
+                        break;
+                    }
+                    wide.push(v);
+                }
+                let val_str = String::from_utf16_lossy(&wide);
+                let (allows, is_named) = parse_firewall_rule_value(&val_str, &target_lower);
+                if allows {
+                    allowed = true;
+                }
+                if is_named {
+                    named_rule_exists = true;
+                }
+            }
+        }
+        Ok((allowed, named_rule_exists))
+    }
+
+    pub fn query_status() -> LanSyncFirewallStatusDto {
+        let exe = match resolve_current_exe_clean() {
+            Ok(p) => p,
+            Err(err) => {
+                return LanSyncFirewallStatusDto {
+                    supported: true,
+                    allowed: false,
+                    rule_name: LAN_SYNC_FIREWALL_RULE_NAME.to_string(),
+                    exe_path: None,
+                    detail: Some(err),
+                };
+            }
+        };
+        let exe_display = exe.to_string_lossy().to_string();
+        match inspect_registry_rules(&exe) {
+            Ok((allowed, _)) => LanSyncFirewallStatusDto {
+                supported: true,
+                allowed,
+                rule_name: LAN_SYNC_FIREWALL_RULE_NAME.to_string(),
+                exe_path: Some(exe_display),
+                detail: None,
+            },
+            Err(err) => LanSyncFirewallStatusDto {
+                supported: true,
+                allowed: false,
+                rule_name: LAN_SYNC_FIREWALL_RULE_NAME.to_string(),
+                exe_path: Some(exe_display),
+                detail: Some(err),
+            },
+        }
+    }
+
+    fn resolve_netsh_path() -> PathBuf {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        sys_root.join("System32").join("netsh.exe")
+    }
+
+    fn build_netsh_args(exe_path: &Path, update_existing: bool) -> String {
+        let exe_str = exe_path.to_string_lossy();
+        if update_existing {
+            format!(
+                "advfirewall firewall set rule name=\"{LAN_SYNC_FIREWALL_RULE_NAME}\" new program=\"{exe_str}\" dir=in action=allow remoteip=localsubnet profile=any enable=yes"
+            )
+        } else {
+            format!(
+                "advfirewall firewall add rule name=\"{LAN_SYNC_FIREWALL_RULE_NAME}\" dir=in action=allow protocol=TCP remoteip=localsubnet profile=any program=\"{exe_str}\""
+            )
+        }
+    }
+
+    fn run_netsh_elevated(netsh_exe: &Path, args_line: &str) -> Result<Option<u32>, String> {
+        let verb_w = to_wide_null("runas");
+        let file_w = to_wide_null(&netsh_exe.to_string_lossy());
+        let params_w = to_wide_null(args_line);
+        let dir_w = to_wide_null(
+            &netsh_exe
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| r"C:\Windows\System32".to_string()),
+        );
+
+        unsafe {
+            let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+            sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            sei.lpVerb = verb_w.as_ptr();
+            sei.lpFile = file_w.as_ptr();
+            sei.lpParameters = params_w.as_ptr();
+            sei.lpDirectory = dir_w.as_ptr();
+            sei.nShow = SW_HIDE;
+
+            if ShellExecuteExW(&mut sei) == 0 {
+                let err = GetLastError();
+                if err == ERROR_CANCELLED {
+                    return Ok(None);
+                }
+                return Err(format!("拉起防火墙授权失败（Win32 错误码 {err}）"));
+            }
+            if sei.hProcess.is_null() {
+                return Err("系统未返回防火墙配置进程句柄".to_string());
+            }
+            let proc_guard = HandleGuard(sei.hProcess);
+            let wait = WaitForSingleObject(proc_guard.0, 15_000);
+            if wait == WAIT_TIMEOUT {
+                return Err("配置 Windows 防火墙规则超时".to_string());
+            }
+            if wait != WAIT_OBJECT_0 {
+                let err = GetLastError();
+                return Err(format!("等待防火墙配置完成失败（Win32 错误码 {err}）"));
+            }
+            let mut code: u32 = 1;
+            if GetExitCodeProcess(proc_guard.0, &mut code) == 0 {
+                let err = GetLastError();
+                return Err(format!("读取防火墙配置结果失败（Win32 错误码 {err}）"));
+            }
+            Ok(Some(code))
+        }
+    }
+
+    pub fn ensure_allowed() -> Result<LanSyncFirewallStatusDto, String> {
+        let exe = resolve_current_exe_clean()?;
+        let (already_allowed, named_exists) = inspect_registry_rules(&exe).unwrap_or((false, false));
+        if already_allowed {
+            return Ok(query_status());
+        }
+
+        let netsh = resolve_netsh_path();
+        let is_elevated = catcloud_core::platform::default_platform()
+            .capabilities()
+            .is_elevated;
+
+        if is_elevated {
+            let exe_arg = format!("program={}", exe.to_string_lossy());
+            let name_arg = format!("name={LAN_SYNC_FIREWALL_RULE_NAME}");
+            if named_exists {
+                let _ = Command::new(&netsh)
+                    .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            let out = Command::new(&netsh)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &name_arg,
+                    "dir=in",
+                    "action=allow",
+                    "protocol=TCP",
+                    "remoteip=localsubnet",
+                    "profile=any",
+                    &exe_arg,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("执行 netsh 配置防火墙失败：{e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "写入 Windows 防火墙规则失败（退出码 {:?}）",
+                    out.status.code()
+                ));
+            }
+        } else {
+            let args_line = build_netsh_args(&exe, named_exists);
+            match run_netsh_elevated(&netsh, &args_line)? {
+                None => return Err("已取消系统管理员授权，未修改 Windows 防火墙规则".to_string()),
+                Some(0) => {}
+                Some(code) => {
+                    return Err(format!(
+                        "配置 Windows 防火墙规则未成功（netsh 退出码 {code}）"
+                    ));
+                }
+            }
+        }
+
+        let refreshed = query_status();
+        if !refreshed.allowed {
+            return Err("防火墙命令已执行但未检测到生效规则，请检查系统安全软件策略".to_string());
+        }
+        Ok(refreshed)
+    }
+}
+
+#[tauri::command]
+pub async fn get_lan_sync_firewall_status() -> Result<LanSyncFirewallStatusDto, String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(lan_firewall_win::query_status)
+            .await
+            .map_err(|e| format!("检测 Windows 防火墙状态失败：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(LanSyncFirewallStatusDto {
+            supported: false,
+            allowed: true,
+            rule_name: LAN_SYNC_FIREWALL_RULE_NAME.to_string(),
+            exe_path: None,
+            detail: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn allow_lan_sync_firewall(
+    state: State<'_, AppState>,
+) -> Result<LanSyncFirewallStatusDto, String> {
+    #[cfg(windows)]
+    {
+        let status = tokio::task::spawn_blocking(lan_firewall_win::ensure_allowed)
+            .await
+            .map_err(|e| format!("配置 Windows 防火墙规则失败：{e}"))??;
+        state.log_app_event(
+            "info",
+            "跨设备同步",
+            "已放行 Windows 局域网同步入站防火墙规则（仅限本地子网 TCP）",
+        );
+        Ok(status)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Ok(LanSyncFirewallStatusDto {
+            supported: false,
+            allowed: true,
+            rule_name: LAN_SYNC_FIREWALL_RULE_NAME.to_string(),
+            exe_path: None,
+            detail: None,
+        })
+    }
+}
+

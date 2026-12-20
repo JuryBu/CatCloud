@@ -8,7 +8,7 @@ use catcloud_core::sync::{
     LanSyncServerOptions, render_qr_svg,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -193,6 +193,7 @@ impl LanSyncManager {
 
         let mgr = Arc::clone(self);
         let sid_for_task = dto.session_id.clone();
+        let payload_bytes_for_log = dto.payload_bytes;
         tauri::async_runtime::spawn(async move {
             let reason = loop {
                 let current = close_reason_rx.borrow().clone();
@@ -205,13 +206,50 @@ impl LanSyncManager {
                 }
             };
             mgr.clear_send_slot_if_matches(&sid_for_task);
+            let sid_short: String = sid_for_task.chars().take(8).collect();
+            let (log_level, log_msg, ui_msg) = match reason.as_str() {
+                "completed" => (
+                    "info",
+                    format!(
+                        "局域网发送会话已完成并优雅关流（sid={}，载荷 {} 字节）",
+                        sid_short, payload_bytes_for_log
+                    ),
+                    None,
+                ),
+                "write_failed" => (
+                    "warn",
+                    format!(
+                        "局域网发送会话写流中断（sid={}，载荷 {} 字节），已关闭一次性通道",
+                        sid_short, payload_bytes_for_log
+                    ),
+                    Some("发送写流中断，请重新生成同步二维码后重试".to_string()),
+                ),
+                "destroyed" => (
+                    "warn",
+                    format!("局域网发送会话触发鉴权保护已销毁（sid={}）", sid_short),
+                    Some("连续校验失败，会话已保护性销毁".to_string()),
+                ),
+                "expired" => (
+                    "info",
+                    format!("局域网发送会话已超时关闭（sid={}）", sid_short),
+                    None,
+                ),
+                other => (
+                    "info",
+                    format!("局域网发送会话已结束（sid={}，状态={}）", sid_short, other),
+                    None,
+                ),
+            };
+            if let Some(app_state) = app.try_state::<crate::commands::AppState>() {
+                app_state.log_app_event(log_level, "跨设备同步", &log_msg);
+            }
             let _ = app.emit(
                 EVENT_SYNC_SESSION_UPDATED,
                 SyncSessionEventPayload {
                     session_id: sid_for_task,
                     role: "pull".to_string(),
                     status: reason,
-                    message: None,
+                    message: ui_msg,
                 },
             );
         });
@@ -343,6 +381,14 @@ impl LanSyncManager {
                     }
                 };
                 mgr.clear_receive_slot_if_matches(&sid_for_task);
+                let sid_short: String = sid_for_task.chars().take(8).collect();
+                if let Some(app_state) = app.try_state::<crate::commands::AppState>() {
+                    app_state.log_app_event(
+                        if reason == "destroyed" { "warn" } else { "info" },
+                        "跨设备同步",
+                        &format!("局域网接收监听已结束（sid={}，状态={}）", sid_short, reason),
+                    );
+                }
                 let _ = app.emit(
                     EVENT_SYNC_SESSION_UPDATED,
                     SyncSessionEventPayload {

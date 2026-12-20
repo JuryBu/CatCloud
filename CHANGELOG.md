@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.23] - 2026-12-20
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.23-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.23-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.23-windows-arm64-setup.exe` 或 `CatCloud-0.3.23-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.23-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.23-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 跨设备同步体验重塑、Windows 局域网防火墙自动放行与优雅写流诊断闭环
+- **总览一键直达与「同步我的设备 / 分享给朋友」体验分家**：
+  - 总览主操作栏新增「同步到手机」直达入口；多端同步弹窗将「同步我的设备（扫码 / 6位码）」「离线加密包 (.ccsync)」与「打包 .zip 分享给朋友」清晰区分。
+  - 设备同步视图默认一键全量勾选并展示清晰的同步概览卡片（直接列出即将独立保留的各智能多选组名称、节点数与已启用提速中转，明确注明绝不改动手机壁纸、主题与分应用），默认折叠 300+ 条节点复选框列表，按需点「微调同步范围」才展开。
+- **Windows 局域网同步防火墙自动放行与实时自检**：
+  - 新增 Windows 防火墙本地子网入站规则只读实时检测与「一键放行局域网同步」按钮（严格仅放行当前 `CatCloud.exe` 的 `LocalSubnet` TCP 入站，绝不改动网络类型）；NSIS 安装程序同步内置静默放行与卸载清理钩子。
+- **局域网同步优雅半关闭写流与终态日志闭环**：
+  - 修复局域网发送加密包时忽略底层 socket 写错误且未优雅半关闭写端的问题：写出响应后显式 `flush` + `shutdown` 发送 FIN 冲刷完 TCP 缓冲，区分 `completed` 与 `write_failed` 终态，并将脱敏会话终态与字节数写入运行日志。
+
 ## [0.3.22] - 2026-12-20
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

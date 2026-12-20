@@ -8,6 +8,8 @@ import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.Reader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -392,7 +394,18 @@ object ShareBundleCodec {
         return baos.toByteArray() to manifest
     }
 
-    fun previewShareBundleZip(bytes: ByteArray): ShareBundlePreview {
+    private fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+        if (!has(key) || isNull(key)) return fallback
+        val value = opt(key)
+        if (value == null || value === JSONObject.NULL) return fallback
+        val text = value.toString()
+        return if (text == "null" && value !is String) fallback else text
+    }
+
+    fun previewShareBundleZip(
+        bytes: ByteArray,
+        onStage: ((String) -> Unit)? = null,
+    ): ShareBundlePreview {
         require(bytes.isNotEmpty()) { "分享包内容为空" }
         if (bytes.size > MAX_ZIP_FILE_BYTES) {
             throw SecurityException("分享包体积超过安全上限 (${bytes.size} > $MAX_ZIP_FILE_BYTES)")
@@ -400,7 +413,10 @@ object ShareBundleCodec {
 
         // Scan Central Directory first to detect Unix symlinks and excessive entry counts
         // without ever extracting to disk.
+        onStage?.invoke("ZIP_CENTRAL")
         scanCentralDirectoryForSecurity(bytes)
+
+        onStage?.invoke("ZIP_LOCAL")
 
         var totalUncompressed = 0
         var entryCount = 0
@@ -488,25 +504,26 @@ object ShareBundleCodec {
             }
         }
 
+        onStage?.invoke("MANIFEST")
         val rawManifest = manifestBytes ?: throw IllegalArgumentException("分享包缺少必需的 manifest.json")
         val manifestObj = JSONObject(rawManifest.toString(Charsets.UTF_8))
-        val schema = manifestObj.optString("schema", "").trim()
+        val schema = manifestObj.optCleanString("schema", "").trim()
         if (schema != SHARE_BUNDLE_SCHEMA) {
             throw IllegalArgumentException("不支持的分享包 schema「$schema」")
         }
         val manifest = ShareBundleManifest(
             schema = schema,
-            name = manifestObj.optString("name", "CatCloud Bundle"),
-            createdAt = manifestObj.optString("created_at", ""),
+            name = manifestObj.optCleanString("name", "CatCloud Bundle").trim().ifEmpty { "CatCloud Bundle" },
+            createdAt = manifestObj.optCleanString("created_at", "").trim(),
             nodeCount = manifestObj.optInt("node_count", 0),
             relayCount = manifestObj.optInt("relay_count", 0),
-            description = manifestObj.optString("description", "").takeIf { it.isNotBlank() },
-            sanitizedNotice = manifestObj.optString("sanitized_notice", ""),
+            description = manifestObj.optCleanString("description", "").trim().takeIf { it.isNotBlank() },
+            sanitizedNotice = manifestObj.optCleanString("sanitized_notice", "").trim(),
         )
 
         val rawNodes = if (nodesBytes != null) {
             val text = nodesBytes!!.toString(Charsets.UTF_8).trim()
-            if (text.isEmpty()) emptyList() else parseClashYamlNodes(text, "share_bundle").also {
+            if (text.isEmpty()) emptyList() else parseClashYamlNodes(text, "share_bundle", onStage).also {
                 if (it.size > MAX_SHARE_NODES) {
                     throw IllegalArgumentException("分享包内节点数量超过上限 (${it.size} > $MAX_SHARE_NODES)")
                 }
@@ -515,6 +532,7 @@ object ShareBundleCodec {
             emptyList()
         }
 
+        onStage?.invoke("RELAY")
         val relays = if (relaysBytes != null) {
             val text = relaysBytes!!.toString(Charsets.UTF_8).trim()
             if (text.isEmpty()) emptyList() else parseMmRelayJson(text)
@@ -522,6 +540,7 @@ object ShareBundleCodec {
             emptyList()
         }
 
+        onStage?.invoke("GROUP")
         val groupsDoc = if (groupsBytes != null) {
             val text = groupsBytes!!.toString(Charsets.UTF_8).trim()
             if (text.isEmpty()) null else parseGroupsJson(text)
@@ -529,6 +548,7 @@ object ShareBundleCodec {
             null
         }
 
+        onStage?.invoke("META")
         val rawNodeMetaBundle = if (nodeMetaBytes != null) {
             val text = nodeMetaBytes!!.toString(Charsets.UTF_8).trim()
             if (text.isEmpty()) null else parseNodeMetaJson(text)
@@ -536,6 +556,7 @@ object ShareBundleCodec {
             null
         }
 
+        onStage?.invoke("PREFS")
         val syncPrefsBundle = if (syncPrefsBytes != null) {
             val text = syncPrefsBytes!!.toString(Charsets.UTF_8).trim()
             if (text.isEmpty()) null else parseSyncPrefsJson(text)
@@ -543,6 +564,7 @@ object ShareBundleCodec {
             null
         }
 
+        onStage?.invoke("ATTACH")
         val attachResult = if (rawNodeMetaBundle != null && rawNodeMetaBundle.entries.isNotEmpty()) {
             attachPreviewNodeMeta(rawNodes, rawNodeMetaBundle, warnings)
         } else {
@@ -1846,32 +1868,34 @@ object ShareBundleCodec {
 
     fun parseMmRelayJson(raw: String): List<PreAccelRelayRecord> {
         val root = JSONObject(raw.trim())
-        val schema = root.optString("schema", "").trim()
+        val schema = root.optCleanString("schema", "").trim()
         require(schema == MMRELAY_SCHEMA_V1) { "不支持的 mmrelay schema: $schema" }
-        val role = root.optString("role", "").trim()
+        val role = root.optCleanString("role", "").trim()
         require(role.isEmpty() || role == MMRELAY_ROLE) { "不支持的 mmrelay role: $role" }
 
         val arr = root.optJSONArray("relays") ?: return emptyList()
         val out = ArrayList<PreAccelRelayRecord>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val server = obj.optString("server", "").trim()
+            val server = obj.optCleanString("server", "").trim()
             val port = obj.optInt("port", 443)
-            val proto = obj.optString("protocol", "anytls").trim()
-            val password = obj.optString("password", "").trim()
+            val proto = obj.optCleanString("protocol", "anytls").trim()
+            val password = obj.optCleanString("password", "").trim()
             if (server.isEmpty() || port !in 1..65535 || password.isEmpty()) continue
-            val id = obj.optString("id", "").trim()
+            val id = obj.optCleanString("id", "").trim()
                 .ifEmpty { "relay-" + UUID.randomUUID().toString().replace("-", "").take(12) }
-            val sni = obj.optString("sni", obj.optString("servername", ""))
-                .takeIf { it.isNotBlank() && it != "null" }
-            val expires = obj.optString("expires_at", "")
-                .takeIf { it.isNotBlank() && it != "null" }
+            val sni = obj.optCleanString("sni", obj.optCleanString("servername", ""))
+                .trim()
+                .takeIf { it.isNotBlank() }
+            val expires = obj.optCleanString("expires_at", "")
+                .trim()
+                .takeIf { it.isNotBlank() }
             out.add(
                 PreAccelRelayRecord(
                     id = id,
-                    name = obj.optString("name", server).trim().ifEmpty { server },
-                    provider = obj.optString("provider", "").trim(),
-                    region = obj.optString("region", "").trim(),
+                    name = obj.optCleanString("name", server).trim().ifEmpty { server },
+                    provider = obj.optCleanString("provider", "").trim(),
+                    region = obj.optCleanString("region", "").trim(),
                     server = server,
                     port = port,
                     protocol = NodeFingerprint.normalizeRelayProtocol(proto),
@@ -1920,27 +1944,69 @@ object ShareBundleCodec {
         return emptyList()
     }
 
+    /**
+     * Guards SnakeYAML `StreamReader.update()` against splitting a UTF-16 surrogate pair
+     * (e.g. non-BMP flag/emoji characters such as 🇨🇳/🇹🇼/🇭🇰) across its fixed 1024-char
+     * read chunk boundary. Without this guard, SnakeYAML 2.3 attempts `stream.read(buffer, 1024, 1)`
+     * when `buffer[1023]` is a high surrogate, causing AOSP `StringReader` to throw a no-message
+     * `IndexOutOfBoundsException()` (`message == null`).
+     */
+    private class SurrogateSafeStringReader(private val text: String) : Reader() {
+        private var pos = 0
+        private var closed = false
+
+        override fun read(cbuf: CharArray, off: Int, len: Int): Int {
+            if (closed) throw IOException("Stream closed")
+            if (off < 0 || len < 0 || off + len > cbuf.size) {
+                throw IndexOutOfBoundsException("off=$off len=$len size=${cbuf.size}")
+            }
+            if (len == 0) return 0
+            if (pos >= text.length) return -1
+
+            var count = minOf(len, text.length - pos)
+            while (count > 1 && Character.isHighSurrogate(text[pos + count - 1])) {
+                count -= 1
+            }
+            text.toCharArray(cbuf, off, pos, pos + count)
+            pos += count
+            return count
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
-    fun parseClashYamlNodes(yamlText: String, subId: String): List<ProxyNodeRecord> {
+    fun parseClashYamlNodes(
+        yamlText: String,
+        subId: String,
+        onStage: ((String) -> Unit)? = null,
+    ): List<ProxyNodeRecord> {
+        onStage?.invoke("YAML_INIT")
         val loaderOpts = LoaderOptions().apply {
             setCodePointLimit(MAX_ZIP_UNCOMPRESSED_BYTES)
             setMaxAliasesForCollections(50)
             isAllowDuplicateKeys = true
         }
         val yaml = Yaml(SafeConstructor(loaderOpts))
-        val doc = yaml.load<Any>(yamlText) as? Map<*, *> ?: return emptyList()
+        onStage?.invoke("YAML_LOAD")
+        val doc = SurrogateSafeStringReader(yamlText).use { reader ->
+            yaml.load<Any>(reader)
+        } as? Map<*, *> ?: return emptyList()
         val proxies = (doc["proxies"] as? List<*>) ?: (doc["Proxy"] as? List<*>) ?: return emptyList()
+        onStage?.invoke("NODE_CONVERT")
         val result = ArrayList<ProxyNodeRecord>(proxies.size)
         for ((idx, item) in proxies.withIndex()) {
             val map = item as? Map<*, *> ?: continue
             val jsonObj = mapToJsonObject(map)
             val proto = NodeFingerprint.normalizeProtocol(
-                jsonObj.optString("type", jsonObj.optString("protocol", ""))
+                jsonObj.optCleanString("type", jsonObj.optCleanString("protocol", ""))
             )
-            val server = jsonObj.optString("server", "").trim()
+            val server = jsonObj.optCleanString("server", "").trim()
             val port = jsonObj.optInt("port", 0)
             if (proto.isEmpty() || server.isEmpty() || port !in 1..65535) continue
-            val name = jsonObj.optString("name", "").trim().ifEmpty { "Node-${idx + 1}" }
+            val name = jsonObj.optCleanString("name", "").trim().ifEmpty { "Node-${idx + 1}" }
             val fp = NodeFingerprint.computeNodeFingerprint(proto, server, port, jsonObj)
             result.add(
                 ProxyNodeRecord(
@@ -3277,7 +3343,9 @@ object ShareBundleCodec {
         null -> JSONObject.NULL
         is Map<*, *> -> mapToJsonObject(v)
         is List<*> -> JSONArray().apply { v.forEach { put(plainToJson(it)) } }
-        is Boolean, is Int, is Long, is Double, is Float, is String -> v
+        is Double -> if (v.isFinite()) v else JSONObject.NULL
+        is Float -> if (v.isFinite()) v else JSONObject.NULL
+        is Boolean, is Int, is Long, is String -> v
         else -> v.toString()
     }
 

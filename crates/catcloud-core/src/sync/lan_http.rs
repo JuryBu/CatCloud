@@ -823,7 +823,11 @@ async fn write_http_response(
     );
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body).await?;
-    stream.flush().await
+    stream.flush().await?;
+    // Gracefully half-close the write side (FIN) so peers finish draining the TCP buffer
+    // instead of hitting a premature RST when the one-shot server closes right after.
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 async fn write_json_error(
@@ -989,16 +993,31 @@ async fn handle_pin_exchange(
             }
             match seal_with_key(zip_bytes, &k_ephem, &state.sid) {
                 Ok(envelope) => {
-                    let _ = write_http_response(
+                    match write_http_response(
                         stream,
                         200,
                         "OK",
                         "application/octet-stream",
                         &envelope,
                     )
-                    .await;
-                    if !state.allow_multiple {
-                        state.trigger_shutdown_with_reason("completed");
+                    .await
+                    {
+                        Ok(()) => {
+                            if !state.allow_multiple {
+                                state.trigger_shutdown_with_reason("completed");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                sid_prefix = %state.sid.chars().take(8).collect::<String>(),
+                                bytes = envelope.len(),
+                                kind = ?err.kind(),
+                                "LAN sync PIN bundle response write failed"
+                            );
+                            if !state.allow_multiple {
+                                state.trigger_shutdown_with_reason("write_failed");
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -1072,9 +1091,24 @@ async fn handle_get_bundle(
 
     match seal_with_key(zip_bytes, &state.master_key, &state.sid) {
         Ok(envelope) => {
-            let _ = write_http_response(stream, 200, "OK", "application/octet-stream", &envelope).await;
-            if !state.allow_multiple {
-                state.trigger_shutdown_with_reason("completed");
+            match write_http_response(stream, 200, "OK", "application/octet-stream", &envelope).await
+            {
+                Ok(()) => {
+                    if !state.allow_multiple {
+                        state.trigger_shutdown_with_reason("completed");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        sid_prefix = %state.sid.chars().take(8).collect::<String>(),
+                        bytes = envelope.len(),
+                        kind = ?err.kind(),
+                        "LAN sync bundle response write failed"
+                    );
+                    if !state.allow_multiple {
+                        state.trigger_shutdown_with_reason("write_failed");
+                    }
+                }
             }
         }
         Err(_) => {
@@ -2246,6 +2280,22 @@ mod tests {
             }
         }
         assert_eq!(successes, 1, "one-shot send must deliver to exactly one client");
+        assert_eq!(server.close_reason().as_deref(), Some("completed"));
+        server.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn one_shot_send_gracefully_flushes_large_bundle_without_truncation() {
+        let mut payload = vec![b'P', b'K', 0x03, 0x04];
+        payload.extend((0..128 * 1024).map(|i| (i % 251) as u8));
+        let mut server = LanSyncSendServer::start(payload.clone(), loopback_opts(false))
+            .await
+            .unwrap();
+        let uri = server.info().uri.clone();
+
+        let fetched = fetch_sync_bundle_via_uri(&uri).await.unwrap();
+        assert_eq!(fetched.len(), payload.len());
+        assert_eq!(fetched, payload);
         assert_eq!(server.close_reason().as_deref(), Some("completed"));
         server.cancel().await;
     }

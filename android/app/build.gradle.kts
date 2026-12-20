@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.jurybu.catcloud"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.3.10"
+        versionCode = 10
+        versionName = "0.3.11"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -123,7 +123,7 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.yaml:snakeyaml:2.3")
+    implementation("org.yaml:snakeyaml:2.4")
 
     // Lightweight CameraX (intentionally omits camera-view) + offline ZXing core
     implementation("androidx.camera:camera-core:1.4.1")

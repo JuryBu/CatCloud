@@ -737,7 +737,10 @@ export function HomePage() {
   const [newSiteUrl, setNewSiteUrl] = useState("");
   const [pendingRemoveSite, setPendingRemoveSite] = useState<SiteCheckItem | null>(null);
   const [removingSite, setRemovingSite] = useState(false);
-  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncModalConfig, setSyncModalConfig] = useState<{
+    mode: "export" | "import";
+    initialTransport: "lan_send" | "listen_qr";
+  } | null>(null);
   const [returningToGroup, setReturningToGroup] = useState(false);
 
   const nodeDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -2136,7 +2139,9 @@ export function HomePage() {
 
               <button
                 type="button"
-                onClick={() => setSyncModalOpen(true)}
+                onClick={() =>
+                  setSyncModalConfig({ mode: "import", initialTransport: "listen_qr" })
+                }
                 className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--line-strong)] bg-[var(--card)] px-3.5 py-2 text-xs font-semibold text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
               >
                 <QrCode className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
@@ -3816,6 +3821,18 @@ export function HomePage() {
 
               <button
                 type="button"
+                onClick={() =>
+                  setSyncModalConfig({ mode: "export", initialTransport: "lan_send" })
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                title={dict.home.syncToPhoneTitle}
+              >
+                <QrCode className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                <span>{dict.home.syncToPhone}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => void appActions.toggleCapsule()}
                 className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--line-strong)] hover:text-[var(--accent)]"
                 title="显示桌面小悬浮条"
@@ -4302,14 +4319,14 @@ export function HomePage() {
           document.body
         )}
 
-      {syncModalOpen && (
+      {syncModalConfig && (
         <Suspense fallback={null}>
           <ShareBundleModal
-            open={syncModalOpen}
-            mode="import"
-            initialTransport="listen_qr"
+            open
+            mode={syncModalConfig.mode}
+            initialTransport={syncModalConfig.initialTransport}
             allowModeSwitch
-            onClose={() => setSyncModalOpen(false)}
+            onClose={() => setSyncModalConfig(null)}
           />
         </Suspense>
       )}

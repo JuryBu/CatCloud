@@ -38,6 +38,7 @@ import io.github.jurybu.catcloud.engine.SpeedTester
 import io.github.jurybu.catcloud.sync.LanSyncClient
 import io.github.jurybu.catcloud.sync.ParsedSyncUri
 import io.github.jurybu.catcloud.sync.SyncCrypto
+import io.github.jurybu.catcloud.sync.SyncDiagnostics
 import io.github.jurybu.catcloud.sync.SyncRole
 import io.github.jurybu.catcloud.ui.theme.WallpaperStorage
 import io.github.jurybu.catcloud.update.AndroidUpdateManifest
@@ -254,6 +255,8 @@ class AppViewModel(private val appContext: Context) {
         activeMixedSecret = secret
         return port to secret
     }
+
+    private val syncOperationInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun storePendingImportBundle(
         zipBytes: ByteArray,
@@ -2060,9 +2063,14 @@ class AppViewModel(private val appContext: Context) {
 
     private fun handleSyncUri(uriText: String) {
         scope.launch {
-            val parsed = runCatching { SyncCrypto.parseSyncUri(uriText) }.getOrElse {
+            val parsed = try {
+                SyncCrypto.parseSyncUri(uriText)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 _state.update { st -> st.copy(pendingPushRelayBoxId = null) }
-                showToast("同步码校验失败：${it.message}")
+                logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("parse_uri", err))
+                showToast(SyncDiagnostics.formatUserFacingMessage(err, "同步码校验失败"))
                 return@launch
             }
             if (parsed.role != SyncRole.PUSH) {
@@ -2070,29 +2078,42 @@ class AppViewModel(private val appContext: Context) {
             }
             when (parsed.role) {
                 SyncRole.PULL, SyncRole.RELAY_URL -> {
+                    if (!syncOperationInFlight.compareAndSet(false, true)) {
+                        return@launch
+                    }
                     _state.update { it.copy(busy = true) }
-                    val res = runCatching { syncClient.pullBySyncUri(parsed) }
-                    res.fold(
-                        onSuccess = { pulled ->
-                            logStore.append("SYNC", "Pulled sync bundle fp=${pulled.zipFpHex16} nodes=${pulled.preview.nodes.size}")
-                            val bundle = storePendingImportBundle(
-                                zipBytes = pulled.zipBytes,
-                                zipFpHex16 = pulled.zipFpHex16,
-                                preview = pulled.preview,
-                                sourceLabel = pulled.sourceBaseUrl,
+                    try {
+                        val pulled = syncClient.pullBySyncUri(parsed)
+                        logStore.append(
+                            "SYNC",
+                            "Pulled sync bundle fp=${pulled.zipFpHex16} nodes=${pulled.preview.nodes.size} relays=${pulled.preview.relays.size} groups=${pulled.preview.groupsDoc?.groups?.size ?: 0}",
+                        )
+                        val bundle = storePendingImportBundle(
+                            zipBytes = pulled.zipBytes,
+                            zipFpHex16 = pulled.zipFpHex16,
+                            preview = pulled.preview,
+                            sourceLabel = pulled.sourceBaseUrl,
+                        )
+                        _state.update {
+                            it.copy(
+                                busy = false,
+                                pendingImportBundle = bundle,
                             )
-                            _state.update {
-                                it.copy(
-                                    busy = false,
-                                    pendingImportBundle = bundle,
-                                )
-                            }
-                        },
-                        onFailure = { err ->
-                            logStore.append("SYNC", "Pull failed: ${err.message}")
-                            _state.update { it.copy(busy = false, toastMessage = "拉取同步失败：${err.message}") }
-                        },
-                    )
+                        }
+                    } catch (ce: CancellationException) {
+                        _state.update { it.copy(busy = false) }
+                        throw ce
+                    } catch (err: Throwable) {
+                        logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("pull_uri", err))
+                        _state.update {
+                            it.copy(
+                                busy = false,
+                                toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "拉取同步失败"),
+                            )
+                        }
+                    } finally {
+                        syncOperationInFlight.set(false)
+                    }
                 }
                 SyncRole.PUSH -> {
                     pushCurrentOrRelayBoxToDesktop(parsed)
@@ -2113,28 +2134,36 @@ class AppViewModel(private val appContext: Context) {
     fun pullWithSixDigitPin(host: String, port: Int, pin: String) {
         scope.launch {
             _state.update { it.copy(busy = true, pendingPushRelayBoxId = null) }
-            val res = runCatching { syncClient.pullWithPin(host, port, pin) }
-            res.fold(
-                onSuccess = { pulled ->
-                    logStore.append("SYNC", "PIN pull success fp=${pulled.zipFpHex16}")
-                    val bundle = storePendingImportBundle(
-                        zipBytes = pulled.zipBytes,
-                        zipFpHex16 = pulled.zipFpHex16,
-                        preview = pulled.preview,
-                        sourceLabel = "配对码 (${pulled.sourceBaseUrl})",
+            try {
+                val pulled = syncClient.pullWithPin(host, port, pin)
+                logStore.append(
+                    "SYNC",
+                    "PIN pull success fp=${pulled.zipFpHex16} nodes=${pulled.preview.nodes.size} groups=${pulled.preview.groupsDoc?.groups?.size ?: 0}",
+                )
+                val bundle = storePendingImportBundle(
+                    zipBytes = pulled.zipBytes,
+                    zipFpHex16 = pulled.zipFpHex16,
+                    preview = pulled.preview,
+                    sourceLabel = "配对码 (${pulled.sourceBaseUrl})",
+                )
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        pendingImportBundle = bundle,
                     )
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            pendingImportBundle = bundle,
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    logStore.append("SYNC", "PIN pull failed: ${err.message}")
-                    _state.update { it.copy(busy = false, toastMessage = "配对码拉取失败：${err.message}") }
-                },
-            )
+                }
+            } catch (ce: CancellationException) {
+                _state.update { it.copy(busy = false) }
+                throw ce
+            } catch (err: Throwable) {
+                logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("pull_pin", err))
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "配对码拉取失败"),
+                    )
+                }
+            }
         }
     }
 
@@ -2142,8 +2171,8 @@ class AppViewModel(private val appContext: Context) {
         scope.launch {
             _state.update { it.copy(busy = true) }
             val cur = _state.value
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
+            try {
+                val endpoint = withContext(Dispatchers.IO) {
                     val payloadZip: ByteArray = if (cur.pendingPushRelayBoxId != null) {
                         db.readRelayBoxPayload(cur.pendingPushRelayBoxId)
                             ?: throw IllegalStateException("随身接力箱中找不到目标包裹")
@@ -2162,29 +2191,27 @@ class AppViewModel(private val appContext: Context) {
                     }
                     syncClient.pushBySyncUri(parsedPushUri, payloadZip)
                 }
+                logStore.append("SYNC", "Pushed encrypted bundle to $endpoint")
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        pendingPushRelayBoxId = null,
+                        toastMessage = "已端到端加密推送到对方设备，请在电脑端确认导入",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _state.update { it.copy(busy = false, pendingPushRelayBoxId = null) }
+                throw ce
+            } catch (err: Throwable) {
+                logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("push_uri", err))
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        pendingPushRelayBoxId = null,
+                        toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "推送失败"),
+                    )
+                }
             }
-            res.fold(
-                onSuccess = { endpoint ->
-                    logStore.append("SYNC", "Pushed encrypted bundle to $endpoint")
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            pendingPushRelayBoxId = null,
-                            toastMessage = "已端到端加密推送到对方设备，请在电脑端确认导入",
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    logStore.append("SYNC", "Push failed: ${err.message}")
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            pendingPushRelayBoxId = null,
-                            toastMessage = "推送失败：${err.message}",
-                        )
-                    }
-                },
-            )
         }
     }
 
@@ -2346,7 +2373,17 @@ class AppViewModel(private val appContext: Context) {
                     }
                 },
                 onFailure = { err ->
-                    _state.update { it.copy(busy = false, toastMessage = "写入失败：${err.message}") }
+                    if (err is CancellationException) {
+                        _state.update { it.copy(busy = false) }
+                        throw err
+                    }
+                    logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("confirm_import", err))
+                    _state.update {
+                        it.copy(
+                            busy = false,
+                            toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "写入失败"),
+                        )
+                    }
                 },
             )
         }
@@ -2405,7 +2442,17 @@ class AppViewModel(private val appContext: Context) {
                         _state.update { it.copy(busy = false, pendingImportBundle = bundle) }
                     },
                     onFailure = { err ->
-                        _state.update { it.copy(busy = false, toastMessage = "分享包校验失败：${err.message}") }
+                        if (err is CancellationException) {
+                            _state.update { it.copy(busy = false) }
+                            throw err
+                        }
+                        logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("preview_zip", err))
+                        _state.update {
+                            it.copy(
+                                busy = false,
+                                toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "分享包校验失败"),
+                            )
+                        }
                     },
                 )
                 return@launch
@@ -2426,32 +2473,36 @@ class AppViewModel(private val appContext: Context) {
     private fun decryptPendingCcsync(bytes: ByteArray, fileKeyUri: ParsedSyncUri?, password: String?) {
         scope.launch {
             _state.update { it.copy(busy = true) }
-            val res = withContext(Dispatchers.IO) {
-                runCatching {
+            try {
+                val pulled = withContext(Dispatchers.IO) {
                     syncClient.decryptOfflineCcsyncFile(bytes, fileKeyUri = fileKeyUri, password = password)
                 }
-            }
-            res.fold(
-                onSuccess = { pulled ->
-                    pendingCcsyncBytesById.clear()
-                    val bundle = storePendingImportBundle(
-                        zipBytes = pulled.zipBytes,
-                        zipFpHex16 = pulled.zipFpHex16,
-                        preview = pulled.preview,
-                        sourceLabel = "离线 .ccsync 加密包",
+                pendingCcsyncBytesById.clear()
+                val bundle = storePendingImportBundle(
+                    zipBytes = pulled.zipBytes,
+                    zipFpHex16 = pulled.zipFpHex16,
+                    preview = pulled.preview,
+                    sourceLabel = "离线 .ccsync 加密包",
+                )
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        pendingCcsyncId = null,
+                        pendingImportBundle = bundle,
                     )
-                    _state.update {
-                        it.copy(
-                            busy = false,
-                            pendingCcsyncId = null,
-                            pendingImportBundle = bundle,
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    _state.update { it.copy(busy = false, toastMessage = "解密失败：${err.message}") }
-                },
-            )
+                }
+            } catch (ce: CancellationException) {
+                _state.update { it.copy(busy = false) }
+                throw ce
+            } catch (err: Throwable) {
+                logStore.append("SYNC", SyncDiagnostics.formatSanitizedLogLine("decrypt_ccsync", err))
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        toastMessage = SyncDiagnostics.formatUserFacingMessage(err, "解密失败"),
+                    )
+                }
+            }
         }
     }
 

@@ -2501,6 +2501,26 @@ export const previewApi = {
     return Boolean(sessionId);
   },
 
+  async getLanSyncFirewallStatus() {
+    return {
+      supported: true,
+      allowed: true,
+      rule_name: "CatCloud LAN Sync",
+      exe_path: "C:\\CatCloud\\CatCloud.exe",
+      detail: null,
+    };
+  },
+
+  async allowLanSyncFirewall() {
+    return {
+      supported: true,
+      allowed: true,
+      rule_name: "CatCloud LAN Sync",
+      exe_path: "C:\\CatCloud\\CatCloud.exe",
+      detail: null,
+    };
+  },
+
   async previewSyncSource(params: {
     sourceInput?: string | null;
     pin?: string | null;

@@ -1872,6 +1872,106 @@ class ShareBundleCodecTest {
         assertNull(parsedNulls.entries[1].chainDialer)
     }
 
+    @Test
+    fun previewShareBundleZipHandlesExplicitJsonNullsAndReportsStages() {
+        val manifestWithNulls = """
+            {
+              "schema": "catcloud-share/v1",
+              "name": "Null-Guard-Pack",
+              "created_at": null,
+              "node_count": 1,
+              "relay_count": 1,
+              "description": null,
+              "sanitized_notice": null
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val relaysWithNulls = """
+            {
+              "schema": "catcloud-mmrelay/v1",
+              "role": "domestic_preaccel",
+              "relays": [
+                {
+                  "id": null,
+                  "name": null,
+                  "provider": null,
+                  "region": null,
+                  "server": "198.51.100.44",
+                  "port": 443,
+                  "protocol": "anytls",
+                  "password": "demo-relay-password",
+                  "sni": null,
+                  "expires_at": null,
+                  "enabled": true
+                }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val nodesYaml = """
+            proxies:
+              - name: "TW-Null-Guard"
+                type: vless
+                server: 203.0.113.99
+                port: 443
+                uuid: 00000000-0000-4000-8000-000000000099
+                tls: true
+                servername: demo.example.invalid
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val zipBytes = buildMultiEntryZip(
+            mapOf(
+                "manifest.json" to manifestWithNulls,
+                "nodes.yaml" to nodesYaml,
+                "relays.mmrelay.json" to relaysWithNulls,
+            )
+        )
+        val seenStages = ArrayList<String>()
+        val preview = ShareBundleCodec.previewShareBundleZip(zipBytes) { stage ->
+            seenStages.add(stage)
+        }
+        assertNull(preview.manifest.description)
+        assertEquals("", preview.manifest.createdAt)
+        assertEquals("", preview.manifest.sanitizedNotice)
+        assertEquals(1, preview.relays.size)
+        assertNull(preview.relays[0].sni)
+        assertNull(preview.relays[0].expiresAt)
+        assertEquals("198.51.100.44", preview.relays[0].name)
+        assertEquals("", preview.relays[0].provider)
+        assertEquals("", preview.relays[0].region)
+        assertTrue(seenStages.containsAll(listOf("ZIP_CENTRAL", "ZIP_LOCAL", "MANIFEST", "YAML_INIT", "YAML_LOAD", "NODE_CONVERT", "RELAY")))
+    }
+
+    @Test
+    fun parseClashYamlNodesHandlesNonBmpFlagEmojiAcross1024CharBoundary() {
+        // Reproduce SnakeYAML 2.3 StreamReader.update() 1024-char chunk boundary with UTF-16 high surrogates
+        // across every alignment around 1024 and 2048 chars (e.g. flag emojis 🇨🇳 / 🇹🇼 in desktop sync bundles).
+        for (padLen in 1008..1026) {
+            val prefixComment = "# " + "a".repeat(padLen) + "\n"
+            val yaml = buildString {
+                append(prefixComment)
+                append("proxies:\n")
+                append("  - name: \"🇨🇳 台湾 05 | 🇹🇼 测试\"\n")
+                append("    type: vless\n")
+                append("    server: 203.0.113.55\n")
+                append("    port: 443\n")
+                append("    uuid: 00000000-0000-4000-8000-000000000055\n")
+                append("    tls: true\n")
+                append("    servername: demo.example.invalid\n")
+                append("# " + "b".repeat(950) + "\n")
+                append("  - name: \"🇭🇰 香港 01 | 🇯🇵 家宽\"\n")
+                append("    type: vless\n")
+                append("    server: 203.0.113.56\n")
+                append("    port: 443\n")
+                append("    uuid: 00000000-0000-4000-8000-000000000056\n")
+                append("    tls: true\n")
+                append("    servername: demo.example.invalid\n")
+            }
+            val parsed = ShareBundleCodec.parseClashYamlNodes(yaml, "sync_test")
+            assertEquals("padLen=$padLen must parse both emoji nodes without boundary crash", 2, parsed.size)
+            assertEquals("🇨🇳 台湾 05 | 🇹🇼 测试", parsed[0].name)
+            assertEquals("🇭🇰 香港 01 | 🇯🇵 家宽", parsed[1].name)
+        }
+    }
+
     private fun buildMultiEntryZip(entries: Map<String, ByteArray>): ByteArray =
         ByteArrayOutputStream().apply {
             ZipOutputStream(this).use { zos ->
