@@ -1577,6 +1577,28 @@ pub(crate) fn node_uses_domestic_preaccel(
     )
 }
 
+/// Returns `true` strictly when `candidate` (or its resolved chain-entry front node) is actively
+/// bound to the **global** domestic pre-acceleration control domain (`GlobalPreAccel`) in the
+/// compiled routing topology. Returns `false` for `AffinityPreAccel`, `Direct`, `Unresolved`, or
+/// empty topology so affinity/direct signals never bleed into the global `preaccel_guard`.
+pub(crate) fn node_uses_global_domestic_preaccel(
+    candidate: &ProxyNode,
+    nodes: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> bool {
+    if topology.bindings.is_empty() {
+        return false;
+    }
+    let Some(entry) = first_route_entry(candidate, nodes, topology, groups) else {
+        return false;
+    };
+    matches!(
+        topology.bindings.get(&entry.id),
+        Some(CompiledDialerBinding::GlobalPreAccel)
+    )
+}
+
 /// Returns `true` when domestic pre-acceleration is live & healthy, `topology` is populated, and
 /// `active_node` currently bypasses pre-acceleration as an unaccelerated fallback (e.g.
 /// `entry_direct_verified` bare-direct `[A]` node or UDP-only fallback), while strictly:

@@ -250,3 +250,63 @@ fn planned_close_does_not_hide_genuine_dial_or_nonclose_io_errors() {
             .is_some()
     );
 }
+
+#[test]
+fn v0326_early_preaccel_suspect_dedups_client_sources_without_emitting_storm_alert() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let line = |port: u16| {
+        format!(
+            "[TCP] dial Group-A (match Match/) 127.0.0.1:{port} --> api.example.test:443 error: dial tcp 198.51.100.99:443: i/o timeout"
+        )
+    };
+
+    // 1. 4 errors from the SAME client source port within 60s must NOT trigger early suspect.
+    for i in 0..4 {
+        let (storm, relay, early) = tracker.observe_log_with_signals(
+            "warning",
+            &line(52001),
+            t0 + Duration::from_secs(i * 5),
+        );
+        assert!(storm.is_none() && relay.is_none() && early.is_none());
+    }
+
+    // 2. 3 additional distinct client ports (total 4 distinct sources within 60s) trigger
+    //    `early_suspect_group` WITHOUT emitting any `SessionStormAlert`.
+    for (idx, port) in [52002u16, 52003, 52004].into_iter().enumerate() {
+        let (storm, relay, early) = tracker.observe_log_with_signals(
+            "warning",
+            &line(port),
+            t0 + Duration::from_secs(20 + idx as u64 * 4),
+        );
+        assert!(storm.is_none() && relay.is_none());
+        if idx < 2 {
+            assert!(early.is_none());
+        } else {
+            assert_eq!(early.as_deref(), Some("Group-A"));
+        }
+    }
+    assert!(
+        tracker.drain_pending_alerts(t0 + Duration::from_secs(30)).is_empty(),
+        "early preaccel suspect must NEVER enqueue a SessionStormAlert"
+    );
+
+    // 3. Independent 90s per-group cooldown suppresses immediate re-trigger.
+    for (idx, port) in [52010u16, 52011, 52012, 52013].into_iter().enumerate() {
+        let (_, _, early) = tracker.observe_log_with_signals(
+            "warning",
+            &line(port),
+            t0 + Duration::from_secs(50 + idx as u64 * 2),
+        );
+        assert!(early.is_none(), "must respect 90s early-suspect cooldown");
+    }
+
+    // 4. After 90s cooldown elapses (and outside sustained 180s storm window), distinct sources
+    //    can wake early suspect again; planned close suppression blocks close lines cleanly.
+    let t_later = t0 + Duration::from_secs(260);
+    tracker.suppress_planned_closes(t_later);
+    let close_line = "[TCP] dial Group-A (match Match/) 127.0.0.1:53001 --> api.example.test:443 error: io: read/write on closed pipe";
+    let (s_closed, r_closed, e_closed) =
+        tracker.observe_log_with_signals("warning", close_line, t_later);
+    assert!(s_closed.is_none() && r_closed.is_none() && e_closed.is_none());
+}

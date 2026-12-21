@@ -88,6 +88,11 @@ pub(super) struct CrossCloudTarget {
     /// Monotonic revision bumped whenever a non-stale shared cloud concern is created or
     /// coalesced onto this target, allowing independent lifecycle tracking from `stale_revision`.
     pub shared_revision: u64,
+    /// True when this target was confirmed as a non-stale domestic-cloud outage by isolated
+    /// three-tier chain attribution (`confirmed && stale_suspected_at.is_none()`), instructing
+    /// `cross_cloud::run_forced_tick` not to stamp long E2E healthy immunity on a single flash-green
+    /// 204 and to run a same-lease confirmation probe / throughput audit follow-up instead.
+    pub confirmed_domestic_cloud: bool,
 }
 
 impl CrossCloudTarget {
@@ -344,6 +349,7 @@ impl Incidents {
         if !(shared || confirmed || repeated_single_exit) {
             return false;
         }
+        let is_confirmed_domestic_cloud = confirmed && stale_suspected_at.is_none();
         // Exact `(version, cloud, node)` deduplication with in-place orthogonal upgrade of BOTH
         // `stale_suspected_at`/`stale_revision` AND `includes_shared_cloud_concern`/`shared_revision`
         // (keeping each concern's own timestamp independent so neither artificially extends the other's TTL).
@@ -358,6 +364,7 @@ impl Incidents {
                 self.next_shared_rev = next_shared;
                 req.includes_shared_cloud_concern = true;
                 req.shared_revision = next_shared;
+                req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                 *at = (*at).max(now);
             }
             if let Some(ts) = stale_suspected_at
@@ -381,6 +388,7 @@ impl Incidents {
                 self.next_shared_rev = next_shared;
                 rev_target.includes_shared_cloud_concern = true;
                 rev_target.shared_revision = next_shared;
+                rev_target.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                 *at = (*at).max(now);
             }
             if let Some(ts) = stale_suspected_at
@@ -403,6 +411,7 @@ impl Incidents {
                 self.next_shared_rev = next_shared;
                 req.includes_shared_cloud_concern = true;
                 req.shared_revision = next_shared;
+                req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                 *at = (*at).max(now);
             }
             if let Some(ts) = stale_suspected_at
@@ -432,6 +441,7 @@ impl Incidents {
             stale_revision,
             includes_shared_cloud_concern: stale_suspected_at.is_none(),
             shared_revision,
+            confirmed_domestic_cloud: is_confirmed_domestic_cloud,
         };
         let primary_request_occupied = self
             .request
@@ -441,7 +451,8 @@ impl Incidents {
         // Non-stale shared-cloud observations coalesce onto the single active review for `cloud`
         // (sparing repeated identical probes when 4 exits fail on one broken cloud), while
         // orthogonally stamping `includes_shared_cloud_concern = true`, bumping `shared_revision`,
-        // and updating the shared concern clock `*at` without touching `stale_suspected_at`.
+        // preserving stronger `confirmed_domestic_cloud` evidence, and updating the shared concern
+        // clock `*at` without touching `stale_suspected_at`.
         if same_cloud_pending && stale_suspected_at.is_none() {
             let next_shared = self.alloc_shared_rev();
             if let Some((v, at, req)) = self.request.as_mut()
@@ -451,6 +462,7 @@ impl Incidents {
             {
                 req.includes_shared_cloud_concern = true;
                 req.shared_revision = next_shared;
+                req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                 *at = (*at).max(now);
             }
             if let Some((v, at, rev)) = self.reviewing.as_mut()
@@ -460,12 +472,14 @@ impl Incidents {
             {
                 rev.includes_shared_cloud_concern = true;
                 rev.shared_revision = next_shared;
+                rev.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                 *at = (*at).max(now);
             }
             for (v, at, req) in &mut self.queued_requests {
                 if *v == version && req.cloud_id == cloud && req.entry_alive(*at, now) {
                     req.includes_shared_cloud_concern = true;
                     req.shared_revision = next_shared;
+                    req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
                     *at = (*at).max(now);
                 }
             }
@@ -997,6 +1011,7 @@ impl ChainRuntime {
                         stale_revision: 0,
                         includes_shared_cloud_concern: true,
                         shared_revision: target.shared_revision,
+                        confirmed_domestic_cloud: target.confirmed_domestic_cloud,
                     };
                     incidents
                         .queued_requests
@@ -2606,6 +2621,7 @@ mod tests {
                     stale_revision: 5,
                     includes_shared_cloud_concern: true,
                     shared_revision: 1,
+                    confirmed_domestic_cloud: false,
                 },
             ));
         }
@@ -2648,6 +2664,7 @@ mod tests {
             stale_revision: 7,
             includes_shared_cloud_concern: true,
             shared_revision: 2,
+            confirmed_domestic_cloud: false,
         };
         {
             let mut guard = runtime.incidents.lock().unwrap();

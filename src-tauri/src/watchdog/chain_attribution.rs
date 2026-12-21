@@ -5,10 +5,12 @@ mod routes;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+use catcloud_core::preaccel::{PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -137,6 +139,14 @@ pub(crate) struct ChainAttributionSummary {
     /// timeouts, controller snapshot failures, DB lock misses, or mid-probe route drift.
     #[serde(skip)]
     pub(crate) uncomposable_topology: bool,
+    /// True strictly when readback discarded the comparison solely because Mihomo's internal
+    /// `PREACCEL_FALLBACK_GROUP` drifted (`before.now != after.now`) while `PREACCEL_SELECT_GROUP`
+    /// remained pointed at `PREACCEL_FALLBACK_GROUP`, every other observed group stayed identical,
+    /// and routing/config generations stayed completely stable (excluding UI manual switches and
+    /// guard-owned switches/restores). Used only to coalesce a lightweight suspect-E2E check
+    /// while still holding and never blaming the overseas exit.
+    #[serde(skip)]
+    pub(crate) fallback_internal_drifted: bool,
 }
 
 impl ChainAttributionSummary {
@@ -167,8 +177,59 @@ impl ChainAttributionSummary {
             alternate_cloud_healthy: false,
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
+            fallback_internal_drifted: false,
         }
     }
+}
+
+/// Detect when readback group drift occurred EXCLUSIVELY inside Mihomo's internal
+/// `PREACCEL_FALLBACK_GROUP` (`before.now != after.now`, same `kind`), while:
+/// - the route belongs to the global domestic pre-acceleration domain (`is_global_cloud`),
+/// - outer `PREACCEL_SELECT_GROUP` remained stably selected on `PREACCEL_FALLBACK_GROUP`, and
+/// - every other observed proxy group remained 100% identical.
+/// Callers must additionally require `stable(st, expected, cfg_gen)` so UI manual locks,
+/// `SmoothRestored`, `SwitchToBackup`, and config reloads are structurally excluded.
+fn detect_internal_fallback_drift_only(
+    before: &controller::ControllerSnapshot,
+    after: &controller::ControllerSnapshot,
+    observed_groups: &HashSet<String>,
+    is_global_cloud: bool,
+) -> bool {
+    if !is_global_cloud || !observed_groups.contains(PREACCEL_FALLBACK_GROUP) {
+        return false;
+    }
+    let outer_stable_on_fallback = before
+        .proxies
+        .get(PREACCEL_SELECT_GROUP)
+        .and_then(|v| v.selected())
+        == Some(PREACCEL_FALLBACK_GROUP)
+        && after
+            .proxies
+            .get(PREACCEL_SELECT_GROUP)
+            .and_then(|v| v.selected())
+            == Some(PREACCEL_FALLBACK_GROUP);
+    if !outer_stable_on_fallback {
+        return false;
+    }
+    let (Some(before_fb), Some(after_fb)) = (
+        before.proxies.get(PREACCEL_FALLBACK_GROUP),
+        after.proxies.get(PREACCEL_FALLBACK_GROUP),
+    ) else {
+        return false;
+    };
+    if before_fb.kind != after_fb.kind
+        || before_fb.all != after_fb.all
+        || before_fb.now == after_fb.now
+    {
+        return false;
+    }
+    observed_groups.iter().all(|group| {
+        group == PREACCEL_FALLBACK_GROUP
+            || before
+                .proxies
+                .get(group)
+                .is_some_and(|b| after.proxies.get(group).is_some_and(|a| b == a))
+    })
 }
 
 fn is_uncomposable_topology_note(note: &str) -> bool {
@@ -378,9 +439,8 @@ async fn collect(
             }
             return inconclusive("复核时路由代次已变化，丢弃首次快照");
         };
-        if !snapshot.matches_groups(&readback, &matrix.observed_groups)
-            || !stable(st, expected, cfg_gen)
-        {
+        let gen_stable = stable(st, expected, cfg_gen);
+        if !snapshot.matches_groups(&readback, &matrix.observed_groups) || !gen_stable {
             let changes = snapshot.describe_group_changes(&readback, &matrix.observed_groups);
             let note = if changes.is_empty() {
                 "取证复核期间路由代次或探测状态已变化，丢弃对照结果".to_string()
@@ -390,7 +450,25 @@ async fn collect(
                     changes.join("；")
                 )
             };
-            return inconclusive(&note);
+            let mut drifted = inconclusive(&note);
+            let is_global_cloud = routes
+                .current
+                .entry
+                .as_ref()
+                .is_some_and(|entry| !entry.affinity);
+            if gen_stable
+                && detect_internal_fallback_drift_only(
+                    &snapshot,
+                    &readback,
+                    &matrix.observed_groups,
+                    is_global_cloud,
+                )
+            {
+                drifted.cloud_scope = Some(ChainCloudScope::Global);
+                drifted.cloud_id = result.cloud_id.clone();
+                drifted.fallback_internal_drifted = true;
+            }
+            return drifted;
         }
         let mut upstream_selections: Vec<(String, String)> = routes
             .current

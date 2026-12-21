@@ -501,10 +501,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let high_throughput_after_sample = is_watchdog_high_throughput(&st);
             let wave_ticket_ready_now = !high_throughput_after_sample
                 && relay_wave_book.has_due_ticket(now_after_sample, cur_version_after_sample);
-            let suspect_e2e_ready_now = !high_throughput_after_sample
-                && st
-                    .peek_preaccel_suspect_e2e_not_before()
-                    .is_some_and(|nb| now_after_sample >= nb)
+            let suspect_e2e_ready_now = st
+                .peek_preaccel_suspect_e2e_timing()
+                .is_some_and(|(requested_at, nb)| {
+                    now_after_sample >= nb
+                        && (!high_throughput_after_sample
+                            || super::preaccel_guard::suspect_e2e_may_bypass_high_throughput(
+                                requested_at,
+                                now_after_sample,
+                            ))
+                })
                 && preaccel_guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
                     now_after_sample.saturating_duration_since(prev)
                         >= super::preaccel_guard::PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL

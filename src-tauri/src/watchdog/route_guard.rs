@@ -794,7 +794,21 @@ async fn apply_evidence(
             target_owns_cloud_review = state
                 .chain_runtime
                 .cloud_review_pending_for_target(version, cloud, node);
+        } else if summary.fallback_internal_drifted {
+            // Mihomo's internal `PREACCEL_FALLBACK_GROUP` flipped mid-attribution while routing
+            // generations and outer selection stayed untouched: keep `Gate::Hold` (never blame the
+            // exit), and coalesce one rate-limited lightweight suspect-E2E check on the global
+            // pre-acceleration guard.
+            state.request_preaccel_suspect_e2e_check();
         }
+    } else if !affinity
+        && summary.fallback_internal_drifted
+        && state
+            .chain_runtime
+            .pending_selector(version.core_session_id)
+            .is_none()
+    {
+        state.request_preaccel_suspect_e2e_check();
     }
     let mut upstream_single_ok =
         upstream_verified_single_path(&summary, &topology, live, awaiting_cloud);
@@ -1235,6 +1249,7 @@ mod tests {
                 alternate_cloud_healthy: alt_cloud_healthy,
                 observed_upstream_selections: Vec::new(),
                 uncomposable_topology: false,
+                fallback_internal_drifted: false,
             }
         };
 
@@ -1387,6 +1402,7 @@ mod tests {
             alternate_cloud_healthy: false,
             observed_upstream_selections: vec![("⚡ 国内预加速入口".into(), "云-HZ".into())],
             uncomposable_topology: false,
+            fallback_internal_drifted: false,
         };
         let mut topology = CompiledRoutingTopology::default();
         topology.select_group_ids.insert("grp-front-select".into());
@@ -1771,6 +1787,7 @@ mod tests {
             alternate_cloud_healthy: false,
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
+            fallback_internal_drifted: false,
         };
 
         let mut topology = CompiledRoutingTopology::default();

@@ -600,3 +600,76 @@ fn attribution_budget_preserves_full_isolated_probe_window_after_windows_cold_st
         FULL_WINDOW_MIN_REMAINING
     );
 }
+
+#[test]
+fn v0326_detect_internal_fallback_drift_only_scopes_strictly_to_global_fallback() {
+    use catcloud_core::preaccel::{PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP};
+
+    let make_snap = |outer_now: &str, fb_now: &str, biz_now: &str, fb_kind: &str| ControllerSnapshot {
+        proxies: HashMap::from([
+            (
+                PREACCEL_SELECT_GROUP.to_string(),
+                ProxyView {
+                    kind: "Selector".into(),
+                    now: Some(outer_now.into()),
+                    all: vec![
+                        PREACCEL_FALLBACK_GROUP.into(),
+                        "Relay-A".into(),
+                        "Relay-B".into(),
+                    ],
+                },
+            ),
+            (
+                PREACCEL_FALLBACK_GROUP.to_string(),
+                ProxyView {
+                    kind: fb_kind.into(),
+                    now: Some(fb_now.into()),
+                    all: vec!["Relay-A".into(), "Relay-B".into()],
+                },
+            ),
+            (
+                "Biz-Group".to_string(),
+                ProxyView {
+                    kind: "Selector".into(),
+                    now: Some(biz_now.into()),
+                    all: vec!["Exit-1".into(), "Exit-2".into()],
+                },
+            ),
+        ]),
+    };
+
+    let watched = HashSet::from([
+        PREACCEL_SELECT_GROUP.to_string(),
+        PREACCEL_FALLBACK_GROUP.to_string(),
+        "Biz-Group".to_string(),
+    ]);
+
+    let before = make_snap(PREACCEL_FALLBACK_GROUP, "Relay-B", "Exit-1", "Fallback");
+    let after_internal_flip = make_snap(PREACCEL_FALLBACK_GROUP, "Relay-A", "Exit-1", "Fallback");
+    assert!(
+        super::detect_internal_fallback_drift_only(&before, &after_internal_flip, &watched, true),
+        "pure internal Mihomo fallback flip under stable outer selector must be recognized"
+    );
+    assert!(
+        !super::detect_internal_fallback_drift_only(&before, &after_internal_flip, &watched, false),
+        "affinity cloud scope must NOT trigger global fallback drift signal"
+    );
+    assert!(
+        !super::detect_internal_fallback_drift_only(&before, &before, &watched, true),
+        "unchanged fallback selection must NOT report drift"
+    );
+
+    // Outer selector changed (e.g. manual pin or guard SwitchToBackup) -> must NOT match.
+    let after_outer_pin = make_snap("Relay-B", "Relay-A", "Exit-1", "Fallback");
+    assert!(
+        !super::detect_internal_fallback_drift_only(&before, &after_outer_pin, &watched, true),
+        "outer selector change must NOT be mistaken for pure internal fallback drift"
+    );
+
+    // Unrelated business group also changed -> must NOT match.
+    let after_biz_drift = make_snap(PREACCEL_FALLBACK_GROUP, "Relay-A", "Exit-2", "Fallback");
+    assert!(
+        !super::detect_internal_fallback_drift_only(&before, &after_biz_drift, &watched, true),
+        "simultaneous business group drift must NOT report pure internal fallback drift"
+    );
+}

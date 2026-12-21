@@ -21,6 +21,9 @@ use transport::TransportError;
 
 const PLANNED_CLOSE_WINDOW: Duration = Duration::from_secs(2);
 const RELAY_DUPLICATE_WINDOW: Duration = Duration::from_millis(500);
+const EARLY_PREACCEL_SUSPECT_WINDOW: Duration = Duration::from_secs(60);
+const EARLY_PREACCEL_SUSPECT_DISTINCT_SOURCES: usize = 4;
+const EARLY_PREACCEL_SUSPECT_COOLDOWN: Duration = Duration::from_secs(90);
 
 /// Live transport failure hint for a configured domestic relay endpoint. Wakes the
 /// pre-acceleration guard even when the relay's single-hop latency probe is still green.
@@ -190,6 +193,31 @@ fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification 
     }
 }
 
+/// Extract the client source `host:port` token immediately preceding ` --> ` in a Mihomo dial
+/// warning line (e.g. `127.0.0.1:52837` or `[::1]:52837`), allowing early preaccel-suspect
+/// detection to deduplicate across distinct client connections rather than firing on repeated log
+/// lines emitted by a single connection.
+pub(super) fn extract_client_source_addr(payload: &str) -> Option<String> {
+    let lower = payload.to_ascii_lowercase();
+    let lower_tail = transport::dial_log_tail(&lower)?;
+    let after_dial = &payload[payload.len() - lower_tail.len()..];
+    let arrow_pos = after_dial.find(" --> ")?;
+    let before_arrow = after_dial[..arrow_pos].trim_end();
+    let token = before_arrow
+        .split_whitespace()
+        .next_back()?
+        .trim_matches(['(', ')', ',', ';', '"', '\'']);
+    let (host, port) = token.rsplit_once(':')?;
+    if host.is_empty()
+        || port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().ok().is_none_or(|p| p == 0)
+    {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
 #[derive(Debug, Default)]
 struct RelayErrorWindow {
     timestamps: VecDeque<Instant>,
@@ -212,6 +240,8 @@ pub struct SessionStormTracker {
     known_relay_endpoints: HashSet<String>,
     relay_dial_errors: HashMap<String, RelayErrorWindow>,
     pending_relay_dial_alerts: HashMap<String, RelayDialAlert>,
+    early_suspect_sources: HashMap<String, VecDeque<(Instant, String)>>,
+    last_early_suspect_at: HashMap<String, Instant>,
 }
 
 impl SessionStormTracker {
@@ -222,6 +252,16 @@ impl SessionStormTracker {
     fn prune_deque(deque: &mut VecDeque<Instant>, now: Instant, window: Duration) {
         while let Some(&front) = deque.front() {
             if now.saturating_duration_since(front) > window {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_source_deque(deque: &mut VecDeque<(Instant, String)>, now: Instant, window: Duration) {
+        while let Some((front, _)) = deque.front() {
+            if now.saturating_duration_since(*front) > window {
                 deque.pop_front();
             } else {
                 break;
@@ -267,6 +307,25 @@ impl SessionStormTracker {
         payload: &str,
         now: Instant,
     ) -> (Option<SessionStormAlert>, Option<RelayDialAlert>) {
+        let (storm, relay, _) = self.observe_log_with_signals(level, payload, now);
+        (storm, relay)
+    }
+
+    /// Extended observer that additionally returns `early_suspect_group: Option<String>` when a
+    /// proxy group experiences `>= 4` distinct client-connection (`src:port`) non-planned session
+    /// errors within 60 seconds (rate-limited to once per 90 seconds per group, NEVER emitting a
+    /// `SessionStormAlert` or altering overseas failover thresholds). Callers must verify that the
+    /// group's active route actually traverses `GlobalPreAccel` before waking `preaccel_guard`.
+    pub fn observe_log_with_signals(
+        &mut self,
+        level: &str,
+        payload: &str,
+        now: Instant,
+    ) -> (
+        Option<SessionStormAlert>,
+        Option<RelayDialAlert>,
+        Option<String>,
+    ) {
         Self::prune_deque(
             &mut self.direct_errors,
             now,
@@ -274,7 +333,7 @@ impl SessionStormTracker {
         );
 
         let Some(lower) = mihomo_warning_payload(level, payload) else {
-            return (None, None);
+            return (None, None, None);
         };
         let suppress_planned_close = self
             .planned_close_started_at
@@ -286,7 +345,7 @@ impl SessionStormTracker {
             None
         };
         if suppress_planned_close && transport::is_planned_io_close(&lower, transport_error) {
-            return (None, None);
+            return (None, None, None);
         }
 
         let classification = classify_mihomo_warning(payload, &lower);
@@ -304,25 +363,27 @@ impl SessionStormTracker {
                 self.pending_alerts.clear();
                 self.relay_dial_errors.clear();
                 self.pending_relay_dial_alerts.clear();
-                return (None, None);
+                self.early_suspect_sources.clear();
+                return (None, None, None);
             }
             let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
-            return (None, relay_alert);
+            return (None, relay_alert, None);
         }
 
         let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
+        let mut early_suspect_group: Option<String> = None;
 
         let storm_alert = match classification {
             DialLogClassification::Ignore | DialLogClassification::DirectNetworkError => None,
             DialLogClassification::ProxyGroupSessionError { group_name } => {
                 if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
-                    return (None, None);
+                    return (None, None, None);
                 }
                 if self
                     .relay_failover_suppress_until
                     .is_some_and(|until| now < until)
                 {
-                    return (None, None);
+                    return (None, None, None);
                 }
                 // Drop residual tail errors during the 12-second post-trigger cooldown before
                 // pushing them into the sliding window, so trailing logs from an already-handled
@@ -334,7 +395,7 @@ impl SessionStormTracker {
                         now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
                     })
                 {
-                    return (None, relay_alert);
+                    return (None, relay_alert, None);
                 }
 
                 if !self.group_errors.contains_key(&group_name)
@@ -469,12 +530,71 @@ impl SessionStormTracker {
                 };
 
                 let Some((effective_count, window_secs)) = triggered else {
-                    return (None, relay_alert);
+                    // Below the full session-storm threshold: check if >= 4 distinct client
+                    // connections (`src:port`) errored on this group within 60s to wake a
+                    // rate-limited lightweight global preaccel suspect-E2E check without emitting
+                    // any `SessionStormAlert`.
+                    if relay_alert.is_none()
+                        && let Some(client_src) = extract_client_source_addr(payload)
+                        && self.last_early_suspect_at.get(&group_name).is_none_or(|last| {
+                            now.saturating_duration_since(*last) >= EARLY_PREACCEL_SUSPECT_COOLDOWN
+                        })
+                    {
+                        if !self.early_suspect_sources.contains_key(&group_name)
+                            && self.early_suspect_sources.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                        {
+                            self.early_suspect_sources.retain(|_, q| {
+                                Self::prune_source_deque(q, now, EARLY_PREACCEL_SUSPECT_WINDOW);
+                                !q.is_empty()
+                            });
+                            if self.early_suspect_sources.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                                && let Some(oldest_key) = self
+                                    .early_suspect_sources
+                                    .iter()
+                                    .min_by_key(|(_, q)| q.back().map(|(ts, _)| *ts))
+                                    .map(|(k, _)| k.clone())
+                            {
+                                self.early_suspect_sources.remove(&oldest_key);
+                            }
+                        }
+                        if self.last_early_suspect_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                            self.last_early_suspect_at.retain(|_, last| {
+                                now.saturating_duration_since(*last) < EARLY_PREACCEL_SUSPECT_COOLDOWN
+                            });
+                            if self.last_early_suspect_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                                && let Some(oldest_key) = self
+                                    .last_early_suspect_at
+                                    .iter()
+                                    .min_by_key(|(_, ts)| **ts)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                self.last_early_suspect_at.remove(&oldest_key);
+                            }
+                        }
+                        let src_deque = self
+                            .early_suspect_sources
+                            .entry(group_name.clone())
+                            .or_default();
+                        Self::prune_source_deque(src_deque, now, EARLY_PREACCEL_SUSPECT_WINDOW);
+                        if src_deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                            src_deque.pop_front();
+                        }
+                        src_deque.push_back((now, client_src));
+                        let distinct_sources: HashSet<&str> =
+                            src_deque.iter().map(|(_, src)| src.as_str()).collect();
+                        if distinct_sources.len() >= EARLY_PREACCEL_SUSPECT_DISTINCT_SOURCES {
+                            src_deque.clear();
+                            self.last_early_suspect_at.insert(group_name.clone(), now);
+                            early_suspect_group = Some(group_name);
+                        }
+                    }
+                    return (None, relay_alert, early_suspect_group);
                 };
 
                 self.last_triggered_at.insert(group_name.clone(), now);
                 deque.clear();
                 sustained.clear();
+                self.early_suspect_sources.remove(&group_name);
                 if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name) {
                     sc_deque.clear();
                 }
@@ -502,7 +622,7 @@ impl SessionStormTracker {
                 Some(alert)
             }
         };
-        (storm_alert, relay_alert)
+        (storm_alert, relay_alert, early_suspect_group)
     }
 
     fn maybe_record_relay_dial_error(
@@ -610,6 +730,7 @@ impl SessionStormTracker {
         self.session_create_errors.remove(key);
         self.sustained_group_errors.remove(key);
         self.pending_alerts.remove(key);
+        self.early_suspect_sources.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
     }
 
@@ -625,6 +746,8 @@ impl SessionStormTracker {
         self.pending_alerts.clear();
         self.relay_dial_errors.clear();
         self.pending_relay_dial_alerts.clear();
+        self.early_suspect_sources.clear();
+        self.last_early_suspect_at.clear();
         self.relay_failover_suppress_until = Some(now + WATCHDOG_STORM_WAKE_COOLDOWN);
     }
 

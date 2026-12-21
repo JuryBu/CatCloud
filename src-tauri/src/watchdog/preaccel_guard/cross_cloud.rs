@@ -27,6 +27,9 @@ use super::{
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(6500);
+pub(super) const CONFIRMED_BUDGET: Duration = Duration::from_millis(9500);
+const CONFIRMED_RECHECK_DELAY: Duration = Duration::from_millis(600);
+const CONFIRMED_RECHECK_MIN_REMAINING: Duration = Duration::from_millis(2200);
 const ROUTE_RECHECK_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
@@ -169,6 +172,7 @@ enum ForcedEvidence {
 /// - when `stale_check_required == true` (`requested.stale_suspected_at.is_some()`), a missing
 ///   live check (`None`, e.g. expired 60s hint or LB skip) NEVER certifies clearance;
 /// - positive live/old-session proof (`HealthyOrNotDualFailed`, or `DualFailed` + `ConfirmedNone`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn can_certify_forced_healthy_clearance(
     requested_present: bool,
     has_independent_backup_coverage: bool,
@@ -176,7 +180,29 @@ fn can_certify_forced_healthy_clearance(
     live_outcome: Option<LiveControlProbeOutcome>,
     drain_outcome: Option<StaleDrainOutcome>,
 ) -> bool {
-    if !requested_present || !has_independent_backup_coverage {
+    can_certify_forced_healthy_clearance_with_origin(
+        requested_present,
+        has_independent_backup_coverage,
+        stale_check_required,
+        false,
+        live_outcome,
+        drain_outcome,
+    )
+}
+
+/// Extended clearance gate that additionally refuses to certify healthy clearance when isolated
+/// three-tier chain attribution already confirmed a non-stale domestic-cloud outage
+/// (`confirmed_domestic_cloud == true`), preventing a single intermittent 204 flash-green from
+/// falsely certifying the failing relay as healthy while still settling the reviewing slot.
+fn can_certify_forced_healthy_clearance_with_origin(
+    requested_present: bool,
+    has_independent_backup_coverage: bool,
+    stale_check_required: bool,
+    confirmed_domestic_cloud: bool,
+    live_outcome: Option<LiveControlProbeOutcome>,
+    drain_outcome: Option<StaleDrainOutcome>,
+) -> bool {
+    if !requested_present || !has_independent_backup_coverage || confirmed_domestic_cloud {
         return false;
     }
     match live_outcome {
@@ -187,6 +213,16 @@ fn can_certify_forced_healthy_clearance(
             matches!(drain_outcome, Some(StaleDrainOutcome::ConfirmedNone))
         }
     }
+}
+
+/// Pure decision helper determining whether a `confirmed_domestic_cloud` forced review that
+/// flashed green on its initial A/B 204 pass has enough remaining budget within the same lease
+/// to run one short confirmation continuation probe without re-entering the 10s `retry_due` gate.
+fn should_run_confirmed_recheck_continuation(
+    confirmed_domestic_cloud: bool,
+    remaining_budget: Duration,
+) -> bool {
+    confirmed_domestic_cloud && remaining_budget >= CONFIRMED_RECHECK_MIN_REMAINING
 }
 
 pub(super) struct ForcedTickReport {
@@ -401,17 +437,45 @@ async fn verify(
     preempt_pool_maintenance: bool,
     require_backup: bool,
 ) -> VerifyOutcome {
+    verify_with_retry_gate(
+        st,
+        guard,
+        reference,
+        control,
+        backups,
+        deadline,
+        preempt_pool_maintenance,
+        require_backup,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_with_retry_gate(
+    st: &AppState,
+    guard: &mut PreAccelGuardState,
+    reference: &ProxyNode,
+    control: Candidate<'_>,
+    backups: &[Candidate<'_>],
+    deadline: Deadline,
+    preempt_pool_maintenance: bool,
+    require_backup: bool,
+    bypass_retry_gate: bool,
+) -> VerifyOutcome {
     if require_backup && backups.is_empty() {
         return VerifyOutcome::Untested("no_backup_relay");
     }
     let Some(sample_by) = comparison_deadline(deadline, Deadline::now()) else {
         return VerifyOutcome::Busy;
     };
-    if !retry_due(
-        guard.last_cross_cloud_start.as_ref(),
-        control.name,
-        Instant::now(),
-    ) || busy(st)
+    if (!bypass_retry_gate
+        && !retry_due(
+            guard.last_cross_cloud_start.as_ref(),
+            control.name,
+            Instant::now(),
+        ))
+        || busy(st)
     {
         return VerifyOutcome::Busy;
     }
@@ -1101,7 +1165,14 @@ pub(super) async fn run_forced_tick(
         guard.cross_cloud_retry_pending = true;
         return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
     }
-    let deadline = Deadline::now() + BUDGET;
+    let confirmed_domestic_cloud = requested
+        .is_some_and(|req| req.confirmed_domestic_cloud && req.stale_suspected_at.is_none());
+    let budget = if confirmed_domestic_cloud {
+        CONFIRMED_BUDGET
+    } else {
+        BUDGET
+    };
+    let deadline = Deadline::now() + budget;
     let version = st.routing_snapshot().0;
     let update_action = |action| {
         if let Some(target) = requested {
@@ -1366,7 +1437,7 @@ pub(super) async fn run_forced_tick(
                 ),
             );
         }
-        let (verify_outcome, live_control_check) = tokio::join!(
+        let (mut verify_outcome, live_control_check) = tokio::join!(
             verify(
                 st,
                 guard,
@@ -1379,6 +1450,48 @@ pub(super) async fn run_forced_tick(
             ),
             live_test,
         );
+        // When isolated three-tier attribution already confirmed a domestic-cloud outage yet the
+        // first 204 A/B pass briefly flashed green under intermittent packet loss, run ONE short
+        // same-lease continuation confirmation (bypassing the 10s `retry_due` gate under the same
+        // absolute `deadline`) so an intermittent blackhole is caught immediately instead of
+        // waiting minutes for the next cycle.
+        if matches!(
+            verify_outcome,
+            VerifyOutcome::Decided {
+                comparison: Comparison::ControlHealthy,
+                ..
+            }
+        ) && should_run_confirmed_recheck_continuation(
+            confirmed_domestic_cloud,
+            deadline.saturating_duration_since(Deadline::now()),
+        ) && st.is_routing_version(version)
+            && !busy(st)
+        {
+            tokio::time::sleep(CONFIRMED_RECHECK_DELAY).await;
+            if st.is_routing_version(version) && !busy(st) {
+                let recheck = verify_with_retry_gate(
+                    st,
+                    guard,
+                    &reference.node,
+                    control,
+                    &alternatives,
+                    deadline,
+                    true,
+                    require_backup,
+                    true,
+                )
+                .await;
+                if matches!(
+                    recheck,
+                    VerifyOutcome::Decided {
+                        comparison: Comparison::Verified(_),
+                        ..
+                    }
+                ) {
+                    verify_outcome = recheck;
+                }
+            }
+        }
         match verify_outcome {
             VerifyOutcome::Busy => ForcedEvidence::RetryPending,
             VerifyOutcome::Untested(_)
@@ -1425,6 +1538,12 @@ pub(super) async fn run_forced_tick(
             }
             ForcedEvidence::NotCloudFault => {
                 update_action("cloud_not_blamed");
+                if confirmed_domestic_cloud {
+                    // Never let an older periodic E2E timestamp mask follow-up checks after an
+                    // inconclusive/incomplete re-check of a confirmed domestic-cloud outage.
+                    guard.last_e2e_verify_at = None;
+                    st.request_active_relay_throughput_audit(None, false);
+                }
             }
             ForcedEvidence::Ready { .. } => unreachable!(),
         }
@@ -1477,19 +1596,37 @@ pub(super) async fn run_forced_tick(
     }
 
     let now = Instant::now();
-    guard.last_e2e_verify_at = Some(now);
     let stale_check_required = requested.is_some_and(|req| req.stale_suspected_at.is_some());
     let Comparison::Verified(verified) = comparison else {
         drop(config_guard);
+        if confirmed_domestic_cloud {
+            // An isolated three-tier attribution already proved this domestic cloud failed while
+            // an alternate cloud succeeded. A brief 204 flash-green under intermittent packet loss
+            // must NEVER stamp 4-minute healthy E2E immunity (and must clear any pre-existing
+            // periodic timestamp that would otherwise mask the next 45s follow-up tick), while
+            // queuing a budgeted active-relay throughput audit.
+            guard.last_e2e_verify_at = None;
+            st.request_active_relay_throughput_audit(Some(current.clone()), false);
+            st.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "已实锤跨云黑洞的现役中转「{current}」短时复测 204 闪绿，不写入 E2E 冷却免疫，已触发定向吞吐复核并交由下轮常规巡检持续追踪"
+                ),
+            );
+        } else {
+            guard.last_e2e_verify_at = Some(now);
+        }
         match live_control_check {
             None => {
                 update_action("fresh_control_healthy");
                 return ForcedTickReport {
                     outcome: PreAccelGuardTickOutcome::Noop,
-                    verified_healthy_for_request: can_certify_forced_healthy_clearance(
+                    verified_healthy_for_request: can_certify_forced_healthy_clearance_with_origin(
                         requested.is_some(),
                         has_independent_backup_coverage,
                         stale_check_required,
+                        confirmed_domestic_cloud,
                         None,
                         None,
                     ),
@@ -1499,10 +1636,11 @@ pub(super) async fn run_forced_tick(
                 update_action("fresh_control_healthy");
                 return ForcedTickReport {
                     outcome: PreAccelGuardTickOutcome::Noop,
-                    verified_healthy_for_request: can_certify_forced_healthy_clearance(
+                    verified_healthy_for_request: can_certify_forced_healthy_clearance_with_origin(
                         requested.is_some(),
                         has_independent_backup_coverage,
                         stale_check_required,
+                        confirmed_domestic_cloud,
                         Some(LiveControlProbeOutcome::HealthyOrNotDualFailed),
                         None,
                     ),
@@ -1531,13 +1669,15 @@ pub(super) async fn run_forced_tick(
                         update_action("stale_inner_not_found");
                         return ForcedTickReport {
                             outcome: PreAccelGuardTickOutcome::Noop,
-                            verified_healthy_for_request: can_certify_forced_healthy_clearance(
-                                requested.is_some(),
-                                has_independent_backup_coverage,
-                                stale_check_required,
-                                Some(LiveControlProbeOutcome::DualFailed),
-                                Some(StaleDrainOutcome::ConfirmedNone),
-                            ),
+                            verified_healthy_for_request:
+                                can_certify_forced_healthy_clearance_with_origin(
+                                    requested.is_some(),
+                                    has_independent_backup_coverage,
+                                    stale_check_required,
+                                    confirmed_domestic_cloud,
+                                    Some(LiveControlProbeOutcome::DualFailed),
+                                    Some(StaleDrainOutcome::ConfirmedNone),
+                                ),
                         };
                     }
                     StaleDrainOutcome::GraceDeferred => {
@@ -1579,6 +1719,7 @@ pub(super) async fn run_forced_tick(
             }
         }
     };
+    guard.last_e2e_verify_at = Some(now);
     enum IdentityCheck {
         Valid {
             current_dial_key: Option<String>,
@@ -2872,5 +3013,70 @@ mod tests {
         );
         let keys_two: Vec<&str> = paths_two.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys_two, vec!["P2-ActiveFaulty", "P1-GlobalInhibited"]);
+    }
+
+    #[test]
+    fn v0326_confirmed_domestic_cloud_recheck_and_clearance_guards() {
+        assert!(CONFIRMED_BUDGET > BUDGET);
+        assert!(should_run_confirmed_recheck_continuation(
+            true,
+            CONFIRMED_RECHECK_MIN_REMAINING
+        ));
+        assert!(!should_run_confirmed_recheck_continuation(
+            true,
+            CONFIRMED_RECHECK_MIN_REMAINING - Duration::from_millis(1)
+        ));
+        assert!(!should_run_confirmed_recheck_continuation(
+            false,
+            Duration::from_secs(10)
+        ));
+
+        // Confirmed domestic-cloud outage must NEVER certify healthy clearance on a flash-green 204.
+        assert!(!can_certify_forced_healthy_clearance_with_origin(
+            true,
+            true,
+            false,
+            true,
+            None,
+            None
+        ));
+        assert!(!can_certify_forced_healthy_clearance_with_origin(
+            true,
+            true,
+            false,
+            true,
+            Some(LiveControlProbeOutcome::HealthyOrNotDualFailed),
+            None
+        ));
+        // Ordinary non-confirmed shared request retains existing clearance behavior.
+        assert!(can_certify_forced_healthy_clearance_with_origin(
+            true,
+            true,
+            false,
+            false,
+            None,
+            None
+        ));
+
+        // CrossCloudTarget preserves `confirmed_domestic_cloud` across coalescing & requeue.
+        let runtime = super::super::super::chain_runtime::ChainRuntime::default();
+        let ver = crate::commands::TopologyVersion {
+            core_session_id: 7,
+            topology_gen: 3,
+            route_selection_gen: 2,
+        };
+        assert!(runtime.observe_cloud_incident(ver, "cloud-a", "exit-1", true, false, None));
+        let req = runtime
+            .take_cross_cloud_request(ver)
+            .expect("confirmed domestic cloud request must enqueue");
+        assert!(req.confirmed_domestic_cloud);
+        assert!(req.stale_suspected_at.is_none());
+
+        // Coalescing a weaker shared hit onto the same in-flight confirmed review preserves the flag.
+        let _ = runtime.observe_cloud_incident(ver, "cloud-a", "exit-2", false, false, None);
+        let refreshed = runtime
+            .refresh_reviewing_target(ver, &req)
+            .expect("reviewing slot must stay live");
+        assert!(refreshed.confirmed_domestic_cloud);
     }
 }

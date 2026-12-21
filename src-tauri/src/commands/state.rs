@@ -1435,7 +1435,7 @@ impl AppState {
     /// OR a configured enabled domestic pre-acceleration relay emits a direct dial timeout/error.
     pub fn observe_mihomo_log_for_storm(&self, level: &str, payload: &str) {
         let planned_closes = self.routing.read().is_ok_and(|routing| routing.planned_closes);
-        let should_wake = self
+        let (should_wake, early_suspect_group) = self
             .session_storm_tracker
             .lock()
             .ok()
@@ -1444,12 +1444,74 @@ impl AppState {
                 if planned_closes {
                     tracker.suppress_planned_closes(now);
                 }
-                let (storm, relay) = tracker.observe_log_with_relay(level, payload, now);
-                storm.is_some() || relay.is_some()
+                let (storm, relay, early_group) =
+                    tracker.observe_log_with_signals(level, payload, now);
+                (storm.is_some() || relay.is_some(), early_group)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, None));
         if should_wake {
             self.watchdog_wake_notify.notify_one();
+        } else if let Some(group_name) = early_suspect_group {
+            // Strictly scope early suspect-E2E wakeups to groups whose active route actually
+            // traverses the global domestic pre-acceleration domain (`GlobalPreAccel`), keeping
+            // direct and affinity-preaccel groups completely isolated.
+            let cfg = self.snapshot_config();
+            if cfg.preaccel.enabled
+                && cfg.preaccel.auto_failover
+                && cfg.proxy_mode != catcloud_core::models::ProxyMode::Direct
+                && !self.chain_runtime.last_known_degraded_direct()
+            {
+                let (_, topology) = self.routing_snapshot();
+                let db_snapshot = self.storage.try_lock().ok().map(|db| {
+                    (
+                        db.list_nodes().unwrap_or_default(),
+                        db.list_multi_groups().unwrap_or_default(),
+                    )
+                });
+                if let Some((nodes, groups)) = db_snapshot {
+                    let node_by_id: HashMap<&str, &catcloud_core::models::ProxyNode> =
+                        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+                    let active_node = groups
+                        .iter()
+                        .find(|g| {
+                            g.name.trim() == group_name || g.id.trim() == group_name
+                        })
+                        .and_then(|g| crate::commands::resolve_valid_group_active_node(g, &nodes))
+                        .or_else(|| {
+                            if cfg.route_mode == catcloud_core::models::RouteTargetMode::Single {
+                                cfg.active_single_node_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                    .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                            } else if group_name == "🚀 节点选择"
+                                || group_name.eq_ignore_ascii_case("PROXY")
+                                || group_name.eq_ignore_ascii_case("GLOBAL")
+                            {
+                                cfg.active_group_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|id| !id.is_empty())
+                                    .and_then(|id| groups.iter().find(|g| g.id == id))
+                                    .and_then(|g| {
+                                        crate::commands::resolve_valid_group_active_node(g, &nodes)
+                                    })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(active) = active_node
+                        && crate::watchdog::node_uses_global_domestic_preaccel(
+                            active,
+                            &node_by_id,
+                            &topology,
+                            &groups,
+                        )
+                    {
+                        self.request_preaccel_suspect_e2e_check_for_route(Some(group_name));
+                    }
+                }
+            }
         }
     }
 
@@ -3069,9 +3131,10 @@ impl AppState {
         guard.take()
     }
 
-    /// Peek the earliest `not_before` instant of a non-expired pending suspect-E2E request without
-    /// consuming it (used by the watchdog loop to avoid busy-spinning on deferred requests).
-    pub fn peek_preaccel_suspect_e2e_not_before(&self) -> Option<Instant> {
+    /// Peek `(requested_at, not_before)` for a non-expired pending suspect-E2E request without
+    /// consuming it, enabling bounded anti-starvation bypass when sustained local direct downloads
+    /// suppress lightweight domestic relay checks past `PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS`.
+    pub fn peek_preaccel_suspect_e2e_timing(&self) -> Option<(Instant, Instant)> {
         let guard = self
             .preaccel_suspect_e2e_pending
             .lock()
@@ -3079,7 +3142,14 @@ impl AppState {
         guard
             .as_ref()
             .filter(|e| e.requested_at.elapsed() <= PREACCEL_SUSPECT_E2E_PENDING_TTL)
-            .map(|e| e.not_before)
+            .map(|e| (e.requested_at, e.not_before))
+    }
+
+    /// Peek the earliest `not_before` instant of a non-expired pending suspect-E2E request without
+    /// consuming it (used by the watchdog loop to avoid busy-spinning on deferred requests).
+    pub fn peek_preaccel_suspect_e2e_not_before(&self) -> Option<Instant> {
+        self.peek_preaccel_suspect_e2e_timing()
+            .map(|(_, not_before)| not_before)
     }
 
     /// Peek whether a non-expired suspect-E2E verification request is currently pending without

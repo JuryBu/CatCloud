@@ -927,6 +927,79 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         }
     }
 
+    // When TUN activation failed/timed out yet the core process stayed alive (`status.running &&
+    // !status.tun_active_in_core`) with system proxy enabled and `eff_cfg.tun.enabled == true`,
+    // immediately stop that core and relaunch a clean non-TUN core so the old Mihomo instance does
+    // NOT linger in the background hammering Wintun for ~45s after fallback is reported.
+    if status.running
+        && eff_tun
+        && !status.tun_active_in_core
+        && cfg.system_proxy.enabled
+        && eff_cfg.tun.enabled
+    {
+        let initial_tun_error = status.last_error.clone();
+        let mut fallback_eff_cfg = eff_cfg.clone();
+        fallback_eff_cfg.tun.enabled = false;
+        let fallback_input = CompileInput {
+            config: &fallback_eff_cfg,
+            nodes: &nodes,
+            groups: &groups,
+            relays: &relays,
+            controller_secret: &secret,
+            allocated_ports: &allocated,
+            extra_prepend_rules: &extra_rules,
+            extra_fake_ip_filters: &extra_filters,
+            group_filtered_members: &empty_filter,
+        };
+        if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes(
+            &fallback_input,
+            Some(&state.paths.runtime_dir),
+            &[],
+        ) && fb_compiled.validation.ok
+        {
+            routing.suppress_planned_closes();
+            let _ = state.adapter.stop().await;
+            if AppPaths::atomic_write(&runtime_yaml, fb_compiled.yaml.as_bytes()).is_ok() {
+                let fb_req = CoreStartRequest {
+                    binary_path: binary_path.clone(),
+                    working_dir: state.paths.runtime_dir.clone(),
+                    config_path: runtime_yaml.clone(),
+                    config: fallback_eff_cfg.clone(),
+                    allocated_ports: allocated.clone(),
+                    controller_host: controller_host.clone(),
+                    controller_secret: secret.clone(),
+                    node_count: fb_compiled.stats.total_proxies,
+                    rule_count: fb_compiled.stats.total_rules,
+                    active_selections: fb_compiled.active_selections.clone(),
+                    detach_on_drop: false,
+                };
+                match state.adapter.start(fb_req).await {
+                    Ok(mut fb_status) if fb_status.running => {
+                        if fb_status.last_error.is_none() {
+                            fb_status.last_error = initial_tun_error;
+                        }
+                        status = fb_status;
+                        compiled = fb_compiled;
+                        eff_cfg = fallback_eff_cfg;
+                        if state.global_preaccel.status().mode == "suspended_for_tun" {
+                            let _ = state.global_preaccel.clear_suspended_for_tun().await;
+                        }
+                    }
+                    other => {
+                        let mut failed_status = match other {
+                            Ok(st_dead) => st_dead,
+                            Err(_) => state.adapter.status().await,
+                        };
+                        if failed_status.last_error.is_none() {
+                            failed_status.last_error = initial_tun_error;
+                        }
+                        status = failed_status;
+                    }
+                }
+            }
+        }
+    }
+
     if !status.running {
         state.stop_streams();
         let stopped_rt = state.adapter.status().await;

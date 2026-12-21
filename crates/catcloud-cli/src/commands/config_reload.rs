@@ -438,6 +438,29 @@ pub(super) fn is_port_owned_by_resolved_core(
     true
 }
 
+pub(super) fn is_controller_port_owned_by_resolved_core(
+    port: u16,
+    core_running: bool,
+    endpoint: &ResolvedControllerEndpoint,
+    owners: &[PortListenerOwner],
+    is_free: bool,
+) -> bool {
+    if is_port_owned_by_resolved_core(port, core_running, endpoint, owners, is_free) {
+        return true;
+    }
+    // Under Windows helper-service mode (`managed_by_service == true`), `catcloud-service.exe`
+    // hosts the filtered client-facing HTTP/WS controller proxy on `endpoint.port` while
+    // `mihomo.exe` (`endpoint.pid`) listens on a private internal port. When `probe_live_controller`
+    // just authenticated `/version` using the helper-service-verified `LiveRuntimeMeta` loopback
+    // secret and the port matches `endpoint.port`, the listener belongs to CatCloud's own core.
+    core_running
+        && !is_free
+        && port > 0
+        && port == endpoint.port
+        && endpoint.managed_by_service
+        && endpoint.is_trusted_loopback_secret_endpoint()
+}
+
 #[cfg(test)]
 pub(super) fn is_port_owned_by_active_core(
     port: u16,
@@ -544,7 +567,7 @@ pub(super) async fn inspect_active_core_ports(paths: &AppPaths, cfg: &AppConfig)
         &owners,
         mixed_free,
     );
-    let controller_owned_by_active_core = is_port_owned_by_resolved_core(
+    let controller_owned_by_active_core = is_controller_port_owned_by_resolved_core(
         effective_controller_port,
         core_running,
         &ctrl_ep,
@@ -629,13 +652,23 @@ pub(super) fn resolve_compile_and_preview_ports(
         let owned_same = active.core_running && desired == active_port && active_owned;
         let is_free = is_port_available_tcp_udp(host, desired);
         let owned_by_core = owned_same
-            || is_port_owned_by_resolved_core(
-                desired,
-                active.core_running,
-                &active.endpoint,
-                &active.owners,
-                is_free,
-            ) && (desired == active.effective_mixed_port
+            || (if role == "controller" {
+                is_controller_port_owned_by_resolved_core(
+                    desired,
+                    active.core_running,
+                    &active.endpoint,
+                    &active.owners,
+                    is_free,
+                )
+            } else {
+                is_port_owned_by_resolved_core(
+                    desired,
+                    active.core_running,
+                    &active.endpoint,
+                    &active.owners,
+                    is_free,
+                )
+            }) && (desired == active.effective_mixed_port
                 || desired == active.effective_controller_port
                 || desired == active.effective_dns_port);
 

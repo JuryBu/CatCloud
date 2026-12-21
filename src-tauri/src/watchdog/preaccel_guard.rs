@@ -83,13 +83,25 @@ const PREACCEL_GUARD_ACTIVE_RETRY_DELAY: Duration = Duration::from_millis(800);
 /// active session storm yet its single-shot 204 probe briefly flashed green.
 const PREACCEL_GUARD_DEMOTED_REPROBE_DELAY: Duration = Duration::from_millis(500);
 
-/// Minimum spacing (3 minutes) between `account_guard`-triggered suspect domestic-relay E2E
-/// verifications so upstream/target outages never cause rapid E2E probe storms.
-pub(crate) const PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL: Duration = Duration::from_secs(180);
+/// Minimum spacing (90 seconds) between suspect domestic-relay E2E verifications so upstream
+/// outages never cause rapid E2E probe storms while still catching intermittent blackholes early.
+pub(crate) const PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL: Duration = Duration::from_secs(90);
 
-/// Periodic lightweight end-to-end 204 verification interval (6 minutes) closing the 30-minute
-/// blind window when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
-pub(crate) const PREACCEL_GUARD_E2E_VERIFY_INTERVAL: Duration = Duration::from_secs(360);
+/// Maximum time a pending lightweight suspect-E2E check yields to global `high_throughput` (which
+/// includes local DIRECT downloads) before being granted one bounded low-byte 204 A/B slot.
+pub(crate) const PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS: Duration = Duration::from_secs(45);
+
+/// Periodic lightweight end-to-end 204 verification interval (4 minutes) closing the blind window
+/// when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
+pub(crate) const PREACCEL_GUARD_E2E_VERIFY_INTERVAL: Duration = Duration::from_secs(240);
+
+/// Returns `true` when a pending lightweight suspect-E2E check has already yielded to global
+/// `high_throughput` for at least `PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS` (45s), granting
+/// one bounded low-byte 204 A/B verification slot so sustained DIRECT downloads cannot starve a
+/// failing domestic relay indefinitely.
+pub(crate) fn suspect_e2e_may_bypass_high_throughput(requested_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(requested_at) >= PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS
+}
 
 /// In-memory quarantine TTL (10 minutes) for a domestic relay confirmed as an E2E blackhole while
 /// still flashing green on single-hop domestic 204, preventing `RestoreAutoFallback` from bouncing
@@ -5483,12 +5495,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let current_session_id = st.routing_snapshot().0.core_session_id;
     let has_due_wave_ticket = due_wave_ticket.is_some();
     let wave_ticket_due = has_due_wave_ticket && !high_throughput;
+    let suspect_e2e_starved = suspect_e2e_entry
+        .as_ref()
+        .is_some_and(|pending| suspect_e2e_may_bypass_high_throughput(pending.requested_at, now));
     let suspect_e2e_due = has_suspect_e2e_request
-        && !high_throughput
+        && (!high_throughput || suspect_e2e_starved)
         && guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
         });
     let ordinary_due = wave_ticket_due
+        || (suspect_e2e_due && suspect_e2e_starved)
         || should_run_preaccel_guard_check_with_signals(
             cfg.preaccel.enabled,
             cfg.preaccel.auto_failover,
@@ -6222,7 +6238,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
             active_endpoint_hit,
             has_pending_storms,
             suspect_e2e_due,
-            high_throughput,
+            high_throughput && !(suspect_e2e_due && suspect_e2e_starved),
             guard_state.last_e2e_verify_at,
             e2e_now,
         );
@@ -6312,6 +6328,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
             } else if !effective_run_wave_verify
                 && !active_endpoint_hit
                 && !has_pending_storms
+                && !(suspect_e2e_due && suspect_e2e_starved)
                 && super::policy::is_watchdog_high_throughput(st)
             {
                 // Re-checked high-throughput right before starting an A/B traffic probe: user
@@ -9701,7 +9718,7 @@ mod tests {
         assert!(!classify_relay_e2e_ab_probe(true, false));
 
         // 2. E2E trigger gate: immediate on relay dial error or storm (even under high throughput);
-        //    otherwise 6-minute idle cadence.
+        //    otherwise periodic idle cadence (`PREACCEL_GUARD_E2E_VERIFY_INTERVAL`).
         assert!(should_run_active_relay_e2e_check(true, false, true, Some(t0), t0 + Duration::from_secs(5)));
         assert!(should_run_active_relay_e2e_check(false, true, true, Some(t0), t0 + Duration::from_secs(5)));
         assert!(!should_run_active_relay_e2e_check(false, false, true, None, t0));
@@ -9710,7 +9727,7 @@ mod tests {
             false,
             false,
             Some(t0),
-            t0 + Duration::from_secs(300)
+            t0 + PREACCEL_GUARD_E2E_VERIFY_INTERVAL - Duration::from_secs(1)
         ));
         assert!(should_run_active_relay_e2e_check(
             false,
@@ -15189,6 +15206,61 @@ mod tests {
                 true,
             ),
             PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-443"
+        ));
+    }
+
+    #[test]
+    fn v0326_suspect_e2e_starvation_bypass_and_tightened_cadences() {
+        assert_eq!(PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL, Duration::from_secs(90));
+        assert_eq!(PREACCEL_GUARD_E2E_VERIFY_INTERVAL, Duration::from_secs(240));
+        assert_eq!(
+            PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS,
+            Duration::from_secs(45)
+        );
+
+        let t0 = Instant::now();
+        // Before 45s of high-throughput suppression, lightweight suspect-E2E yields gracefully.
+        assert!(!suspect_e2e_may_bypass_high_throughput(
+            t0,
+            t0 + Duration::from_secs(44)
+        ));
+        // Once suppressed >= 45s (e.g. continuous local DIRECT download), grant one bounded slot.
+        assert!(suspect_e2e_may_bypass_high_throughput(
+            t0,
+            t0 + Duration::from_secs(45)
+        ));
+        // Independent 90s suspect-E2E throttle remains enforced after a completed check (with recent
+        // routine check within 45s so only the suspect-E2E gate is under test).
+        let recent_routine = Some(t0 + Duration::from_secs(70));
+        assert!(!should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            recent_routine,
+            None,
+            None,
+            Some(t0),
+            t0 + Duration::from_secs(89),
+        ));
+        assert!(should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            recent_routine,
+            None,
+            None,
+            Some(t0),
+            t0 + Duration::from_secs(90),
         ));
     }
 }

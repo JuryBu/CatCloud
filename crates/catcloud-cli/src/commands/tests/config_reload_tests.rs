@@ -24,7 +24,8 @@ use crate::commands::config_reload::{
     ActiveCorePortState, DESKTOP_RELOAD_ALLOW_RESTART_TIMEOUT, DESKTOP_RELOAD_DEFAULT_TIMEOUT,
     build_config_validate_payload, build_live_baseline_config_from_runtime,
     desktop_reload_wait_timeout, execute_config_export_gateway, execute_config_reload,
-    is_port_owned_by_resolved_core, parse_gateway_export_profile,
+    is_controller_port_owned_by_resolved_core, is_port_owned_by_resolved_core,
+    parse_gateway_export_profile,
     resolve_compile_and_preview_ports, run_config_reload_inner,
     run_config_reload_inner_with_options, run_config_reload_with_desktop_handoff,
 };
@@ -1418,6 +1419,66 @@ fn stage29_desktop_reload_timeout_and_managed_by_service_port_ownership() {
     assert!(
         !is_port_owned_by_resolved_core(17890, true, &svc_ep, &[recycled_owner], false),
         "drifted readable start_time must still reject recycled PID"
+    );
+
+    // Helper-service controller proxy listener (owned by `catcloud-service.exe`, PID != mihomo PID):
+    // must be recognized as owned for the trusted service-managed controller port only, never for
+    // mixed/dns ports or untrusted/non-service endpoints.
+    let service_proxy_owner = PortListenerOwner {
+        port: 19090,
+        protocol: "tcp".to_string(),
+        pid: other_pid,
+        process_start_time_unix: None,
+    };
+    assert!(
+        is_controller_port_owned_by_resolved_core(
+            19090,
+            true,
+            &svc_ep,
+            &[service_proxy_owner.clone()],
+            false,
+        ),
+        "service-managed trusted loopback controller port hosted by helper proxy must not report third-party conflict"
+    );
+    let service_proxy_on_mixed_owner = PortListenerOwner {
+        port: 17890,
+        protocol: "tcp".to_string(),
+        pid: other_pid,
+        process_start_time_unix: None,
+    };
+    assert!(
+        !is_controller_port_owned_by_resolved_core(
+            17890,
+            true,
+            &svc_ep,
+            &[service_proxy_on_mixed_owner],
+            false,
+        ),
+        "non-controller port must NOT use the helper-service controller proxy exemption"
+    );
+    assert!(
+        !is_controller_port_owned_by_resolved_core(
+            19090,
+            true,
+            &local_ep,
+            &[service_proxy_owner.clone()],
+            false,
+        ),
+        "non-service local core must still reject a foreign PID on controller port"
+    );
+    let untrusted_svc_ep = ResolvedControllerEndpoint {
+        source: ControllerEndpointSource::RuntimeYamlFallback,
+        ..svc_ep.clone()
+    };
+    assert!(
+        !is_controller_port_owned_by_resolved_core(
+            19090,
+            true,
+            &untrusted_svc_ep,
+            &[service_proxy_owner],
+            false,
+        ),
+        "untrusted YAML fallback endpoint must never exempt a mismatched controller PID"
     );
 }
 

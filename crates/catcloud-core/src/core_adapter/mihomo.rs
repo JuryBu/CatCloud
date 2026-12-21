@@ -719,6 +719,11 @@ pub fn read_live_runtime_controller_meta(paths: &AppPaths) -> Option<RuntimeCont
         if !svc_status.ok || !svc_status.is_running() || svc_status.pid != Some(pid) {
             return None;
         }
+        if let Some(svc_ctrl_port) = svc_status.controller_port
+            && svc_ctrl_port != meta.port
+        {
+            return None;
+        }
         let svc_working_dir = svc_status.working_dir.as_deref()?;
         if !helper_paths_match(Path::new(svc_working_dir), &paths.runtime_dir) {
             return None;

@@ -175,10 +175,100 @@ pub(super) fn batch_shows_widespread_group_l1_timeout(
     }
 }
 
+/// Detect when a group batch provides strong evidence that the shared **global** domestic
+/// pre-acceleration domain (`CompiledDialerBinding::GlobalPreAccel`) is degraded even when a
+/// mixed-provider/intermittent group did not hit 100% unanimous standby failure (`other_passed == 0`).
+///
+/// Strictly decoupled from single-exit L1 exemption (`batch_shows_widespread_group_l1_timeout`):
+/// - Does NOT exempt single-exit L1 stall counting or alter failover scoring;
+/// - Requires the active node itself to route through `GlobalPreAccel` (never `Direct` or
+///   `AffinityPreAccel`);
+/// - Counts ONLY valid standbys in `group` that also route through `GlobalPreAccel`, deduplicated
+///   by physical exit endpoint `(server, port)` (when duplicate aliases share one endpoint, any
+///   passing alias wins so aliases never inflate fault counts);
+/// - Triggers read-only domestic pre-acceleration diagnostics ONLY when
+///   `stalled_global_others >= 2 && stalled_global_others >= passed_global_others`
+///   (e.g. 2 stalled / 0 passed or 2 stalled / 1 passed triggers; 1 stalled / 1 passed does NOT).
+pub(super) fn batch_suggests_global_preaccel_l1_suspect(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    reports: &HashMap<String, AccountGuardNodeCheckReport>,
+    required_services: &[AccountGuardService],
+) -> Option<(usize, usize)> {
+    if required_services.is_empty() {
+        return None;
+    }
+    let node_by_id: HashMap<&str, &ProxyNode> =
+        all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    if !crate::watchdog::node_uses_global_domestic_preaccel(
+        active_node,
+        &node_by_id,
+        topology,
+        all_groups,
+    ) {
+        return None;
+    }
+    let active_endpoint = (
+        active_node.server.trim().to_ascii_lowercase(),
+        active_node.port,
+    );
+    // Deduplicate standbys by physical exit endpoint `(server, port)` (falling back to node id if
+    // server is empty); `true` means passed, `false` means channel-level L1 stall. If two aliases
+    // share the same physical exit and one passed, keep `passed = true`.
+    let mut endpoint_passed: HashMap<String, bool> = HashMap::new();
+    for (nid, rep) in reports {
+        if nid == &active_node.id || !commands::is_valid_group_member(group, nid, all_nodes) {
+            continue;
+        }
+        if !verdict_covers_required_services(&rep.verdict, required_services) {
+            continue;
+        }
+        let Some(&cand) = node_by_id.get(nid.as_str()) else {
+            continue;
+        };
+        if !crate::watchdog::node_uses_global_domestic_preaccel(
+            cand,
+            &node_by_id,
+            topology,
+            all_groups,
+        ) {
+            continue;
+        }
+        let host = cand.server.trim().to_ascii_lowercase();
+        if !host.is_empty() && cand.port > 0 && (host.clone(), cand.port) == active_endpoint {
+            continue;
+        }
+        let dedup_key = if !host.is_empty() && cand.port > 0 {
+            format!("{host}:{}", cand.port)
+        } else {
+            cand.id.clone()
+        };
+        let is_stalled = report_indicates_channel_l1_stall(Some(rep), required_services);
+        endpoint_passed
+            .entry(dedup_key)
+            .and_modify(|passed| {
+                if !is_stalled {
+                    *passed = true;
+                }
+            })
+            .or_insert(!is_stalled);
+    }
+    let stalled_global_others = endpoint_passed.values().filter(|&&passed| !passed).count();
+    let passed_global_others = endpoint_passed.values().filter(|&&passed| passed).count();
+    if stalled_global_others >= 2 && stalled_global_others >= passed_global_others {
+        Some((stalled_global_others, passed_global_others))
+    } else {
+        None
+    }
+}
+
 /// Escalate a widespread group-wide channel-level L1 timeout (active + `>= 2` standbys all
 /// stalled on `required_services`) to domestic pre-acceleration diagnostics when the active node
-/// actually routes through domestic pre-acceleration with `>= 2` enabled relays. Rate-limited to
-/// at most once per `account_guard` cycle so multi-group hits never spam wakeups.
+/// actually routes through global domestic pre-acceleration with `>= 2` enabled relays.
+/// Rate-limited to at most once per `account_guard` cycle so multi-group hits never spam wakeups.
 pub(super) fn should_escalate_widespread_l1_timeout_to_preaccel(
     cfg: &catcloud_core::models::AppConfig,
     last_known_degraded_direct: bool,
@@ -228,7 +318,7 @@ fn maybe_notify_preaccel_on_widespread_l1_timeout(
     let (_, topology) = st.routing_snapshot();
     let node_by_id: HashMap<&str, &ProxyNode> =
         all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let active_uses_preaccel = crate::watchdog::node_uses_domestic_preaccel(
+    let active_uses_preaccel = crate::watchdog::node_uses_global_domestic_preaccel(
         &target.active_node,
         &node_by_id,
         &topology,
@@ -1418,6 +1508,34 @@ pub(super) async fn run_guard_cycle(
                     ),
                 );
             } else {
+                let (_, suspect_topology) = st.routing_snapshot();
+                if let Some((stalled_n, passed_n)) = target.group.as_ref().and_then(|g| {
+                    batch_suggests_global_preaccel_l1_suspect(
+                        g,
+                        &target.active_node,
+                        &all_nodes,
+                        &summary_groups,
+                        &suspect_topology,
+                        &reports,
+                        &target.required_services,
+                    )
+                }) {
+                    if maybe_notify_preaccel_on_widespread_l1_timeout(
+                        st,
+                        &cfg,
+                        target,
+                        &all_nodes,
+                        &mut notified_preaccel_this_cycle,
+                    ) {
+                        st.log_app_event(
+                            "info",
+                            "保号守卫",
+                            &format!(
+                                "{target_label}现役提速节点「{active_display_name}」未返回结果，且同批全局提速备用中已有 {stalled_n} 个不同出口通道级超时（通过 {passed_n} 个），已联动触发国内中转只读复核"
+                            ),
+                        );
+                    }
+                }
                 backoffs.record_l1_stall_round_for_scope(scope_id, &target.active_node.id);
                 maybe_emit_l1_stall_alert_for_group(
                     st,
@@ -1592,6 +1710,34 @@ pub(super) async fn run_guard_cycle(
                             ),
                         );
                     } else {
+                        let (_, suspect_topology) = st.routing_snapshot();
+                        if let Some((stalled_n, passed_n)) = target.group.as_ref().and_then(|g| {
+                            batch_suggests_global_preaccel_l1_suspect(
+                                g,
+                                &target.active_node,
+                                &all_nodes,
+                                &summary_groups,
+                                &suspect_topology,
+                                &reports,
+                                &target.required_services,
+                            )
+                        }) {
+                            if maybe_notify_preaccel_on_widespread_l1_timeout(
+                                st,
+                                &cfg,
+                                target,
+                                &all_nodes,
+                                &mut notified_preaccel_this_cycle,
+                            ) {
+                                st.log_app_event(
+                                    "info",
+                                    "保号守卫",
+                                    &format!(
+                                        "{target_label}现役提速节点「{active_display_name}」通道级超时，且同批全局提速备用中已有 {stalled_n} 个不同出口通道级超时（通过 {passed_n} 个），已联动触发国内中转只读复核"
+                                    ),
+                                );
+                            }
+                        }
                         backoffs.record_l1_stall_round_for_scope(scope_id, &target.active_node.id);
                         maybe_emit_l1_stall_alert_for_group(
                             st,
@@ -2900,5 +3046,170 @@ mod widespread_escalation_tests {
             msg_pending_resolved.expect("pending-recheck summary must clear to neutral pass");
         assert!(msg_pending_resolved.contains("已验净通过"));
         assert!(!msg_pending_resolved.contains("警报已解除"));
+    }
+
+    #[test]
+    fn v0326_global_preaccel_l1_suspect_dedups_exits_and_isolates_domains() {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+
+        let mk_node = |id: &str, server: &str, port: u16| {
+            let mut n = ProxyNode::default();
+            n.id = id.to_string();
+            n.name = id.to_string();
+            n.server = server.to_string();
+            n.port = port;
+            n.enabled = true;
+            n
+        };
+        let active = mk_node("n-act", "198.51.100.1", 443);
+        let g1 = mk_node("n-g1", "198.51.100.2", 443);
+        let g1_alias = mk_node("n-g1-dup", "198.51.100.2", 443);
+        let g2 = mk_node("n-g2", "198.51.100.3", 443);
+        let g3 = mk_node("n-g3", "198.51.100.4", 443);
+        let direct = mk_node("n-dir", "198.51.100.5", 443);
+        let aff = mk_node("n-aff", "198.51.100.6", 443);
+        let all_nodes = vec![
+            active.clone(),
+            g1.clone(),
+            g1_alias.clone(),
+            g2.clone(),
+            g3.clone(),
+            direct.clone(),
+            aff.clone(),
+        ];
+        let mut group = MultiGroup::default();
+        group.id = "grp-global".to_string();
+        group.name = "Global Group".to_string();
+        group.member_node_ids = all_nodes.iter().map(|n| n.id.clone()).collect();
+        let all_groups = vec![group.clone()];
+
+        let mut topo = CompiledRoutingTopology::default();
+        for id in ["n-act", "n-g1", "n-g1-dup", "n-g2", "n-g3"] {
+            topo.bindings
+                .insert(id.to_string(), CompiledDialerBinding::GlobalPreAccel);
+        }
+        topo.bindings
+            .insert("n-dir".to_string(), CompiledDialerBinding::Direct);
+        topo.bindings.insert(
+            "n-aff".to_string(),
+            CompiledDialerBinding::AffinityPreAccel("aff-grp".to_string()),
+        );
+
+        let req_svcs = vec![AccountGuardService::Gemini, AccountGuardService::Claude];
+        let mk_rep = |stalled: bool| AccountGuardNodeCheckReport {
+            node_id: String::new(),
+            verdict: if stalled {
+                AccountGuardVerdict::Inconclusive {
+                    checked_services: vec!["gemini".into(), "claude".into()],
+                    reasons: vec!["gemini: timeout".into(), "claude: timeout".into()],
+                    exit_country: None,
+                    ip_risk_level: None,
+                    checked_at: "2026-12-21T00:00:00Z".into(),
+                }
+            } else {
+                AccountGuardVerdict::Clean {
+                    exit_country: Some("TW".into()),
+                    ip_risk_level: Some("clean".into()),
+                    checked_services: vec!["gemini".into(), "claude".into()],
+                    checked_at: "2026-12-21T00:00:00Z".into(),
+                }
+            },
+            records: Vec::new(),
+        };
+
+        // 1. 2 stalled distinct GlobalPreAccel exits + 1 passed GlobalPreAccel exit -> triggers
+        //    read-only suspect signal, while strict `batch_shows_widespread_group_l1_timeout` stays None!
+        let mut reports = HashMap::new();
+        reports.insert("n-g1".into(), mk_rep(true));
+        reports.insert("n-g2".into(), mk_rep(true));
+        reports.insert("n-g3".into(), mk_rep(false));
+        assert_eq!(
+            batch_shows_widespread_group_l1_timeout(
+                &group,
+                &active.id,
+                &all_nodes,
+                &reports,
+                &req_svcs,
+            ),
+            None,
+            "strict single-exit exemption must remain unchanged when any standby passed"
+        );
+        assert_eq!(
+            batch_suggests_global_preaccel_l1_suspect(
+                &group,
+                &active,
+                &all_nodes,
+                &all_groups,
+                &topo,
+                &reports,
+                &req_svcs,
+            ),
+            Some((2, 1))
+        );
+
+        // 2. Duplicate aliases sharing one physical exit (`n-g1` + `n-g1-dup`) count as only 1 exit.
+        let mut alias_reports = HashMap::new();
+        alias_reports.insert("n-g1".into(), mk_rep(true));
+        alias_reports.insert("n-g1-dup".into(), mk_rep(true));
+        alias_reports.insert("n-dir".into(), mk_rep(true));
+        alias_reports.insert("n-aff".into(), mk_rep(true));
+        assert_eq!(
+            batch_suggests_global_preaccel_l1_suspect(
+                &group,
+                &active,
+                &all_nodes,
+                &all_groups,
+                &topo,
+                &alias_reports,
+                &req_svcs,
+            ),
+            None,
+            "duplicate aliases, Direct, and AffinityPreAccel standbys must NOT inflate GlobalPreAccel count"
+        );
+
+        // 3. 1 stalled + 1 passed -> must NOT trigger.
+        let mut one_each = HashMap::new();
+        one_each.insert("n-g1".into(), mk_rep(true));
+        one_each.insert("n-g2".into(), mk_rep(false));
+        assert_eq!(
+            batch_suggests_global_preaccel_l1_suspect(
+                &group,
+                &active,
+                &all_nodes,
+                &all_groups,
+                &topo,
+                &one_each,
+                &req_svcs,
+            ),
+            None
+        );
+
+        // 4. Direct or Affinity active node must NEVER trigger global preaccel suspect signal.
+        assert_eq!(
+            batch_suggests_global_preaccel_l1_suspect(
+                &group,
+                &direct,
+                &all_nodes,
+                &all_groups,
+                &topo,
+                &reports,
+                &req_svcs,
+            ),
+            None
+        );
+        assert_eq!(
+            batch_suggests_global_preaccel_l1_suspect(
+                &group,
+                &aff,
+                &all_nodes,
+                &all_groups,
+                &topo,
+                &reports,
+                &req_svcs,
+            ),
+            None
+        );
     }
 }

@@ -3863,6 +3863,10 @@ async fn run_pool_maintenance_pass(
 
         let mut any_written = false;
         let mut probed_summary: Vec<String> = Vec::new();
+        let (initial_routing_ver, initial_topology) = st.routing_snapshot();
+        let maint_node_by_id: HashMap<&str, &ProxyNode> =
+            all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut notified_preaccel_upload_stall = false;
 
         for bucket in buckets {
             if should_yield_background_maintenance(st, &cancel_rx) {
@@ -3984,6 +3988,47 @@ async fn run_pool_maintenance_pass(
                 }
                 if yielded_early {
                     break;
+                }
+
+                // First-hand active upload stall signal: when an active node traversing the global
+                // domestic pre-acceleration domain completes its upload probe with total failure
+                // (`!up_rec.ok`, strictly AFTER completion and NOT preempted by `cancel_rx`) while
+                // routing version stayed unchanged and the host is not in a local DIRECT outage,
+                // immediately alert `preaccel_guard` for a read-only A/B check & throughput audit
+                // BEFORE the download phase (which may legitimately `yielded_early` for higher
+                // priority tasks like `account_guard`). Never grants switch authority directly.
+                if !notified_preaccel_upload_stall
+                    && !up_rec.ok
+                    && active_node_ids_set.contains(&node.id)
+                    && !bucket.relays.is_empty()
+                    && cfg.preaccel.enabled
+                    && cfg.preaccel.auto_failover
+                    && cfg.proxy_mode != catcloud_core::models::ProxyMode::Direct
+                    && st.is_routing_version(initial_routing_ver)
+                    && !st.chain_runtime.last_known_degraded_direct()
+                    && !st.has_recent_direct_outage()
+                    && crate::watchdog::node_uses_global_domestic_preaccel(
+                        node,
+                        &maint_node_by_id,
+                        &initial_topology,
+                        &all_groups,
+                    )
+                {
+                    let active_relay_hint = st
+                        .chain_runtime
+                        .live_preaccel_relay_guidance(Duration::from_secs(180))
+                        .and_then(|g| g.active_relay_name);
+                    st.request_preaccel_suspect_e2e_check();
+                    st.request_active_relay_throughput_audit(active_relay_hint, false);
+                    notified_preaccel_upload_stall = true;
+                    st.log_app_event(
+                        "info",
+                        "后台体检",
+                        &format!(
+                            "错峰体检实测现役国内提速节点「{}」上行失速/超时，已立即联动国内提速看门狗执行端到端轻检与定向吞吐复核",
+                            node.name
+                        ),
+                    );
                 }
 
                 let mut dl_rec = if !should_yield_background_maintenance(st, &cancel_rx) {
