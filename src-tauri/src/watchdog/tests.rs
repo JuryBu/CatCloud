@@ -2167,6 +2167,7 @@ fn candidate_traces_explain_priority_keys_accurately_and_never_misattribute() {
         effective_node_ids: &effective_ids,
         ranked_buckets: &ranked_buckets,
         shortlisted_candidate_ids: &shortlisted,
+        recent_failover_departures: None,
     };
     let traces = build_watchdog_candidate_traces_with_context(
         &group,
@@ -2247,6 +2248,7 @@ fn candidate_traces_explain_priority_keys_accurately_and_never_misattribute() {
         effective_node_ids: &effective_ids,
         ranked_buckets: &mono_buckets,
         shortlisted_candidate_ids: &shortlisted,
+        recent_failover_departures: None,
     };
     let traces_mono = build_watchdog_candidate_traces_with_context(
         &group,
@@ -2749,6 +2751,7 @@ fn incident_1629_top_score_anchor_and_soft_observation_protect_full_strength_sta
         effective_node_ids: &effective_ids,
         ranked_buckets: &ranked_map,
         shortlisted_candidate_ids: &shortlisted_all,
+        recent_failover_departures: None,
     };
     let traces = build_watchdog_candidate_traces_with_context(
         &group,
@@ -3029,6 +3032,7 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
         effective_node_ids: &effective_ids,
         ranked_buckets: &ranked_map,
         shortlisted_candidate_ids: &shortlisted_ids,
+        recent_failover_departures: None,
     };
     let traces = build_watchdog_candidate_traces_with_context(
         &group,

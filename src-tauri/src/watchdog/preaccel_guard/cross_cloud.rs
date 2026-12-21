@@ -894,14 +894,51 @@ pub(super) async fn check_switch_destination(
 ) -> Option<String> {
     let deadline = Deadline::now() + BUDGET;
     timeout_at(deadline, async {
+        let check_now = Instant::now();
+        let is_direct_recovery = snapshot.select_target.eq_ignore_ascii_case("DIRECT")
+            || fallback_raw.is_some_and(|n| n.eq_ignore_ascii_case("DIRECT"));
+        let active_is_hard_faulty = snapshot.effective_relay_name.as_deref().is_some_and(|name| {
+            snapshot
+                .samples
+                .iter()
+                .find(|s| s.proxy_name == name)
+                .is_none_or(|s| {
+                    s.live_delay_ms.is_none()
+                        || s.e2e_blackhole
+                        || previous.is_relay_e2e_blackholed(&s.proxy_name, check_now)
+                })
+        });
         let mut options = snapshot
             .samples
             .iter()
             .filter(|sample| {
                 eligible_replacement(snapshot, sample)
-                    && backup_allowed(previous, &sample.proxy_name, Instant::now())
+                    && backup_allowed(previous, &sample.proxy_name, check_now)
             })
             .collect::<Vec<_>>();
+        if options.is_empty()
+            && (is_direct_recovery || active_is_hard_faulty)
+            && (previous.is_cooldown_elapsed(check_now) || previous.last_switch_was_restore)
+        {
+            // Last-resort E2E rescue verification: when every non-blackholed candidate is absent
+            // while the active relay is hard-failed/blackholed (or recovering from DIRECT) and the
+            // 120s anti-ping-pong cooldown has elapsed, allow domestically-reachable quarantined
+            // relays to undergo live dual-source E2E verification before committing any switch.
+            options = snapshot
+                .samples
+                .iter()
+                .filter(|sample| {
+                    super::is_sample_eligible_backup_with_blackhole_rescue(
+                        sample,
+                        snapshot.effective_relay_name.as_deref(),
+                        None,
+                        None,
+                        false,
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>();
+        }
         options.sort_by(|left, right| {
             // Two-tier candidate ordering: always prefer uninhibited relays for the active exit
             // ahead of relays currently under per-exit return inhibition, then clean health tier,
@@ -947,8 +984,6 @@ pub(super) async fn check_switch_destination(
                     && (!is_ipv6_only_node(&reference.node) || relay.supports_ipv6)
             })
             .collect();
-        let is_direct_recovery = snapshot.select_target.eq_ignore_ascii_case("DIRECT")
-            || fallback_raw.is_some_and(|n| n.eq_ignore_ascii_case("DIRECT"));
         let bounded = select_bounded_destination_candidates_with_rescue(
             &probeable_options,
             inhibited_return_relay_names,
@@ -1099,7 +1134,22 @@ pub(super) async fn run_forced_tick(
             .iter()
             .map(|(name, relay)| (name.as_str(), PreAccelGuardState::relay_dial_key(relay)))
             .collect();
-        guard.prune_e2e_blackholes_with_identities(Instant::now(), &current_dial_keys);
+        let current_throughput_versions: HashMap<String, u64> = lookup
+            .values()
+            .map(|relay| {
+                (
+                    relay.id.clone(),
+                    st.snapshot_relay_health_row_version(&relay.id).0,
+                )
+            })
+            .collect();
+        guard.prune_e2e_blackholes_with_recovery(
+            Instant::now(),
+            &current_dial_keys,
+            &lookup,
+            &current_throughput_versions,
+            &debouncing_relay_ids,
+        );
         let Some(selector) = controller.get(PREACCEL_SELECT_GROUP).await else {
             return ForcedEvidence::RetryPending;
         };
@@ -1196,6 +1246,23 @@ pub(super) async fn run_forced_tick(
                 })
             })
             .collect();
+        if alternatives.is_empty()
+            && (guard.is_cooldown_elapsed(forced_now) || guard.last_switch_was_restore)
+        {
+            alternatives = selector
+                .all
+                .iter()
+                .filter_map(|name| {
+                    if is_control_proxy_entry(name) || name == &current {
+                        return None;
+                    }
+                    Some(Candidate {
+                        name,
+                        relay: *lookup.get(name)?,
+                    })
+                })
+                .collect();
+        }
         alternatives.sort_by(|left, right| {
             compare_forced_alternatives_with_debounce_and_inhibit(
                 left,
@@ -1589,11 +1656,34 @@ pub(super) async fn run_forced_tick(
             return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
         }
     };
-    guard.mark_relay_e2e_blackhole(current.clone(), current_dial_key.clone(), now);
+    if let Some((cur_id, _, _)) = sampled_identities.get(&current) {
+        // Advance throughput row version immediately so any in-flight background speed probe
+        // started BEFORE this blackhole confirmation is rejected by optimistic concurrency and
+        // can never falsely release the new blackhole quarantine.
+        st.bump_relay_health_row_version(cur_id, true, false);
+        guard.mark_relay_e2e_blackhole_with_throughput_version(
+            current.clone(),
+            current_dial_key.clone(),
+            st.snapshot_relay_health_row_version(cur_id).0,
+            now,
+        );
+    } else {
+        guard.mark_relay_e2e_blackhole(current.clone(), current_dial_key.clone(), now);
+    }
     let mut newly_blackholed: Vec<String> = Vec::with_capacity(1 + confirmed_also_failed.len());
     newly_blackholed.push(current.clone());
     for (name, key) in &confirmed_also_failed {
-        guard.mark_relay_e2e_blackhole(name.clone(), Some(key.clone()), now);
+        if let Some((fid, _, _)) = sampled_identities.get(name) {
+            st.bump_relay_health_row_version(fid, true, false);
+            guard.mark_relay_e2e_blackhole_with_throughput_version(
+                name.clone(),
+                Some(key.clone()),
+                st.snapshot_relay_health_row_version(fid).0,
+                now,
+            );
+        } else {
+            guard.mark_relay_e2e_blackhole(name.clone(), Some(key.clone()), now);
+        }
         newly_blackholed.push(name.clone());
     }
     let forced_pending_inhibit = if reference.is_active_route_entry
@@ -1650,6 +1740,10 @@ pub(super) async fn run_forced_tick(
     let switch_confirmed_utc = chrono::Utc::now();
     let switch_observed_at = Instant::now();
 
+    let verified_target_dk = sampled_identities
+        .get(&verified.name)
+        .map(|(id, ident, _)| format!("{id}@{}", ident.fingerprint()));
+    guard.clear_relay_e2e_blackhole_if_matches(&verified.name, verified_target_dk.as_deref());
     guard.pinned_backup_by_guard = Some(verified.name.clone());
     guard.degraded_to_direct_by_guard = false;
     guard.last_switch_at = Some(switch_observed_at);

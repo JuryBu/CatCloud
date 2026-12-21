@@ -135,7 +135,7 @@ pub async fn refresh_443_entry_geo_internal(
                         "info",
                         "国内提速",
                         &format!(
-                            "智能识别节点入口归属完成：更新 {updated_rows} 个节点（国内专线/直连入口主机 {cn_hosts} 个自动跳过、海外直连主机 {overseas_hosts} 个已纳管提速）"
+                            "智能识别节点入口归属完成：更新 {updated_rows} 个节点（国内入口主机 {cn_hosts} 个［仅原生 :443 自动跳过，非 :443 高位端口保留 443 提速］、海外直连主机 {overseas_hosts} 个已纳管提速）"
                         ),
                     );
                     emit_nodes_updated(app);

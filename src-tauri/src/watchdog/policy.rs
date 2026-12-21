@@ -1698,8 +1698,33 @@ struct CandidatePriorityKey {
     upload_tier: u8,
     rank_bucket: u8,
     forced_bare_direct: bool,
+    /// Unified ordering tier combining provider/fault-domain avoidance with group-scoped 10m
+    /// recent failover departure soft-avoidance:
+    /// - 0: un-departed cross-provider / independent entry (`provider_penalty == 0`)
+    /// - 1: un-departed same-subscription / unknown domain (`provider_penalty == 1`)
+    /// - 2: recently departed (10m) on an independent entry (`provider_penalty < 2`)
+    /// - 3: confirmed same physical entry / fault domain (`provider_penalty == 2`), un-departed
+    /// - 4: confirmed same physical entry / fault domain (`provider_penalty == 2`), recently departed
+    /// - 5: diversify-demoted weak/unstable candidate (`provider_penalty >= 3`)
+    ///
+    /// Preserves exact equivalence with legacy `provider_penalty` whenever `recently_departed_soft`
+    /// is false, keeps confirmed physical fault-domain risk strictly behind independent-entry
+    /// recently-departed peers, and prevents cross-subscription high-score ping-pong by ranking
+    /// stable un-departed peers ahead of recently departed high-score nodes.
+    provider_and_departure_tier: u8,
     provider_penalty: u8,
+    recently_departed_soft: bool,
     unverified_or_same_sub_tiebreak: bool,
+}
+
+fn compute_provider_and_departure_tier(provider_penalty: u8, recently_departed_soft: bool) -> u8 {
+    match provider_penalty {
+        3.. => 5,
+        2 => if recently_departed_soft { 4 } else { 3 },
+        _ if recently_departed_soft => 2,
+        1 => 1,
+        _ => 0,
+    }
 }
 
 impl CandidatePriorityKey {
@@ -1981,11 +2006,13 @@ fn compute_candidate_priority_key_with_detail(
     now_utc: DateTime<Utc>,
     score_map: Option<&HashMap<String, f64>>,
     stratum_benchmarks: &HashMap<OuterSafetyStratum, StratumBenchmark>,
+    recent_failover_departures: Option<&HashSet<String>>,
 ) -> CandidatePriorityEvaluation {
     let cand = node_by_id.get(cid).copied();
     let snap = snaps.get(cid);
     let stratum = compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
     let soft_observation = is_runtime_soft_observation(health_pool, cid, now);
+    let recently_departed_soft = recent_failover_departures.is_some_and(|set| set.contains(cid));
     let upload_tier = sustained_upload_tier_at(snap, now_utc);
     let (cand_entry, cand_entry_domain) = cand
         .map(|node| resolve_route_entry_identity(node, node_by_id, topology, groups))
@@ -2097,6 +2124,9 @@ fn compute_candidate_priority_key_with_detail(
     let unverified_or_same_sub_tiebreak =
         diversify_provider && provider_penalty == 1 && (same_sub_flag || !cand_entry_domain.domain_known);
 
+    let provider_and_departure_tier =
+        compute_provider_and_departure_tier(provider_penalty, recently_departed_soft);
+
     CandidatePriorityEvaluation {
         key: CandidatePriorityKey {
             gate_stratum: stratum.gate_stratum,
@@ -2107,7 +2137,9 @@ fn compute_candidate_priority_key_with_detail(
             upload_tier,
             rank_bucket,
             forced_bare_direct,
+            provider_and_departure_tier,
             provider_penalty,
+            recently_departed_soft,
             unverified_or_same_sub_tiebreak,
         },
         base_provider_penalty,
@@ -2181,6 +2213,7 @@ pub(super) fn prioritize_with_topology_and_pool(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_with_topology_and_pool_and_scores(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -2196,6 +2229,41 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
     score_map: Option<&HashMap<String, f64>>,
+) -> Vec<String> {
+    prioritize_with_topology_and_pool_and_scores_and_departures(
+        ranked_bucketed_ids,
+        active_node,
+        nodes,
+        snaps,
+        enabled_relays,
+        trigger,
+        preaccel_active,
+        max_candidates,
+        topology,
+        groups,
+        health_pool,
+        now,
+        score_map,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    score_map: Option<&HashMap<String, f64>>,
+    recent_failover_departures: Option<&HashSet<String>>,
 ) -> Vec<String> {
     if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
         return Vec::new();
@@ -2247,6 +2315,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
                 now_utc,
                 score_map,
                 &stratum_benchmarks,
+                recent_failover_departures,
             );
             let score = score_map
                 .and_then(|m| m.get(&cid).copied())
@@ -2277,6 +2346,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
                     item.score.is_some()
                         && item.key.outer_stratum() == top_stratum
                         && !item.key.soft_observation
+                        && !item.key.recently_departed_soft
                         && item.key.provider_penalty < 3
                         && item.key.rank_bucket <= top_key.rank_bucket
                         && item.key.upload_tier <= top_key.upload_tier
@@ -2380,6 +2450,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
                     let instab_b = has_recent_4h_runtime_storm(health_pool, &item_b.id, now)
                         || has_persisted_recent_instability(snaps.get(&item_b.id));
                     (
+                        item_a.key.recently_departed_soft,
                         item_a.key.upload_tier,
                         item_a.key.rank_bucket,
                         item_a.key.forced_bare_direct,
@@ -2388,6 +2459,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
                         item_a.key.provider_penalty,
                     )
                         .cmp(&(
+                            item_b.key.recently_departed_soft,
                             item_b.key.upload_tier,
                             item_b.key.rank_bucket,
                             item_b.key.forced_bare_direct,
@@ -2464,6 +2536,7 @@ pub(super) struct WatchdogTraceContext<'a> {
     pub effective_node_ids: &'a HashSet<String>,
     pub ranked_buckets: &'a HashMap<String, u8>,
     pub shortlisted_candidate_ids: &'a HashSet<String>,
+    pub recent_failover_departures: Option<&'a HashSet<String>>,
 }
 
 /// Build per-candidate decision traces across every enabled member in `group`, recording why each
@@ -2798,6 +2871,7 @@ fn explain_skipped_unprobed_reason(
         now_utc,
         score_map,
         &stratum_benchmarks,
+        ctx.recent_failover_departures,
     );
     let sel_eval = compute_candidate_priority_key_with_detail(
         selected_id,
@@ -2815,6 +2889,7 @@ fn explain_skipped_unprobed_reason(
         now_utc,
         score_map,
         &stratum_benchmarks,
+        ctx.recent_failover_departures,
     );
     let cand_key = cand_eval.key;
     let cand_demotion = cand_eval.demotion_reason;
@@ -2901,6 +2976,18 @@ fn explain_skipped_unprobed_reason(
         } else {
             "顺位靠后，更高顺位备用已实测通过".to_string()
         };
+    }
+    if cand_key.provider_and_departure_tier != sel_key.provider_and_departure_tier {
+        if cand_key.provider_and_departure_tier < sel_key.provider_and_departure_tier {
+            return "顺位靠后，更高顺位备用已实测通过".to_string();
+        }
+        if cand_key.recently_departed_soft
+            && !sel_key.recently_departed_soft
+            && (cand_key.provider_penalty < 2 || cand_key.provider_penalty == sel_key.provider_penalty)
+        {
+            return "顺位靠后（10 分钟内刚因故障/断流切离，暂软避让排在稳定备用之后），更高顺位备用已实测通过"
+                .to_string();
+        }
     }
     if diversify && cand_key.provider_penalty != sel_key.provider_penalty {
         if cand_key.provider_penalty > sel_key.provider_penalty {
@@ -3685,6 +3772,7 @@ mod tests {
             effective_node_ids: &effective_ids,
             ranked_buckets: &ranked_map,
             shortlisted_candidate_ids: &shortlisted,
+            recent_failover_departures: None,
         };
         let traces = build_watchdog_candidate_traces_with_context(
             &group,
@@ -4020,5 +4108,293 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn v0325_recent_failover_departure_breaks_cross_sub_ping_pong_and_blocks_score_anchor() {
+        let now = Instant::now();
+        let make_node = |id: &str, name: &str, sub: &str, host: &str| ProxyNode {
+            id: id.to_string(),
+            sub_id: sub.to_string(),
+            name: name.to_string(),
+            protocol: "vless".to_string(),
+            server: host.to_string(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let active_hk = make_node("hk-ip4", "香港 04", "sub-alt", "hk4.example.net");
+        let tw_02 = make_node("tw-02", "台湾 02 [A]", "sub-ys", "tw2.example.net");
+        let tw_05 = make_node("tw-05", "台湾 05", "sub-ys", "tw5.example.net");
+        let tw_06 = make_node("tw-06", "台湾 06", "sub-ys", "tw6.example.net");
+        let tw_07 = make_node("tw-07", "台湾 07", "sub-ys", "tw7.example.net");
+        let nodes = vec![
+            active_hk.clone(),
+            tw_02.clone(),
+            tw_05.clone(),
+            tw_06.clone(),
+            tw_07.clone(),
+        ];
+        let mut topology = CompiledRoutingTopology::default();
+        for n in &nodes {
+            topology.node_names.insert(n.id.clone(), n.name.clone());
+            topology
+                .bindings
+                .insert(n.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+        }
+        let snaps: HashMap<String, ProbeSnapshot> = nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    ProbeSnapshot {
+                        node_id: n.id.clone(),
+                        latency_ms: Some(85.0),
+                        up_mbps: Some(20.0),
+                        down_mbps: Some(25.0),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let scores = HashMap::from([
+            ("tw-02".to_string(), 1031.0),
+            ("tw-05".to_string(), 820.0),
+            ("tw-06".to_string(), 810.0),
+            ("tw-07".to_string(), 800.0),
+        ]);
+        let ranked_bucketed = vec![
+            ("tw-02".to_string(), 0u8),
+            ("tw-05".to_string(), 0u8),
+            ("tw-06".to_string(), 0u8),
+            ("tw-07".to_string(), 0u8),
+        ];
+        let departures = HashSet::from(["tw-02".to_string()]);
+        let trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 8,
+            window_secs: 10,
+            strikes_in_window: 1,
+        };
+        let ordered = prioritize_with_topology_and_pool_and_scores_and_departures(
+            ranked_bucketed.clone(),
+            &active_hk,
+            &nodes,
+            &snaps,
+            &[],
+            trigger,
+            true,
+            3,
+            &topology,
+            &[],
+            None,
+            now,
+            Some(&scores),
+            Some(&departures),
+        );
+        assert_eq!(
+            ordered,
+            vec!["tw-05".to_string(), "tw-06".to_string(), "tw-07".to_string()],
+            "recently departed highest-score node tw-02 must yield to stable peers AND must not reclaim top-score anchor slot"
+        );
+
+        // Verify candidate trace accurately attributes 10m soft avoidance when shortlisted.
+        let group = MultiGroup {
+            id: "g-tw".to_string(),
+            name: "台湾多选组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            active_node_id: Some("hk-ip4".to_string()),
+            ..Default::default()
+        };
+        let effective_ids: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let ranked_map: HashMap<String, u8> = ranked_bucketed.into_iter().collect();
+        let shortlisted_all: HashSet<String> =
+            ["tw-05", "tw-06", "tw-07", "tw-02"].into_iter().map(String::from).collect();
+        let ctx = WatchdogTraceContext {
+            trigger,
+            preaccel_active: true,
+            enabled_relays: &[],
+            topology: &topology,
+            groups: &[group.clone()],
+            effective_node_ids: &effective_ids,
+            ranked_buckets: &ranked_map,
+            shortlisted_candidate_ids: &shortlisted_all,
+            recent_failover_departures: Some(&departures),
+        };
+        let traces = build_watchdog_candidate_traces_with_context(
+            &group,
+            &nodes,
+            &snaps,
+            &NodeHealthPool::new(),
+            now,
+            "hk-ip4",
+            &HashSet::new(),
+            &[(("tw-05".into(), "台湾 05".into()), DualProbeHealth::FullHealthy(85))],
+            None,
+            Some("tw-05"),
+            Some(&ctx),
+        );
+        let tw02_trace = traces.iter().find(|t| t.node_id == "tw-02").unwrap();
+        assert!(
+            tw02_trace.reason.contains("10 分钟内刚因故障/断流切离"),
+            "expected 10m soft-avoidance explanation, got: {}",
+            tw02_trace.reason
+        );
+    }
+
+    #[test]
+    fn v0325_same_physical_fault_domain_ranks_after_recent_cross_domain_departure_and_no_deadlock_when_all_avoided() {
+        let now = Instant::now();
+        let make_node = |id: &str, name: &str, sub: &str, host: &str| ProxyNode {
+            id: id.to_string(),
+            sub_id: sub.to_string(),
+            name: name.to_string(),
+            protocol: "vless".to_string(),
+            server: host.to_string(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        // Active A on sub-ys host `shared-tw.example.net`.
+        // - `tw-same-host`: same sub & SAME physical entry host (`provider_penalty == 2`), un-departed.
+        // - `hk-departed`: cross sub & independent host (`provider_penalty == 0`), departed 5m ago.
+        // - `tw-diff-host`: same sub, DIFFERENT physical host (`provider_penalty == 1`), un-departed.
+        let active_a = make_node("tw-a", "台湾 A", "sub-ys", "shared-tw.example.net");
+        let tw_same_host = make_node("tw-same-host", "台湾 同入口", "sub-ys", "shared-tw.example.net");
+        let hk_departed = make_node("hk-departed", "香港 刚切离", "sub-alt", "hk4.example.net");
+        let tw_diff_host = make_node("tw-diff-host", "台湾 异入口", "sub-ys", "tw5.example.net");
+        let nodes = vec![
+            active_a.clone(),
+            tw_same_host.clone(),
+            hk_departed.clone(),
+            tw_diff_host.clone(),
+        ];
+        let mut topology = CompiledRoutingTopology::default();
+        for n in &nodes {
+            topology.node_names.insert(n.id.clone(), n.name.clone());
+            topology
+                .bindings
+                .insert(n.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+        }
+        let snaps: HashMap<String, ProbeSnapshot> = nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    ProbeSnapshot {
+                        node_id: n.id.clone(),
+                        latency_ms: Some(90.0),
+                        up_mbps: Some(20.0),
+                        down_mbps: Some(25.0),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let ranked_bucketed = vec![
+            ("tw-same-host".to_string(), 0u8),
+            ("hk-departed".to_string(), 0u8),
+            ("tw-diff-host".to_string(), 0u8),
+        ];
+        let trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 8,
+            window_secs: 10,
+            strikes_in_window: 2,
+        };
+        let departures = HashSet::from(["hk-departed".to_string()]);
+        let ordered = prioritize_with_topology_and_pool_and_scores_and_departures(
+            ranked_bucketed.clone(),
+            &active_a,
+            &nodes,
+            &snaps,
+            &[],
+            trigger,
+            true,
+            8,
+            &topology,
+            &[],
+            None,
+            now,
+            None,
+            Some(&departures),
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                "tw-diff-host".to_string(),
+                "hk-departed".to_string(),
+                "tw-same-host".to_string()
+            ],
+            "un-departed independent host must rank first, then recently-departed independent host, then same physical fault domain"
+        );
+
+        // When EVERY backup is inside the 10m soft-avoidance window, candidates remain available (no deadlock).
+        let all_departed = HashSet::from([
+            "tw-same-host".to_string(),
+            "hk-departed".to_string(),
+            "tw-diff-host".to_string(),
+        ]);
+        let ordered_all = prioritize_with_topology_and_pool_and_scores_and_departures(
+            ranked_bucketed,
+            &active_a,
+            &nodes,
+            &snaps,
+            &[],
+            trigger,
+            true,
+            8,
+            &topology,
+            &[],
+            None,
+            now,
+            None,
+            Some(&all_departed),
+        );
+        assert_eq!(
+            ordered_all,
+            vec![
+                "hk-departed".to_string(),
+                "tw-diff-host".to_string(),
+                "tw-same-host".to_string()
+            ],
+            "when all peers are recently departed, cross-sub independent peer still beats same-sub and same-host without deadlocking"
+        );
+    }
+
+    #[test]
+    fn v0325_state_recent_failover_departure_lifecycle_and_manual_clear() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_v0325_dep_state_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("resolve paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let st = crate::commands::AppState::new(
+            paths,
+            catcloud_core::models::AppConfig::default(),
+            storage,
+            job_guard,
+        );
+
+        st.record_recent_failover_departure("g-tw", "tw-02", Duration::from_secs(600));
+        st.record_recent_failover_departure("g-jp", "jp-01", Duration::from_secs(600));
+        let now = Instant::now();
+        assert!(st.active_recent_failover_departures_for_group("g-tw", now).contains("tw-02"));
+        assert!(!st.active_recent_failover_departures_for_group("g-tw", now).contains("jp-01"));
+
+        // Manual clear only clears the targeted node in the targeted group.
+        st.clear_recent_failover_departure_for_node("g-tw", "tw-02");
+        assert!(st.active_recent_failover_departures_for_group("g-tw", now).is_empty());
+        assert!(st.active_recent_failover_departures_for_group("g-jp", now).contains("jp-01"));
+
+        // Retain prunes deleted groups and expired entries.
+        st.retain_recent_failover_departures(now, &HashSet::from(["g-tw".to_string()]));
+        assert!(st.active_recent_failover_departures_for_group("g-jp", now).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1322,6 +1322,7 @@ async fn select_group_node_locked(
             SwitchOriginIntent::Manual => {
                 state.record_group_manual_selection(&group.id, &target_node.id);
                 state.clear_group_auto_switch_into(&group.id);
+                state.clear_recent_failover_departure_for_node(&group.id, &target_node.id);
             }
             SwitchOriginIntent::AutoFailover => {
                 state.record_group_auto_failover_node(&group.id, &target_node.id);

@@ -429,6 +429,10 @@ pub struct AppState {
     /// across both `watchdog` and `account_guard` to prevent concurrent file clobbering.
     pub watchdog_snapshot: Mutex<Option<WatchdogStateSnapshot>>,
     pub recently_switched_out_until: RwLock<HashMap<(String, String), Instant>>,
+    /// Group-scoped in-memory 10-minute soft avoidance for nodes recently departed due to
+    /// failover faults/storms (never persisted to SQLite; never hard-blocks escape when all
+    /// candidates are avoided; cleared immediately on user manual selection).
+    pub recent_failover_departures_until: RwLock<HashMap<(String, String), Instant>>,
     /// Session-locked domestic IM TUN bypass `/24` CIDRs active for the current running core.
     /// Updated on core start/restart, explicit user refresh, or L3-permitted config reload so
     /// background cache updates never accidentally escalate routine L2 hot reloads to L3.
@@ -1019,6 +1023,7 @@ impl AppState {
             account_guard_status: RwLock::new(initial_guard_status),
             watchdog_snapshot: Mutex::new(initial_watchdog_snapshot),
             recently_switched_out_until: RwLock::new(HashMap::new()),
+            recent_failover_departures_until: RwLock::new(HashMap::new()),
             active_im_bypass_cidrs: RwLock::new(Vec::new()),
         }
     }
@@ -1308,6 +1313,57 @@ impl AppState {
 
     pub fn retain_recently_switched_out(&self, now: Instant, valid_group_ids: &HashSet<String>) {
         if let Ok(mut guard) = self.recently_switched_out_until.write() {
+            guard.retain(|(gid, _), until| now < *until && valid_group_ids.contains(gid));
+        }
+    }
+
+    pub fn record_recent_failover_departure(&self, group_id: &str, node_id: &str, ttl: Duration) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() || ttl.is_zero() {
+            return;
+        }
+        if let Ok(mut guard) = self.recent_failover_departures_until.write() {
+            guard.insert((gid.to_string(), nid.to_string()), Instant::now() + ttl);
+        }
+    }
+
+    pub fn active_recent_failover_departures_for_group(
+        &self,
+        group_id: &str,
+        now: Instant,
+    ) -> HashSet<String> {
+        let gid = group_id.trim();
+        self.recent_failover_departures_until
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((g, _), until)| g == gid && now < **until)
+                    .map(|((_, nid), _)| nid.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn clear_recent_failover_departure_for_node(&self, group_id: &str, node_id: &str) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.recent_failover_departures_until.write() {
+            guard.remove(&(gid.to_string(), nid.to_string()));
+        }
+    }
+
+    pub fn retain_recent_failover_departures(
+        &self,
+        now: Instant,
+        valid_group_ids: &HashSet<String>,
+    ) {
+        if let Ok(mut guard) = self.recent_failover_departures_until.write() {
             guard.retain(|(gid, _), until| now < *until && valid_group_ids.contains(gid));
         }
     }

@@ -24,7 +24,7 @@ use super::policy::{
     evaluate_storm_assisted_tick_with_context, evaluate_watchdog_active_health_tick,
     filter_l1_stall_failover_candidates, format_dual_probe_summary, format_trigger_reason,
     format_watchdog_decision_log_line, has_verified_fast_clean_standby,
-    is_watchdog_high_throughput, prioritize_with_topology_and_pool_and_scores,
+    is_watchdog_high_throughput, prioritize_with_topology_and_pool_and_scores_and_departures,
     resolve_effective_watchdog_cooldown_elapsed_with_signal,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, resolve_node_silent_drop_path_info,
@@ -48,7 +48,8 @@ use super::probes::{
 };
 use super::{
     WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS, WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS, WATCHDOG_INTERVAL_SECS,
-    WATCHDOG_MAX_FAILOVER_CANDIDATES, WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW,
+    WATCHDOG_MAX_FAILOVER_CANDIDATES, WATCHDOG_RECENT_FAILOVER_DEPARTURE_TTL,
+    WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW,
     WATCHDOG_STORM_WAKE_DEBOUNCE_MS, WATCHDOG_SWEEP_BATCH_SIZE, WATCHDOG_SWEEP_TIMEOUT_MS,
 };
 
@@ -1230,6 +1231,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let valid_failover_gids: HashSet<String> =
                 failover_groups.iter().map(|g| g.id.clone()).collect();
             st.retain_recently_switched_out(retain_now, &valid_failover_gids);
+            st.retain_recent_failover_departures(retain_now, &valid_failover_gids);
             storm_strikes.retain(|(gid, _), strikes| {
                 while let Some(&front) = strikes.front() {
                     if retain_now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
@@ -2052,6 +2054,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         let rank_now = Instant::now();
                         let switch_out_cooldowns =
                             st.active_recently_switched_out_for_group(&group.id, rank_now);
+                        let recent_failover_departures =
+                            st.active_recent_failover_departures_for_group(&group.id, rank_now);
                         let health_pool_snap = st.snapshot_node_health_pool();
 
                         // Re-read latest group, nodes, and probe snapshots under a brief sync lock
@@ -2151,7 +2155,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let candidate_ids = prioritize_with_topology_and_pool_and_scores(
+                            let candidate_ids = prioritize_with_topology_and_pool_and_scores_and_departures(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
@@ -2165,6 +2169,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 Some(&health_pool_snap),
                                 rank_now,
                                 (!candidate_scores.is_empty()).then_some(&candidate_scores),
+                                (!recent_failover_departures.is_empty())
+                                    .then_some(&recent_failover_departures),
                             );
                             let shortlisted_candidate_ids: HashSet<String> =
                                 candidate_ids.iter().cloned().collect();
@@ -2876,6 +2882,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 effective_node_ids: &effective_node_ids,
                                 ranked_buckets: &ranked_buckets,
                                 shortlisted_candidate_ids: &shortlisted_candidate_ids,
+                                recent_failover_departures: (!recent_failover_departures.is_empty())
+                                    .then_some(&recent_failover_departures),
                             };
 
                             if let Some(((next_id, next_name), verified_delay_ms, is_full_healthy)) =
@@ -3091,6 +3099,19 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 }
                                                 if this_switch {
                                                     st.record_recently_switched_out(&gid, &active_node.id, cooldown);
+                                                    if matches!(
+                                                        trigger,
+                                                        WatchdogFailoverTrigger::TotalOutage { .. }
+                                                            | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                                                            | WatchdogFailoverTrigger::SilentDropStorm { .. }
+                                                            | WatchdogFailoverTrigger::L1StallBlackhole
+                                                    ) {
+                                                        st.record_recent_failover_departure(
+                                                            &gid,
+                                                            &active_node.id,
+                                                            WATCHDOG_RECENT_FAILOVER_DEPARTURE_TTL,
+                                                        );
+                                                    }
                                                 }
                                                 last_checked_node
                                                     .insert(gid.clone(), next_id.clone());

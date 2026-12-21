@@ -239,6 +239,11 @@ pub(crate) struct PreAccelGuardState {
     /// `relay_id@7-column-fingerprint` so hot-editing credentials/TLS/IPv6 immediately clears
     /// stale blackhole quarantine without requiring manual pin clear.
     pub e2e_blackholed_relays: HashMap<String, (Option<String>, Instant)>,
+    /// Monotonic DB throughput row versions captured when each relay was quarantined in
+    /// `e2e_blackholed_relays`, allowing subsequent fresh bidirectional background/manual speed
+    /// probes (`>= 3.0 Mbps` both ways, non-degraded, non-debouncing) to clear blackhole
+    /// quarantine early without ever being fooled by RTT-only probes or clock skew.
+    pub e2e_blackhole_throughput_versions: HashMap<String, u64>,
     /// Timestamp of the last `Hold`-path Mihomo fallback zombie drain, guarding against rapid
     /// back-and-forth teardown churn (e.g. 54s ping-pong between two live relays).
     pub last_hold_drain_at: Option<Instant>,
@@ -288,6 +293,7 @@ impl PreAccelGuardState {
         self.drained_degraded_relays.clear();
         self.last_e2e_verify_at = None;
         self.e2e_blackholed_relays.clear();
+        self.e2e_blackhole_throughput_versions.clear();
         self.last_hold_drain_at = None;
         self.last_cross_cloud_start = None;
         self.cross_cloud_retry_pending = false;
@@ -319,14 +325,57 @@ impl PreAccelGuardState {
         dial_key: Option<String>,
         now: Instant,
     ) {
+        self.e2e_blackhole_throughput_versions.remove(&proxy_name);
         self.e2e_blackholed_relays
             .insert(proxy_name, (dial_key, now));
+    }
+
+    pub(crate) fn mark_relay_e2e_blackhole_with_throughput_version(
+        &mut self,
+        proxy_name: String,
+        dial_key: Option<String>,
+        throughput_version: u64,
+        now: Instant,
+    ) {
+        self.e2e_blackhole_throughput_versions
+            .insert(proxy_name.clone(), throughput_version);
+        self.e2e_blackholed_relays
+            .insert(proxy_name, (dial_key, now));
+    }
+
+    pub(crate) fn clear_relay_e2e_blackhole(&mut self, proxy_name: &str) {
+        self.e2e_blackholed_relays.remove(proxy_name);
+        self.e2e_blackhole_throughput_versions.remove(proxy_name);
+    }
+
+    /// Clear a quarantined blackhole entry ONLY when its recorded 7-column dial identity matches
+    /// `expected_dial_key` (or when either side has no identity key), preventing a stale switch
+    /// confirmation from erasing a freshly recreated relay generation with the same proxy name.
+    pub(crate) fn clear_relay_e2e_blackhole_if_matches(
+        &mut self,
+        proxy_name: &str,
+        expected_dial_key: Option<&str>,
+    ) {
+        let should_clear = match (
+            self.e2e_blackholed_relays
+                .get(proxy_name)
+                .and_then(|(saved, _)| saved.as_deref()),
+            expected_dial_key,
+        ) {
+            (Some(saved), Some(expected)) => saved == expected,
+            _ => true,
+        };
+        if should_clear {
+            self.clear_relay_e2e_blackhole(proxy_name);
+        }
     }
 
     pub(crate) fn prune_expired_e2e_blackholes(&mut self, now: Instant) {
         self.e2e_blackholed_relays.retain(|_, (_, confirmed_at)| {
             now.saturating_duration_since(*confirmed_at) < PREACCEL_GUARD_E2E_BLACKHOLE_TTL
         });
+        self.e2e_blackhole_throughput_versions
+            .retain(|name, _| self.e2e_blackholed_relays.contains_key(name));
     }
 
     /// Prune expired blackhole entries AND any entry whose compiled proxy name now points to a
@@ -350,6 +399,57 @@ impl PreAccelGuardState {
                     (None, None) => true,
                 }
             });
+        self.e2e_blackhole_throughput_versions
+            .retain(|name, _| self.e2e_blackholed_relays.contains_key(name));
+    }
+
+    /// Prune expired/identity-drifted blackholes AND automatically release any quarantined relay
+    /// whose post-quarantine real bidirectional speed probe committed a newer throughput row
+    /// version (`cur_ver > recorded_ver`) with healthy non-degraded, non-debouncing speeds
+    /// (`>= 3.0 Mbps` both directions). Leaves 20m return inhibition untouched so healthy backup
+    /// relays still do not bounce back early.
+    pub(crate) fn prune_e2e_blackholes_with_recovery(
+        &mut self,
+        now: Instant,
+        current_dial_keys: &HashMap<&str, String>,
+        relay_lookup: &HashMap<String, &PreAccelRelay>,
+        current_throughput_versions: &HashMap<String, u64>,
+        debouncing_relay_ids: &HashSet<String>,
+    ) {
+        self.prune_e2e_blackholes_with_identities(now, current_dial_keys);
+        let recovered: Vec<String> = self
+            .e2e_blackholed_relays
+            .keys()
+            .filter(|proxy_name| {
+                let Some(&recorded_ver) =
+                    self.e2e_blackhole_throughput_versions.get(proxy_name.as_str())
+                else {
+                    return false;
+                };
+                let Some(&relay) = relay_lookup.get(proxy_name.as_str()) else {
+                    return false;
+                };
+                let Some(&cur_ver) = current_throughput_versions.get(&relay.id) else {
+                    return false;
+                };
+                cur_ver > recorded_ver
+                    && !debouncing_relay_ids.contains(&relay.id)
+                    && !is_relay_throughput_degraded(relay)
+                    && !is_relay_throughput_collapsed(relay)
+                    && relay.last_up_mbps.is_some_and(|v| {
+                        v.is_finite()
+                            && v >= crate::pool_maintenance::RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                    })
+                    && relay.last_down_mbps.is_some_and(|v| {
+                        v.is_finite()
+                            && v >= crate::pool_maintenance::RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                    })
+            })
+            .cloned()
+            .collect();
+        for name in recovered {
+            self.clear_relay_e2e_blackhole(&name);
+        }
     }
 
     pub(crate) fn is_relay_e2e_blackholed(&self, proxy_name: &str, now: Instant) -> bool {
@@ -868,12 +968,23 @@ impl PreAccelGuardState {
                         inhibited_return_relay_names,
                     )
                 })
+                .or_else(|| {
+                    pick_preferred_blackhole_rescue_with_inhibit(
+                        &snapshot.samples,
+                        backup_priority_order,
+                        Some(active_name),
+                        inhibited_return_relay_names,
+                    )
+                })
             };
             let Some(target) = target else {
                 return PreAccelGuardDecision::Hold;
             };
             let to_name = target.proxy_name.clone();
             let to_ms = target.live_delay_ms.unwrap_or(1);
+            if !require_verified_backup {
+                self.clear_relay_e2e_blackhole(&to_name);
+            }
             self.pinned_backup_by_guard = Some(to_name.clone());
             self.degraded_to_direct_by_guard = false;
             self.last_switch_at = Some(now);
@@ -902,14 +1013,22 @@ impl PreAccelGuardState {
             self.consecutive_recovery_rounds = 0;
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
             let target = if require_verified_backup {
+                let has_regular_backup = snapshot.samples.iter().any(|sample| {
+                    sample.proxy_name != active_name
+                        && sample.live_delay_ms.is_some()
+                        && !sample.e2e_blackhole
+                        && cross_cloud::backup_allowed(self, &sample.proxy_name, now)
+                });
                 verified_backup.and_then(|name| {
-                    if name == active_name || !cross_cloud::backup_allowed(self, name, now) {
+                    if name == active_name {
                         return None;
                     }
-                    snapshot.samples.iter().find(|sample| {
-                        sample.proxy_name == name && !sample.e2e_blackhole
-                            && sample.live_delay_ms.is_some()
-                    })
+                    let sample = snapshot.samples.iter().find(|sample| {
+                        sample.proxy_name == name && sample.live_delay_ms.is_some()
+                    })?;
+                    let regular_ok = !sample.e2e_blackhole && cross_cloud::backup_allowed(self, name, now);
+                    let rescue_ok = !emergency_third_relay_only && !has_regular_backup;
+                    (regular_ok || rescue_ok).then_some(sample)
                 })
             } else if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
@@ -952,12 +1071,23 @@ impl PreAccelGuardState {
                         inhibited_return_relay_names,
                     )
                 })
+                .or_else(|| {
+                    pick_preferred_blackhole_rescue_with_inhibit(
+                        &snapshot.samples,
+                        backup_priority_order,
+                        Some(active_name),
+                        inhibited_return_relay_names,
+                    )
+                })
             };
             let Some(target) = target else {
                 return PreAccelGuardDecision::Hold;
             };
             let to_name = target.proxy_name.clone();
             let to_ms = target.live_delay_ms.unwrap_or(1);
+            if !require_verified_backup {
+                self.clear_relay_e2e_blackhole(&to_name);
+            }
             self.pinned_backup_by_guard = Some(to_name.clone());
             self.degraded_to_direct_by_guard = false;
             self.last_switch_at = Some(now);
@@ -1337,12 +1467,30 @@ pub(super) fn is_sample_eligible_backup(
     max_delay_exclusive_ms: Option<u64>,
     require_not_throughput_degraded: bool,
 ) -> bool {
+    is_sample_eligible_backup_with_blackhole_rescue(
+        s,
+        exclude_a,
+        exclude_b,
+        max_delay_exclusive_ms,
+        require_not_throughput_degraded,
+        false,
+    )
+}
+
+pub(super) fn is_sample_eligible_backup_with_blackhole_rescue(
+    s: &RelayLiveSample,
+    exclude_a: Option<&str>,
+    exclude_b: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+    allow_blackhole_rescue: bool,
+) -> bool {
     if exclude_a.is_some_and(|ex| ex == s.proxy_name)
         || exclude_b.is_some_and(|ex| ex == s.proxy_name)
     {
         return false;
     }
-    if s.e2e_blackhole {
+    if s.e2e_blackhole && !allow_blackhole_rescue {
         return false;
     }
     if require_not_throughput_degraded && (s.throughput_degraded || s.low_down_debouncing) {
@@ -1516,6 +1664,58 @@ fn pick_preferred_backup_excluding_two_with_inhibit<'a>(
                         exclude_b,
                         max_delay_exclusive_ms,
                         require_not_throughput_degraded,
+                    )
+            })
+            .min_by(|a, b| {
+                sample_health_tier(a)
+                    .cmp(&sample_health_tier(b))
+                    .then_with(|| {
+                        relay_live_delay_tier(a.live_delay_ms)
+                            .cmp(&relay_live_delay_tier(b.live_delay_ms))
+                    })
+                    .then_with(|| {
+                        priority_rank_in_order(&a.proxy_name, priority_order, samples)
+                            .cmp(&priority_rank_in_order(&b.proxy_name, priority_order, samples))
+                    })
+                    .then_with(|| {
+                        a.live_delay_ms
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| a.proxy_name.cmp(&b.proxy_name))
+            })
+    };
+    if !inhibited_return_relay_names.is_empty()
+        && let Some(uninhibited) = best_matching(true)
+    {
+        return Some(uninhibited);
+    }
+    best_matching(false)
+}
+
+/// Last-resort emergency rescue selector used ONLY when the active relay is hard-failed/blackholed,
+/// the 120s anti-ping-pong cooldown has elapsed, and zero non-blackholed backups exist (e.g. a
+/// 2-relay pool where the standby relay's prior 10m E2E blackhole TTL has not yet expired).
+/// Real ticks still require live dual-source E2E verification (`check_switch_destination`) before
+/// committing any switch.
+fn pick_preferred_blackhole_rescue_with_inhibit<'a>(
+    samples: &'a [RelayLiveSample],
+    priority_order: &[String],
+    exclude_a: Option<&str>,
+    inhibited_return_relay_names: &HashSet<String>,
+) -> Option<&'a RelayLiveSample> {
+    let best_matching = |skip_inhibited: bool| {
+        samples
+            .iter()
+            .filter(|s| {
+                (!skip_inhibited || !inhibited_return_relay_names.contains(&s.proxy_name))
+                    && is_sample_eligible_backup_with_blackhole_rescue(
+                        s,
+                        exclude_a,
+                        None,
+                        None,
+                        false,
+                        true,
                     )
             })
             .min_by(|a, b| {
@@ -5877,7 +6077,23 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .iter()
         .map(|(name, relay)| (name.as_str(), PreAccelGuardState::relay_dial_key(relay)))
         .collect();
-    guard_state.prune_e2e_blackholes_with_identities(pre_e2e_now, &current_dial_keys);
+    let current_throughput_versions: HashMap<String, u64> = relay_lookup
+        .values()
+        .map(|relay| {
+            (
+                relay.id.clone(),
+                st.snapshot_relay_health_row_version(&relay.id).0,
+            )
+        })
+        .collect();
+    let current_debouncing_ids = st.snapshot_active_low_down_debounce_relay_ids();
+    guard_state.prune_e2e_blackholes_with_recovery(
+        pre_e2e_now,
+        &current_dial_keys,
+        &relay_lookup,
+        &current_throughput_versions,
+        &current_debouncing_ids,
+    );
     for s in &mut samples {
         if guard_state.is_relay_e2e_blackholed(&s.proxy_name, pre_e2e_now) {
             s.e2e_blackhole = true;
@@ -6023,6 +6239,21 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     && !sample.e2e_blackhole
                     && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, e2e_now)
             }).collect::<Vec<_>>();
+            if ranked.is_empty()
+                && (guard_state.is_cooldown_elapsed(e2e_now)
+                    || guard_state.last_switch_was_restore)
+            {
+                // Last-resort E2E comparison rescue: in a 2-relay pool where the standby relay is
+                // still inside its 10m E2E blackhole TTL, allow live A/B E2E probing once the
+                // 120s anti-ping-pong cooldown has elapsed so a failing active relay can escape
+                // if the standby now passes live dual-source E2E verification.
+                ranked = samples
+                    .iter()
+                    .filter(|sample| {
+                        sample.proxy_name != active_name && sample.live_delay_ms.is_some()
+                    })
+                    .collect::<Vec<_>>();
+            }
             ranked.sort_by(|left, right| {
                 compare_backup_relay_samples_with_inhibit(
                     left,
@@ -6386,11 +6617,28 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                                     format!("{id}@{}", ident.fingerprint())
                                                 })
                                         };
-                                        guard_state.mark_relay_e2e_blackhole(
-                                            sample.proxy_name.clone(),
-                                            dial_key.clone(),
-                                            verified_at,
-                                        );
+                                        let relay_id_for_ver = if sample.proxy_name == active_name {
+                                            Some(active_relay.id.as_str())
+                                        } else {
+                                            sampled_backup_identities
+                                                .get(&sample.proxy_name)
+                                                .map(|(id, _, _)| id.as_str())
+                                        };
+                                        if let Some(rid) = relay_id_for_ver {
+                                            guard_state
+                                                .mark_relay_e2e_blackhole_with_throughput_version(
+                                                    sample.proxy_name.clone(),
+                                                    dial_key.clone(),
+                                                    st.snapshot_relay_health_row_version(rid).0,
+                                                    verified_at,
+                                                );
+                                        } else {
+                                            guard_state.mark_relay_e2e_blackhole(
+                                                sample.proxy_name.clone(),
+                                                dial_key.clone(),
+                                                verified_at,
+                                            );
+                                        }
                                         if let Some(dk) = dial_key {
                                             if sample.proxy_name == active_name {
                                                 confirmed_inhibit_dks.insert(0, dk);
@@ -7350,6 +7598,15 @@ async fn maybe_run_preaccel_guard_tick_inner(
             {
                 Ok((confirmed_plan, confirmed_version)) => {
                     let confirm_observed_at = Instant::now();
+                    // Clear any stale E2E blackhole quarantine ONLY for the live-verified,
+                    // confirmed landing relay whose 7-column dial identity matches.
+                    let confirmed_target_dk = relay_lookup
+                        .get(to_relay.as_str())
+                        .map(|r| PreAccelGuardState::relay_dial_key(r));
+                    guard_state.clear_relay_e2e_blackhole_if_matches(
+                        to_relay,
+                        confirmed_target_dk.as_deref(),
+                    );
                     let (confirmed_inhibits, confirmed_graces) = match confirmed_plan {
                         Some(p) => (
                             p.inhibitions
@@ -14645,5 +14902,293 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v0325_e2e_blackhole_released_only_by_newer_bidirectional_healthy_throughput_version() {
+        let t0 = Instant::now();
+        let mut hz = PreAccelRelay {
+            id: "relay-hz".to_string(),
+            name: "Ali-HZ-443".to_string(),
+            protocol: "anytls".to_string(),
+            server: "203.0.113.10".to_string(),
+            port: 443,
+            password: "secret".to_string(),
+            enabled: true,
+            priority: 1,
+            last_probe_ms: Some(48.0),
+            last_up_mbps: Some(23.0),
+            last_down_mbps: Some(11.3),
+            ..Default::default()
+        };
+        let dk = PreAccelGuardState::relay_dial_key(&hz);
+        let mut keys = HashMap::new();
+        keys.insert("Ali-HZ-443", dk.clone());
+
+        let mut st = PreAccelGuardState::default();
+        st.mark_relay_e2e_blackhole_with_throughput_version(
+            "Ali-HZ-443".to_string(),
+            Some(dk.clone()),
+            5,
+            t0,
+        );
+
+        // 1. Same throughput version (e.g. RTT-only probe or pre-blackhole stale speed): MUST stay quarantined.
+        let lookup = HashMap::from([("Ali-HZ-443".to_string(), &hz)]);
+        let ver_same = HashMap::from([("relay-hz".to_string(), 5u64)]);
+        st.prune_e2e_blackholes_with_recovery(
+            t0 + Duration::from_secs(30),
+            &keys,
+            &lookup,
+            &ver_same,
+            &HashSet::new(),
+        );
+        assert!(st.is_relay_e2e_blackholed("Ali-HZ-443", t0 + Duration::from_secs(30)));
+
+        // 2. Newer throughput version while under low-down debounce observation: MUST stay quarantined.
+        let ver_newer = HashMap::from([("relay-hz".to_string(), 6u64)]);
+        let debouncing = HashSet::from(["relay-hz".to_string()]);
+        st.prune_e2e_blackholes_with_recovery(
+            t0 + Duration::from_secs(60),
+            &keys,
+            &lookup,
+            &ver_newer,
+            &debouncing,
+        );
+        assert!(st.is_relay_e2e_blackholed("Ali-HZ-443", t0 + Duration::from_secs(60)));
+
+        // 3. Newer throughput version with degraded speed (< 3.0 Mbps): MUST stay quarantined.
+        hz.last_down_mbps = Some(2.4);
+        let lookup_deg = HashMap::from([("Ali-HZ-443".to_string(), &hz)]);
+        st.prune_e2e_blackholes_with_recovery(
+            t0 + Duration::from_secs(90),
+            &keys,
+            &lookup_deg,
+            &ver_newer,
+            &HashSet::new(),
+        );
+        assert!(st.is_relay_e2e_blackholed("Ali-HZ-443", t0 + Duration::from_secs(90)));
+
+        // 4. Newer throughput version with healthy bidirectional speed (>= 3.0 Mbps) and non-debouncing:
+        //    MUST release blackhole quarantine immediately.
+        hz.last_down_mbps = Some(11.3);
+        let lookup_ok = HashMap::from([("Ali-HZ-443".to_string(), &hz)]);
+        st.prune_e2e_blackholes_with_recovery(
+            t0 + Duration::from_secs(105),
+            &keys,
+            &lookup_ok,
+            &ver_newer,
+            &HashSet::new(),
+        );
+        assert!(
+            !st.is_relay_e2e_blackholed("Ali-HZ-443", t0 + Duration::from_secs(105)),
+            "fresh post-quarantine bidirectional healthy probe must release E2E blackhole quarantine"
+        );
+    }
+
+    #[test]
+    fn v0325_two_relay_pool_blackhole_rescue_breaks_deadlock_after_cooldown_and_clears_target() {
+        let t0 = Instant::now();
+        let mut st = PreAccelGuardState::default();
+        let hz_bh = RelayLiveSample {
+            proxy_name: "Ali-HZ-443".to_string(),
+            live_delay_ms: Some(48),
+            throughput_degraded: true,
+            throughput_collapsed: true,
+            low_down_debouncing: false,
+            e2e_blackhole: true,
+        };
+        let sh_ok = RelayLiveSample {
+            proxy_name: "Ali-SH-443".to_string(),
+            live_delay_ms: Some(50),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        // Step 1: HZ hits E2E blackhole -> switches to SH and quarantines HZ for 10m.
+        let snap_t0 = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_bh.clone(), sh_ok.clone()],
+        };
+        assert!(matches!(
+            st.evaluate_with_fallback_context(&snap_t0, &[], false, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-SH-443"
+        ));
+
+        // Step 2: Inside 120s cooldown (t0 + 60s), even if SH fails (delay=None), MUST Hold to
+        // prevent immediate ping-pong back onto just-departed HZ.
+        let sh_dead = RelayLiveSample {
+            proxy_name: "Ali-SH-443".to_string(),
+            live_delay_ms: None,
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let snap_sh_dead = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-443".to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_bh.clone(), sh_dead.clone()],
+        };
+        assert_eq!(
+            st.evaluate_with_fallback_context(&snap_sh_dead, &[], false, t0 + Duration::from_secs(60)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Step 3: After 120s cooldown (t0 + 130s), if SH is still HEALTHY, RestoreAutoFallback
+        // MUST STILL Hold (never bounce back to quarantined HZ while active SH is healthy).
+        let snap_sh_healthy = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-443".to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_bh.clone(), sh_ok],
+        };
+        assert_eq!(
+            st.evaluate_with_fallback_context(&snap_sh_healthy, &[], false, t0 + Duration::from_secs(130)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Step 4: After 120s cooldown (t0 + 135s), SH fails hard (delay=None) with zero regular
+        // non-blackholed backups left -> MUST escape to reachable HZ AND clear HZ's stale blackhole!
+        assert!(matches!(
+            st.evaluate_with_fallback_context(&snap_sh_dead, &[], false, t0 + Duration::from_secs(135)),
+            PreAccelGuardDecision::SwitchToBackup { ref from_target, ref to_relay, .. }
+                if from_target == "Ali-SH-443" && to_relay == "Ali-HZ-443"
+        ));
+        assert!(
+            !st.is_relay_e2e_blackholed("Ali-HZ-443", t0 + Duration::from_secs(135)),
+            "successful last-resort rescue switch must clear stale blackhole flag on landing relay"
+        );
+
+        // Step 5: Next tick (t0 + 180s) with HZ active and healthy MUST Hold (never self-destruct).
+        let hz_live = RelayLiveSample {
+            proxy_name: "Ali-HZ-443".to_string(),
+            live_delay_ms: Some(46),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let snap_after_rescue = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-443".to_string(),
+            effective_relay_name: Some("Ali-HZ-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_live, sh_dead],
+        };
+        assert_eq!(
+            st.evaluate_with_fallback_context(&snap_after_rescue, &[], false, t0 + Duration::from_secs(180)),
+            PreAccelGuardDecision::Hold
+        );
+    }
+
+    #[test]
+    fn v0325_clear_e2e_blackhole_if_matches_preserves_recreated_relay_generation() {
+        let now = Instant::now();
+        let mut st = PreAccelGuardState::default();
+        st.mark_relay_e2e_blackhole_with_throughput_version(
+            "Ali-HZ-443".to_string(),
+            Some("relay-hz@new-gen".to_string()),
+            9,
+            now,
+        );
+        // Stale confirmation carrying an old dial identity MUST NOT erase the newer generation.
+        st.clear_relay_e2e_blackhole_if_matches("Ali-HZ-443", Some("relay-hz@old-gen"));
+        assert!(st.is_relay_e2e_blackholed("Ali-HZ-443", now));
+        // Matching dial identity cleanly removes both quarantine and version baseline.
+        st.clear_relay_e2e_blackhole_if_matches("Ali-HZ-443", Some("relay-hz@new-gen"));
+        assert!(!st.is_relay_e2e_blackholed("Ali-HZ-443", now));
+        assert!(!st.e2e_blackhole_throughput_versions.contains_key("Ali-HZ-443"));
+    }
+
+    #[test]
+    fn v0325_subcase_3a_e2e_verified_rescue_allowed_only_when_no_regular_backup_and_cooldown_elapsed() {
+        let t0 = Instant::now();
+        let mut st = PreAccelGuardState::default();
+        st.mark_relay_e2e_blackhole("Ali-HZ-443".to_string(), None, t0);
+        st.last_switch_at = Some(t0);
+        st.last_departed_relay = Some("Ali-HZ-443".to_string());
+
+        let hz_bh = RelayLiveSample {
+            proxy_name: "Ali-HZ-443".to_string(),
+            live_delay_ms: Some(45),
+            throughput_degraded: true,
+            throughput_collapsed: true,
+            low_down_debouncing: false,
+            e2e_blackhole: true,
+        };
+        let sh_bh = RelayLiveSample {
+            proxy_name: "Ali-SH-443".to_string(),
+            live_delay_ms: Some(50),
+            throughput_degraded: true,
+            throughput_collapsed: true,
+            low_down_debouncing: false,
+            e2e_blackhole: true,
+        };
+        let tx_clean = RelayLiveSample {
+            proxy_name: "Tencent-SH-443".to_string(),
+            live_delay_ms: Some(40),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+
+        // Case A: Regular non-blackholed backup C exists -> MUST NOT accept quarantined HZ even if nominated.
+        let snap_with_c = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-443".to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_bh.clone(), sh_bh.clone(), tx_clean],
+        };
+        assert_eq!(
+            st.evaluate_with_e2e_backup(
+                &snap_with_c,
+                &[],
+                &[],
+                false,
+                t0 + Duration::from_secs(130),
+                Some("Ali-HZ-443"),
+                true,
+            ),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Case B: 2-relay pool (no regular backup) inside 120s cooldown -> MUST Hold.
+        let snap_two_only = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-443".to_string(),
+            effective_relay_name: Some("Ali-SH-443".to_string()),
+            fallback_group_now: Some("Ali-HZ-443".to_string()),
+            samples: vec![hz_bh, sh_bh],
+        };
+        assert_eq!(
+            st.evaluate_with_e2e_backup(
+                &snap_two_only,
+                &[],
+                &[],
+                false,
+                t0 + Duration::from_secs(60),
+                Some("Ali-HZ-443"),
+                true,
+            ),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Case C: 2-relay pool after 120s cooldown with live-verified HZ -> MUST allow rescue switch.
+        assert!(matches!(
+            st.evaluate_with_e2e_backup(
+                &snap_two_only,
+                &[],
+                &[],
+                false,
+                t0 + Duration::from_secs(130),
+                Some("Ali-HZ-443"),
+                true,
+            ),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-443"
+        ));
     }
 }
