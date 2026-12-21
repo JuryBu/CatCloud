@@ -913,6 +913,8 @@ pub(super) fn report_indicates_channel_l1_stall(
 
 const DEFAULT_STALL_SCOPE: &str = "__default__";
 
+const ACCOUNT_GUARD_UNSETTLED_RISK_LOG_DEDUP_SECS: u64 = 1800;
+
 #[derive(Default)]
 pub(super) struct GuardBackoffTracker {
     standby_warnings: HashMap<String, Vec<(String, String)>>,
@@ -921,6 +923,7 @@ pub(super) struct GuardBackoffTracker {
     pub(super) inconclusive_until: HashMap<String, Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
     pub(super) last_l1_stall_alert_at: HashMap<(String, String), Instant>,
+    last_unsettled_risk_log: HashMap<String, (String, Instant)>,
     unsettled_risk_alert: bool,
     pending_recheck_summary: bool,
 }
@@ -968,6 +971,43 @@ impl GuardBackoffTracker {
         self.inconclusive_until.clear();
         self.all_dirty_group_until.clear();
         self.last_l1_stall_alert_at.clear();
+        self.last_unsettled_risk_log.clear();
+    }
+
+    pub(super) fn is_same_unsettled_risk_log_cooling(
+        &self,
+        scope_id: &str,
+        fingerprint: &str,
+        manual: bool,
+        now: Instant,
+    ) -> bool {
+        if manual {
+            return false;
+        }
+        self.last_unsettled_risk_log
+            .get(scope_id)
+            .is_some_and(|(prev_fp, prev_at)| {
+                prev_fp == fingerprint
+                    && now.saturating_duration_since(*prev_at)
+                        < Duration::from_secs(ACCOUNT_GUARD_UNSETTLED_RISK_LOG_DEDUP_SECS)
+            })
+    }
+
+    pub(super) fn record_unsettled_risk_log(
+        &mut self,
+        scope_id: &str,
+        fingerprint: String,
+        now: Instant,
+    ) {
+        if self.last_unsettled_risk_log.len() >= 256 {
+            self.last_unsettled_risk_log.clear();
+        }
+        self.last_unsettled_risk_log
+            .insert(scope_id.to_string(), (fingerprint, now));
+    }
+
+    pub(super) fn clear_unsettled_risk_log(&mut self, scope_id: &str) {
+        self.last_unsettled_risk_log.remove(scope_id);
     }
 
     pub(super) fn has_unsettled_risk_alert(&self) -> bool {
@@ -1010,6 +1050,9 @@ impl GuardBackoffTracker {
             .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
         self.last_l1_stall_alert_at
             .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
+        let active_scope_ids: HashSet<&str> = active_scopes.iter().map(|(s, _)| *s).collect();
+        self.last_unsettled_risk_log
+            .retain(|scope, _| active_scope_ids.contains(scope.as_str()));
     }
 
     pub(super) fn inconclusive_count(&self, node_id: &str) -> usize {
@@ -1039,9 +1082,22 @@ impl GuardBackoffTracker {
         node_id: &str,
         now: Instant,
     ) -> bool {
-        if self.l1_stall_count_for_scope(scope_id, node_id)
-            < ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
-        {
+        self.can_emit_l1_stall_alert_for_scope_with_min(
+            scope_id,
+            node_id,
+            ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD,
+            now,
+        )
+    }
+
+    pub(super) fn can_emit_l1_stall_alert_for_scope_with_min(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        min_stall_rounds: usize,
+        now: Instant,
+    ) -> bool {
+        if self.l1_stall_count_for_scope(scope_id, node_id) < min_stall_rounds.max(1) {
             return false;
         }
         self.last_l1_stall_alert_at

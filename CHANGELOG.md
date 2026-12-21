@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.27] - 2026-12-21
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.27-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.27-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.27-windows-arm64-setup.exe` 或 `CatCloud-0.3.27-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.27-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.27-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 加速静默断流与 SS 0-RTT 脆皮节点快切、精准独立分流组保号边界与跨进程强制热重载
+- **缩短首次静默骤降 + SS 0-RTT 节点断流恢复耗时（严格零污点隔离）**：
+  - 针对 SS 0-RTT / 链式节点故障不吐拨号警告、原本需等待 15 分钟内第二次骤降或保号三轮超时才能切离的盲区，看门狗在检测到首次跨进程活跃长连接静默骤降后立即触发一次定向双源 204 即时复核：若实时探测已失败或半挂，立即按仅恢复通道切往严格干净备用；若 204 瞬时闪绿但在切入 25～300 秒试用期内发生严重断流（≥ 80% 掉线或链式前置同步全灭）且存在新鲜干净高速热备与逃生预算，直接跳过 15 分钟观察窗执行热备快切。
+  - 首次骤降加速快切严格隔离在仅恢复语义内（不写入 24 小时 SQLite 污点、不施加 15～45 分钟强冷却，仅复用 10 分钟纯内存切离软避让防秒回切），await 后严格复验当前路径指纹防误切。
+  - 保号守卫新增单节点全项通道级超时与近 5 分钟静默骤降首击的交叉印证：发批前为带首击的现役节点自动补入同组正对照备用；仅当同一路由拓扑版本下所有必需保护项均为纯通道超时（排除 HTTP 5xx 与缺报告）且同批存在覆全服务通过的正对照备用时，首轮即向看门狗发出 L1 通道黑洞告警，免去连等三轮。
+- **精准收敛非主独立分流组保号范围与无备风险日志去重**：
+  - 主组保持全量 AI 保号护盾不变；非主独立分流组改为按显式 `hard_gates` 与显式匹配 AI / Google 域名的 `match_rules` 精确判定需保护服务（含 `PROCESS-NAME` / `RULE-SET` / `GEOSITE` 等动态规则仍保守保留全量保护），使仅定向挂机非 AI 业务且无硬门禁的独立分流组不再反复误刷地区受限告警。
+  - 新增组级无可用干净备用时的风险日志 30 分钟同指纹去重（UI 红态与摘要每轮照常刷新，手动复核、原因变化或节点恢复干净时立即重置），彻底消除连续巡检日志刷屏。
+- **打通跨进程 `config reload --allow-restart` 刷新中转 TUN 排除路由**：
+  - 跨进程热重载请求协议新增向后兼容的 `force` 透传字段；当外部 CLI 显式携带 `--allow-restart` 请求桌面端重载时，解除国内中转 `tun.route-exclude-address` 的 L3 延迟遮蔽并让位 L1 快路，确保切换或增删中转后通过单次 `catcloud config reload --allow-restart` 即可直接刷新虚拟网卡物理排除路由表（不影响日常 UI 后台 L2 零断流热重载行为）。
+
 ## [0.3.26] - 2026-12-21
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -25,7 +25,7 @@ use crate::commands::core_lifecycle::set_tun_enabled_internal;
 use crate::commands::core_lifecycle::prewarm_domestic_im_bypass_cache_if_needed;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_locked;
-use crate::commands::core_lifecycle::trigger_reload_if_running_impl;
+use crate::commands::core_lifecycle::trigger_reload_if_running_with_relay_route_refresh;
 use crate::commands::groups_strategy::{
     PrevMainRouteSnapshot, resolve_prev_main_route_close_spec, snapshot_prev_main_route,
     switch_next_best_internal,
@@ -196,6 +196,7 @@ pub async fn apply_disk_config_hot_reload_internal(
     let req_opt = read_config_reload_request(&state.paths.root_data_dir);
     let (
         req_id,
+        force_reload,
         allow_l3_restart,
         apply_staged_update,
         silent_relaunch,
@@ -216,10 +217,11 @@ pub async fn apply_disk_config_hot_reload_internal(
                     now_ms,
                     "忽略过期的跨进程热重载请求（超过 15000ms TTL），已清理残留请求并强制 allow_l3_restart=false"
                 );
-                (String::new(), false, false, false, false)
+                (String::new(), false, false, false, false, false)
             } else {
                 (
                     trimmed_id,
+                    req.force,
                     req.allow_l3_restart,
                     req.apply_staged_update,
                     req.silent_relaunch,
@@ -227,7 +229,7 @@ pub async fn apply_disk_config_hot_reload_internal(
                 )
             }
         }
-        None => (String::new(), false, false, false, false),
+        None => (String::new(), false, false, false, false, false),
     };
 
     let persist_ack = |ack: &ConfigReloadAck| {
@@ -405,13 +407,14 @@ pub async fn apply_disk_config_hot_reload_internal(
                 prewarm_domestic_im_bypass_cache_if_needed(state, &next_cfg).await;
             }
 
-            let reload_outcome = trigger_reload_if_running_impl(
+            let reload_outcome = trigger_reload_if_running_with_relay_route_refresh(
                 app,
                 state,
-                false,
+                force_reload,
                 allow_l3_restart,
                 true,
                 should_refresh_im_snapshot,
+                allow_l3_restart,
                 Some(&next_cfg),
             )
             .await;

@@ -920,8 +920,10 @@ impl HotReloadCoordinator {
                         || effective_cfg.proxy_mode == crate::models::ProxyMode::Global)
             });
 
-        // Fast L1 path when only `proxy_mode` changed, snapshot is identical, and not forced.
+        // Fast L1 path when only `proxy_mode` changed, snapshot is identical, not forced, and not
+        // explicitly reconciling deferred relay `tun.route-exclude-address` under L3 permission.
         if !options.force
+            && (options.defer_relay_route_exclude_l3 || !options.allow_l3_restart)
             && !requires_global_node_expansion
             && level == ReloadLevel::L1Rest
             && snapshot_unchanged
@@ -4082,6 +4084,30 @@ mod tests {
         assert_eq!(
             excl_after_l2, baseline_excl,
             "deferred L2 reload must preserve live tun.route-exclude-address intact"
+        );
+
+        // 2b (v0.3.27): Reconciling the deferred route-exclude diff with `force: false` and
+        //    `defer_relay_route_exclude_l3: false` MUST detect the compiled YAML diff BEFORE
+        //    `skipped_unchanged` and escalate to L3CoreRestart (without needing `force: true`),
+        //    whereas keeping `defer_relay_route_exclude_l3: true` stays cleanly deduplicated.
+        let out_reconcile_non_force = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: false,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: drifted_im.clone(),
+                defer_relay_route_exclude_l3: false,
+                snapshot_override: Some(snap.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            !out_reconcile_non_force.skipped_unchanged
+                && out_reconcile_non_force.rejected
+                && out_reconcile_non_force.level == ReloadLevel::L3CoreRestart,
+            "non-forced explicit reconcile (defer=false) must escalate to L3 instead of unchanged; got: {:?}",
+            out_reconcile_non_force
         );
 
         // 3. Negative (explicit IM refresh button): `defer_relay_route_exclude_l3 = false` still

@@ -29,7 +29,7 @@ use catcloud_core::platform::{PortListenerOwner, default_platform, list_listenin
 use catcloud_core::preaccel::global_tunnel::locate_windivert_files;
 use catcloud_core::process_guard::{
     ConfigReloadWaitOutcome, JobGuard, is_primary_instance_alive,
-    signal_config_reload_for_data_dir, signal_config_reload_with_options_and_wait_outcome,
+    signal_config_reload_for_data_dir, signal_config_reload_with_full_options_and_wait_outcome,
 };
 use catcloud_core::sanitize::{
     redact_compiled_yaml, redact_path_for_display, sanitize_json_value, sanitize_log_line,
@@ -2182,10 +2182,12 @@ pub(super) async fn run_config_reload_with_desktop_handoff_options(
 ) -> Result<(bool, Value, String)> {
     if !args.dry_run {
         let data_dir = paths.root_data_dir.clone();
+        let force_reload = args.force;
         let allow_l3_restart = args.allow_restart;
         let wait_result = tokio::task::spawn_blocking(move || {
-            let outcome = signal_config_reload_with_options_and_wait_outcome(
+            let outcome = signal_config_reload_with_full_options_and_wait_outcome(
                 &data_dir,
+                force_reload,
                 allow_l3_restart,
                 reset_preaccel_selector,
                 desktop_timeout,

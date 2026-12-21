@@ -433,6 +433,11 @@ pub struct AppState {
     /// failover faults/storms (never persisted to SQLite; never hard-blocks escape when all
     /// candidates are avoided; cleared immediately on user manual selection).
     pub recent_failover_departures_until: RwLock<HashMap<(String, String), Instant>>,
+    /// Group+node-scoped recent 1st-strike silent-drop observation anchored to the exact
+    /// `TopologyVersion` on which it was observed, allowing `account_guard` to corroborate a
+    /// subsequent single-node channel-level L1 timeout without waiting 3 full backoff rounds.
+    pub recent_silent_drop_first_strikes:
+        RwLock<HashMap<(String, String), (TopologyVersion, Instant)>>,
     /// Session-locked domestic IM TUN bypass `/24` CIDRs active for the current running core.
     /// Updated on core start/restart, explicit user refresh, or L3-permitted config reload so
     /// background cache updates never accidentally escalate routine L2 hot reloads to L3.
@@ -1024,6 +1029,7 @@ impl AppState {
             watchdog_snapshot: Mutex::new(initial_watchdog_snapshot),
             recently_switched_out_until: RwLock::new(HashMap::new()),
             recent_failover_departures_until: RwLock::new(HashMap::new()),
+            recent_silent_drop_first_strikes: RwLock::new(HashMap::new()),
             active_im_bypass_cidrs: RwLock::new(Vec::new()),
         }
     }
@@ -1365,6 +1371,70 @@ impl AppState {
     ) {
         if let Ok(mut guard) = self.recent_failover_departures_until.write() {
             guard.retain(|(gid, _), until| now < *until && valid_group_ids.contains(gid));
+        }
+    }
+
+    pub fn record_silent_drop_first_strike(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        routing_version: TopologyVersion,
+        observed_at: Instant,
+    ) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.recent_silent_drop_first_strikes.write() {
+            guard.retain(|_, (_, ts)| {
+                observed_at.saturating_duration_since(*ts) <= Duration::from_secs(900)
+            });
+            guard.insert((gid.to_string(), nid.to_string()), (routing_version, observed_at));
+        }
+    }
+
+    pub fn has_recent_silent_drop_first_strike(
+        &self,
+        group_id: &str,
+        node_id: &str,
+        expected_version: TopologyVersion,
+        probe_started_at: Instant,
+        max_age: Duration,
+    ) -> bool {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return false;
+        }
+        self.recent_silent_drop_first_strikes
+            .read()
+            .ok()
+            .is_some_and(|guard| {
+                guard
+                    .get(&(gid.to_string(), nid.to_string()))
+                    .is_some_and(|&(ver, ts)| {
+                        ver == expected_version
+                            && ts <= probe_started_at
+                            && probe_started_at.saturating_duration_since(ts) <= max_age
+                    })
+            })
+    }
+
+    pub fn clear_silent_drop_first_strike(&self, group_id: &str, node_id: &str) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.recent_silent_drop_first_strikes.write() {
+            guard.remove(&(gid.to_string(), nid.to_string()));
+        }
+    }
+
+    pub fn clear_all_silent_drop_first_strikes(&self) {
+        if let Ok(mut guard) = self.recent_silent_drop_first_strikes.write() {
+            guard.clear();
         }
     }
 

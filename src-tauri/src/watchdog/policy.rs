@@ -218,6 +218,10 @@ pub(super) enum WatchdogTickDecision {
 pub(super) const WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS: u64 = 25;
 /// Sliding window bounding consecutive emergency bad-backup escapes to prevent cascade sweeps.
 pub(super) const WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW: Duration = Duration::from_secs(180);
+/// Newly switched-in probation window during which a severe 1st-strike silent drop (`>= 80%`
+/// established flows dropped or 100% bound chain-front tunnel wipe) may skip the 15-minute
+/// 2-strike observation window when a fresh verified clean high-speed standby is already ready.
+pub(super) const WATCHDOG_FIRST_SILENT_DROP_PROBATION_WINDOW: Duration = Duration::from_secs(300);
 /// Maximum number of emergency bad-backup escapes permitted within `WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW`.
 pub(super) const WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW: usize = 2;
 
@@ -3263,6 +3267,88 @@ pub(super) fn resolve_l1_stall_override_trigger(
         Some(WatchdogFailoverTrigger::L1StallBlackhole)
     } else {
         None
+    }
+}
+
+/// Identify high-severity 1st-strike silent drops on 0-RTT or fixed-front chained nodes:
+/// - Either 100% of established flows AND 100% of bound chain-front tunnels (`>= 2`) vanished
+///   together (even outside initial probation);
+/// - Or within the newly-switched-in probation window (`25s..=300s`), `>= 80%` of established
+///   flows dropped (or 100% of bound chain-front tunnels `>= 2` vanished).
+pub(super) fn is_severe_first_silent_drop(
+    hit: &SilentDropHit,
+    switched_into_active_elapsed: Option<Duration>,
+) -> bool {
+    if hit.confirmed_for_failover
+        || hit.strikes_in_window == 0
+        || hit.relay_reviewed
+        || hit.escalated_from_chain_front
+        || hit.prev_established == 0
+    {
+        return false;
+    }
+    let bound_chain_front_wiped = hit.chain_front_prev_established >= 2
+        && hit.chain_front_dropped_count == hit.chain_front_prev_established;
+    let total_app_wipe = hit.dropped_count >= hit.prev_established;
+    if total_app_wipe && bound_chain_front_wiped {
+        return true;
+    }
+    let in_probation = switched_into_active_elapsed.is_some_and(|elapsed| {
+        elapsed >= Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS)
+            && elapsed <= WATCHDOG_FIRST_SILENT_DROP_PROBATION_WINDOW
+    });
+    in_probation && (hit.dropped_count * 100 >= hit.prev_established * 80 || bound_chain_front_wiped)
+}
+
+/// Evaluate whether an immediate live dual-204 check following a 1st-strike cross-process silent
+/// drop should accelerate recovery without waiting 15 minutes for a 2nd independent wave:
+/// - Branch A: live dual-204 probe is ALREADY failing (`TotalFailure` or `SingleSourceFailure`)
+///   right after the mass drop -> fail over immediately (`is_fast_standby_skip = false`);
+/// - Branch B: live dual-204 probe flickered `FullHealthy`, AND the drop is a severe 1st strike
+///   (probation `>=80%` or 100% bound chain-front wipe), AND a fresh verified fast clean standby
+///   is ready within the escape budget -> skip the 15m observation window (`is_fast_standby_skip = true`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_first_silent_drop_accelerated_trigger(
+    base_trigger: Option<WatchdogFailoverTrigger>,
+    hit: Option<&SilentDropHit>,
+    current_active_node_id: &str,
+    expected_route_fingerprint: &str,
+    health: DualProbeHealth,
+    effective_cooldown_elapsed: bool,
+    switched_into_active_elapsed: Option<Duration>,
+    fast_standby_ready: bool,
+    escape_budget_available: bool,
+) -> Option<(WatchdogFailoverTrigger, bool)> {
+    if base_trigger.is_some() || !effective_cooldown_elapsed {
+        return None;
+    }
+    let hit = hit?;
+    if hit.confirmed_for_failover
+        || hit.node_id != current_active_node_id
+        || hit.route_fingerprint != expected_route_fingerprint
+    {
+        return None;
+    }
+    let make_trigger = || WatchdogFailoverTrigger::SilentDropStorm {
+        dropped_count: hit.dropped_count,
+        prev_established: hit.prev_established,
+        distinct_procs: hit.distinct_procs,
+        strikes_in_window: hit.strikes_in_window,
+    };
+    match health {
+        DualProbeHealth::TotalFailure | DualProbeHealth::Degraded { .. } => {
+            Some((make_trigger(), false))
+        }
+        DualProbeHealth::FullHealthy(_) => {
+            if escape_budget_available
+                && fast_standby_ready
+                && is_severe_first_silent_drop(hit, switched_into_active_elapsed)
+            {
+                Some((make_trigger(), true))
+            } else {
+                None
+            }
+        }
     }
 }
 

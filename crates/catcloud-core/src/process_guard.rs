@@ -44,6 +44,8 @@ static CONFIG_RELOAD_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigReloadRequest {
     pub req_id: String,
+    #[serde(default)]
+    pub force: bool,
     pub allow_l3_restart: bool,
     pub created_at_ms: u64,
     /// When `true`, instructs a running self-updatable portable desktop instance to verify
@@ -2746,11 +2748,31 @@ pub fn signal_config_reload_with_options_and_wait_outcome(
     reset_preaccel_selector: bool,
     timeout: Duration,
 ) -> ConfigReloadWaitOutcome {
+    signal_config_reload_with_full_options_and_wait_outcome(
+        data_dir,
+        false,
+        allow_l3_restart,
+        reset_preaccel_selector,
+        timeout,
+    )
+}
+
+/// Signal a running desktop instance scoped to `data_dir` with full explicit reload options,
+/// including `force` (for `catcloud config reload --force`) and `allow_l3_restart` (which also
+/// permits flushing deferred relay `tun.route-exclude-address` updates when explicitly requested).
+pub fn signal_config_reload_with_full_options_and_wait_outcome(
+    data_dir: &Path,
+    force: bool,
+    allow_l3_restart: bool,
+    reset_preaccel_selector: bool,
+    timeout: Duration,
+) -> ConfigReloadWaitOutcome {
     let created_at_ms = now_unix_millis();
     let seq = CONFIG_RELOAD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("reload-{}-{created_at_ms}-{seq}", std::process::id());
     let req = ConfigReloadRequest {
         req_id,
+        force,
         allow_l3_restart,
         created_at_ms,
         apply_staged_update: false,
@@ -2772,6 +2794,7 @@ pub fn signal_portable_self_update_and_wait_outcome(
     let req_id = format!("self-update-{}-{created_at_ms}-{seq}", std::process::id());
     let req = ConfigReloadRequest {
         req_id,
+        force: false,
         allow_l3_restart: true,
         created_at_ms,
         apply_staged_update: true,
@@ -4115,6 +4138,7 @@ mod tests {
         // 1. Direct request/ack atomic persistence roundtrip + matching req_id cleanup.
         let req = ConfigReloadRequest {
             req_id: "req-roundtrip-1".to_string(),
+            force: true,
             allow_l3_restart: true,
             created_at_ms: 1_700_000_000_001,
             apply_staged_update: false,
@@ -4275,6 +4299,7 @@ mod tests {
         // 3. Matching cleanup helper must never delete a newer concurrent request with different req_id.
         let newer_req = ConfigReloadRequest {
             req_id: "reload-newer-concurrent".to_string(),
+            force: false,
             allow_l3_restart: false,
             created_at_ms: now_unix_millis(),
             apply_staged_update: false,
@@ -4491,5 +4516,31 @@ mod tests {
         drop(guard1);
         handle.join().expect("worker thread join");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn v0327_config_reload_request_force_roundtrip_and_legacy_default_false() {
+        let legacy_json =
+            r#"{"req_id":"legacy-force-1","allow_l3_restart":true,"created_at_ms":42}"#;
+        let parsed: ConfigReloadRequest =
+            serde_json::from_str(legacy_json).expect("legacy json without force must deserialize");
+        assert!(!parsed.force, "missing force field must default to false");
+        assert!(parsed.allow_l3_restart);
+
+        let dir = make_temp_dir("v0327-force-req");
+        let req = ConfigReloadRequest {
+            req_id: "req-force-true".to_string(),
+            force: true,
+            allow_l3_restart: true,
+            created_at_ms: now_unix_millis(),
+            apply_staged_update: false,
+            silent_relaunch: false,
+            reset_preaccel_selector: false,
+        };
+        write_config_reload_request(&dir, &req).expect("write force request");
+        let back = read_config_reload_request(&dir).expect("read force request");
+        assert!(back.force);
+        assert!(back.allow_l3_restart);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

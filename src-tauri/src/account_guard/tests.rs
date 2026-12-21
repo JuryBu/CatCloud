@@ -2069,3 +2069,225 @@ fn build_target_status_from_cached_snapshot_preserves_risk_clears_on_fresh_clean
     );
     assert_eq!(st_inc.state, "inconclusive");
 }
+
+#[test]
+fn v0327_independent_group_guard_scope_skips_unrelated_and_protects_ai_or_opaque_groups() {
+    use super::cycle::resolve_group_required_account_guard_services;
+
+    let global_protected = vec![
+        "google_clean".to_string(),
+        "gemini".to_string(),
+        "claude".to_string(),
+        "chatgpt".to_string(),
+        "windsurf".to_string(),
+    ];
+
+    // 1. Primary group ALWAYS protects full global set union hard_gates.
+    let primary = MultiGroup {
+        id: "grp-tw".to_string(),
+        name: "台湾多选组".to_string(),
+        independent_routing: false,
+        hard_gates: Vec::new(),
+        match_rules: Vec::new(),
+        ..Default::default()
+    };
+    let primary_svcs =
+        resolve_group_required_account_guard_services(true, &primary, &global_protected);
+    assert!(primary_svcs.contains(&AccountGuardService::Gemini));
+    assert!(primary_svcs.contains(&AccountGuardService::Claude));
+
+    // 2. Non-primary independent group with empty hard_gates + empty match_rules (e.g. Bolivia
+    //    standalone browser group) returns empty -> skipped from automated AI geo risk spam.
+    let bolivia = MultiGroup {
+        id: "grp-bolivia".to_string(),
+        name: "玻利维亚独立组".to_string(),
+        independent_routing: true,
+        hard_gates: Vec::new(),
+        match_rules: Vec::new(),
+        ..Default::default()
+    };
+    assert!(
+        resolve_group_required_account_guard_services(false, &bolivia, &global_protected)
+            .is_empty()
+    );
+
+    // 3. Non-primary independent group with explicit non-AI domain rules is also skipped.
+    let streaming = MultiGroup {
+        id: "grp-stream".to_string(),
+        name: "流媒体独立组".to_string(),
+        independent_routing: true,
+        hard_gates: Vec::new(),
+        match_rules: vec!["DOMAIN-SUFFIX,netflix.com".to_string()],
+        ..Default::default()
+    };
+    assert!(
+        resolve_group_required_account_guard_services(false, &streaming, &global_protected)
+            .is_empty()
+    );
+
+    // 4. Non-primary independent group with AI match_rules guards only the matched AI service(s).
+    let claude_indep = MultiGroup {
+        id: "grp-claude".to_string(),
+        name: "Claude独立组".to_string(),
+        independent_routing: true,
+        hard_gates: Vec::new(),
+        match_rules: vec!["DOMAIN-SUFFIX,anthropic.com".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_group_required_account_guard_services(false, &claude_indep, &global_protected),
+        vec![AccountGuardService::Claude]
+    );
+
+    // 5. Non-primary independent group with opaque PROCESS-NAME / RULE-SET / GEOSITE rules fails
+    //    closed and keeps full global protection so AI traffic routed by process is never exposed.
+    let proc_indep = MultiGroup {
+        id: "grp-proc".to_string(),
+        name: "进程独立组".to_string(),
+        independent_routing: true,
+        hard_gates: Vec::new(),
+        match_rules: vec!["PROCESS-NAME,codex.exe".to_string()],
+        ..Default::default()
+    };
+    let proc_svcs =
+        resolve_group_required_account_guard_services(false, &proc_indep, &global_protected);
+    assert!(proc_svcs.contains(&AccountGuardService::ChatGpt));
+    assert!(proc_svcs.contains(&AccountGuardService::Gemini));
+}
+
+#[test]
+fn v0327_unsettled_risk_log_dedup_and_corroborated_l1_stall_controls() {
+    use super::cycle::{
+        batch_has_positive_standby_l1_control, report_indicates_all_required_channel_timeout,
+    };
+
+    let t0 = Instant::now();
+    let mut tracker = GuardBackoffTracker::default();
+    let fp_a = "node-bo|gemini|Gemini 地区不受支持";
+    assert!(!tracker.is_same_unsettled_risk_log_cooling("grp-bo", fp_a, false, t0));
+    tracker.record_unsettled_risk_log("grp-bo", fp_a.to_string(), t0);
+
+    // Same fingerprint within 30m is suppressed for automatic rounds, never for manual checks.
+    assert!(tracker.is_same_unsettled_risk_log_cooling(
+        "grp-bo",
+        fp_a,
+        false,
+        t0 + Duration::from_secs(1799)
+    ));
+    assert!(!tracker.is_same_unsettled_risk_log_cooling(
+        "grp-bo",
+        fp_a,
+        true,
+        t0 + Duration::from_secs(10)
+    ));
+    assert!(!tracker.is_same_unsettled_risk_log_cooling(
+        "grp-bo",
+        fp_a,
+        false,
+        t0 + Duration::from_secs(1800)
+    ));
+    assert!(!tracker.is_same_unsettled_risk_log_cooling(
+        "grp-bo",
+        "node-bo|gemini,claude|changed",
+        false,
+        t0 + Duration::from_secs(10)
+    ));
+    tracker.clear_unsettled_risk_log("grp-bo");
+    assert!(!tracker.is_same_unsettled_risk_log_cooling(
+        "grp-bo",
+        fp_a,
+        false,
+        t0 + Duration::from_secs(10)
+    ));
+
+    // Corroborated L1 stall min-round helper + strict all-required timeout & positive control check.
+    tracker.record_l1_stall_round_for_scope("grp-tw", "n-active");
+    assert!(!tracker.can_emit_l1_stall_alert_for_scope("grp-tw", "n-active", t0));
+    assert!(tracker.can_emit_l1_stall_alert_for_scope_with_min("grp-tw", "n-active", 1, t0));
+    tracker.mark_l1_stall_alert_emitted_for_scope("grp-tw", "n-active", t0);
+    assert!(!tracker.can_emit_l1_stall_alert_for_scope_with_min(
+        "grp-tw",
+        "n-active",
+        1,
+        t0 + Duration::from_secs(60)
+    ));
+
+    let req_svcs = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+    let mk_timeout_rec = |pid: &str, detail: Option<&str>| ProbeResultRecord {
+        probe_id: pid.to_string(),
+        node_id: "n-active".to_string(),
+        tested_at: "2026-12-21T13:00:00Z".to_string(),
+        ok: false,
+        detail: detail.map(str::to_string),
+        ..Default::default()
+    };
+    let rep_all_timeout = AccountGuardNodeCheckReport {
+        node_id: "n-active".to_string(),
+        verdict: AccountGuardVerdict::Inconclusive {
+            checked_services: vec!["google_clean".into(), "gemini".into()],
+            reasons: vec!["timeout".into()],
+            exit_country: None,
+            ip_risk_level: None,
+            checked_at: "2026-12-21T13:00:00Z".to_string(),
+        },
+        records: vec![
+            mk_timeout_rec("builtin_google_cn", Some("no_google_ground_truth")),
+            mk_timeout_rec("builtin_unlock_gemini", Some("request_failed")),
+        ],
+    };
+    assert!(report_indicates_all_required_channel_timeout(
+        Some(&rep_all_timeout),
+        &req_svcs
+    ));
+    // Upstream HTTP 5xx (status=503 / server_error) or missing report must NOT pass strict channel timeout.
+    let rep_http_503 = AccountGuardNodeCheckReport {
+        node_id: "n-active".to_string(),
+        verdict: rep_all_timeout.verdict.clone(),
+        records: vec![
+            mk_timeout_rec("builtin_google_cn", Some("no_google_ground_truth")),
+            mk_timeout_rec("builtin_unlock_gemini", Some("gemini=server_error(status=503)")),
+        ],
+    };
+    assert!(!report_indicates_all_required_channel_timeout(
+        Some(&rep_http_503),
+        &req_svcs
+    ));
+    assert!(!report_indicates_all_required_channel_timeout(None, &req_svcs));
+
+    let mk_node = |id: &str, name: &str| ProxyNode {
+        id: id.to_string(),
+        name: name.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let grp = MultiGroup {
+        id: "grp-tw".into(),
+        name: "台湾多选组".into(),
+        member_node_ids: vec!["n-active".into(), "n-standby".into()],
+        ..Default::default()
+    };
+    let nodes = vec![mk_node("n-active", "Active"), mk_node("n-standby", "Standby")];
+    let mut reports = HashMap::new();
+    reports.insert("n-active".to_string(), rep_all_timeout);
+    // Without a positive standby control -> false.
+    assert!(!batch_has_positive_standby_l1_control(
+        &grp, "n-active", &nodes, &reports, &req_svcs
+    ));
+    // With a standby covering all required_services that passed Clean -> true.
+    reports.insert(
+        "n-standby".to_string(),
+        AccountGuardNodeCheckReport {
+            node_id: "n-standby".to_string(),
+            verdict: AccountGuardVerdict::Clean {
+                exit_country: Some("TW".into()),
+                ip_risk_level: Some("clean".into()),
+                checked_services: vec!["google_clean".into(), "gemini".into()],
+                checked_at: "2026-12-21T13:00:00Z".to_string(),
+            },
+            records: Vec::new(),
+        },
+    );
+    assert!(batch_has_positive_standby_l1_control(
+        &grp, "n-active", &nodes, &reports, &req_svcs
+    ));
+}

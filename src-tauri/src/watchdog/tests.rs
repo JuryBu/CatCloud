@@ -5734,3 +5734,203 @@ fn all_negative_score_stratum_fails_closed_for_nan_candidates() {
         ]
     );
 }
+
+#[test]
+fn v0327_first_silent_drop_accelerated_trigger_covers_live_failure_probation_and_guards() {
+    use super::policy::{
+        is_severe_first_silent_drop, resolve_first_silent_drop_accelerated_trigger,
+    };
+    use super::silent_drop::SilentDropHit;
+    use crate::commands::TopologyVersion;
+
+    let base_hit = SilentDropHit {
+        group_id: "grp-tw".to_string(),
+        node_id: "n-ss-chain".to_string(),
+        route_fingerprint: "fp-ss-chain".to_string(),
+        uses_domestic_preaccel: false,
+        routing_version: TopologyVersion::default(),
+        sampled_at: Instant::now(),
+        dropped_count: 6,
+        prev_established: 6,
+        distinct_procs: 2,
+        distinct_hosts: 3,
+        new_conn_count: 2,
+        correlated_new_conn_count: 2,
+        strikes_in_window: 1,
+        confirmed_for_failover: false,
+        chain_front_dropped_count: 6,
+        chain_front_prev_established: 6,
+        escalated_from_chain_front: false,
+        relay_reviewed: false,
+    };
+
+    // 1. Tonight's incident: 153s after switch-in, 6/6 app + 6/6 bound chain-front wipe.
+    assert!(is_severe_first_silent_drop(
+        &base_hit,
+        Some(Duration::from_secs(153))
+    ));
+    // Even outside probation (e.g. 20m later), 100% app + 100% bound chain-front (>=2) wipe is severe.
+    assert!(is_severe_first_silent_drop(
+        &base_hit,
+        Some(Duration::from_secs(1200))
+    ));
+    // Moderate 50% drop without bound chain-front wipe outside probation is NOT severe.
+    let moderate_direct = SilentDropHit {
+        dropped_count: 5,
+        prev_established: 10,
+        chain_front_dropped_count: 0,
+        chain_front_prev_established: 0,
+        ..base_hit.clone()
+    };
+    assert!(!is_severe_first_silent_drop(
+        &moderate_direct,
+        Some(Duration::from_secs(1200))
+    ));
+    // Within probation (25..=300s), >=80% drop even on a non-chain node IS severe; <25s or >300s is not.
+    let heavy_probation = SilentDropHit {
+        dropped_count: 8,
+        prev_established: 10,
+        chain_front_dropped_count: 0,
+        chain_front_prev_established: 0,
+        ..base_hit.clone()
+    };
+    assert!(!is_severe_first_silent_drop(
+        &heavy_probation,
+        Some(Duration::from_secs(24))
+    ));
+    assert!(is_severe_first_silent_drop(
+        &heavy_probation,
+        Some(Duration::from_secs(25))
+    ));
+    assert!(is_severe_first_silent_drop(
+        &heavy_probation,
+        Some(Duration::from_secs(300))
+    ));
+    assert!(!is_severe_first_silent_drop(
+        &heavy_probation,
+        Some(Duration::from_secs(301))
+    ));
+
+    // 2. Branch A: live dual-204 already failing (TotalFailure or Degraded) right after 1st silent drop
+    //    triggers immediate recovery even without fast_standby_ready.
+    let (trig_fail, is_fast_skip_fail) = resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&moderate_direct),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::TotalFailure,
+        true,
+        None,
+        false,
+        false,
+    )
+    .expect("live TotalFailure after 1st silent drop must accelerate");
+    assert!(!is_fast_skip_fail);
+    assert!(matches!(
+        trig_fail,
+        WatchdogFailoverTrigger::SilentDropStorm {
+            strikes_in_window: 1,
+            ..
+        }
+    ));
+
+    let (_, is_fast_skip_deg) = resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&moderate_direct),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::Degraded {
+            passed_delay_ms: 140,
+            failed_source: "cloudflare",
+        },
+        true,
+        None,
+        false,
+        false,
+    )
+    .expect("live Degraded after 1st silent drop must accelerate");
+    assert!(!is_fast_skip_deg);
+
+    // 3. Branch B: live dual-204 flickered FullHealthy, severe 1st strike + fast standby + budget -> fast skip.
+    let (_, is_fast_skip_ok) = resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&base_hit),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::FullHealthy(98),
+        true,
+        Some(Duration::from_secs(153)),
+        true,
+        true,
+    )
+    .expect("severe 1st strike with fast clean standby must skip 15m observation");
+    assert!(is_fast_skip_ok);
+
+    // 4. Guards: no standby, exhausted escape budget, active cooldown, drifted fingerprint, or
+    //    confirmed 2-strike hit must all return None.
+    assert!(resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&base_hit),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::FullHealthy(98),
+        true,
+        Some(Duration::from_secs(153)),
+        false,
+        true,
+    )
+    .is_none());
+    assert!(resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&base_hit),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::FullHealthy(98),
+        true,
+        Some(Duration::from_secs(153)),
+        true,
+        false,
+    )
+    .is_none());
+    assert!(resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&base_hit),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::TotalFailure,
+        false,
+        Some(Duration::from_secs(153)),
+        true,
+        true,
+    )
+    .is_none());
+    assert!(resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&base_hit),
+        "n-ss-chain",
+        "fp-drifted",
+        DualProbeHealth::TotalFailure,
+        true,
+        Some(Duration::from_secs(153)),
+        true,
+        true,
+    )
+    .is_none());
+    let confirmed_hit = SilentDropHit {
+        confirmed_for_failover: true,
+        strikes_in_window: 2,
+        ..base_hit
+    };
+    assert!(resolve_first_silent_drop_accelerated_trigger(
+        None,
+        Some(&confirmed_hit),
+        "n-ss-chain",
+        "fp-ss-chain",
+        DualProbeHealth::TotalFailure,
+        true,
+        Some(Duration::from_secs(153)),
+        true,
+        true,
+    )
+    .is_none());
+}

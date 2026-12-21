@@ -1954,6 +1954,34 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     refresh_im_bypass_snapshot: bool,
     target_cfg: Option<&AppConfig>,
 ) -> Option<ReloadOutcome> {
+    trigger_reload_if_running_with_relay_route_refresh(
+        app,
+        state,
+        force,
+        allow_l3_restart,
+        close_switched_force_close_groups,
+        refresh_im_bypass_snapshot,
+        false,
+        target_cfg,
+    )
+    .await
+}
+
+/// Extended reload pipeline that additionally lets explicit external L3 reload callers (e.g.
+/// `catcloud config reload --allow-restart`) flush deferred domestic-relay
+/// `tun.route-exclude-address` updates without disturbing default zero-downtime L2 behavior for
+/// in-app relay edits or non-restart CLI reloads.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refresh(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+    allow_l3_restart: bool,
+    close_switched_force_close_groups: bool,
+    refresh_im_bypass_snapshot: bool,
+    refresh_relay_route_exclude: bool,
+    target_cfg: Option<&AppConfig>,
+) -> Option<ReloadOutcome> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) {
         return None;
@@ -2058,7 +2086,8 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
             extra_prepend_rules: extra_rules.clone(),
             extra_fake_ip_filters: extra_filters.clone(),
             extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
-            defer_relay_route_exclude_l3: !refresh_im_bypass_snapshot,
+            defer_relay_route_exclude_l3: !(refresh_im_bypass_snapshot
+                || (allow_l3_restart && refresh_relay_route_exclude)),
             ..DiskReloadOptions::default()
         },
         &prev_status,

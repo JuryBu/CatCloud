@@ -343,10 +343,80 @@ fn maybe_notify_preaccel_on_widespread_l1_timeout(
     true
 }
 
+/// Returns true ONLY when `report` contains actual probe records covering ALL of
+/// `required_services` and EVERY required service failed with a transport/channel-level timeout
+/// (never matching missing reports, partial successes, HTTP 5xx, or confirmed risk verdicts).
+pub(super) fn report_indicates_all_required_channel_timeout(
+    report: Option<&AccountGuardNodeCheckReport>,
+    required_services: &[AccountGuardService],
+) -> bool {
+    if required_services.is_empty() {
+        return false;
+    }
+    let Some(rep) = report else {
+        return false;
+    };
+    if !matches!(rep.verdict, AccountGuardVerdict::Inconclusive { .. }) {
+        return false;
+    }
+    if !report_indicates_channel_l1_stall(Some(rep), required_services) {
+        return false;
+    }
+    required_services.iter().all(|svc| {
+        let probe_id = svc.probe_id();
+        rep.records.iter().any(|rec| {
+            if rec.probe_id != probe_id || rec.ok {
+                return false;
+            }
+            if *svc == AccountGuardService::GoogleClean && rec.google_clean == Some(true) {
+                return false;
+            }
+            let lower = rec.detail.as_deref().unwrap_or("").to_ascii_lowercase();
+            // Reject upstream HTTP 5xx / server_error / explicit HTTP status / auth walls:
+            // corroborated 1st-round acceleration only fires on pure transport/channel timeouts.
+            !lower.contains("http_server_error")
+                && !lower.contains("server_error")
+                && !lower.contains("status=")
+                && !lower.contains("auth_or_consent_wall(")
+        })
+    })
+}
+
+/// Returns true when at least one valid, distinct standby member in `group` was probed in the
+/// SAME `reports` batch covering ALL of `required_services` and positively passed without a
+/// channel-level stall (`Clean` or `RiskDetected`, never `Inconclusive` / missing).
+pub(super) fn batch_has_positive_standby_l1_control(
+    group: &MultiGroup,
+    active_node_id: &str,
+    all_nodes: &[ProxyNode],
+    reports: &HashMap<String, AccountGuardNodeCheckReport>,
+    required_services: &[AccountGuardService],
+) -> bool {
+    if required_services.is_empty() {
+        return false;
+    }
+    for (nid, rep) in reports {
+        if nid == active_node_id || !commands::is_valid_group_member(group, nid, all_nodes) {
+            continue;
+        }
+        if !verdict_covers_required_services(&rep.verdict, required_services) {
+            continue;
+        }
+        if matches!(
+            rep.verdict,
+            AccountGuardVerdict::Clean { .. } | AccountGuardVerdict::RiskDetected { .. }
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// When an active node in a `StickyBest` / `ConditionalPool` group hits `>= 3` consecutive
-/// channel-level L1 `Inconclusive` timeouts outside its 15-minute alert throttle window, run the
-/// group-wide L1 timeout guard and 3-way anti-full-outage check before waking `watchdog` via
-/// `push_l1_stall_alert` (deliberately WITHOUT writing `l1_stall_cooldown` prematurely here).
+/// channel-level L1 `Inconclusive` timeouts outside its 15-minute alert throttle window (OR hits
+/// 1 full all-service channel timeout corroborated by a recent same-version 1st-strike silent drop
+/// AND a positive in-batch standby control), run the group-wide L1 timeout guard and 3-way
+/// anti-full-outage check before waking `watchdog` via `push_l1_stall_alert`.
 #[allow(clippy::too_many_arguments)]
 async fn maybe_emit_l1_stall_alert_for_group(
     st: &AppState,
@@ -357,6 +427,9 @@ async fn maybe_emit_l1_stall_alert_for_group(
     all_nodes: &[ProxyNode],
     reports: &HashMap<String, AccountGuardNodeCheckReport>,
     backoffs: &mut GuardBackoffTracker,
+    cycle_start_version: crate::commands::TopologyVersion,
+    probe_started_at: Instant,
+    allow_silent_drop_corroboration: bool,
     notified_preaccel_this_cycle: &mut bool,
 ) {
     let Some(ref group) = target.group else {
@@ -374,9 +447,38 @@ async fn maybe_emit_l1_stall_alert_for_group(
     let scope_id = group.id.as_str();
     let alert_now = Instant::now();
     let stall_count = backoffs.l1_stall_count_for_scope(scope_id, active_id);
-    if stall_count < ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
-        || !backoffs.can_emit_l1_stall_alert_for_scope(scope_id, active_id, alert_now)
-    {
+    let corroborated_by_silent_drop = allow_silent_drop_corroboration
+        && stall_count >= 1
+        && st.is_routing_version(cycle_start_version)
+        && st.has_recent_silent_drop_first_strike(
+            scope_id,
+            active_id,
+            cycle_start_version,
+            probe_started_at,
+            Duration::from_secs(600),
+        )
+        && report_indicates_all_required_channel_timeout(
+            reports.get(active_id),
+            &target.required_services,
+        )
+        && batch_has_positive_standby_l1_control(
+            group,
+            active_id,
+            all_nodes,
+            reports,
+            &target.required_services,
+        );
+    let min_stall_rounds = if corroborated_by_silent_drop {
+        1
+    } else {
+        ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
+    };
+    if !backoffs.can_emit_l1_stall_alert_for_scope_with_min(
+        scope_id,
+        active_id,
+        min_stall_rounds,
+        alert_now,
+    ) {
         return;
     }
 
@@ -434,15 +536,192 @@ async fn maybe_emit_l1_stall_alert_for_group(
         return;
     }
 
+    if corroborated_by_silent_drop && !st.is_routing_version(cycle_start_version) {
+        return;
+    }
     backoffs.mark_l1_stall_alert_emitted_for_scope(scope_id, active_id, Instant::now());
+    if corroborated_by_silent_drop {
+        st.clear_silent_drop_first_strike(scope_id, active_id);
+    }
     st.push_l1_stall_alert(&group.id, active_id);
-    st.log_app_event(
-        "warning",
-        "保号守卫",
-        &format!(
+    let reason_log = if corroborated_by_silent_drop {
+        format!(
+            "{target_label}现役节点「{active_display_name}」近期刚出现静默断流且本轮保号全必需服务通道级超时（本机外网正常），交叉印证提前通知自动切优巡检验净热备安全切离"
+        )
+    } else {
+        format!(
             "{target_label}现役节点「{active_display_name}」已连续 {stall_count} 轮保号慢握手超时且本机外网正常，已通知自动切优巡检验净热备安全切离"
-        ),
-    );
+        )
+    };
+    st.log_app_event("warning", "保号守卫", &reason_log);
+}
+
+/// Resolve the exact `AccountGuardService` set required for a multi-group:
+/// - The primary group (`is_primary == true`) always guards the full global `protected_services`
+///   union with `group.hard_gates`.
+/// - Non-primary `independent_routing` groups only guard services explicitly declared in their
+///   `hard_gates` or matched by their `match_rules` (intersected with enabled global
+///   `protected_services`), so dedicated regional independent groups with no AI gates/rules
+///   (e.g., a Bolivia-only standalone browser group) do not spam irrelevant Gemini geo warnings.
+pub(super) fn resolve_group_required_account_guard_services(
+    is_primary: bool,
+    group: &MultiGroup,
+    protected_services: &[String],
+) -> Vec<AccountGuardService> {
+    if is_primary {
+        return AccountGuardService::collect_from_tokens_and_gates(
+            protected_services,
+            &group.hard_gates,
+        );
+    }
+
+    let enabled_global: HashSet<AccountGuardService> = if protected_services.is_empty() {
+        [
+            AccountGuardService::GoogleClean,
+            AccountGuardService::Gemini,
+            AccountGuardService::Claude,
+            AccountGuardService::ChatGpt,
+        ]
+        .into_iter()
+        .collect()
+    } else {
+        let mut s: HashSet<AccountGuardService> = protected_services
+            .iter()
+            .filter_map(|t| AccountGuardService::from_token(t))
+            .collect();
+        if s.is_empty() {
+            s.extend([
+                AccountGuardService::GoogleClean,
+                AccountGuardService::Gemini,
+                AccountGuardService::Claude,
+                AccountGuardService::ChatGpt,
+            ]);
+        } else {
+            s.insert(AccountGuardService::GoogleClean);
+        }
+        s
+    };
+
+    let mut selected: HashSet<AccountGuardService> = HashSet::new();
+    for gate in &group.hard_gates {
+        let lower = gate.to_ascii_lowercase();
+        if lower.contains("google_clean") {
+            selected.insert(AccountGuardService::GoogleClean);
+        }
+        if lower.contains("gemini") || lower.contains("ai_studio") || lower.contains("google_ai") {
+            selected.insert(AccountGuardService::Gemini);
+        }
+        if lower.contains("claude") || lower.contains("anthropic") {
+            selected.insert(AccountGuardService::Claude);
+        }
+        if lower.contains("chatgpt") || lower.contains("openai") || lower.contains("codex") {
+            selected.insert(AccountGuardService::ChatGpt);
+        }
+        if lower.contains("windsurf") || lower.contains("devin") || lower.contains("codeium") {
+            selected.insert(AccountGuardService::Windsurf);
+        }
+    }
+
+    let mut has_opaque_or_process_rule = false;
+    for rule in &group.match_rules {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let rule_type = lower.split(',').next().unwrap_or("").trim();
+        if matches!(
+            rule_type,
+            "process-name"
+                | "process-name-regex"
+                | "process-path"
+                | "process-path-regex"
+                | "rule-set"
+                | "geosite"
+                | "and"
+                | "or"
+                | "not"
+                | "sub-rule"
+                | "match"
+        ) {
+            has_opaque_or_process_rule = true;
+        }
+        if lower.contains("gemini.google.com")
+            || lower.contains("generativelanguage.googleapis.com")
+            || lower.contains("aistudio.google.com")
+            || lower.contains("antigravity.google")
+            || lower.contains("cloudcode-pa.googleapis.com")
+            || lower.contains("aicode.googleapis.com")
+            || lower.contains("aiplatform.googleapis.com")
+            || lower.contains("ai.google.dev")
+            || lower.contains("makersuite.google.com")
+            || lower.contains("deepmind.")
+            || lower.contains("googleapis.com")
+        {
+            if enabled_global.contains(&AccountGuardService::Gemini) {
+                selected.insert(AccountGuardService::Gemini);
+            }
+            if enabled_global.contains(&AccountGuardService::GoogleClean) {
+                selected.insert(AccountGuardService::GoogleClean);
+            }
+        }
+        if lower.contains("google.com")
+            || lower.contains("gstatic.com")
+            || lower.contains("googleusercontent.com")
+            || lower.contains("accounts.google.com")
+        {
+            if enabled_global.contains(&AccountGuardService::GoogleClean) {
+                selected.insert(AccountGuardService::GoogleClean);
+            }
+        }
+        if lower.contains("anthropic.com")
+            || lower.contains("claude.ai")
+            || lower.contains("claude.com")
+            || lower.contains("clau.de")
+            || lower.contains("claudeusercontent.com")
+        {
+            if enabled_global.contains(&AccountGuardService::Claude) {
+                selected.insert(AccountGuardService::Claude);
+            }
+        }
+        if lower.contains("openai.com")
+            || lower.contains("chatgpt.com")
+            || lower.contains("oaistatic.com")
+            || lower.contains("oaiusercontent.com")
+        {
+            if enabled_global.contains(&AccountGuardService::ChatGpt) {
+                selected.insert(AccountGuardService::ChatGpt);
+            }
+        }
+        if lower.contains("windsurf.com")
+            || lower.contains("codeium.com")
+            || lower.contains("devin.ai")
+            || lower.contains("cognition.ai")
+            || lower.contains("exafunction.com")
+        {
+            if enabled_global.contains(&AccountGuardService::Windsurf) {
+                selected.insert(AccountGuardService::Windsurf);
+            }
+        }
+    }
+
+    if selected.is_empty() {
+        if has_opaque_or_process_rule {
+            return AccountGuardService::collect_from_tokens_and_gates(
+                protected_services,
+                &group.hard_gates,
+            );
+        }
+        return Vec::new();
+    }
+    let canonical = [
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+        AccountGuardService::Windsurf,
+    ];
+    canonical.into_iter().filter(|s| selected.contains(s)).collect()
 }
 
 pub(super) fn collect_active_guard_targets(
@@ -519,8 +798,14 @@ pub(super) fn collect_active_guard_targets(
         };
         let (effective_nodes, _) =
             commands::effective_nodes_for_group_selection(g, &nodes, &subs, &groups, now_utc);
-        let required_services =
-            AccountGuardService::collect_from_tokens_and_gates(&guard_cfg.protected_services, &g.hard_gates);
+        let required_services = resolve_group_required_account_guard_services(
+            is_primary,
+            g,
+            &guard_cfg.protected_services,
+        );
+        if required_services.is_empty() {
+            continue;
+        }
         let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
         let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
             g,
@@ -1030,7 +1315,17 @@ pub(super) async fn run_guard_cycle(
             let next_stall_round = backoffs
                 .l1_stall_count_for_scope(&group.id, &target.active_node.id)
                 .saturating_add(1);
-            if next_stall_round >= ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD {
+            let plan_ver = st.routing_snapshot().0;
+            let has_recent_sd = st.has_recent_silent_drop_first_strike(
+                &group.id,
+                &target.active_node.id,
+                plan_ver,
+                Instant::now(),
+                Duration::from_secs(600),
+            );
+            if next_stall_round >= ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
+                || has_recent_sd
+            {
                 control_group_needed_indices.push(idx);
             }
         }
@@ -1145,6 +1440,11 @@ pub(super) async fn run_guard_cycle(
             (node, svcs, home_passes)
         })
         .collect();
+
+    // Snapshot routing topology version and start timestamp before running isolated L1 probes so
+    // silent-drop corroboration only pairs prior events observed on the exact same routing/relay generation.
+    let cycle_start_version = st.routing_snapshot().0;
+    let probe_started_at = Instant::now();
 
     // Hold `isolated_probe_lock` ONLY while the ephemeral `IsolatedProbeCore` is alive (never
     // across node switching / config reload / circuit-break operations).
@@ -1546,6 +1846,9 @@ pub(super) async fn run_guard_cycle(
                     &all_nodes,
                     &reports,
                     backoffs,
+                    cycle_start_version,
+                    probe_started_at,
+                    false,
                     &mut notified_preaccel_this_cycle,
                 )
                 .await;
@@ -1571,6 +1874,10 @@ pub(super) async fn run_guard_cycle(
                 ..
             } => {
                 backoffs.clear_scope_node(scope_id, &target.active_node.id);
+                backoffs.clear_unsettled_risk_log(scope_id);
+                if st.is_routing_version(cycle_start_version) {
+                    st.clear_silent_drop_first_strike(scope_id, &target.active_node.id);
+                }
                 final_active_node_ids.push(target.active_node.id.clone());
                 final_active_scopes.push((scope_id.to_string(), target.active_node.id.clone()));
                 if let Some(ref g) = target.group {
@@ -1748,6 +2055,9 @@ pub(super) async fn run_guard_cycle(
                             &all_nodes,
                             &reports,
                             backoffs,
+                            cycle_start_version,
+                            probe_started_at,
+                            true,
                             &mut notified_preaccel_this_cycle,
                         )
                         .await;
@@ -1763,18 +2073,28 @@ pub(super) async fn run_guard_cycle(
             } => {
                 backoffs.clear_scope_node(scope_id, &target.active_node.id);
                 let reasons_joined = reasons.join("；");
-                st.log_app_event(
-                    "warning",
-                    "保号守卫",
-                    &format!(
-                        "{target_label}当前节点「{active_display_name}」检测到账号风险（受影响：{}）：{reasons_joined}",
-                        if failed_services.is_empty() {
-                            "ip_risk".to_string()
-                        } else {
-                            failed_services.join(", ")
-                        }
-                    ),
+                let risk_log_fp = format!("{}|{}|{reasons_joined}", target.active_node.id, failed_services.join(","));
+                let risk_log_now = Instant::now();
+                let suppress_repeat_risk_log = backoffs.is_same_unsettled_risk_log_cooling(
+                    scope_id,
+                    &risk_log_fp,
+                    manual,
+                    risk_log_now,
                 );
+                if !suppress_repeat_risk_log {
+                    st.log_app_event(
+                        "warning",
+                        "保号守卫",
+                        &format!(
+                            "{target_label}当前节点「{active_display_name}」检测到账号风险（受影响：{}）：{reasons_joined}",
+                            if failed_services.is_empty() {
+                                "ip_risk".to_string()
+                            } else {
+                                failed_services.join(", ")
+                            }
+                        ),
+                    );
+                }
 
                 // Single-node mode OR auto_switch disabled -> surface clear risk alert without switching.
                 let Some(ref group) = target.group else {
@@ -2560,7 +2880,10 @@ pub(super) async fn run_guard_cycle(
                     };
                     last_action_summary = Some(summary.clone());
                     cycle_risk_summary = Some(summary.clone());
-                    st.log_app_event("warning", "保号守卫", &summary);
+                    if !suppress_repeat_risk_log {
+                        backoffs.record_unsettled_risk_log(scope_id, risk_log_fp.clone(), risk_log_now);
+                        st.log_app_event("warning", "保号守卫", &summary);
+                    }
                     let mut t_dto = build_target_status_from_verdict(
                         target,
                         &report.verdict,
