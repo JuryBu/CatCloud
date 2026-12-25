@@ -465,10 +465,10 @@ impl Storage {
         };
 
         if !business_groups.is_empty() {
-            if business_groups
-                .iter()
-                .any(|g| g.mode == MultiGroupMode::ConditionalPool || g.dynamic_filter.is_some())
-            {
+            if business_groups.iter().any(|g| {
+                g.mode == MultiGroupMode::ConditionalPool
+                    || (g.mode != MultiGroupMode::Manual && g.dynamic_filter.is_some())
+            }) {
                 return Ok(None);
             }
             let has_usable_static_member = business_groups.iter().any(|g| {
@@ -482,6 +482,7 @@ impl Storage {
 
             let is_clean_static_empty = |g: &MultiGroup| {
                 g.mode != MultiGroupMode::ConditionalPool
+                    && g.mode != MultiGroupMode::Manual
                     && g.dynamic_filter.is_none()
                     && !g.independent_routing
                     && g.match_rules.iter().all(|r| r.trim().is_empty())
@@ -1181,5 +1182,81 @@ mod stage46_tests {
                 .active_node_id,
             None
         );
+    }
+
+    #[test]
+    fn ensure_default_group_never_mutates_empty_manual_group() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-manual-empty".to_owned(),
+            name: "ManualEmptySub".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let n1 = ProxyNode {
+            id: "n-1".to_owned(),
+            sub_id: "sub-manual-empty".to_owned(),
+            name: "JP-01".to_owned(),
+            protocol: "trojan".to_owned(),
+            server: "jp1.example.invalid".to_owned(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n2 = ProxyNode {
+            id: "n-2".to_owned(),
+            sub_id: "sub-manual-empty".to_owned(),
+            name: "SG-02".to_owned(),
+            protocol: "trojan".to_owned(),
+            server: "sg2.example.invalid".to_owned(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        db.upsert_node(&n1).unwrap();
+        db.upsert_node(&n2).unwrap();
+
+        let empty_manual = MultiGroup {
+            id: "grp-user-manual".to_owned(),
+            name: "默认路线".to_owned(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: Vec::new(),
+            active_node_id: None,
+            ..Default::default()
+        };
+        db.upsert_multi_group_with_backfill_scope(&empty_manual, Some(&HashSet::new()))
+            .unwrap();
+
+        let ensured_id = db
+            .ensure_default_group_if_empty()
+            .expect("ensure_default_group_if_empty must succeed")
+            .expect("should create a separate default group instead of mutating empty manual group");
+        assert_ne!(
+            ensured_id, "grp-user-manual",
+            "must never reuse user's empty Manual group"
+        );
+
+        let untouched_manual = db
+            .get_multi_group("grp-user-manual")
+            .unwrap()
+            .expect("empty manual group must still exist");
+        assert_eq!(untouched_manual.mode, MultiGroupMode::Manual);
+        assert!(
+            untouched_manual.member_node_ids.is_empty(),
+            "empty Manual group member_node_ids must remain untouched"
+        );
+        assert_eq!(
+            untouched_manual.active_node_id, None,
+            "empty Manual group active_node_id must remain untouched"
+        );
+
+        let created_default = db
+            .get_multi_group(&ensured_id)
+            .unwrap()
+            .expect("newly created default group must exist");
+        assert_eq!(created_default.mode, MultiGroupMode::StickyBest);
+        assert_eq!(created_default.member_node_ids.len(), 2);
+        assert!(created_default.active_node_id.is_some());
     }
 }

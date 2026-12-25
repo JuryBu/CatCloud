@@ -8,7 +8,7 @@ import {
 } from "../../api/tauri";
 import { normalizeUiLanguage, type UiLanguage } from "../../i18n";
 import { copyText } from "../../utils/clipboard";
-import type { StoreCore } from "../core";
+import { type StoreCore, getPrimaryRouteFingerprint } from "../core";
 
 function hasRealExitIpInfo(info: ExitIpInfo): boolean {
   const masked = info.ip_masked?.trim() ?? "";
@@ -293,15 +293,31 @@ export function createDiagnosticsActions(core: StoreCore, deps: DiagnosticsActio
     runQuickSitesCheck,
 
     async runRefreshExitIp(): Promise<void> {
+      const startRouteEpoch = core.getExitIpRouteEpoch();
+      const startFingerprint = getPrimaryRouteFingerprint(core.getState().runtime);
+      const taskKey = `home:exitIp:${startRouteEpoch}:${startFingerprint}`;
       return core.runInFlight(
-        "home:exitIp",
+        taskKey,
         async () => {
-          core.updateBgTasks((bg) => ({
-            ...bg,
-            home: { ...bg.home, refreshingExitIp: true },
-          }));
+          if (
+            startRouteEpoch !== core.getExitIpRouteEpoch() ||
+            getPrimaryRouteFingerprint(core.getState().runtime) !== startFingerprint
+          ) {
+            return;
+          }
+          const reqSeq = core.nextExitIpReqSeq();
+          const busyToken = core.beginExitIpBusy();
           try {
             const info = await catcloudApi.getExitIpInfo();
+            const currentFingerprint = getPrimaryRouteFingerprint(core.getState().runtime);
+            if (
+              reqSeq !== core.getExitIpReqSeq() ||
+              startRouteEpoch !== core.getExitIpRouteEpoch() ||
+              currentFingerprint !== startFingerprint
+            ) {
+              // Discard stale exit-IP response after route/mode switch without overwriting pending state or toasting.
+              return;
+            }
             core.setState((prev) => ({ ...prev, exitIp: info }));
             if (hasRealExitIpInfo(info)) {
               core.pushToast("出口信息已更新", "ok");
@@ -324,12 +340,17 @@ export function createDiagnosticsActions(core: StoreCore, deps: DiagnosticsActio
               );
             }
           } catch (err) {
+            const currentFingerprint = getPrimaryRouteFingerprint(core.getState().runtime);
+            if (
+              reqSeq !== core.getExitIpReqSeq() ||
+              startRouteEpoch !== core.getExitIpRouteEpoch() ||
+              currentFingerprint !== startFingerprint
+            ) {
+              return;
+            }
             core.pushToast(`检测出口信息失败：${formatErrorMessage(err)}`, "warn");
           } finally {
-            core.updateBgTasks((bg) => ({
-              ...bg,
-              home: { ...bg.home, refreshingExitIp: false },
-            }));
+            core.endExitIpBusy(busyToken);
           }
         },
         { mascot: true }

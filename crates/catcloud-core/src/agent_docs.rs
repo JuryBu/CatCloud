@@ -519,12 +519,13 @@ const ZH_DOC_03_MULTIGROUP: &str = r###"> 【语言锁定】请全程使用简�
 
 # 03 · 智能多选组与安全评分公式手册
 
-## 一、核心优势与 4 种选路模式
+## 一、核心优势与 5 种选路模式
 - **跨多家订阅混池**：把不同服务商的好节点装进同一个组统一评测挑优。
-- **4 种模式**：
+- **5 种模式**：
   - `sticky_best`（**粘性优选，默认推荐**）：平时稳稳锁定当前健康第一名，不频繁乱跳 IP，防海外 AI 封号/掉登录；连续达标失败或断流才自动切下一名。
   - `conditional_pool`（**动态条件池**）：按地区、倍率、协议与健康门禁自动纳管符合条件的节点。
   - `load_balance_consistent_hash` / `load_balance_round_robin`（**受控负载均衡**）：按域名哈希或轮询分散并发，同时经硬门禁排除送中/异常节点。
+  - `manual`（**仅手动固定**）：仅由用户手动指定固定节点，绝不自动切优、降级或跨池借道，同时保留候选节点评分预览。
 
 ## 二、小白场景预设公式表（直接复制套用）
 
@@ -950,6 +951,7 @@ const EN_DOC_03_MULTIGROUP: &str = r###"> [LANGUAGE LOCK] Reply strictly in Engl
 - `sticky_best` (default): Locks onto the healthiest top-ranked node to avoid IP churn on AI/coding tools; switches only on sustained failure.
 - `conditional_pool`: Dynamic membership by region, multiplier, protocol, and health gates.
 - `load_balance_consistent_hash` / `load_balance_round_robin`: Controlled balancing after hard-gate filtering.
+- `manual`: Strictly pins the manually chosen node with zero automatic switching while keeping candidate score previews.
 
 ## 2. Beginner Scenario Formula Presets
 
@@ -1437,7 +1439,7 @@ fn build_zh_docs() -> Vec<AgentModuleDoc> {
             ]),
             external_prereqs_and_schema: svec(&[
                 "节点库至少有 2 个启用节点，建议先在「节点与测速」跑过省流快测或完整测速。",
-                "支持 sticky_best / conditional_pool / load_balance_*，兜底策略支持 degrade_best_warn / cross_pool_escalate / strict_circuit_break。",
+                "支持 sticky_best / conditional_pool / load_balance_* / manual，兜底策略支持 degrade_best_warn / cross_pool_escalate / strict_circuit_break。",
             ]),
             gui_and_cli_verification: svec(&[
                 "GUI：「智能多选组」配置成员、硬门禁（如 google_clean == 1、ip_clean == 1）、独立分流规则、安全评分公式与切换模式。",
@@ -1612,7 +1614,7 @@ fn build_en_docs() -> Vec<AgentModuleDoc> {
                 "AI/coding tools break on IP rotation or region-restricted exits, or need low-multiplier primary + backup escalation.",
             ]),
             external_prereqs_and_schema: svec(&[
-                "At least 2 enabled nodes plus recent speed test results; safe zero-eval AST formulas.",
+                "At least 2 enabled nodes plus recent speed test results; modes include sticky_best / conditional_pool / load_balance_* / manual with safe zero-eval AST formulas.",
             ]),
             gui_and_cli_verification: svec(&[
                 "GUI: 'Smart Groups' -> mode, hard gates (e.g. google_clean == 1, ip_clean == 1), independent routing rules, formula, fallback, switch mode.",

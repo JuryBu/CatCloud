@@ -107,11 +107,24 @@ import type {
   ImportBackupResult,
   UwpLoopbackResult,
   HotSwapCoreResult,
+  AccountGuardEventDto,
+  AccountGuardStateKind,
   AccountGuardStatusDto,
+  AccountGuardTargetStatusDto,
   DomesticImBypassStatusDto,
+  WatchdogDecisionEventDto,
   WatchdogDiagnosticsSnapshotDto,
+  WatchdogStateSnapshotDto,
+  ActiveChainTopologyCandidateDto,
   ActiveChainTopologyDto,
+  ChainAttributionAction,
+  ChainAttributionOutcome,
+  ChainAttributionRecordDto,
   ChainAttributionSummaryDto,
+  ChainProbeSampleDto,
+  ChainSegmentStatus,
+  PreAccelLiveHealthSnapshotDto,
+  TopologyVersionDto,
 } from "./types";
 
 export { LOCAL_CHAIN_CLONES_SUB_ID } from "./types";
@@ -119,6 +132,377 @@ export type * from "./types";
 export * from "./errors";
 export * from "./ipc";
 export * from "./normalizers";
+
+const VALID_ACCOUNT_GUARD_STATES = new Set<AccountGuardStateKind>([
+  "idle",
+  "checking",
+  "protected",
+  "switched",
+  "risk_alert",
+  "inconclusive",
+  "disabled",
+]);
+
+const DEFAULT_CHAIN_PROBE_SAMPLE: ChainProbeSampleDto = {
+  status: "not_probed",
+  delay_ms: null,
+};
+
+const VALID_CHAIN_ATTRIBUTION_OUTCOMES = new Set<ChainAttributionOutcome>([
+  "local_network",
+  "domestic_cloud",
+  "front_hop",
+  "front_to_landing",
+  "landing",
+  "inconclusive",
+  "transient_self_healed",
+]);
+
+const VALID_CHAIN_ATTRIBUTION_ACTIONS = new Set<ChainAttributionAction>([
+  "keep_current",
+  "wait_for_local_network",
+  "verify_and_switch_global_cloud",
+  "refresh_affinity_cloud",
+  "switch_front",
+  "try_business_backup_without_blame",
+  "use_verified_business_backup",
+]);
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
+function safeNonNegNumber(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 0;
+}
+
+function safeNullableString(raw: unknown): string | null {
+  return typeof raw === "string" ? raw : null;
+}
+
+function normalizeAccountGuardState(
+  raw: unknown,
+  fallback: AccountGuardStateKind
+): AccountGuardStateKind {
+  if (typeof raw === "string" && VALID_ACCOUNT_GUARD_STATES.has(raw as AccountGuardStateKind)) {
+    return raw as AccountGuardStateKind;
+  }
+  return fallback;
+}
+
+function normalizeAccountGuardTarget(raw: unknown): AccountGuardTargetStatusDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Partial<AccountGuardTargetStatusDto>;
+  return {
+    target_kind: typeof r.target_kind === "string" && r.target_kind.trim() ? r.target_kind : "primary_group",
+    group_id: safeNullableString(r.group_id),
+    group_name: safeNullableString(r.group_name),
+    node_id: safeNullableString(r.node_id),
+    node_name: safeNullableString(r.node_name),
+    state: normalizeAccountGuardState(r.state, "idle"),
+    exit_country: safeNullableString(r.exit_country),
+    ip_risk_level: safeNullableString(r.ip_risk_level),
+    checked_services: normalizeStringArray(r.checked_services),
+    failed_services: normalizeStringArray(r.failed_services),
+    reasons: normalizeStringArray(r.reasons),
+    checked_at: safeNullableString(r.checked_at),
+    last_switched_from: safeNullableString(r.last_switched_from),
+    last_switched_to: safeNullableString(r.last_switched_to),
+    closed_connections: safeNonNegNumber(r.closed_connections),
+  };
+}
+
+function normalizeAccountGuardEvent(raw: unknown): AccountGuardEventDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Partial<AccountGuardEventDto>;
+  return {
+    timestamp: typeof r.timestamp === "string" ? r.timestamp : "",
+    kind: typeof r.kind === "string" && r.kind.trim() ? r.kind : "protected",
+    target_label: typeof r.target_label === "string" ? r.target_label : "",
+    from_node_name: safeNullableString(r.from_node_name),
+    to_node_name: safeNullableString(r.to_node_name),
+    reasons: normalizeStringArray(r.reasons),
+    closed_connections: safeNonNegNumber(r.closed_connections),
+    summary: typeof r.summary === "string" ? r.summary : "",
+  };
+}
+
+/**
+ * Inbound fault-tolerant normalizer for `AccountGuardStatusDto` so legacy or partial
+ * backend payloads never throw `.length` / iteration errors on array fields.
+ */
+export function normalizeAccountGuardStatus(raw: unknown): AccountGuardStatusDto {
+  if (!raw || typeof raw !== "object") {
+    return {
+      enabled: false,
+      running: false,
+      state: "disabled",
+      active_node_id: null,
+      active_node_name: null,
+      exit_country: null,
+      ip_risk_level: null,
+      checked_services: [],
+      failed_services: [],
+      reasons: [],
+      last_checked_at: null,
+      next_check_at: null,
+      last_action_summary: null,
+      last_switched_from: null,
+      last_switched_to: null,
+      closed_connections: 0,
+      targets: [],
+      recent_events: [],
+    };
+  }
+  const r = raw as Partial<AccountGuardStatusDto>;
+  const enabled = Boolean(r.enabled);
+  const targets = Array.isArray(r.targets)
+    ? r.targets
+        .map((item) => normalizeAccountGuardTarget(item))
+        .filter((item): item is AccountGuardTargetStatusDto => item !== null)
+    : [];
+  const recentEvents = Array.isArray(r.recent_events)
+    ? r.recent_events
+        .map((item) => normalizeAccountGuardEvent(item))
+        .filter((item): item is AccountGuardEventDto => item !== null)
+    : [];
+  const l1StaleHours =
+    typeof r.l1_stale_hours === "number" &&
+    Number.isFinite(r.l1_stale_hours) &&
+    r.l1_stale_hours > 0
+      ? r.l1_stale_hours
+      : undefined;
+
+  return {
+    enabled,
+    running: Boolean(r.running),
+    state: normalizeAccountGuardState(r.state, enabled ? "idle" : "disabled"),
+    active_node_id: safeNullableString(r.active_node_id),
+    active_node_name: safeNullableString(r.active_node_name),
+    exit_country: safeNullableString(r.exit_country),
+    ip_risk_level: safeNullableString(r.ip_risk_level),
+    checked_services: normalizeStringArray(r.checked_services),
+    failed_services: normalizeStringArray(r.failed_services),
+    reasons: normalizeStringArray(r.reasons),
+    last_checked_at: safeNullableString(r.last_checked_at),
+    next_check_at: safeNullableString(r.next_check_at),
+    last_action_summary: safeNullableString(r.last_action_summary),
+    last_switched_from: safeNullableString(r.last_switched_from),
+    last_switched_to: safeNullableString(r.last_switched_to),
+    closed_connections: safeNonNegNumber(r.closed_connections),
+    ...(l1StaleHours !== undefined ? { l1_stale_hours: l1StaleHours } : {}),
+    targets,
+    recent_events: recentEvents,
+  };
+}
+
+function normalizeTopologyVersion(raw: unknown): TopologyVersionDto {
+  if (!raw || typeof raw !== "object") {
+    return { core_session_id: 0, topology_gen: 0, route_selection_gen: 0 };
+  }
+  const r = raw as Partial<TopologyVersionDto>;
+  return {
+    core_session_id: safeNonNegNumber(r.core_session_id),
+    topology_gen: safeNonNegNumber(r.topology_gen),
+    route_selection_gen: safeNonNegNumber(r.route_selection_gen),
+  };
+}
+
+/**
+ * Inbound fault-tolerant normalizer for `ActiveChainTopologyDto` guaranteeing
+ * iterable array fields (`front_candidates`, `front_member_ids`) even on partial/legacy payloads.
+ */
+export function normalizeActiveChainTopology(raw: unknown): ActiveChainTopologyDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Partial<ActiveChainTopologyDto>;
+  const frontMemberIds = normalizeStringArray(r.front_member_ids);
+  const rawCandidates: unknown[] = Array.isArray(r.front_candidates) ? r.front_candidates : [];
+  const frontCandidates: ActiveChainTopologyCandidateDto[] = rawCandidates
+    .filter((item): item is { node_id: string; entry_kind?: unknown } =>
+      Boolean(item && typeof item === "object" && typeof (item as { node_id?: unknown }).node_id === "string")
+    )
+    .map((item) => ({
+      node_id: item.node_id,
+      entry_kind: typeof item.entry_kind === "string" ? item.entry_kind : "unknown",
+    }));
+
+  return {
+    version: normalizeTopologyVersion(r.version),
+    node_id: typeof r.node_id === "string" ? r.node_id : "",
+    front_id: safeNullableString(r.front_id),
+    configured_front_id: safeNullableString(r.configured_front_id),
+    selection_source: typeof r.selection_source === "string" ? r.selection_source : "unknown",
+    selection_verified_live: Boolean(r.selection_verified_live),
+    topology_source: typeof r.topology_source === "string" ? r.topology_source : "unknown",
+    relay_group_id: safeNullableString(r.relay_group_id),
+    is_select_group: typeof r.is_select_group === "boolean" ? r.is_select_group : null,
+    front_member_ids: frontMemberIds,
+    front_candidates: frontCandidates,
+    shared_landing_count:
+      typeof r.shared_landing_count === "number" && Number.isFinite(r.shared_landing_count)
+        ? r.shared_landing_count
+        : null,
+    other_landing_count:
+      typeof r.other_landing_count === "number" && Number.isFinite(r.other_landing_count)
+        ? r.other_landing_count
+        : null,
+    entry_kind: typeof r.entry_kind === "string" ? r.entry_kind : "unknown",
+    cloud_id: safeNullableString(r.cloud_id),
+    unresolved: Boolean(r.unresolved),
+  };
+}
+
+export function normalizeCoreRuntimeInfo(raw: CoreRuntimeInfo): CoreRuntimeInfo {
+  if (!raw || typeof raw !== "object") return raw;
+  if (raw.active_chain_topology === undefined || raw.active_chain_topology === null) {
+    return raw;
+  }
+  return {
+    ...raw,
+    active_chain_topology: normalizeActiveChainTopology(raw.active_chain_topology),
+  };
+}
+
+function normalizeChainProbeSample(raw: unknown): ChainProbeSampleDto {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_CHAIN_PROBE_SAMPLE };
+  }
+  const r = raw as Partial<ChainProbeSampleDto>;
+  const status: ChainSegmentStatus =
+    r.status === "not_probed" ||
+    r.status === "unverified_route" ||
+    r.status === "incomplete" ||
+    r.status === "healthy" ||
+    r.status === "failed"
+      ? r.status
+      : "not_probed";
+  const delayMs =
+    typeof r.delay_ms === "number" && Number.isFinite(r.delay_ms) ? r.delay_ms : null;
+  return { status, delay_ms: delayMs };
+}
+
+export function normalizeChainAttributionSummary(raw: unknown): ChainAttributionSummaryDto {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Partial<ChainAttributionSummaryDto>;
+  const outcome: ChainAttributionOutcome =
+    typeof r.outcome === "string" &&
+    VALID_CHAIN_ATTRIBUTION_OUTCOMES.has(r.outcome as ChainAttributionOutcome)
+      ? (r.outcome as ChainAttributionOutcome)
+      : "inconclusive";
+  const suggestedAction: ChainAttributionAction =
+    typeof r.suggested_action === "string" &&
+    VALID_CHAIN_ATTRIBUTION_ACTIONS.has(r.suggested_action as ChainAttributionAction)
+      ? (r.suggested_action as ChainAttributionAction)
+      : "keep_current";
+  return {
+    outcome,
+    blame_allowed: Boolean(r.blame_allowed),
+    node_id: typeof r.node_id === "string" ? r.node_id : "",
+    ...(r.origin_group_id !== undefined ? { origin_group_id: safeNullableString(r.origin_group_id) } : {}),
+    ...(r.origin_kind !== undefined ? { origin_kind: safeNullableString(r.origin_kind) } : {}),
+    relay_group_id: safeNullableString(r.relay_group_id),
+    from_relay_id: safeNullableString(r.from_relay_id),
+    to_relay_id: safeNullableString(r.to_relay_id),
+    cloud_id: safeNullableString(r.cloud_id),
+    cloud_scope: r.cloud_scope === "global" || r.cloud_scope === "affinity" ? r.cloud_scope : null,
+    affinity_group_name: safeNullableString(r.affinity_group_name),
+    cloud_selection_rechecked: Boolean(r.cloud_selection_rechecked),
+    alternate_cloud_id: safeNullableString(r.alternate_cloud_id),
+    business_group_id: safeNullableString(r.business_group_id),
+    business_backup_id: safeNullableString(r.business_backup_id),
+    evidence_note: typeof r.evidence_note === "string" ? r.evidence_note : "",
+    suggested_action: suggestedAction,
+    local_network: normalizeChainProbeSample(r.local_network),
+    domestic_cloud: normalizeChainProbeSample(r.domestic_cloud),
+    front_path: normalizeChainProbeSample(r.front_path),
+    control_path: normalizeChainProbeSample(r.control_path),
+    alternate_path: normalizeChainProbeSample(r.alternate_path),
+    business_backup_path: normalizeChainProbeSample(r.business_backup_path),
+    landing_segment: normalizeChainProbeSample(r.landing_segment),
+  };
+}
+
+function normalizeChainAttributionRecord(raw: unknown): ChainAttributionRecordDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Partial<ChainAttributionRecordDto>;
+  if (typeof r.sampled_at !== "string") return null;
+  return {
+    ...(r.attribution_id !== undefined ? { attribution_id: safeNullableString(r.attribution_id) } : {}),
+    sampled_at: r.sampled_at,
+    version: r.version && typeof r.version === "object" ? normalizeTopologyVersion(r.version) : null,
+    summary: normalizeChainAttributionSummary(r.summary),
+    action: typeof r.action === "string" ? r.action : "",
+    recovered: typeof r.recovered === "boolean" ? r.recovered : null,
+  };
+}
+
+function normalizeWatchdogState(raw: unknown): WatchdogStateSnapshotDto | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Partial<WatchdogStateSnapshotDto>;
+  return {
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+    active_backoffs: Array.isArray(r.active_backoffs) ? r.active_backoffs : [],
+    cooldown_nodes: Array.isArray(r.cooldown_nodes) ? r.cooldown_nodes : [],
+    ...(r.group_selection_origins && typeof r.group_selection_origins === "object"
+      ? { group_selection_origins: r.group_selection_origins }
+      : {}),
+    recent_events: Array.isArray(r.recent_events)
+      ? r.recent_events.filter((ev): ev is WatchdogDecisionEventDto => Boolean(ev && typeof ev === "object"))
+      : [],
+  };
+}
+
+export function normalizeWatchdogDiagnosticsSnapshot(raw: unknown): WatchdogDiagnosticsSnapshotDto {
+  if (!raw || typeof raw !== "object") {
+    return {
+      watchdog_state: null,
+      chain_attributions: [],
+      preaccel_live_health: null,
+      primary_group_id: null,
+      primary_latest_attribution: null,
+      primary_latest_decision: null,
+      latest_attribution_by_group: {},
+    };
+  }
+  const r = raw as Partial<WatchdogDiagnosticsSnapshotDto>;
+  const chainAttributions = Array.isArray(r.chain_attributions)
+    ? r.chain_attributions
+        .map((item) => normalizeChainAttributionRecord(item))
+        .filter((item): item is ChainAttributionRecordDto => item !== null)
+    : [];
+  const latestByGroup: Record<string, ChainAttributionRecordDto> = {};
+  if (r.latest_attribution_by_group && typeof r.latest_attribution_by_group === "object") {
+    for (const [gid, rec] of Object.entries(r.latest_attribution_by_group)) {
+      const normalizedRec = normalizeChainAttributionRecord(rec);
+      if (normalizedRec) {
+        latestByGroup[gid] = normalizedRec;
+      }
+    }
+  }
+  const rawHealth = r.preaccel_live_health;
+  const preaccelLiveHealth: PreAccelLiveHealthSnapshotDto | null =
+    rawHealth && typeof rawHealth === "object"
+      ? {
+          sampled_at: typeof rawHealth.sampled_at === "string" ? rawHealth.sampled_at : "",
+          active_relay: safeNullableString(rawHealth.active_relay),
+          degraded_direct: Boolean(rawHealth.degraded_direct),
+          samples: Array.isArray(rawHealth.samples) ? rawHealth.samples : [],
+        }
+      : null;
+
+  return {
+    watchdog_state: normalizeWatchdogState(r.watchdog_state),
+    chain_attributions: chainAttributions,
+    preaccel_live_health: preaccelLiveHealth,
+    primary_group_id: safeNullableString(r.primary_group_id),
+    primary_latest_attribution: normalizeChainAttributionRecord(r.primary_latest_attribution),
+    primary_latest_decision:
+      r.primary_latest_decision && typeof r.primary_latest_decision === "object"
+        ? r.primary_latest_decision
+        : null,
+    latest_attribution_by_group: latestByGroup,
+  };
+}
 
 let previewMockPromise: Promise<typeof import("./previewMock")> | null = null;
 
@@ -203,33 +587,45 @@ export const catcloudApi = {
   },
 
   async getRuntimeInfo(): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("get_runtime_info");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("get_runtime_info"));
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.getRuntimeInfo();
+    return normalizeCoreRuntimeInfo(await previewApi.getRuntimeInfo());
   },
 
   async startCore(): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("start_core");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("start_core"));
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.startCore();
+    return normalizeCoreRuntimeInfo(await previewApi.startCore());
   },
 
   async stopCore(): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("stop_core");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("stop_core"));
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.stopCore();
+    return normalizeCoreRuntimeInfo(await previewApi.stopCore());
   },
 
   async disableAllProxyAndStopCore(): Promise<RuntimeInfoDto> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<RuntimeInfoDto>("disable_all_proxy_and_stop_core");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(
+        await tauriInvokeOrThrow<RuntimeInfoDto>("disable_all_proxy_and_stop_core")
+      );
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.disableAllProxyAndStopCore();
+    return normalizeCoreRuntimeInfo(await previewApi.disableAllProxyAndStopCore());
   },
 
   async enableProxyPower(): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("enable_proxy_power");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("enable_proxy_power"));
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.enableProxyPower();
+    return normalizeCoreRuntimeInfo(await previewApi.enableProxyPower());
   },
 
   async consumePendingNav(): Promise<string | null> {
@@ -242,9 +638,11 @@ export const catcloudApi = {
   },
 
   async restartCore(): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("restart_core");
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("restart_core"));
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.restartCore();
+    return normalizeCoreRuntimeInfo(await previewApi.restartCore());
   },
 
   async reloadCoreConfig(forceDiskReload = false): Promise<ReloadOutcome> {
@@ -271,7 +669,7 @@ export const catcloudApi = {
     return previewApi.toggleTun(enabled);
   },
 
-  async switchNextBestNode(groupId = "grp-ai"): Promise<SwitchResult> {
+  async switchNextBestNode(groupId = ""): Promise<SwitchResult> {
     if (isTauriEnv()) return tauriInvokeOrThrow<SwitchResult>("switch_next_best_node", { groupId });
     const { previewApi } = await loadPreviewMock();
     return previewApi.switchNextBestNode(groupId);
@@ -291,15 +689,23 @@ export const catcloudApi = {
   },
 
   async setActiveGroup(groupId: string): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("set_active_group", { groupId });
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(
+        await tauriInvokeOrThrow<CoreRuntimeInfo>("set_active_group", { groupId })
+      );
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.setActiveGroup(groupId);
+    return normalizeCoreRuntimeInfo(await previewApi.setActiveGroup(groupId));
   },
 
   async selectSingleNode(nodeId: string): Promise<CoreRuntimeInfo> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<CoreRuntimeInfo>("select_single_node", { nodeId });
+    if (isTauriEnv()) {
+      return normalizeCoreRuntimeInfo(
+        await tauriInvokeOrThrow<CoreRuntimeInfo>("select_single_node", { nodeId })
+      );
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.selectSingleNode(nodeId);
+    return normalizeCoreRuntimeInfo(await previewApi.selectSingleNode(nodeId));
   },
 
   async toggleCapsuleWindow(): Promise<boolean> {
@@ -1378,26 +1784,32 @@ export const catcloudApi = {
 
   async installTunService(enableTun = true): Promise<InstallTunServiceResultDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<InstallTunServiceResultDto>("install_tun_service", { enableTun });
+      const res = await tauriInvokeOrThrow<InstallTunServiceResultDto>("install_tun_service", {
+        enableTun,
+      });
+      return { ...res, runtime: normalizeCoreRuntimeInfo(res.runtime) };
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.installTunService(enableTun);
+    const res = await previewApi.installTunService(enableTun);
+    return { ...res, runtime: normalizeCoreRuntimeInfo(res.runtime) };
   },
 
   async uninstallTunService(): Promise<UninstallTunServiceResultDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<UninstallTunServiceResultDto>("uninstall_tun_service");
+      const res = await tauriInvokeOrThrow<UninstallTunServiceResultDto>("uninstall_tun_service");
+      return { ...res, runtime: normalizeCoreRuntimeInfo(res.runtime) };
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.uninstallTunService();
+    const res = await previewApi.uninstallTunService();
+    return { ...res, runtime: normalizeCoreRuntimeInfo(res.runtime) };
   },
 
   async dismissAppError(): Promise<CoreRuntimeInfo> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<CoreRuntimeInfo>("dismiss_app_error");
+      return normalizeCoreRuntimeInfo(await tauriInvokeOrThrow<CoreRuntimeInfo>("dismiss_app_error"));
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.dismissAppError();
+    return normalizeCoreRuntimeInfo(await previewApi.dismissAppError());
   },
 
   async checkAppUpdate(): Promise<AppUpdateCheckResult> {
@@ -1516,10 +1928,11 @@ export const catcloudApi = {
   },
 
   subscribeRuntimeUpdate(onUpdate: (info: CoreRuntimeInfo) => void): () => void {
+    const wrapped = (info: CoreRuntimeInfo) => onUpdate(normalizeCoreRuntimeInfo(info));
     if (isTauriEnv()) {
-      return subscribeTauriEvent("catcloud://runtime", onUpdate);
+      return subscribeTauriEvent("catcloud://runtime", wrapped);
     }
-    return subscribePreviewMock((mod) => mod.previewApi.subscribeRuntimeUpdate(onUpdate));
+    return subscribePreviewMock((mod) => mod.previewApi.subscribeRuntimeUpdate(wrapped));
   },
 
   subscribeProbeProgress(onProgress: (ev: ProbeProgressEvent) => void): () => void {
@@ -1594,18 +2007,20 @@ export const catcloudApi = {
 
   async getAccountGuardStatus(): Promise<AccountGuardStatusDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<AccountGuardStatusDto>("get_account_guard_status");
+      const raw = await tauriInvokeOrThrow<unknown>("get_account_guard_status");
+      return normalizeAccountGuardStatus(raw);
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.getAccountGuardStatus();
+    return normalizeAccountGuardStatus(await previewApi.getAccountGuardStatus());
   },
 
   async runAccountGuardNow(): Promise<AccountGuardStatusDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<AccountGuardStatusDto>("run_account_guard_now");
+      const raw = await tauriInvokeOrThrow<unknown>("run_account_guard_now");
+      return normalizeAccountGuardStatus(raw);
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.runAccountGuardNow();
+    return normalizeAccountGuardStatus(await previewApi.runAccountGuardNow());
   },
 
   async switchToCleanNode(): Promise<SwitchResult> {
@@ -1636,34 +2051,35 @@ export const catcloudApi = {
 
   async getWatchdogDiagnosticsSnapshot(): Promise<WatchdogDiagnosticsSnapshotDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<WatchdogDiagnosticsSnapshotDto>(
-        "get_watchdog_diagnostics_snapshot"
-      );
+      const raw = await tauriInvokeOrThrow<unknown>("get_watchdog_diagnostics_snapshot");
+      return normalizeWatchdogDiagnosticsSnapshot(raw);
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.getWatchdogDiagnosticsSnapshot();
+    return normalizeWatchdogDiagnosticsSnapshot(await previewApi.getWatchdogDiagnosticsSnapshot());
   },
 
   async getActiveChainTopology(
     nodeId?: string | null
   ): Promise<ActiveChainTopologyDto | null> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<ActiveChainTopologyDto | null>("get_active_chain_topology", {
+      const raw = await tauriInvokeOrThrow<unknown>("get_active_chain_topology", {
         nodeId: nodeId ?? null,
       });
+      return normalizeActiveChainTopology(raw);
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.getActiveChainTopology(nodeId);
+    return normalizeActiveChainTopology(await previewApi.getActiveChainTopology(nodeId));
   },
 
   async diagnoseChainThreeTier(nodeId: string): Promise<ChainAttributionSummaryDto> {
     if (isTauriEnv()) {
-      return tauriInvokeOrThrow<ChainAttributionSummaryDto>("diagnose_chain_three_tier", {
+      const raw = await tauriInvokeOrThrow<unknown>("diagnose_chain_three_tier", {
         nodeId,
       });
+      return normalizeChainAttributionSummary(raw);
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.diagnoseChainThreeTier(nodeId);
+    return normalizeChainAttributionSummary(await previewApi.diagnoseChainThreeTier(nodeId));
   },
 
   async checkChainProtocolAdvisory(
@@ -1683,10 +2099,11 @@ export const catcloudApi = {
   },
 
   subscribeAccountGuard(handler: (status: AccountGuardStatusDto) => void): () => void {
+    const wrapped = (raw: unknown) => handler(normalizeAccountGuardStatus(raw));
     if (isTauriEnv()) {
-      return subscribeTauriEvent<AccountGuardStatusDto>("catcloud://account-guard", handler);
+      return subscribeTauriEvent<unknown>("catcloud://account-guard", wrapped);
     }
-    return subscribePreviewMock((mod) => mod.previewApi.subscribeAccountGuard(handler));
+    return subscribePreviewMock((mod) => mod.previewApi.subscribeAccountGuard(wrapped));
   },
 
   subscribeNavigate(handler: (nav: string) => void): () => void {

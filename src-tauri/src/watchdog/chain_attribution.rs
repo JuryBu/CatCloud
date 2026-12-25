@@ -10,9 +10,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+use catcloud_core::models::SubscriptionUnavailableReason;
 use catcloud_core::preaccel::{PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::time::{Instant, timeout_at};
 
 use crate::commands::{AppState, TopologyVersion};
@@ -48,6 +50,18 @@ pub(crate) enum ChainAttributionAction {
     SwitchFront,
     TryBusinessBackupWithoutBlame,
     UseVerifiedBusinessBackup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AttributionOriginKind {
+    PrimaryFailover,
+    PrimaryReadonly,
+    IndependentFailover,
+    IndependentReadonly,
+    SingleMode,
+    PureFront,
+    ManualDiagnosis,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -116,6 +130,14 @@ pub(crate) struct ChainAttributionSummary {
     pub alternate_cloud_id: Option<String>,
     pub business_group_id: Option<String>,
     pub business_backup_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<AttributionOriginKind>,
+    /// True when the caller supplied an explicit `origin_group_id` whose live selector did not
+    /// confirm `node_id` as its active selection (never silently rebound to another group).
+    #[serde(default)]
+    pub origin_route_unconfirmed: bool,
     pub evidence_note: String,
     pub suggested_action: ChainAttributionAction,
     pub local_network: ProbeSample,
@@ -147,9 +169,41 @@ pub(crate) struct ChainAttributionSummary {
     /// while still holding and never blaming the overseas exit.
     #[serde(skip)]
     pub(crate) fallback_internal_drifted: bool,
+    /// True when the owning business group structurally has at least one distinct enabled backup
+    /// candidate in its live selector (independent of whether any backup already probed green).
+    #[serde(skip)]
+    pub(crate) has_business_backup_candidates: bool,
+    /// True when this summary must NEVER contribute to shared global cloud incident tracking
+    /// (e.g., exhausted/expired subscription early exit, timeout/readback identity-only snapshot
+    /// without valid measurements, or unconfirmed origin group route).
+    #[serde(skip)]
+    pub(crate) cloud_signal_ineligible: bool,
 }
 
 impl ChainAttributionSummary {
+    pub(crate) fn has_any_valid_measurement(&self) -> bool {
+        self.alternate_cloud_healthy
+            || self.local_network.status != SegmentStatus::NotProbed
+            || self.domestic_cloud.status != SegmentStatus::NotProbed
+            || self.front_path.status != SegmentStatus::NotProbed
+            || self.control_path.status != SegmentStatus::NotProbed
+            || self.alternate_path.status != SegmentStatus::NotProbed
+            || self.business_backup_path.status != SegmentStatus::NotProbed
+    }
+
+    fn with_origin(
+        mut self,
+        origin_group_id: Option<&str>,
+        origin_kind: Option<AttributionOriginKind>,
+    ) -> Self {
+        self.origin_group_id = origin_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.origin_kind = origin_kind;
+        self
+    }
+
     fn inconclusive(node_id: &str, note: &str) -> Self {
         Self {
             outcome: ChainAttributionOutcome::Inconclusive,
@@ -165,6 +219,9 @@ impl ChainAttributionSummary {
             alternate_cloud_id: None,
             business_group_id: None,
             business_backup_id: None,
+            origin_group_id: None,
+            origin_kind: None,
+            origin_route_unconfirmed: false,
             evidence_note: note.to_owned(),
             suggested_action: ChainAttributionAction::KeepCurrent,
             local_network: ProbeSample::default(),
@@ -178,6 +235,8 @@ impl ChainAttributionSummary {
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
             fallback_internal_drifted: false,
+            has_business_backup_candidates: false,
+            cloud_signal_ineligible: false,
         }
     }
 }
@@ -273,9 +332,20 @@ pub(crate) async fn diagnose_chain_three_tier(
     if node_id.is_empty() || !topology.bindings.contains_key(node_id) {
         return Err("节点不在已生效的编译拓扑中".into());
     }
-    Ok(assess(st, node_id, version, None, false).await)
+    Ok(assess_with_origin(
+        st,
+        node_id,
+        version,
+        None,
+        false,
+        None,
+        Some(AttributionOriginKind::ManualDiagnosis),
+        None,
+    )
+    .await)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn assess_live(
     st: &AppState,
     node_id: &str,
@@ -283,15 +353,54 @@ pub(super) async fn assess_live(
     health: DualProbeHealth,
     urgent: bool,
 ) -> ChainAttributionSummary {
-    assess(st, node_id, version, Some(health), urgent).await
+    assess_with_origin(st, node_id, version, Some(health), urgent, None, None, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn assess_live_with_origin(
+    st: &AppState,
+    node_id: &str,
+    version: TopologyVersion,
+    health: DualProbeHealth,
+    urgent: bool,
+    origin_group_id: Option<&str>,
+    origin_kind: Option<AttributionOriginKind>,
+    dependent_business_group_id: Option<&str>,
+) -> ChainAttributionSummary {
+    assess_with_origin(
+        st,
+        node_id,
+        version,
+        Some(health),
+        urgent,
+        origin_group_id,
+        origin_kind,
+        dependent_business_group_id,
+    )
+    .await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn assess(
     st: &AppState,
     node_id: &str,
     expected: TopologyVersion,
     health: Option<DualProbeHealth>,
     urgent: bool,
+) -> ChainAttributionSummary {
+    assess_with_origin(st, node_id, expected, health, urgent, None, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn assess_with_origin(
+    st: &AppState,
+    node_id: &str,
+    expected: TopologyVersion,
+    health: Option<DualProbeHealth>,
+    urgent: bool,
+    origin_group_id: Option<&str>,
+    origin_kind: Option<AttributionOriginKind>,
+    dependent_business_group_id: Option<&str>,
 ) -> ChainAttributionSummary {
     let deadline = Instant::now() + TOTAL_BUDGET;
     let config_generation = st.config_generation();
@@ -304,6 +413,9 @@ pub(super) async fn assess(
             expected,
             health,
             urgent,
+            origin_group_id,
+            origin_kind,
+            dependent_business_group_id,
             deadline,
             &mut first_snapshot,
         ),
@@ -313,11 +425,17 @@ pub(super) async fn assess(
         if stable(st, expected, config_generation) {
             if let Some(mut earlier) = first_snapshot {
                 earlier.evidence_note =
-                    "归因超过 6.5 秒，仅保留首次快照中的国内云供短窗复核".into();
+                    "归因超过 6.5 秒，仅保留首次快照中的路径身份（无有效测量，不贡献共享云判定）"
+                        .into();
+                earlier.cloud_signal_ineligible = true;
                 return earlier;
             }
         }
-        ChainAttributionSummary::inconclusive(node_id, "归因超过 6.5 秒，未取得完整证据")
+        let mut timeout_summary =
+            ChainAttributionSummary::inconclusive(node_id, "归因超过 6.5 秒，未取得完整证据")
+                .with_origin(origin_group_id, origin_kind);
+        timeout_summary.cloud_signal_ineligible = true;
+        timeout_summary
     })
 }
 
@@ -329,30 +447,142 @@ fn stable(st: &AppState, expected: TopologyVersion, config_generation: u64) -> b
         && !st.probe_running.load(Ordering::SeqCst)
 }
 
+/// Pure finalization subscription re-check shared by `collect` and unit tests (F9):
+/// verifies not only `routes.current` and `backup_id`/witnesses, but also the actual `next_front`
+/// candidate selected by `evidence::classify`. Whenever subscription availability cannot be
+/// confirmed (`fresh_unavail == None`) or the selected `next_front` belongs to an unavailable
+/// subscription, clears `decision.next_front` and cancels `SwitchFront` while preserving valid
+/// front-hop diagnostic evidence. Returns `true` when `routes.current` itself became unavailable
+/// (marking the sample ineligible for shared-cloud escalation).
+fn reconcile_subscription_availability_at_finalize(
+    routes: &routes::Routes,
+    decision: &mut evidence::Decision<'_>,
+    backup_id: &mut Option<String>,
+    fresh_unavail: Option<&HashMap<String, SubscriptionUnavailableReason>>,
+) -> bool {
+    match fresh_unavail {
+        None => {
+            *backup_id = None;
+            if decision.next_front.is_some() {
+                decision.next_front = None;
+                if decision.action == ChainAttributionAction::SwitchFront {
+                    decision.action = ChainAttributionAction::KeepCurrent;
+                    decision.note = "归因收尾时订阅资料暂不可读，取消前置切换建议";
+                }
+            }
+            if decision.outcome == ChainAttributionOutcome::Landing {
+                decision.outcome = ChainAttributionOutcome::Inconclusive;
+                decision.action = ChainAttributionAction::KeepCurrent;
+                decision.note = "归因收尾时订阅资料暂不可读，放弃本次落地归责";
+            }
+            false
+        }
+        Some(unavail) => {
+            if unavail.is_empty() {
+                return false;
+            }
+            let current_became_unavail = unavail.contains_key(&routes.current.landing.sub_id)
+                || routes
+                    .current
+                    .front
+                    .as_ref()
+                    .is_some_and(|f| unavail.contains_key(&f.sub_id));
+            if let Some(ref bid) = *backup_id
+                && routes
+                    .references
+                    .iter()
+                    .find(|r| &r.landing.id == bid)
+                    .is_some_and(|r| {
+                        unavail.contains_key(&r.landing.sub_id)
+                            || r.front
+                                .as_ref()
+                                .is_some_and(|f| unavail.contains_key(&f.sub_id))
+                    })
+            {
+                *backup_id = None;
+            }
+            if let Some(nf_id) = decision.next_front {
+                let next_front_eligible = routes.fronts.iter().any(|r| {
+                    r.front.as_ref().is_some_and(|f| {
+                        f.id == nf_id && !unavail.contains_key(&f.sub_id)
+                    })
+                });
+                if !next_front_eligible {
+                    decision.next_front = None;
+                    if decision.action == ChainAttributionAction::SwitchFront {
+                        decision.action = if backup_id.is_some() {
+                            ChainAttributionAction::TryBusinessBackupWithoutBlame
+                        } else {
+                            ChainAttributionAction::KeepCurrent
+                        };
+                        decision.note = "取证期间候选前置所属订阅已变为不可用，取消前置切换建议";
+                    }
+                }
+            }
+            let used_witness_unavail = routes.references.iter().any(|r| {
+                unavail.contains_key(&r.landing.sub_id)
+                    || r.front
+                        .as_ref()
+                        .is_some_and(|f| unavail.contains_key(&f.sub_id))
+            });
+            if current_became_unavail {
+                *backup_id = None;
+                decision.next_front = None;
+                decision.outcome = ChainAttributionOutcome::Inconclusive;
+                decision.action = ChainAttributionAction::KeepCurrent;
+                decision.note = "取证期间当前路径所属订阅已变为不可用，放弃本次归责与切换建议";
+                return true;
+            }
+            if decision.outcome == ChainAttributionOutcome::Landing
+                && (backup_id.is_none() || used_witness_unavail)
+            {
+                decision.next_front = None;
+                decision.outcome = ChainAttributionOutcome::Inconclusive;
+                decision.action = ChainAttributionAction::KeepCurrent;
+                decision.note = "取证期间相关订阅已变为不可用，放弃本次落地归责";
+            }
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn collect(
     st: &AppState,
     node_id: &str,
     expected: TopologyVersion,
     health: Option<DualProbeHealth>,
     urgent: bool,
+    origin_group_id: Option<&str>,
+    origin_kind: Option<AttributionOriginKind>,
+    dependent_business_group_id: Option<&str>,
     deadline: Instant,
     first_snapshot: &mut Option<ChainAttributionSummary>,
 ) -> ChainAttributionSummary {
-    let inconclusive = |note| ChainAttributionSummary::inconclusive(node_id, note);
+    let inconclusive = |note: &str| {
+        ChainAttributionSummary::inconclusive(node_id, note)
+            .with_origin(origin_group_id, origin_kind)
+    };
     let cfg_gen = st.config_generation();
     let (version, topology) = st.routing_snapshot();
     if version != expected || !stable(st, expected, cfg_gen) {
-        return inconclusive("路由代次已变化，或当前不宜取证");
+        let mut r = inconclusive("路由代次已变化，或当前不宜取证");
+        r.cloud_signal_ineligible = true;
+        return r;
     }
     let binding = topology.bindings.get(node_id);
     if matches!(
         binding,
         None | Some(CompiledDialerBinding::Unresolved { .. })
     ) {
-        return inconclusive("编译绑定未解析");
+        let mut r = inconclusive("编译绑定未解析");
+        r.cloud_signal_ineligible = true;
+        return r;
     }
     if health.is_some() && matches!(binding, Some(CompiledDialerBinding::Direct)) {
-        return inconclusive("无上游的普通直连由原看门狗逻辑处理");
+        let mut r = inconclusive("无上游的普通直连由原看门狗逻辑处理");
+        r.cloud_signal_ineligible = true;
+        return r;
     }
     if !urgent {
         if let Some(DualProbeHealth::FullHealthy(delay_ms)) = health {
@@ -365,15 +595,27 @@ async fn collect(
     let cfg = st.snapshot_config();
     let first_read = (Instant::now() + SNAPSHOT_BUDGET).min(deadline);
     let Ok(Some(controller)) = timeout_at(first_read, Controller::from_state(st)).await else {
-        return inconclusive("核心控制器快照不可用");
+        let mut r = inconclusive("核心控制器快照不可用");
+        r.cloud_signal_ineligible = true;
+        return r;
     };
     let Some(snapshot) = controller.snapshot(first_read).await else {
-        return inconclusive("未读到控制器的有效代理与组选择快照");
+        let mut r = inconclusive("未读到控制器的有效代理与组选择快照");
+        r.cloud_signal_ineligible = true;
+        return r;
     };
-    let mut routes = match routes::build(st, &cfg, &topology, &snapshot, node_id) {
+    let origin_spec = match (origin_kind, origin_group_id.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(AttributionOriginKind::PureFront), _) => routes::OriginGroupSpec::PureFrontDependent {
+            dependent_business_group_id,
+        },
+        (_, Some(gid)) => routes::OriginGroupSpec::BusinessGroup(gid),
+        _ => routes::OriginGroupSpec::Unspecified,
+    };
+    let mut routes = match routes::build(st, &cfg, &topology, &snapshot, node_id, origin_spec) {
         Ok(routes) => routes,
         Err(note) => {
             let mut result = inconclusive(note);
+            result.cloud_signal_ineligible = true;
             if is_uncomposable_topology_note(note) && health.is_some() {
                 result.uncomposable_topology = true;
                 let fast_cutoff = (Instant::now() + FAST_PROBE_BUDGET).min(deadline);
@@ -388,12 +630,16 @@ async fn collect(
         }
     };
     if !stable(st, expected, cfg_gen) {
-        return inconclusive("取证前路由代次已变化");
+        let mut r = inconclusive("取证前路由代次已变化");
+        r.cloud_signal_ineligible = true;
+        return r;
     }
     let mut result = inconclusive("现行路径未取得完整对照");
     result.relay_group_id = routes.current.front_group.clone();
     result.from_relay_id = routes.current.front.as_ref().map(|front| front.id.clone());
     result.business_group_id = routes.business_group.clone();
+    result.origin_route_unconfirmed = routes.origin_route_unconfirmed;
+    result.has_business_backup_candidates = routes.has_business_backup_candidates;
     if let Some(entry) = &routes.current.entry {
         result.cloud_scope = Some(if entry.affinity {
             ChainCloudScope::Affinity
@@ -402,6 +648,23 @@ async fn collect(
         });
         result.affinity_group_name = entry.affinity.then(|| entry.group_name.clone());
         result.cloud_id = entry.current.as_ref().map(|cloud| cloud.relay.id.clone());
+    }
+    if routes
+        .unavailable_subs
+        .contains_key(&routes.current.landing.sub_id)
+        || routes
+            .current
+            .front
+            .as_ref()
+            .is_some_and(|f| routes.unavailable_subs.contains_key(&f.sub_id))
+    {
+        result.evidence_note =
+            "当前路径所属订阅已到期或流量耗尽，不作为故障对照或落地归责样本".into();
+        result.cloud_signal_ineligible = true;
+        return result;
+    }
+    if routes.origin_route_unconfirmed {
+        result.cloud_signal_ineligible = true;
     }
     if result.cloud_id.is_some() {
         *first_snapshot = Some(result.clone());
@@ -428,16 +691,22 @@ async fn collect(
         Vec::new()
     };
     if !stable(st, expected, cfg_gen) {
-        return inconclusive("取证期间路由代次已变化，丢弃对照结果");
+        let mut r = inconclusive("取证期间路由代次已变化，丢弃对照结果");
+        r.cloud_signal_ineligible = true;
+        return r;
     }
     if !matrix.observed_groups.is_empty() {
         let Some(readback) = controller.snapshot(deadline).await else {
             if stable(st, expected, cfg_gen) {
                 result.evidence_note =
-                    "未能在截止前复核组选择，仅保留首次快照中的路径身份供复核".into();
+                    "未能在截止前复核组选择，仅保留首次快照中的路径身份（无完整复核，不贡献共享云判定）"
+                        .into();
+                result.cloud_signal_ineligible = true;
                 return result;
             }
-            return inconclusive("复核时路由代次已变化，丢弃首次快照");
+            let mut r = inconclusive("复核时路由代次已变化，丢弃首次快照");
+            r.cloud_signal_ineligible = true;
+            return r;
         };
         let gen_stable = stable(st, expected, cfg_gen);
         if !snapshot.matches_groups(&readback, &matrix.observed_groups) || !gen_stable {
@@ -451,6 +720,7 @@ async fn collect(
                 )
             };
             let mut drifted = inconclusive(&note);
+            drifted.cloud_signal_ineligible = true;
             let is_global_cloud = routes
                 .current
                 .entry
@@ -486,8 +756,8 @@ async fn collect(
         result.observed_upstream_selections = upstream_selections;
         result.cloud_selection_rechecked = result.cloud_id.is_some();
     }
-    let (observed, backup_id) = matrix.evidence(isolated, &fast, &routes.current);
-    let decision = evidence::classify(
+    let (observed, mut backup_id) = matrix.evidence(isolated, &fast, &routes.current);
+    let mut decision = evidence::classify(
         &observed,
         routes.current.front.is_some(),
         routes.current.cloud().is_some(),
@@ -497,6 +767,33 @@ async fn collect(
             .as_ref()
             .is_some_and(|entry| entry.affinity),
     );
+    // Re-check subscription availability non-blockingly before committing Landing blame or
+    // recommending a backup/front whose subscription became exhausted/expired mid-probe.
+    if decision.outcome == ChainAttributionOutcome::Landing
+        || backup_id.is_some()
+        || decision.next_front.is_some()
+    {
+        let fresh_unavail = st
+            .storage
+            .try_lock()
+            .ok()
+            .and_then(|db| db.list_subscriptions().ok())
+            .map(|subs| {
+                catcloud_core::models::collect_unavailable_subscription_ids(
+                    &subs,
+                    chrono::Utc::now(),
+                )
+            });
+        let current_became_unavail = reconcile_subscription_availability_at_finalize(
+            &routes,
+            &mut decision,
+            &mut backup_id,
+            fresh_unavail.as_ref(),
+        );
+        if current_became_unavail {
+            result.cloud_signal_ineligible = true;
+        }
+    }
     let blame_allowed = decision.outcome == ChainAttributionOutcome::Landing
         && matches!(health, Some(DualProbeHealth::TotalFailure));
     let alternate_cloud_healthy = observed
@@ -558,10 +855,18 @@ async fn collect(
     };
     result.outcome = decision.outcome;
     result.blame_allowed = blame_allowed;
-    result.to_relay_id = decision.next_front.map(str::to_owned);
+    result.to_relay_id = if suggested_action == ChainAttributionAction::SwitchFront {
+        decision.next_front.map(str::to_owned)
+    } else {
+        None
+    };
     result.alternate_cloud_id = decision.cloud.map(str::to_owned);
     result.business_backup_id = backup_id;
-    result.evidence_note = decision.note.to_owned();
+    result.evidence_note = if routes.origin_route_unconfirmed {
+        format!("来源组已记录但实时选路未确认；{}", decision.note)
+    } else {
+        decision.note.to_owned()
+    };
     result.suggested_action = suggested_action;
     result.local_network = observed.local;
     result.domestic_cloud = observed.cloud;

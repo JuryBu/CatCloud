@@ -27,6 +27,7 @@ use catcloud_core::core_adapter::mihomo::verify_config_with_binary;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::port_guard::allocate_safe_ports;
 use catcloud_core::core_adapter::CoreAdapter;
+use catcloud_core::core_adapter::CoreRuntimeStatus;
 use catcloud_core::core_adapter::CoreStartRequest;
 use catcloud_core::core_adapter::ReloadLevel;
 use catcloud_core::core_adapter::ReloadOutcome;
@@ -45,6 +46,7 @@ use catcloud_core::core_adapter::sync_tun_service_core_elevated;
 use catcloud_core::core_adapter::uninstall_tun_service_elevated;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::ProxyMode;
+use catcloud_core::models::RouteTargetMode;
 use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::platform::ThirdPartyTunConflict;
 #[cfg(not(test))]
@@ -96,6 +98,7 @@ use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
 use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready;
+use crate::commands::tray_runtime::is_tun_privilege_ready_for_config;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 use crate::commands::tray_runtime::tun_needs_admin_error_message;
 
@@ -229,37 +232,47 @@ pub(in crate::commands) fn should_retry_tun_with_alternate_device_name(
 }
 
 /// Persist only the rotated `tun.device_name` to disk (loaded fresh from `config.json` so
-/// transient in-memory boot overrides like `boot_cfg.system_proxy = false` are never flushed),
-/// update `state.config`, and notify the frontend via `EVENT_CONFIG_UPDATED`.
-fn persist_rotated_tun_device_name(app: &AppHandle, state: &AppState, alt_dev: &str) {
+/// transient in-memory boot overrides like `boot_cfg.system_proxy = false` are never flushed)
+/// and update `state.config`, returning the committed `Arc<AppConfig>` without emitting
+/// `EVENT_CONFIG_UPDATED` so outer reload transactions can commit & broadcast once.
+fn persist_rotated_tun_device_name_returning(
+    state: &AppState,
+    alt_dev: &str,
+) -> Result<Arc<AppConfig>, String> {
     let mut disk_cfg = if state.paths.config_path.is_file() {
         match config::load_or_default(&state.paths) {
             Ok(d) => d,
             Err(err) => {
-                state.log_app_event(
-                    "warning",
-                    "虚拟网卡",
-                    &format!("自动换名「{alt_dev}」激活成功，但读取 config.json 失败：{err}"),
-                );
-                return;
+                let msg = format!("自动换名「{alt_dev}」激活成功，但读取 config.json 失败：{err}");
+                state.log_app_event("warning", "虚拟网卡", &msg);
+                return Err(msg);
             }
         }
     } else {
         state.clone_config()
     };
     disk_cfg.tun.device_name = alt_dev.to_string();
-    let saved_cfg = match state.persist_non_preaccel_config(&disk_cfg) {
-        Ok(arc) => arc,
+    match state.persist_non_preaccel_config(&disk_cfg) {
+        Ok(arc) => Ok(arc),
         Err(err) => {
-            state.log_app_event(
-                "warning",
-                "虚拟网卡",
-                &format!("自动换名「{alt_dev}」激活成功，但写入 config.json 失败：{err}"),
-            );
-            return;
+            let msg = format!("自动换名「{alt_dev}」激活成功，但写入 config.json 失败：{err}");
+            state.log_app_event("warning", "虚拟网卡", &msg);
+            Err(msg)
         }
-    };
+    }
+}
+
+/// Persist only the rotated `tun.device_name` to disk (loaded fresh from `config.json` so
+/// transient in-memory boot overrides like `boot_cfg.system_proxy = false` are never flushed),
+/// update `state.config`, and notify the frontend via `EVENT_CONFIG_UPDATED`.
+fn persist_rotated_tun_device_name(
+    app: &AppHandle,
+    state: &AppState,
+    alt_dev: &str,
+) -> Option<Arc<AppConfig>> {
+    let saved_cfg = persist_rotated_tun_device_name_returning(state, alt_dev).ok()?;
     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(saved_cfg.as_ref()));
+    Some(saved_cfg)
 }
 
 pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
@@ -370,6 +383,56 @@ pub(in crate::commands) async fn prewarm_domestic_im_bypass_cache_if_needed(
     }
 }
 
+fn is_startup_passive_failover_switch(
+    had_auto_failover_origin: bool,
+    prev_was_valid_member: bool,
+    switch_reason: Option<&str>,
+) -> bool {
+    if had_auto_failover_origin {
+        return true;
+    }
+    prev_was_valid_member
+        && switch_reason.is_some_and(|r| {
+            r.contains("测速未通过")
+                || r.contains("断流风暴")
+                || r.contains("失稳")
+                || r.contains("硬性门禁")
+                || r.contains("自动切换条件")
+        })
+}
+
+fn resolve_startup_primary_group_id(
+    cfg: &AppConfig,
+    groups: &[catcloud_core::models::MultiGroup],
+    nodes: &[catcloud_core::models::ProxyNode],
+) -> Option<String> {
+    if cfg.route_mode != RouteTargetMode::Group {
+        return None;
+    }
+    let chain_only_ids =
+        catcloud_core::storage::Storage::chain_only_group_ids(groups, nodes, Some(cfg));
+    let is_chain_only = |g: &catcloud_core::models::MultiGroup| {
+        !g.independent_routing && chain_only_ids.contains(g.id.trim())
+    };
+    cfg.active_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|aid| {
+            groups
+                .iter()
+                .find(|g| g.id == aid && !is_chain_only(g))
+                .map(|g| g.id.clone())
+        })
+        .or_else(|| {
+            groups
+                .iter()
+                .find(|g| !is_chain_only(g) && !g.independent_routing)
+                .or_else(|| groups.iter().find(|g| !is_chain_only(g)))
+                .map(|g| g.id.clone())
+        })
+}
+
 /// Start the managed Mihomo core subprocess (caller must hold `state.core_lifecycle_lock`).
 async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRuntimeInfoDto, String> {
     if state.shutting_down.load(Ordering::SeqCst) {
@@ -396,7 +459,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         let mut groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let relays = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
 
-        let mut startup_switches: Vec<(String, String, String, String, Option<String>, String)> =
+        let mut startup_switches: Vec<(String, String, String, String, Option<String>, String, bool)> =
             Vec::new();
         // Before compiling runtime YAML, sanitize ghost active_node_id on all groups and
         // reconcile best healthy candidates for the active group & independent-routing groups.
@@ -405,13 +468,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             let default_snaps = db
                 .get_probe_snapshots_batch(&node_ids, None)
                 .unwrap_or_default();
-            let primary_gid = cfg
-                .active_group_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
-                .or_else(|| groups.first().map(|g| g.id.clone()));
+            let primary_gid = resolve_startup_primary_group_id(&cfg, &groups, &nodes);
 
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
@@ -453,6 +510,10 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 }
                 let prev_active = group.active_node_id.clone();
                 let prev_state = group.state.clone();
+                let prev_was_valid_member = prev_active
+                    .as_deref()
+                    .is_some_and(|pid| is_valid_group_member(group, pid, &effective_nodes));
+                let had_auto_failover_origin = state.group_auto_failover_node(&group.id).is_some();
                 let is_target =
                     primary_gid.as_deref() == Some(group.id.as_str()) || group.independent_routing;
                 let mut switch_reason: Option<String> = None;
@@ -520,6 +581,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                                 .and_then(|nid| nodes.iter().find(|n| n.id == nid))
                                 .map(|n| n.name.clone())
                                 .unwrap_or_else(|| "未选".to_string());
+                            let is_passive_failover = is_startup_passive_failover_switch(
+                                had_auto_failover_origin,
+                                prev_was_valid_member,
+                                switch_reason.as_deref(),
+                            );
                             startup_switches.push((
                                 group.id.clone(),
                                 group.name.clone(),
@@ -528,6 +594,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                                 group.active_node_id.clone(),
                                 switch_reason
                                     .unwrap_or_else(|| "启动时按组策略校正最优节点".to_string()),
+                                is_passive_failover,
                             ));
                         }
                         Err(err) => {
@@ -544,7 +611,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                     }
                 }
             }
-            for (_, gname, from_name, to_name, _, reason) in &startup_switches {
+            for (_, gname, from_name, to_name, _, reason, _) in &startup_switches {
                 state.log_app_event(
                     "info",
                     "节点切换",
@@ -557,9 +624,13 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         }
         (nodes, groups, relays, startup_switches)
     };
-    for (gid, _, _, _, next_id, _) in startup_switches {
+    for (gid, _, _, _, next_id, _, is_passive_failover) in startup_switches {
         if let Some(nid) = next_id {
-            state.record_group_manual_selection(&gid, &nid);
+            if is_passive_failover {
+                state.record_group_auto_failover_node(&gid, &nid);
+            } else {
+                state.record_group_manual_selection(&gid, &nid);
+            }
         } else {
             state.clear_group_selection_origin(&gid);
         }
@@ -1967,6 +2038,142 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     .await
 }
 
+/// Result of executing a live hot reload together with the authoritative effective configuration
+/// (including any Windows Wintun device-name rotation self-heal) and observed config generation.
+#[derive(Debug, Clone)]
+pub(in crate::commands) struct ReloadWithEffectiveConfig {
+    pub outcome: ReloadOutcome,
+    pub effective_cfg: AppConfig,
+    pub config_generation: u64,
+    pub rotated_tun_device_name: Option<String>,
+    pub rotated_persist_failed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TunRotationRetryOutcome {
+    outcome: ReloadOutcome,
+    status: CoreRuntimeStatus,
+    effective_cfg: AppConfig,
+    rotated_tun_device_name: Option<String>,
+    rotated_persist_failed: bool,
+}
+
+/// Pure coordinator for the Windows Wintun fallback device-name rotation retry during live L3
+/// reload: pre-persists `alt_dev`, executes the retry reload, re-persists on confirmed activation
+/// (preserving the live rotated effective config even if secondary persistence fails), and rolls
+/// disk back to `orig_disk_cfg` whenever retry fails or TUN stays inactive.
+#[allow(clippy::too_many_arguments)]
+async fn execute_tun_rotation_retry_step<FPersist, FFinalPersist, FRetry, Fut>(
+    initial_outcome: ReloadOutcome,
+    initial_status: CoreRuntimeStatus,
+    orig_disk_cfg: &AppConfig,
+    alt_dev: &str,
+    mut persist_cfg: FPersist,
+    mut persist_final_rotated: FFinalPersist,
+    run_retry: FRetry,
+) -> TunRotationRetryOutcome
+where
+    FPersist: FnMut(&AppConfig) -> Result<AppConfig, String>,
+    FFinalPersist: FnMut(&str) -> Result<AppConfig, String>,
+    FRetry: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = (ReloadOutcome, CoreRuntimeStatus)>,
+{
+    let mut normalized_orig = orig_disk_cfg.clone();
+    normalized_orig.preaccel.reconcile_unified_enabled();
+    let mut rotated_disk_cfg = normalized_orig.clone();
+    rotated_disk_cfg.tun.device_name = alt_dev.to_string();
+
+    let Ok(pre_retry_saved) = persist_cfg(&rotated_disk_cfg) else {
+        return TunRotationRetryOutcome {
+            outcome: initial_outcome,
+            status: initial_status,
+            effective_cfg: normalized_orig,
+            rotated_tun_device_name: None,
+            rotated_persist_failed: true,
+        };
+    };
+
+    let (retry_outcome, retry_status) = run_retry().await;
+    if retry_outcome.applied && retry_status.running && retry_status.tun_active_in_core {
+        let (mut final_cfg, persist_failed) = match persist_final_rotated(alt_dev) {
+            Ok(saved) => (saved, false),
+            Err(_) => (pre_retry_saved, true),
+        };
+        final_cfg.preaccel.reconcile_unified_enabled();
+        TunRotationRetryOutcome {
+            outcome: retry_outcome,
+            status: retry_status,
+            effective_cfg: final_cfg,
+            rotated_tun_device_name: Some(alt_dev.to_string()),
+            rotated_persist_failed: persist_failed,
+        }
+    } else {
+        let _ = persist_cfg(&normalized_orig);
+        let final_outcome = if retry_outcome.applied {
+            retry_outcome
+        } else {
+            initial_outcome
+        };
+        TunRotationRetryOutcome {
+            outcome: final_outcome,
+            status: retry_status,
+            effective_cfg: normalized_orig,
+            rotated_tun_device_name: None,
+            rotated_persist_failed: false,
+        }
+    }
+}
+
+/// Outer transaction finalizer for `reload_core_config`:
+/// - On `outcome.rejected`, restores memory strictly to `prev_cfg`, formats the error, syncs tray
+///   side effects to `prev_cfg`, and emits zero `EVENT_CONFIG_UPDATED` events.
+/// - On success, commits the reload's authoritative `effective_cfg` (preserving any rotated TUN
+///   device name instead of overwriting it with the pre-reload `disk_cfg`), bumps config
+///   generation, reconciles selection origins, emits `EVENT_CONFIG_UPDATED` once, and syncs tray.
+fn finalize_reload_core_config_transition<FCommit, FBumpGen, FReconcile, FEmit, FSync>(
+    prev_cfg: &Arc<AppConfig>,
+    reload_res: ReloadWithEffectiveConfig,
+    commit_memory: FCommit,
+    bump_generation: FBumpGen,
+    reconcile_after_commit: FReconcile,
+    emit_event: FEmit,
+    sync_tray: FSync,
+) -> ReloadOutcome
+where
+    FCommit: FnOnce(Arc<AppConfig>),
+    FBumpGen: FnOnce() -> u64,
+    FReconcile: FnOnce(),
+    FEmit: FnOnce(&AppConfig),
+    FSync: FnOnce(&AppConfig),
+{
+    let mut outcome = reload_res.outcome;
+    if outcome.rejected {
+        commit_memory(Arc::clone(prev_cfg));
+        if let Some(err) = outcome.error.take() {
+            outcome.error = Some(format_mihomo_error_for_user(&err));
+        }
+        sync_tray(prev_cfg.as_ref());
+        return outcome;
+    }
+
+    let mut final_cfg = reload_res.effective_cfg;
+    final_cfg.preaccel.reconcile_unified_enabled();
+    commit_memory(Arc::new(final_cfg.clone()));
+    let next_gen = bump_generation();
+    tracing::debug!(
+        prev_gen = reload_res.config_generation,
+        next_gen,
+        rotated_tun = ?reload_res.rotated_tun_device_name,
+        rotated_persist_failed = reload_res.rotated_persist_failed,
+        tun_device_name = %final_cfg.tun.device_name,
+        "reload_core_config committed effective configuration"
+    );
+    reconcile_after_commit();
+    emit_event(&final_cfg);
+    sync_tray(&final_cfg);
+    outcome
+}
+
 /// Extended reload pipeline that additionally lets explicit external L3 reload callers (e.g.
 /// `catcloud config reload --allow-restart`) flush deferred domestic-relay
 /// `tun.route-exclude-address` updates without disturbing default zero-downtime L2 behavior for
@@ -1982,6 +2189,33 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
     refresh_relay_route_exclude: bool,
     target_cfg: Option<&AppConfig>,
 ) -> Option<ReloadOutcome> {
+    trigger_reload_if_running_core(
+        app,
+        state,
+        force,
+        allow_l3_restart,
+        close_switched_force_close_groups,
+        refresh_im_bypass_snapshot,
+        refresh_relay_route_exclude,
+        target_cfg,
+        false,
+    )
+    .await
+    .map(|res| res.outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn trigger_reload_if_running_core(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+    allow_l3_restart: bool,
+    close_switched_force_close_groups: bool,
+    refresh_im_bypass_snapshot: bool,
+    refresh_relay_route_exclude: bool,
+    target_cfg: Option<&AppConfig>,
+    defer_config_commit_and_emit_to_caller: bool,
+) -> Option<ReloadWithEffectiveConfig> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) {
         return None;
@@ -2075,7 +2309,8 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
     } else {
         prev_im_cidrs.clone()
     };
-    let allow_tun_reload = is_tun_privilege_ready(state) || live_tun_preserved;
+    let allow_tun_reload =
+        is_tun_privilege_ready_for_config(state, &effective_target_cfg) || live_tun_preserved;
     let (mut outcome, mut status) = apply_routing_disk_reload(
         state,
         DiskReloadOptions {
@@ -2095,6 +2330,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
 
     // Windows Wintun phantom-device self-heal on live L3 TUN enable (e.g. toggling TUN on
     // from Home/Tray/Settings/Hotkey while the core is already running in system-proxy mode).
+    let mut effective_applied_cfg = effective_target_cfg.clone();
+    let mut rotated_tun_device_name: Option<String> = None;
+    let mut rotated_persist_failed = false;
     if cfg!(target_os = "windows")
         && outcome.applied
         && outcome.level == ReloadLevel::L3CoreRestart
@@ -2118,48 +2356,79 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
         if alt_dev != prev_dev_display {
             let orig_disk_cfg =
                 config::load_or_default(&state.paths).unwrap_or_else(|_| effective_target_cfg.clone());
-            let mut rotated_disk_cfg = orig_disk_cfg.clone();
-            rotated_disk_cfg.tun.device_name = alt_dev.clone();
-            if state.persist_non_preaccel_config(&rotated_disk_cfg).is_ok() {
-                state.log_app_event(
-                    "warning",
-                    "虚拟网卡",
-                    &format!(
-                        "运行态开启虚拟网卡「{prev_dev_display}」首次激活超时（疑似 Windows Wintun 幽灵设备残留），正在自动换用「{alt_dev}」重试一次…"
-                    ),
-                );
-                let (retry_outcome, retry_status) = apply_routing_disk_reload(
-                    state,
-                    DiskReloadOptions {
-                        force: true,
-                        verify_with_binary: true,
-                        allow_l3_restart: true,
-                        allow_tun: allow_tun_reload,
-                        extra_prepend_rules: extra_rules,
-                        extra_fake_ip_filters: extra_filters,
-                        extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
-                        ..DiskReloadOptions::default()
-                    },
-                    &status,
-                ).await;
-                if retry_outcome.applied && retry_status.running && retry_status.tun_active_in_core
-                {
-                    outcome = retry_outcome;
-                    status = retry_status;
-                    persist_rotated_tun_device_name(app, state, &alt_dev);
+            let status_for_retry = status.clone();
+            let reload_im_for_retry = reload_im_cidrs.clone();
+            let prev_dev_for_log = prev_dev_display.clone();
+            let alt_dev_for_log = alt_dev.clone();
+            let rotated = execute_tun_rotation_retry_step(
+                outcome,
+                status,
+                &orig_disk_cfg,
+                &alt_dev,
+                |candidate_cfg| {
+                    state
+                        .persist_non_preaccel_config(candidate_cfg)
+                        .map(|arc| (*arc).clone())
+                        .map_err(|e| e.to_string())
+                },
+                |dev_name| {
+                    persist_rotated_tun_device_name_returning(state, dev_name)
+                        .map(|arc| (*arc).clone())
+                },
+                move || async move {
+                    state.log_app_event(
+                        "warning",
+                        "虚拟网卡",
+                        &format!(
+                            "运行态开启虚拟网卡「{prev_dev_for_log}」首次激活超时（疑似 Windows Wintun 幽灵设备残留），正在自动换用「{alt_dev_for_log}」重试一次…"
+                        ),
+                    );
+                    apply_routing_disk_reload(
+                        state,
+                        DiskReloadOptions {
+                            force: true,
+                            verify_with_binary: true,
+                            allow_l3_restart: true,
+                            allow_tun: allow_tun_reload,
+                            extra_prepend_rules: extra_rules,
+                            extra_fake_ip_filters: extra_filters,
+                            extra_tun_route_exclude_cidrs: reload_im_for_retry,
+                            ..DiskReloadOptions::default()
+                        },
+                        &status_for_retry,
+                    )
+                    .await
+                },
+            )
+            .await;
+            outcome = rotated.outcome;
+            status = rotated.status;
+            effective_applied_cfg = rotated.effective_cfg;
+            rotated_tun_device_name = rotated.rotated_tun_device_name;
+            rotated_persist_failed = rotated.rotated_persist_failed;
+            if let Some(ref healed_dev) = rotated_tun_device_name {
+                if !defer_config_commit_and_emit_to_caller {
+                    let _ = app.emit(
+                        EVENT_CONFIG_UPDATED,
+                        UiAppConfigDto::from(&effective_applied_cfg),
+                    );
+                }
+                if rotated_persist_failed {
+                    state.log_app_event(
+                        "warning",
+                        "虚拟网卡",
+                        &format!(
+                            "运行态虚拟网卡已自愈切换为「{healed_dev}」（原名称「{prev_dev_display}」疑似 Wintun 幽灵残留），但二次回读/写盘校验失败，已保留运行态换名配置"
+                        ),
+                    );
+                } else {
                     state.log_app_event(
                         "info",
                         "虚拟网卡",
                         &format!(
-                            "运行态虚拟网卡已自愈：原名称「{prev_dev_display}」疑似 Wintun 幽灵残留，已自动切换并持久化为「{alt_dev}」"
+                            "运行态虚拟网卡已自愈：原名称「{prev_dev_display}」疑似 Wintun 幽灵残留，已自动切换并持久化为「{healed_dev}」"
                         ),
                     );
-                } else {
-                    let _ = state.persist_non_preaccel_config(&orig_disk_cfg);
-                    status = retry_status;
-                    if retry_outcome.applied {
-                        outcome = retry_outcome;
-                    }
                 }
             }
         }
@@ -2237,7 +2506,12 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
     let endpoint_changed = prev_status.controller_host != status.controller_host
         || prev_status.controller_port != status.controller_port;
     let secret_changed = prev_secret != new_secret;
-    let log_level_changed = prev_log_level != cfg.log_level;
+    let target_log_level = if outcome.applied {
+        effective_applied_cfg.log_level.clone()
+    } else {
+        cfg.log_level.clone()
+    };
+    let log_level_changed = prev_log_level != target_log_level;
     let is_l3_restart = outcome.level == ReloadLevel::L3CoreRestart;
     let restored_core = outcome.rejected
         && is_l3_restart
@@ -2251,7 +2525,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
             &status.controller_host,
             status.controller_port,
             &new_secret,
-            cfg.log_level.clone(),
+            target_log_level,
         );
     }
 
@@ -2272,8 +2546,21 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_relay_route_refr
         state.global_preaccel.sync_main_core_pid(main_pid);
     }
 
-    sync_tray_and_window_side_effects(app, state, &cfg);
-    Some(outcome)
+    if !defer_config_commit_and_emit_to_caller {
+        let tray_cfg = if outcome.applied {
+            &effective_applied_cfg
+        } else {
+            cfg.as_ref()
+        };
+        sync_tray_and_window_side_effects(app, state, tray_cfg);
+    }
+    Some(ReloadWithEffectiveConfig {
+        outcome,
+        effective_cfg: effective_applied_cfg,
+        config_generation: state.config_generation(),
+        rotated_tun_device_name,
+        rotated_persist_failed,
+    })
 }
 
 
@@ -3230,19 +3517,47 @@ pub async fn reload_core_config(
 ) -> Result<ReloadOutcome, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let force = force_disk_reload.unwrap_or(true);
+    let prev_cfg = state.snapshot_config();
     let mut disk_cfg = config::load_or_default(&state.paths).map_err(|e| e.to_string())?;
     disk_cfg.preaccel.reconcile_unified_enabled();
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(disk_cfg.clone());
-    }
-    if let Some(mut outcome) = trigger_reload_if_running(&app, &state, force).await {
-        if outcome.rejected {
-            if let Some(err) = outcome.error.take() {
-                outcome.error = Some(format_mihomo_error_for_user(&err));
-            }
-        }
+
+    if let Some(reload_res) = trigger_reload_if_running_core(
+        &app,
+        &state,
+        force,
+        true,
+        true,
+        false,
+        false,
+        Some(&disk_cfg),
+        true,
+    )
+    .await
+    {
+        let outcome = finalize_reload_core_config_transition(
+            &prev_cfg,
+            reload_res,
+            |cfg_arc| {
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = cfg_arc;
+                }
+            },
+            || state.bump_config_generation(),
+            || {
+                let groups = state
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.list_multi_groups().ok())
+                    .unwrap_or_default();
+                state.reconcile_group_selection_origins_after_external_reload(&groups);
+            },
+            |final_cfg| emit_config_updated(&app, final_cfg),
+            |tray_cfg| sync_tray_and_window_side_effects(&app, &state, tray_cfg),
+        );
         return Ok(outcome);
     }
+
     // Core is stopped: still validate & compile candidate YAML so agents get real pre-flight feedback.
     let offline_im_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &disk_cfg);
@@ -3254,19 +3569,36 @@ pub async fn reload_core_config(
                 force,
                 verify_with_binary: true,
                 allow_l3_restart: false,
-                allow_tun: is_tun_privilege_ready(&state),
+                allow_tun: is_tun_privilege_ready_for_config(&state, &disk_cfg),
                 extra_tun_route_exclude_cidrs: offline_im_cidrs,
                 ..DiskReloadOptions::default()
             })
             .await
     };
     if outcome.rejected {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::clone(&prev_cfg);
+        }
         if let Some(err) = outcome.error.take() {
             let formatted = format_mihomo_error_for_user(&err);
             state.log_app_event("warning", "热重载", &format!("离线配置预检未通过：{formatted}"));
             outcome.error = Some(formatted);
         }
+        sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
+        return Ok(outcome);
     }
+
+    if let Ok(mut guard) = state.config.write() {
+        *guard = Arc::new(disk_cfg.clone());
+    }
+    let groups = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_multi_groups().ok())
+        .unwrap_or_default();
+    state.reconcile_group_selection_origins_after_external_reload(&groups);
+    emit_config_updated(&app, &disk_cfg);
     sync_tray_and_window_side_effects(&app, &state, &disk_cfg);
     Ok(outcome)
 }
@@ -4269,5 +4601,282 @@ pub async fn hot_swap_core(
         "tun_service_status": svc_snap.status.as_wire_str(),
         "message": "代理核心文件已更新"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{ChainDialerTarget, MultiGroup, ProxyNode};
+
+    #[test]
+    fn startup_primary_group_skips_single_mode_and_excludes_chain_only_and_independent() {
+        let front = MultiGroup {
+            id: "g-front".into(),
+            name: "香港前置".into(),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let bolivia = MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "玻利维亚独立组".into(),
+            independent_routing: true,
+            ..Default::default()
+        };
+        let main_biz = MultiGroup {
+            id: "g-main".into(),
+            name: "主力路线".into(),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let landing = ProxyNode {
+            id: "n-landing".into(),
+            name: "落地节点".into(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "g-front".into(),
+            }),
+            ..Default::default()
+        };
+        let groups = vec![front, bolivia, main_biz];
+        let nodes = vec![landing];
+
+        // Single mode MUST NOT select any primary_gid.
+        let mut single_cfg = AppConfig::default();
+        single_cfg.route_mode = RouteTargetMode::Single;
+        single_cfg.active_group_id = Some("g-main".into());
+        assert_eq!(resolve_startup_primary_group_id(&single_cfg, &groups, &nodes), None);
+
+        // Group mode with missing active_group_id skips chain_only front AND independent_routing group.
+        let mut group_cfg = AppConfig::default();
+        group_cfg.route_mode = RouteTargetMode::Group;
+        group_cfg.active_group_id = None;
+        assert_eq!(
+            resolve_startup_primary_group_id(&group_cfg, &groups, &nodes).as_deref(),
+            Some("g-main")
+        );
+
+        // Passive failover provenance helper preserves AutoFailover on existing origin or gate/health escape.
+        assert!(is_startup_passive_failover_switch(true, false, None));
+        assert!(is_startup_passive_failover_switch(
+            false,
+            true,
+            Some("当前节点未满足本组硬性门禁条件，已自动切换至达标最优节点")
+        ));
+        assert!(is_startup_passive_failover_switch(
+            false,
+            true,
+            Some("当前节点测速未通过，已自动切换至组内最优健康节点")
+        ));
+        assert!(!is_startup_passive_failover_switch(
+            false,
+            false,
+            Some("原节点已不在本组或已停用，已自动切换至最优候选节点")
+        ));
+    }
+
+    fn make_reload_outcome(applied: bool, rejected: bool, level: ReloadLevel, error: Option<&str>) -> ReloadOutcome {
+        ReloadOutcome {
+            applied,
+            level,
+            skipped_unchanged: false,
+            rejected,
+            config_hash: Some("hash-test".to_string()),
+            replayed_groups: 1,
+            shifted_ports: Vec::new(),
+            warnings: Vec::new(),
+            error: error.map(str::to_string),
+            applied_at: "2026-12-24T12:00:00Z".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_07_tun_rotation_reload_commits_rotated_device_name_once_and_handles_persist_failure_and_reject() {
+        // 1. Windows TUN device-name rotation succeeds:
+        //    initial disk/candidate = "CatCloud", retry succeeds with "CatCloud2".
+        //    Disk, memory, single broadcast event, tray sync, and outcome MUST all reflect "CatCloud2".
+        let mut prev_mem_cfg = AppConfig::default();
+        prev_mem_cfg.tun.enabled = false;
+        prev_mem_cfg.tun.device_name = "CatCloud".to_string();
+        let prev_cfg_arc = Arc::new(prev_mem_cfg);
+
+        let mut initial_disk_cfg = AppConfig::default();
+        initial_disk_cfg.tun.enabled = true;
+        initial_disk_cfg.tun.device_name = "CatCloud".to_string();
+
+        let disk_slot = std::sync::Mutex::new(initial_disk_cfg.clone());
+        let initial_outcome = make_reload_outcome(true, false, ReloadLevel::L3CoreRestart, None);
+        let initial_status = CoreRuntimeStatus {
+            running: true,
+            tun_active_in_core: false,
+            last_error: Some("TUN activation timed out".to_string()),
+            ..Default::default()
+        };
+
+        let rotated = execute_tun_rotation_retry_step(
+            initial_outcome,
+            initial_status,
+            &initial_disk_cfg,
+            "CatCloud2",
+            |cfg| {
+                *disk_slot.lock().unwrap() = cfg.clone();
+                Ok(cfg.clone())
+            },
+            |dev_name| {
+                let mut guard = disk_slot.lock().unwrap();
+                guard.tun.device_name = dev_name.to_string();
+                Ok(guard.clone())
+            },
+            || async {
+                (
+                    make_reload_outcome(true, false, ReloadLevel::L3CoreRestart, None),
+                    CoreRuntimeStatus {
+                        running: true,
+                        tun_active_in_core: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .await;
+
+        assert_eq!(disk_slot.lock().unwrap().tun.device_name, "CatCloud2");
+        assert_eq!(rotated.effective_cfg.tun.device_name, "CatCloud2");
+        assert_eq!(rotated.rotated_tun_device_name.as_deref(), Some("CatCloud2"));
+        assert!(!rotated.rotated_persist_failed);
+
+        let mut memory_cfg = Arc::clone(&prev_cfg_arc);
+        let mut config_gen = 10u64;
+        let mut emitted_device_names: Vec<String> = Vec::new();
+        let mut tray_device_names: Vec<String> = Vec::new();
+        let mut reconciled = false;
+
+        let final_outcome = finalize_reload_core_config_transition(
+            &prev_cfg_arc,
+            ReloadWithEffectiveConfig {
+                outcome: rotated.outcome,
+                effective_cfg: rotated.effective_cfg,
+                config_generation: config_gen,
+                rotated_tun_device_name: rotated.rotated_tun_device_name,
+                rotated_persist_failed: rotated.rotated_persist_failed,
+            },
+            |next| memory_cfg = next,
+            || {
+                config_gen += 1;
+                config_gen
+            },
+            || reconciled = true,
+            |cfg| emitted_device_names.push(cfg.tun.device_name.clone()),
+            |cfg| tray_device_names.push(cfg.tun.device_name.clone()),
+        );
+
+        assert!(final_outcome.applied && !final_outcome.rejected);
+        assert_eq!(memory_cfg.tun.device_name, "CatCloud2");
+        assert_eq!(disk_slot.lock().unwrap().tun.device_name, "CatCloud2");
+        assert_eq!(emitted_device_names, vec!["CatCloud2".to_string()]);
+        assert_eq!(tray_device_names, vec!["CatCloud2".to_string()]);
+        assert_eq!(config_gen, 11);
+        assert!(reconciled);
+
+        // 2. Secondary persistence failure after live rotation succeeded:
+        //    live core already activated "CatCloud2" and pre-retry write succeeded, so memory &
+        //    single emitted event MUST still reflect "CatCloud2" (never revert to stale "CatCloud")
+        //    while surfacing `rotated_persist_failed == true`.
+        let disk_slot_fail = std::sync::Mutex::new(initial_disk_cfg.clone());
+        let rotated_persist_err = execute_tun_rotation_retry_step(
+            make_reload_outcome(true, false, ReloadLevel::L3CoreRestart, None),
+            CoreRuntimeStatus {
+                running: true,
+                tun_active_in_core: false,
+                last_error: Some("TUN activation timed out".to_string()),
+                ..Default::default()
+            },
+            &initial_disk_cfg,
+            "CatCloud2",
+            |cfg| {
+                *disk_slot_fail.lock().unwrap() = cfg.clone();
+                Ok(cfg.clone())
+            },
+            |_dev_name| Err("simulated config.json write lock error".to_string()),
+            || async {
+                (
+                    make_reload_outcome(true, false, ReloadLevel::L3CoreRestart, None),
+                    CoreRuntimeStatus {
+                        running: true,
+                        tun_active_in_core: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        )
+        .await;
+        assert!(rotated_persist_err.rotated_persist_failed);
+        assert_eq!(rotated_persist_err.effective_cfg.tun.device_name, "CatCloud2");
+        assert_eq!(disk_slot_fail.lock().unwrap().tun.device_name, "CatCloud2");
+
+        let mut mem_after_persist_err = Arc::clone(&prev_cfg_arc);
+        let mut emitted_after_persist_err: Vec<String> = Vec::new();
+        let outcome_persist_err = finalize_reload_core_config_transition(
+            &prev_cfg_arc,
+            ReloadWithEffectiveConfig {
+                outcome: rotated_persist_err.outcome,
+                effective_cfg: rotated_persist_err.effective_cfg,
+                config_generation: 20,
+                rotated_tun_device_name: rotated_persist_err.rotated_tun_device_name,
+                rotated_persist_failed: rotated_persist_err.rotated_persist_failed,
+            },
+            |next| mem_after_persist_err = next,
+            || 21,
+            || {},
+            |cfg| emitted_after_persist_err.push(cfg.tun.device_name.clone()),
+            |_| {},
+        );
+        assert!(outcome_persist_err.applied && !outcome_persist_err.rejected);
+        assert_eq!(mem_after_persist_err.tun.device_name, "CatCloud2");
+        assert_eq!(emitted_after_persist_err, vec!["CatCloud2".to_string()]);
+
+        // 3. Normal rejected reload path:
+        //    memory MUST roll back strictly to `prev_cfg`, zero `EVENT_CONFIG_UPDATED` events are
+        //    emitted, tray syncs with `prev_cfg`, and outcome preserves `rejected == true`.
+        let mut candidate_cfg = initial_disk_cfg.clone();
+        candidate_cfg.tun.device_name = "CatCloud3".to_string();
+        let mut mem_rejected = Arc::new(candidate_cfg.clone());
+        let mut emitted_rejected: Vec<String> = Vec::new();
+        let mut tray_rejected: Vec<String> = Vec::new();
+        let mut bumped_rejected = false;
+        let mut reconciled_rejected = false;
+
+        let rej_outcome = finalize_reload_core_config_transition(
+            &prev_cfg_arc,
+            ReloadWithEffectiveConfig {
+                outcome: make_reload_outcome(
+                    false,
+                    true,
+                    ReloadLevel::L2HotReload,
+                    Some("invalid proxy syntax"),
+                ),
+                effective_cfg: candidate_cfg,
+                config_generation: 30,
+                rotated_tun_device_name: None,
+                rotated_persist_failed: false,
+            },
+            |next| mem_rejected = next,
+            || {
+                bumped_rejected = true;
+                31
+            },
+            || reconciled_rejected = true,
+            |cfg| emitted_rejected.push(cfg.tun.device_name.clone()),
+            |cfg| tray_rejected.push(cfg.tun.device_name.clone()),
+        );
+
+        assert!(rej_outcome.rejected && !rej_outcome.applied);
+        assert!(rej_outcome.error.is_some());
+        assert_eq!(mem_rejected.tun.device_name, "CatCloud");
+        assert!(!mem_rejected.tun.enabled);
+        assert!(emitted_rejected.is_empty());
+        assert_eq!(tray_rejected, vec!["CatCloud".to_string()]);
+        assert!(!bumped_rejected);
+        assert!(!reconciled_rejected);
+    }
 }
 

@@ -3,12 +3,16 @@ import { describe, it } from "node:test";
 // @ts-expect-error Node 22/24 built-in strict assert
 import assert from "node:assert/strict";
 
+import type { ActiveConnectionDto, MultiGroup } from "../../api/tauri";
 import {
   AI_PRESETS_TEMPLATE,
   IM_DIRECT_PROCESS_RULES,
   PREACCEL_AFFINITY_GROUP_PREFIX,
+  buildGroupBoundRules,
   buildRulesOverridePayload,
+  formatRuleTargetLabel,
   hydrateRulesFromConfig,
+  mapDtoConnection,
   matchesPreAccelChain,
   parseRuleString,
 } from "./rulesCodec.ts";
@@ -236,5 +240,142 @@ describe("rulesCodec - matchesPreAccelChain recognizes per-host affinity groups"
     );
     assert.equal(matchesPreAccelChain(["预加速亲和组", "JP-02"], []), true);
     assert.equal(matchesPreAccelChain(["日常主力", "JP-02"], []), false);
+  });
+});
+
+function makeTestGroup(overrides: Partial<MultiGroup> & Pick<MultiGroup, "id" | "name">): MultiGroup {
+  return {
+    mode: "sticky_best",
+    independent_routing: false,
+    match_rules: [],
+    member_node_ids: [],
+    dynamic_filter: null,
+    primary_probe_id: null,
+    hard_gates: [],
+    trigger_rules: [],
+    trigger_expr: null,
+    formula_expr: "up_mbps",
+    fallback_policy: "degrade_best_warn",
+    fallback_pool_id: null,
+    escalated_since: null,
+    recover_probe_interval_sec: 120,
+    switch_mode: "graceful_new_only",
+    cooldown_sec: 60,
+    hysteresis_pct: 20,
+    active_node_id: null,
+    ...overrides,
+  };
+}
+
+describe("rulesCodec - mapDtoConnection outermost business group matching (P1-4)", () => {
+  it("matches the outermost business group in chains rather than an earlier front relay pool in groups[]", () => {
+    // Relay pool appears BEFORE business group in store.groups
+    const relayPool = makeTestGroup({ id: "grp-relay-hk", name: "香港前置池A" });
+    const businessGroup = makeTestGroup({ id: "grp-biz-ai", name: "台湾/AI业务组B" });
+    const dto: ActiveConnectionDto = {
+      id: "conn-1",
+      process: "chrome.exe",
+      process_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      host: "chatgpt.com",
+      source_ip: "127.0.0.1",
+      source_port: "54321",
+      destination_ip: "198.51.100.1",
+      destination_port: "443",
+      network: "tcp",
+      conn_type: "HTTPS",
+      rule: "DOMAIN-SUFFIX",
+      rule_payload: "chatgpt.com",
+      chains: ["前置HK-01", "香港前置池A", "美国落地-01", "台湾/AI业务组B"],
+      upload: 100,
+      download: 200,
+      start: new Date().toISOString(),
+    };
+
+    const mapped = mapDtoConnection(dto, [relayPool, businessGroup], [], false);
+    assert.equal(mapped.groupId, "grp-biz-ai");
+    assert.equal(mapped.groupName, "台湾/AI业务组B");
+    assert.equal(mapped.nodeName, "美国落地-01");
+  });
+
+  it("keeps direct single-hop chain matching intact", () => {
+    const primary = makeTestGroup({ id: "grp-main", name: "日常主力" });
+    const dto: ActiveConnectionDto = {
+      id: "conn-2",
+      process: "code.exe",
+      process_path: "C:\\Users\\Stardust\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+      host: "github.com",
+      source_ip: "127.0.0.1",
+      source_port: "54322",
+      destination_ip: "203.0.113.4",
+      destination_port: "443",
+      network: "tcp",
+      conn_type: "HTTPS",
+      rule: "MATCH",
+      rule_payload: "",
+      chains: ["🇯🇵 东京 01", "日常主力"],
+      upload: 50,
+      download: 80,
+      start: new Date().toISOString(),
+    };
+
+    const mapped = mapDtoConnection(dto, [primary], [], false);
+    assert.equal(mapped.groupId, "grp-main");
+    assert.equal(mapped.groupName, "日常主力");
+    assert.equal(mapped.nodeName, "🇯🇵 东京 01");
+  });
+});
+
+describe("rulesCodec - buildGroupBoundRules active/inactive tagging (P2-3) & target formatting (P3-3)", () => {
+  const groups: MultiGroup[] = [
+    makeTestGroup({
+      id: "grp-primary",
+      name: "日常主力",
+      independent_routing: false,
+      match_rules: ["DOMAIN-SUFFIX,example.com"],
+    }),
+    makeTestGroup({
+      id: "grp-indep",
+      name: "🇧🇴玻利维亚独立组",
+      independent_routing: true,
+      match_rules: ["DOMAIN-SUFFIX,chatgpt.com"],
+    }),
+    makeTestGroup({
+      id: "grp-idle",
+      name: "闲置备用组",
+      independent_routing: false,
+      match_rules: ["DOMAIN-SUFFIX,openai.com"],
+    }),
+  ];
+
+  it("marks non-primary groups without independent_routing as inactive in group mode", () => {
+    const rules = buildGroupBoundRules(groups, {
+      routeMode: "group",
+      activeGroupId: "grp-primary",
+    });
+    const byGroup = new Map(rules.map((r) => [r.groupId, r]));
+    assert.equal(byGroup.get("grp-primary")?.inactiveReason, null);
+    assert.equal(byGroup.get("grp-indep")?.inactiveReason, null);
+    assert.equal(byGroup.get("grp-idle")?.inactiveReason, "未开启独立分流");
+  });
+
+  it("keeps independent_routing groups active in single-node mode while non-independent groups stay inactive", () => {
+    const rules = buildGroupBoundRules(groups, {
+      routeMode: "single",
+      activeGroupId: "grp-primary",
+    });
+    const byGroup = new Map(rules.map((r) => [r.groupId, r]));
+    assert.equal(byGroup.get("grp-primary")?.inactiveReason, "未开启独立分流");
+    assert.equal(byGroup.get("grp-primary")?.independentRouting, false);
+    assert.equal(byGroup.get("grp-indep")?.inactiveReason, null);
+    assert.equal(byGroup.get("grp-indep")?.independentRouting, true);
+    assert.equal(byGroup.get("grp-idle")?.inactiveReason, "未开启独立分流");
+    assert.equal(byGroup.get("grp-idle")?.independentRouting, false);
+  });
+
+  it("normalizes flag emojis in formatRuleTargetLabel while preserving DIRECT/REJECT", () => {
+    assert.equal(formatRuleTargetLabel("DIRECT"), "直接连接");
+    assert.equal(formatRuleTargetLabel("REJECT"), "拦截阻止");
+    assert.equal(formatRuleTargetLabel("🇧🇴玻利维亚独立组"), "[BO] 玻利维亚独立组");
+    assert.equal(formatRuleTargetLabel("🇨🇳 台湾 07"), "[TW] 台湾 07");
   });
 });

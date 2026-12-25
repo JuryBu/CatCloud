@@ -120,6 +120,9 @@ module.registerHooks({
         specifier === "../api/tauri" ||
         specifier === "../i18n" ||
         specifier === "../store/appStore" ||
+        specifier === "../utils/groupRole" ||
+        specifier === "../utils/regions" ||
+        specifier === "../utils/releaseUrl" ||
         specifier === "../utils/viewportVisibility"
       ) {
         return { url: `catcloud-mock:${specifier}`, shortCircuit: true };
@@ -191,6 +194,32 @@ module.registerHooks({
       return {
         format: "module",
         source: "export const TITLE_BAR_SAFE_TOP_PX = 44; export const isAnchorVisibleInScrollHierarchy = () => true;",
+        shortCircuit: true,
+      };
+    }
+    if (url === "catcloud-mock:../utils/groupRole") {
+      return {
+        format: "module",
+        source: "export const collectReferencedFrontGroupIds = () => new Set();",
+        shortCircuit: true,
+      };
+    }
+    if (url === "catcloud-mock:../utils/regions") {
+      return {
+        format: "module",
+        source: `
+          export const formatNodeDisplayName = (raw) => {
+            if (!raw) return "";
+            return String(raw).replace(/^🇧🇴\\s*/, "[BO] ");
+          };
+        `,
+        shortCircuit: true,
+      };
+    }
+    if (url === "catcloud-mock:../utils/releaseUrl") {
+      return {
+        format: "module",
+        source: "export const formatGroupDisplayName = (name) => name;",
         shortCircuit: true,
       };
     }
@@ -471,6 +500,45 @@ describe("GroupMembershipPopover & MultiGroupPage shared 650ms coalesced debounc
     const ok = await p;
     assert.equal(ok, false);
     assert.deepEqual(mockHarness.groups[0].member_node_ids, ["n-1", "n-2"]);
+  });
+
+  it("shows empty-group warning toast instead of auto-switch claim when removing the sole active node", async () => {
+    resetHarness([makeGroup("g-sole", ["n-sole"], "n-sole")]);
+    const ok = await popoverMod.enqueueGroupMembershipToggle(
+      "g-sole",
+      makeNode("n-sole", "🇧🇴玻利维亚 01"),
+      false,
+      (name) => name
+    );
+    assert.equal(ok, true);
+    assert.equal(mockHarness.toasts.length, 1);
+    assert.ok(
+      mockHarness.toasts[0].msg.includes("该组现已无可用节点，请及时补充节点"),
+      `Expected empty-group warning toast, got: ${mockHarness.toasts[0].msg}`
+    );
+    assert.ok(
+      mockHarness.toasts[0].msg.includes("[BO] 玻利维亚 01"),
+      `Expected formatted node name in toast, got: ${mockHarness.toasts[0].msg}`
+    );
+    assert.equal(
+      mockHarness.toasts[0].msg.includes("自动切换至其它可用节点"),
+      false,
+      "Must not claim auto-switch when group has 0 members left"
+    );
+
+    resetHarness([makeGroup("g-two", ["n-1", "n-2"], "n-1")]);
+    const ok2 = await popoverMod.enqueueGroupMembershipToggle(
+      "g-two",
+      makeNode("n-1", "节点1"),
+      false,
+      (name) => name
+    );
+    assert.equal(ok2, true);
+    assert.equal(mockHarness.toasts.length, 1);
+    assert.ok(
+      mockHarness.toasts[0].msg.includes("多选组将自动切换至其它可用节点"),
+      `Expected auto-switch toast when backups remain, got: ${mockHarness.toasts[0].msg}`
+    );
   });
 
   it("wires MultiGroupPage.tsx to the shared debouncer instead of calling updateMultiGroupMembers directly", () => {

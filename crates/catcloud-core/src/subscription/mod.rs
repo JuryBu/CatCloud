@@ -27,7 +27,8 @@ pub use parser::{
     detect_region_code, extract_auto_tags,
     extract_multiplier, fetch_and_parse_subscription, fetch_and_parse_subscription_with_fallback,
     fetch_and_parse_subscription_with_fallback_meta, fetch_and_parse_subscription_with_options,
-    fetch_subscription_traffic_only_with_fallback, fetch_subscription_url,
+    fetch_subscription_traffic_only_with_fallback,
+    fetch_subscription_traffic_single_head_conservative, fetch_subscription_url,
     fetch_subscription_url_with_fallback, fetch_subscription_url_with_fallback_timeout,
     normalize_protocol, parse_subscription_payload, parse_userinfo_header,
 };

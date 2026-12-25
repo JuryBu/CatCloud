@@ -28,7 +28,11 @@ import { formatI18nTemplate, type useUiDict } from "../../i18n";
 import { appActions, appStore } from "../../store/appStore";
 import { FORMULA_COST_EFFECTIVE } from "../../utils/formulaEvaluator";
 import { isUdpOnlyProtocol } from "../../utils/nodePreAccelDisposition";
-import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
+import {
+  formatNodeDisplayName,
+  getRegionLabel,
+  resolveNodeRegionCode,
+} from "../../utils/regions";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
 import {
   type LegacyDialerResolution,
@@ -686,7 +690,9 @@ export function ChainProxyModal({
     mode === "clone"
       ? dict.speedTest.chainModalCloneDesc
       : targetNodes.length === 1 && primaryNode
-        ? formatI18nTemplate(dict.speedTest.chainModalBindDescSingle, { name: primaryNode.name })
+        ? formatI18nTemplate(dict.speedTest.chainModalBindDescSingle, {
+            name: formatNodeDisplayName(primaryNode.name),
+          })
         : formatI18nTemplate(dict.speedTest.chainModalBindDescBatch, { count: targetNodes.length });
 
   return createPortal(
@@ -809,9 +815,9 @@ export function ChainProxyModal({
                         )}
                       </div>
                       <div className="cc-mono break-all rounded-lg border border-[var(--line)] bg-[var(--card)]/85 px-2 py-1 text-[10.5px] text-[var(--text)]">
-                        dialer-proxy: {singleLegacy.resolution.rawName}
+                        dialer-proxy: {formatNodeDisplayName(singleLegacy.resolution.rawName)}
                         {singleLegacy.resolution.status === "resolved_node" &&
-                          ` -> 节点「${singleLegacy.resolution.nodeName}」`}
+                          ` -> 节点「${formatNodeDisplayName(singleLegacy.resolution.nodeName)}」`}
                         {singleLegacy.resolution.status === "resolved_group" &&
                           ` -> 多选组「${formatGroupDisplayName(singleLegacy.resolution.groupName)}」`}
                       </div>
@@ -853,9 +859,11 @@ export function ChainProxyModal({
                       <div className="space-y-0.5 text-[10.5px] text-[var(--text-secondary)]">
                         {legacyTargetsInfo.slice(0, 3).map(({ node, resolution, broken, display }) => (
                           <div key={node.id} className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 truncate">
-                              {node.name}：
-                              <span className="cc-mono">dialer-proxy: {resolution.rawName}</span>
+                            <span className="min-w-0 truncate" title={node.name}>
+                              {formatNodeDisplayName(node.name)}：
+                              <span className="cc-mono">
+                                dialer-proxy: {formatNodeDisplayName(resolution.rawName)}
+                              </span>
                             </span>
                             <span
                               className={`shrink-0 whitespace-nowrap font-medium ${
@@ -1031,7 +1039,10 @@ export function ChainProxyModal({
                             </span>
                             <div className="min-w-0 flex-1">
                               <div className="truncate font-medium text-[var(--text)]" title={n.name}>
-                                {n.name}
+                                {formatNodeDisplayName(n.name, {
+                                  hideLeadingFlagCode: true,
+                                  regionCode: regCode,
+                                })}
                               </div>
                               <div className="truncate text-[10px] text-[var(--muted)]">
                                 {subName} · {n.protocol.toUpperCase()}
@@ -1308,8 +1319,11 @@ export function ChainProxyModal({
                                 {displayName}
                               </div>
                               {activeName && (
-                                <div className="truncate text-[10px] text-[var(--muted)]">
-                                  当前在用：{activeName}
+                                <div
+                                  title={activeName}
+                                  className="truncate text-[10px] text-[var(--muted)]"
+                                >
+                                  当前在用：{formatNodeDisplayName(activeName)}
                                 </div>
                               )}
                             </div>
@@ -1638,8 +1652,13 @@ export function DeleteCloneNodeModal({
               <h3 className="text-sm font-semibold text-[var(--text)]">
                 {dict.speedTest.deleteCloneConfirmTitle}
               </h3>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                {formatI18nTemplate(dict.speedTest.deleteCloneConfirmDesc, { name: node.name })}
+              <p
+                title={node.name}
+                className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]"
+              >
+                {formatI18nTemplate(dict.speedTest.deleteCloneConfirmDesc, {
+                  name: formatNodeDisplayName(node.name),
+                })}
               </p>
             </div>
           </div>

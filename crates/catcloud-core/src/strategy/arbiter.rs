@@ -207,7 +207,7 @@ pub fn decide_group_action_with_registry(
 
 /// Core arbitration entry point for a single [`MultiGroup`].
 ///
-/// Handles all four [`MultiGroupMode`] variants, hard-gate enforcement, consecutive-failure
+/// Handles all five [`MultiGroupMode`] variants, hard-gate enforcement, consecutive-failure
 /// debouncing, cooldown enforcement with disconnect bypass, hysteresis switching, three-way
 /// fallback (`DegradeBestWarn` / `CrossPoolEscalate` / `StrictCircuitBreak`), automatic primary
 /// pool hysteresis recovery, and `SwitchMode` old-connection disposal flags.
@@ -234,9 +234,15 @@ pub fn decide_group_action(
         memory.last_observed_active_node = group.active_node_id.clone();
     }
 
+    // Manual mode never evaluates hidden formulas/gates/triggers and never auto-switches.
+    if group.mode == MultiGroupMode::Manual {
+        return Ok(decide_manual_mode(group, snapshots, memory));
+    }
+
     let report = evaluate_group_candidates(group, nodes, snapshots)?;
 
     match group.mode {
+        MultiGroupMode::Manual => Ok(decide_manual_mode(group, snapshots, memory)),
         MultiGroupMode::LoadBalanceConsistentHash | MultiGroupMode::LoadBalanceRoundRobin => {
             decide_load_balance_mode(
                 group,
@@ -258,6 +264,44 @@ pub fn decide_group_action(
             now_unix_sec,
         ),
     }
+}
+
+// ============================================================================
+// Manual mode (strictly pinned; never auto-switches)
+// ============================================================================
+
+fn decide_manual_mode(
+    group: &MultiGroup,
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    memory: &mut ArbiterGroupMemory,
+) -> ArbiterDecision {
+    memory.consecutive_failures = 0;
+    memory.primary_recovery_streak = 0;
+    memory.escalated_since = None;
+
+    let next_state = match group.active_node_id.as_deref().map(str::trim) {
+        Some(active_id) if !active_id.is_empty() => {
+            if matches!(
+                group.state,
+                MultiGroupState::Escalated | MultiGroupState::CircuitOpen
+            ) || snapshots.get(active_id).is_some_and(|s| s.ok)
+            {
+                MultiGroupState::Healthy
+            } else {
+                keep_non_idle_state(group)
+            }
+        }
+        _ => MultiGroupState::Idle,
+    };
+
+    let reason = match group.active_node_id.as_deref().map(str::trim) {
+        Some(active_id) if !active_id.is_empty() => format!(
+            "manual mode pinned to `{active_id}`; automatic switching is disabled"
+        ),
+        _ => "manual mode has no active node selected; automatic switching is disabled".to_string(),
+    };
+
+    keep_current_decision(group, next_state, reason)
 }
 
 // ============================================================================
@@ -1475,7 +1519,7 @@ mod tests {
     use super::*;
     use crate::models::{
         FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState, ProbeSnapshot, ProxyNode,
-        SwitchMode,
+        SwitchMode, TriggerRule,
     };
 
     fn test_node(id: &str, multiplier: f64) -> ProxyNode {
@@ -1749,5 +1793,170 @@ mod tests {
             !info_dirty.passed_hard_gates,
             "explicit ip_clean == Some(false) must fail shared hard-gate evaluation"
         );
+    }
+
+    #[test]
+    fn manual_mode_never_auto_switches_even_when_better_disconnected_or_gate_failed() {
+        let nodes = vec![test_node("n1", 1.0), test_node("n2", 1.0), test_node("fb1", 3.0)];
+        let fallback = MultiGroup {
+            id: "grp-fb".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["fb1".into()],
+            ..Default::default()
+        };
+
+        // 1. Healthy `n2` vastly outscores pinned `n1`, zero cooldown & zero hysteresis -> MUST keep `n1`.
+        let mut snaps = HashMap::new();
+        snaps.insert("n1".into(), test_snap("n1", true, 300.0, true));
+        snaps.insert("n2".into(), test_snap("n2", true, 15.0, true));
+        snaps.insert("fb1".into(), test_snap("fb1", true, 20.0, true));
+
+        let mut manual = MultiGroup {
+            id: "grp-manual".to_string(),
+            name: "Manual-Pin".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: vec!["n1".into(), "n2".into()],
+            formula_expr: "-ping_ms".to_string(),
+            cooldown_sec: 0,
+            hysteresis_pct: 0.0,
+            active_node_id: Some("n1".into()),
+            state: MultiGroupState::Healthy,
+            ..Default::default()
+        };
+
+        let mut mem = ArbiterGroupMemory::default();
+        let d_better =
+            decide_group_action(&manual, &nodes, &snaps, Some(&fallback), &mut mem, 1000).unwrap();
+        assert_eq!(d_better.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_better.target_node_id.as_deref(), Some("n1"));
+        assert!(!d_better.should_close_old_connections);
+
+        // 2. Pinned `n1` hard-disconnects -> MUST still keep `n1` without switching to healthy `n2`.
+        snaps.insert("n1".into(), test_snap("n1", false, 9999.0, true));
+        let d_down =
+            decide_group_action(&manual, &nodes, &snaps, Some(&fallback), &mut mem, 1060).unwrap();
+        assert_eq!(d_down.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_down.target_node_id.as_deref(), Some("n1"));
+        assert!(!d_down.should_close_old_connections);
+
+        // 3. All nodes fail hard gates under StrictCircuitBreak -> Manual MUST NOT circuit-break to REJECT.
+        manual.hard_gates = vec!["google_clean == 1".to_string()];
+        manual.fallback_policy = FallbackPolicy::StrictCircuitBreak;
+        snaps.insert("n1".into(), test_snap("n1", true, 50.0, false));
+        snaps.insert("n2".into(), test_snap("n2", true, 30.0, false));
+        let d_gates =
+            decide_group_action(&manual, &nodes, &snaps, Some(&fallback), &mut mem, 1120).unwrap();
+        assert_eq!(d_gates.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_gates.target_node_id.as_deref(), Some("n1"));
+        assert_ne!(d_gates.next_state, MultiGroupState::CircuitOpen);
+
+        // 4. Previously escalated group switched to Manual clears escalation without changing active node.
+        manual.state = MultiGroupState::Escalated;
+        manual.escalated_since = Some("2026-12-25T00:00:00Z".into());
+        let d_esc =
+            decide_group_action(&manual, &nodes, &snaps, Some(&fallback), &mut mem, 1180).unwrap();
+        assert_eq!(d_esc.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_esc.target_node_id.as_deref(), Some("n1"));
+        assert!(d_esc.escalated_since_rfc3339.is_none());
+        apply_decision_to_group(&mut manual, &d_esc);
+        assert_eq!(manual.active_node_id.as_deref(), Some("n1"));
+
+        // 5. Manual group with `active_node_id == None` stays `KeepCurrent` / `Idle` without auto-picking.
+        manual.active_node_id = None;
+        manual.hard_gates.clear();
+        let d_none =
+            decide_group_action(&manual, &nodes, &snaps, Some(&fallback), &mut mem, 1240).unwrap();
+        assert_eq!(d_none.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_none.next_state, MultiGroupState::Idle);
+        assert_eq!(d_none.target_node_id, None);
+    }
+
+    #[test]
+    fn empty_expr_trigger_rule_disables_disconnect_cooldown_bypass_and_enforces_consecutive_failures() {
+        let nodes = vec![test_node("n1", 1.0), test_node("n2", 1.0)];
+        let mut snaps = HashMap::new();
+        snaps.insert("n1".into(), test_snap("n1", false, 9999.0, true));
+        snaps.insert("n2".into(), test_snap("n2", true, 30.0, true));
+
+        let group = MultiGroup {
+            id: "grp-empty-trigger-arbiter".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n1".into(), "n2".into()],
+            trigger_rules: vec![TriggerRule {
+                expr: String::new(),
+                consecutive_failures: 4,
+                bypass_cooldown_on_disconnect: false,
+            }],
+            cooldown_sec: 120,
+            active_node_id: Some("n1".into()),
+            state: MultiGroupState::Healthy,
+            ..Default::default()
+        };
+
+        let mut mem = ArbiterGroupMemory {
+            last_switched_at: Some(1000),
+            last_observed_active_node: Some("n1".into()),
+            ..Default::default()
+        };
+
+        // Ticks 1..3: debounced while consecutive failures < 4 (disconnect does NOT bypass cooldown).
+        for (tick, ts) in [(1u32, 1010i64), (2, 1020), (3, 1030)] {
+            let d = decide_group_action(&group, &nodes, &snaps, None, &mut mem, ts).unwrap();
+            assert_eq!(d.action, ArbiterAction::KeepCurrent, "tick {tick} must stay debounced");
+            assert_eq!(mem.consecutive_failures, tick);
+        }
+
+        // Tick 4 (t=1040, still inside 120s cooldown since t=1000): blocked by cooldown!
+        let d4 = decide_group_action(&group, &nodes, &snaps, None, &mut mem, 1040).unwrap();
+        assert_eq!(d4.action, ArbiterAction::KeepCurrent);
+        assert_eq!(mem.consecutive_failures, 4);
+
+        // Tick 5 (t=1130, cooldown expired): finally switches to `n2`.
+        let d5 = decide_group_action(&group, &nodes, &snaps, None, &mut mem, 1130).unwrap();
+        assert_eq!(d5.action, ArbiterAction::SwitchNode);
+        assert_eq!(d5.target_node_id.as_deref(), Some("n2"));
+    }
+
+    #[test]
+    fn manual_mode_ignores_broken_hidden_formula_and_resets_legacy_circuit_open() {
+        let nodes = vec![test_node("n1", 1.0), test_node("n2", 1.0)];
+        let mut snaps = HashMap::new();
+        snaps.insert("n1".into(), test_snap("n1", true, 40.0, true));
+        snaps.insert("n2".into(), test_snap("n2", true, 15.0, true));
+
+        let mut manual = MultiGroup {
+            id: "grp-manual-broken-formula".to_string(),
+            name: "Manual-Broken-Formula".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: vec!["n1".into(), "n2".into()],
+            formula_expr: "(((broken_formula ??? ++".to_string(),
+            hard_gates: vec!["invalid === ???".to_string()],
+            trigger_rules: vec![TriggerRule {
+                expr: "bad_trigger(((".to_string(),
+                consecutive_failures: 1,
+                bypass_cooldown_on_disconnect: true,
+            }],
+            fallback_policy: FallbackPolicy::StrictCircuitBreak,
+            active_node_id: Some("n1".into()),
+            state: MultiGroupState::CircuitOpen,
+            ..Default::default()
+        };
+
+        let mut mem = ArbiterGroupMemory::default();
+        let d = decide_group_action(&manual, &nodes, &snaps, None, &mut mem, 1000)
+            .expect("manual mode must not fail on hidden invalid formula/gates/triggers");
+        assert_eq!(d.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d.target_node_id.as_deref(), Some("n1"));
+        assert_eq!(d.next_state, MultiGroupState::Healthy);
+        assert!(!d.should_close_old_connections);
+
+        // When active_node_id is None and legacy state is CircuitOpen, smoothly reset to Idle.
+        manual.active_node_id = None;
+        manual.state = MultiGroupState::CircuitOpen;
+        let d_empty = decide_group_action(&manual, &nodes, &snaps, None, &mut mem, 1060)
+            .expect("empty manual mode must also bypass invalid hidden formula");
+        assert_eq!(d_empty.action, ArbiterAction::KeepCurrent);
+        assert_eq!(d_empty.target_node_id, None);
+        assert_eq!(d_empty.next_state, MultiGroupState::Idle);
     }
 }

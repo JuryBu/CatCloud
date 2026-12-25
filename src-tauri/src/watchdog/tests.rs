@@ -2834,6 +2834,7 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
 
     let active = mk_direct("tw-05", "台湾 05", "sub-ys", "2xp.example.test");
     let tw06 = mk_direct("tw-06", "台湾 06", "sub-ys", "2xp.example.test");
+    let tw_diff_host = mk_direct("tw-diff-host", "台湾 异主机", "sub-ys", "alt-tw.example.test");
     let front_ok = mk_direct("front-ok", "前置-独立", "sub-front-ok", "front-ok.example.test");
 
     let home_fast = mk_chain("home-fast", "台湾真家宽", "sub-home-ok", "home-ok.example.test", "front-ok");
@@ -2860,6 +2861,7 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
     let nodes = vec![
         active.clone(),
         tw06,
+        tw_diff_host,
         front_ok,
         home_fast,
         hk_ip4_low,
@@ -2874,6 +2876,10 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
     let mut snaps = HashMap::new();
     snaps.insert("tw-05".into(), mk_snap("tw-05", Some(30.0), Some(120.0), Some(true), 0));
     snaps.insert("tw-06".into(), mk_snap("tw-06", Some(30.0), Some(120.0), Some(true), 0));
+    snaps.insert(
+        "tw-diff-host".into(),
+        mk_snap("tw-diff-host", Some(30.0), Some(120.0), Some(true), 0),
+    );
     snaps.insert("home-fast".into(), mk_snap("home-fast", Some(25.0), Some(100.0), Some(true), 0));
     snaps.insert("hk-ip4-low".into(), mk_snap("hk-ip4-low", Some(15.0), Some(50.0), Some(true), 0));
     snaps.insert("hk-ip3-low".into(), mk_snap("hk-ip3-low", Some(12.0), Some(40.0), Some(true), 0));
@@ -2891,14 +2897,15 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
 
     let mut scores = HashMap::new();
     scores.insert("tw-06".into(), 1029.1);
-    scores.insert("home-fast".into(), 850.0); // 82.6% >= 70%
-    scores.insert("hk-ip4-low".into(), 601.2); // 58.4% < 70%
-    scores.insert("hk-ip3-low".into(), 463.0); // 45.0% < 70%
+    scores.insert("tw-diff-host".into(), 960.0);
+    scores.insert("home-fast".into(), 850.0); // 88.5% >= 70% of 960
+    scores.insert("hk-ip4-low".into(), 601.2); // 62.6% < 70% of 960
+    scores.insert("hk-ip3-low".into(), 463.0); // 48.2% < 70% of 960
     scores.insert("chain-slow-up".into(), 880.0); // up=8.5 < 10.0
     scores.insert("chain-untested".into(), 870.0); // untested upload with tested non-chain peer
     scores.insert("chain-recent-instab".into(), 900.0); // recent_instability_count=1
     scores.insert("chain-4h-storm".into(), 890.0); // 3h in-memory storm within 4h window
-    scores.insert("nonchain-low".into(), 500.0); // 48.6% < 55%
+    scores.insert("nonchain-low".into(), 500.0); // 52.1% < 55% of 960
 
     let t0 = Instant::now();
     let mut pool = NodeHealthPool::new();
@@ -2926,6 +2933,7 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
 
     let ranked_bucketed = vec![
         ("tw-06".to_string(), 0u8),
+        ("tw-diff-host".to_string(), 0u8),
         ("chain-recent-instab".to_string(), 0u8),
         ("chain-4h-storm".to_string(), 0u8),
         ("chain-slow-up".to_string(), 0u8),
@@ -2941,9 +2949,14 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
         strikes_in_window: 2,
     };
 
-    // 1. Full ordering: `home-fast` diversifies first (penalty=0), followed by full-strength
-    //    same-host `tw-06` (penalty=2), followed by all demoted chains/low-score peers (penalty=3)
-    //    preserved for escape fallback.
+    // 1. Full ordering:
+    //    - `home-fast` diversifies first (tier 0)
+    //    - same-sub different-host `tw-diff-host` second (tier 1)
+    //    - healthy verified-independent soft-demoted peers (`chain-slow-up`, `hk-ip4-low`,
+    //      `nonchain-low`, `hk-ip3-low`) rank strictly AHEAD of confirmed same-fault-domain
+    //      `tw-06` (tier 2 vs tier 4) so fault escape never prefers the failing physical host
+    //    - genuinely unstable peers (`chain-recent-instab`, `chain-4h-storm`) stay strictly BEHIND
+    //      `tw-06` (tier 6 vs tier 4) and are preserved for escape fallback.
     let full = prioritize_with_topology_and_pool_and_scores(
         ranked_bucketed.clone(),
         &active,
@@ -2959,22 +2972,25 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
         now,
         Some(&scores),
     );
+    let pos = |id: &str| full.iter().position(|x| x == id).unwrap();
     assert_eq!(full[0], "home-fast");
-    assert_eq!(full[1], "tw-06");
-    for demoted in [
-        "hk-ip4-low",
-        "hk-ip3-low",
-        "chain-slow-up",
-        "chain-untested",
-        "chain-recent-instab",
-        "chain-4h-storm",
-        "nonchain-low",
-    ] {
+    assert_eq!(full[1], "tw-diff-host");
+    for soft_independent in ["chain-slow-up", "hk-ip4-low", "nonchain-low", "hk-ip3-low"] {
         assert!(
-            full[2..].contains(&demoted.to_string()),
-            "demoted candidate {demoted} must be kept behind tw-06 (not deleted), full={full:?}"
+            pos("tw-diff-host") < pos(soft_independent) && pos(soft_independent) < pos("tw-06"),
+            "healthy soft-demoted independent {soft_independent} must rank after tw-diff-host and before same-host tw-06, full={full:?}"
         );
     }
+    for hard_unstable in ["chain-recent-instab", "chain-4h-storm"] {
+        assert!(
+            pos("tw-06") < pos(hard_unstable),
+            "unstable {hard_unstable} must stay behind full-strength tw-06, full={full:?}"
+        );
+    }
+    assert!(
+        full.contains(&"chain-untested".to_string()),
+        "untested chain must remain preserved in fallback tail, full={full:?}"
+    );
 
     // 2. When the entire same-host cluster (and `home-fast`) is unavailable, demoted chains remain
     //    available as last-resort escape candidates (NEVER deleted).
@@ -2999,9 +3015,10 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
     assert_eq!(escape_only, vec!["hk-ip4-low", "hk-ip3-low"]);
 
     // 3. Trace attribution explains chain score / chain throughput / recent-instability / cross-sub
-    //    score demotions when `tw-06` wins the probe.
+    //    score demotions when non-same-host `tw-diff-host` provides the healthy benchmark and wins.
     let group_members: Vec<String> = vec![
         "tw-05",
+        "tw-diff-host",
         "tw-06",
         "hk-ip4-low",
         "chain-slow-up",
@@ -3042,9 +3059,9 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
         now,
         "tw-05",
         &HashSet::new(),
-        &[(("tw-06".into(), "台湾 06".into()), DualProbeHealth::FullHealthy(105))],
+        &[(("tw-diff-host".into(), "台湾 异主机".into()), DualProbeHealth::FullHealthy(105))],
         None,
-        Some("tw-06"),
+        Some("tw-diff-host"),
         Some(&trace_ctx),
     );
     let reason_of = |id: &str| traces.iter().find(|t| t.node_id == id).unwrap().reason.clone();
@@ -3694,8 +3711,9 @@ fn independent_fault_domain_floor_seat_rescues_demoted_chain_when_same_host_fill
         strikes_in_window: 2,
     };
 
-    // 1. All 6 slots filled by same-host peers -> keep seats 0..5 intact and reserve trailing seat
-    //    #6 for `chain-escape` so the independent fault domain is always probed this round.
+    // 1. Healthy verified-independent `chain-escape` (`upload_tier == 0`, soft-demoted only for
+    //    chain throughput/score) now directly ranks AHEAD of same-host `tw-01..=05` (tier 2 vs tier 4),
+    //    preventing fault escape from picking the failing physical host first.
     let top6 = prioritize_with_topology_and_pool_and_scores(
         ranked_with_escape.clone(),
         &active,
@@ -3713,6 +3731,34 @@ fn independent_fault_domain_floor_seat_rescues_demoted_chain_when_same_host_fill
     );
     assert_eq!(
         top6,
+        vec!["chain-escape", "tw-01", "tw-02", "tw-03", "tw-04", "tw-05"]
+    );
+
+    // 1b. When the only independent peer is untested (`upload_tier == 1` behind tested same-host
+    //     peers `upload_tier == 0`), the trailing emergency independent floor seat still rescues
+    //     it into seat #6 while keeping `chain-unknown` and `chain-dead-up` excluded.
+    let mut snaps_untested_escape = snaps.clone();
+    snaps_untested_escape.insert(
+        "chain-escape".into(),
+        mk_snap("chain-escape", None, None, None),
+    );
+    let top6_floor_rescued = prioritize_with_topology_and_pool_and_scores(
+        ranked_with_escape.clone(),
+        &active,
+        &nodes,
+        &snaps_untested_escape,
+        &[],
+        storm,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+    );
+    assert_eq!(
+        top6_floor_rescued,
         vec!["tw-01", "tw-02", "tw-03", "tw-04", "tw-05", "chain-escape"]
     );
 
@@ -5013,9 +5059,9 @@ fn overlapping_non_select_front_groups_share_fault_domain_and_floor_seat_rescues
     );
     assert_eq!(triad, vec!["direct-indep", "exit-dyn", "exit-b-1"]);
 
-    // 2. When all 6 shortlist slots are occupied by overlapping-group `exit-b-1..=6`, the trailing
-    //    emergency floor seat rescues verified independent `chain-indep-escape` into seat #6 while
-    //    refusing unverified `exit-dyn-demoted`.
+    // 2. Healthy verified-independent `chain-indep-escape` (`upload_tier == 0`, soft-demoted only
+    //    for chain throughput/score) now directly beats overlapping same-fault-domain `exit-b-1..=5`
+    //    at seat #0, while unverified `exit-dyn-demoted` stays strictly behind `exit-b-1..=5`.
     let mut with_escape = six_overlapping.clone();
     with_escape.push(("exit-dyn-demoted".into(), 0u8));
     with_escape.push(("chain-indep-escape".into(), 0u8));
@@ -5037,19 +5083,18 @@ fn overlapping_non_select_front_groups_share_fault_domain_and_floor_seat_rescues
     assert_eq!(
         rescued,
         vec![
+            "chain-indep-escape",
             "exit-b-1",
             "exit-b-2",
             "exit-b-3",
             "exit-b-4",
             "exit-b-5",
-            "chain-indep-escape",
         ]
     );
 
-    // 3. Even if seat #1 is occupied by an unverified dynamic-group candidate (`exit-dyn`,
-    //    `base_provider_penalty = 1`, `entry_domain_known = false`) plus 5 overlapping candidates,
-    //    the shortlist still contains ZERO verified-independent entries, so the trailing floor seat
-    //    still rescues `chain-indep-escape` into seat #6.
+    // 3. With unverified `exit-dyn` (`penalty = 1, tier = 1`) + verified-independent soft-demoted
+    //    `chain-indep-escape` (`penalty = 2, tier = 2`) + overlapping `exit-b-1..=5` (`tier = 4`),
+    //    `exit-dyn` ranks #1, `chain-indep-escape` ranks #2 ahead of same-fault-domain `exit-b-*`.
     let mut mixed_unverified_and_overlap = vec![("exit-dyn".into(), 0u8)];
     mixed_unverified_and_overlap.extend(six_overlapping[..5].iter().cloned());
     mixed_unverified_and_overlap.push(("chain-indep-escape".into(), 0u8));
@@ -5072,11 +5117,11 @@ fn overlapping_non_select_front_groups_share_fault_domain_and_floor_seat_rescues
         rescued_with_unverified,
         vec![
             "exit-dyn",
+            "chain-indep-escape",
             "exit-b-1",
             "exit-b-2",
             "exit-b-3",
             "exit-b-4",
-            "chain-indep-escape",
         ]
     );
 
@@ -5423,7 +5468,8 @@ fn persisted_instability_high_score_node_excluded_from_stratum_healthy_benchmark
     let instab_outlier = mk_direct("instab-outlier", "sub-out", "out.example.test");
     let tw_instab_tested = mk_direct("tw-instab-tested", "sub-ys", "2xp.example.test");
     let tw_untested_clean = mk_direct("tw-untested-clean", "sub-ys", "2xp.example.test");
-    let tw_fail_up = mk_direct("tw-fail-up", "sub-ys", "2xp.example.test");
+    // Part 3 tests `effective_best_score()` fallback using a non-same-fault-domain peer (`alt-fail`).
+    let tw_fail_up = mk_direct("tw-fail-up", "sub-ys", "alt-fail.example.test");
     let cross_low_fail_up = mk_direct("cross-low-fail-up", "sub-low", "low.example.test");
     let front_ok = mk_direct("front-ok", "sub-front", "front-ok.example.test");
     let chain_good = mk_chain("chain-good", "sub-home-1", "home1.example.test", "front-ok");
@@ -5757,6 +5803,7 @@ fn v0327_first_silent_drop_accelerated_trigger_covers_live_failure_probation_and
         new_conn_count: 2,
         correlated_new_conn_count: 2,
         strikes_in_window: 1,
+        long_window_strikes: 1,
         confirmed_for_failover: false,
         chain_front_dropped_count: 6,
         chain_front_prev_established: 6,
@@ -5933,4 +5980,972 @@ fn v0327_first_silent_drop_accelerated_trigger_covers_live_failure_probation_and
         true,
     )
     .is_none());
+}
+
+#[test]
+fn chronic_degradation_rescues_corroborated_slow_exit_and_enforces_graceful_strict_zero_reject() {
+    use crate::watchdog::policy::{
+        active_receipt_is_chronically_slow, candidate_passes_chronic_live_contrast,
+        evaluate_pre_switch_gate_for_trigger_with_strict,
+        resolve_chronic_degradation_override_trigger,
+        resolve_effective_watchdog_switch_close_policy,
+        trigger_allows_strict_circuit_break_reject,
+    };
+    use crate::watchdog::probes::DualProbeReceipt;
+
+    // 1. Reproduce TW06 chronic degradation (1320ms/1420ms both slow, EWMA 1100ms, +80.8% score lag).
+    let slow_receipt = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(1370),
+        primary_ms: Some(1320),
+        secondary_ms: Some(1420),
+    };
+    assert!(active_receipt_is_chronically_slow(slow_receipt, Some(1100.0)));
+
+    // Single-origin skew (100ms + 1900ms = 1000ms avg) MUST be rejected by per-origin guard.
+    let skewed_receipt = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(1000),
+        primary_ms: Some(100),
+        secondary_ms: Some(1900),
+    };
+    assert!(!active_receipt_is_chronically_slow(skewed_receipt, Some(1000.0)));
+
+    // Stable 400ms EU/US baseline MUST never qualify.
+    let eu_baseline = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(410),
+        primary_ms: Some(400),
+        secondary_ms: Some(420),
+    };
+    assert!(!active_receipt_is_chronically_slow(eu_baseline, Some(405.0)));
+
+    // Non-quiescent uplink (narrow-pipe upload / 45s tail) MUST veto trigger.
+    assert!(
+        resolve_chronic_degradation_override_trigger(
+            None,
+            &MultiGroupMode::StickyBest,
+            false,
+            true,
+            true,
+            false, // uplink NOT quiescent
+            slow_receipt,
+            Some(1100.0),
+            3,
+            true,
+            Some(161.94),
+            Some(292.84),
+            20.0,
+        )
+        .is_none()
+    );
+
+    // Without corroboration, round 2 holds and round 3 triggers; WITH corroboration, round 2 triggers.
+    assert!(
+        resolve_chronic_degradation_override_trigger(
+            None,
+            &MultiGroupMode::StickyBest,
+            false,
+            true,
+            true,
+            true,
+            slow_receipt,
+            Some(1100.0),
+            2,
+            false,
+            Some(161.94),
+            Some(292.84),
+            20.0,
+        )
+        .is_none()
+    );
+    let trigger = resolve_chronic_degradation_override_trigger(
+        None,
+        &MultiGroupMode::StickyBest,
+        false,
+        true,
+        true,
+        true,
+        slow_receipt,
+        Some(1100.0),
+        2,
+        true,
+        Some(161.94),
+        Some(292.84),
+        20.0,
+    )
+    .expect("corroborated chronic degradation with +80.8% score lag must trigger");
+    assert_eq!(
+        trigger,
+        WatchdogFailoverTrigger::ChronicDegradedHysteresis {
+            active_delay_ms: 1370,
+            degraded_rounds: 2,
+            score_gain_pct_x10: 808,
+        }
+    );
+
+    // Must ALWAYS preserve existing live connections even under ForceCloseOld.
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(trigger, &SwitchMode::ForceCloseOld, false),
+        (Some(false), true)
+    );
+    // Must NEVER trigger StrictCircuitBreak -> REJECT even when candidates are empty.
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, true));
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, false));
+    // Must strictly reject Inconclusive AccountGuard verification.
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger_with_strict(
+            trigger,
+            false,
+            &PreSwitchVerifyOutcome::Inconclusive {
+                reason: "probe_timeout".to_string()
+            },
+        ),
+        PreSwitchGateAction::RejectInconclusiveStrict
+    );
+
+    // Stage D live contrast: fast standby (65/75ms) passes; common-mode slow standby (1120/1180ms)
+    // or single-origin skewed standby (90/650ms) is rejected.
+    let fast_standby = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(70),
+        primary_ms: Some(65),
+        secondary_ms: Some(75),
+    };
+    assert_eq!(candidate_passes_chronic_live_contrast(1370, fast_standby), Some(70));
+
+    let common_mode_slow = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(1150),
+        primary_ms: Some(1120),
+        secondary_ms: Some(1180),
+    };
+    assert!(candidate_passes_chronic_live_contrast(1370, common_mode_slow).is_none());
+
+    let skewed_standby = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(370),
+        primary_ms: Some(90),
+        secondary_ms: Some(650),
+    };
+    assert!(candidate_passes_chronic_live_contrast(1370, skewed_standby).is_none());
+}
+
+#[test]
+fn storm_substorm_drip_counter_tracks_900s_drips_without_altering_storm_alerts() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    // 3 intermittent dial timeouts over 6 minutes: far below 6/10s & 8/180s storm thresholds,
+    // so SessionStormAlert MUST remain None while substorm corroboration counts all 3 drips.
+    for offset_secs in [0u64, 150, 320] {
+        let now = t0 + Duration::from_secs(offset_secs);
+        let (storm_alert, _, _) = tracker.observe_log_with_signals(
+            "warning",
+            "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:50000 --> daily-cloudcode-pa.googleapis.com:443 error: context deadline exceeded",
+            now,
+        );
+        assert!(storm_alert.is_none());
+    }
+    assert_eq!(
+        tracker.recent_substorm_error_count(
+            "台湾多选组",
+            Duration::from_secs(900),
+            t0 + Duration::from_secs(330),
+        ),
+        3
+    );
+    // Resetting after switch MUST clear substorm drips so new node starts clean.
+    tracker.reset_group_after_switch("台湾多选组", t0 + Duration::from_secs(331));
+    assert_eq!(
+        tracker.recent_substorm_error_count(
+            "台湾多选组",
+            Duration::from_secs(900),
+            t0 + Duration::from_secs(332),
+        ),
+        0
+    );
+}
+
+#[test]
+fn v0328_task1_manual_mode_cooldown_bypass_policy_and_single_mode_independent_watchdog() {
+    use super::policy::{
+        group_allows_disconnect_cooldown_bypass, group_required_consecutive_failures,
+        resolve_chronic_degradation_override_trigger,
+        resolve_effective_watchdog_cooldown_elapsed_with_policy,
+    };
+    use super::probes::DualProbeReceipt;
+    use super::runner::{partition_watchdog_groups_for_tick, watchdog_failover_env_allows_group};
+    use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
+    use catcloud_core::models::{AppConfig, DynamicFilterSpec, RouteTargetMode, TriggerRule};
+
+    // 1. `MultiGroupMode::Manual`:
+    //    - never enters `failover_groups` (routed to `readonly_groups`),
+    //    - never expands full node pool even with residual `dynamic_filter`,
+    //    - blocked from chronic degradation override.
+    let mut manual_group = MultiGroup {
+        id: "grp-manual".into(),
+        name: "手动固定".into(),
+        mode: MultiGroupMode::Manual,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        active_node_id: Some("n1".into()),
+        dynamic_filter: Some(DynamicFilterSpec {
+            region_codes: vec!["TW".into()],
+            ..Default::default()
+        }),
+        independent_routing: true,
+        ..Default::default()
+    };
+    let indep_auto = MultiGroup {
+        id: "grp-indep".into(),
+        name: "独立分流自动组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        active_node_id: Some("n1".into()),
+        independent_routing: true,
+        ..Default::default()
+    };
+    let non_indep_auto = MultiGroup {
+        id: "grp-normal".into(),
+        name: "普通组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        active_node_id: Some("n1".into()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let mk_node = |id: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mk_sum = |id: &str| NodeSummary {
+        id: id.into(),
+        sub_id: "sub-1".into(),
+        name: id.into(),
+        region_code: "TW".into(),
+        enabled: true,
+        protocol: "vless".into(),
+        server: format!("{id}.example.invalid"),
+        port: 443,
+        multiplier: 1.0,
+        is_443_native: true,
+        entry_is_cn: Some(false),
+        entry_direct_verified: false,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        affinity_relay_ids: Vec::new(),
+        chain_dialer: None,
+        legacy_dialer_proxy: None,
+        raw_ip_version: None,
+    };
+    let nodes = vec![mk_node("n1"), mk_node("n2"), mk_node("n3")];
+    let summaries = vec![mk_sum("n1"), mk_sum("n2"), mk_sum("n3")];
+    // Residual `dynamic_filter` + empty `member_node_ids` must NOT expand Manual group to full pool!
+    let mut manual_empty_members = manual_group.clone();
+    manual_empty_members.member_node_ids.clear();
+    assert!(
+        collect_enabled_group_member_ids(&manual_empty_members, &nodes).is_empty(),
+        "Manual mode must never expand full node pool when member_node_ids is empty"
+    );
+    assert_eq!(
+        collect_enabled_group_member_ids(&manual_group, &nodes),
+        vec!["n1".to_string(), "n2".to_string()]
+    );
+
+    let slow_receipt = DualProbeReceipt {
+        health: DualProbeHealth::FullHealthy(1400),
+        primary_ms: Some(1350),
+        secondary_ms: Some(1450),
+    };
+    assert!(
+        resolve_chronic_degradation_override_trigger(
+            None,
+            &MultiGroupMode::Manual,
+            false,
+            true,
+            true,
+            true,
+            slow_receipt,
+            Some(1200.0),
+            3,
+            true,
+            Some(100.0),
+            Some(400.0),
+            20.0,
+        )
+        .is_none()
+    );
+
+    // 2. `RouteTargetMode::Single` keeps independent_routing non-Manual groups in `failover_groups`,
+    //    strictly keeps `primary_gid == None`, and excludes non-independent groups.
+    let mut cfg_single = AppConfig::default();
+    cfg_single.route_mode = RouteTargetMode::Single;
+    cfg_single.active_group_id = Some("grp-normal".into());
+    let topo = CompiledRoutingTopology::default();
+    let (primary_gid, failover_groups, readonly_groups) = partition_watchdog_groups_for_tick(
+        &cfg_single,
+        &[
+            manual_group.clone(),
+            indep_auto.clone(),
+            non_indep_auto.clone(),
+        ],
+        &summaries,
+        &topo,
+    );
+    assert!(primary_gid.is_none(), "Single mode MUST keep primary_gid == None");
+    assert_eq!(
+        failover_groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        vec!["grp-indep"]
+    );
+    assert_eq!(
+        readonly_groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        vec!["grp-manual"]
+    );
+    assert!(watchdog_failover_env_allows_group(
+        RouteTargetMode::Single,
+        &indep_auto,
+        false
+    ));
+    assert!(!watchdog_failover_env_allows_group(
+        RouteTargetMode::Single,
+        &non_indep_auto,
+        false
+    ));
+    assert!(watchdog_failover_env_allows_group(
+        RouteTargetMode::Single,
+        &non_indep_auto,
+        true
+    ));
+
+    // 3. `bypass_cooldown_on_disconnect == false` & `consecutive_failures` policy:
+    //    - Empty `trigger_rules` preserves legacy defaults (`allow_bypass = true`, fallback = 2).
+    //    - Explicit `bypass_cooldown_on_disconnect = false` strictly blocks emergency cooldown bypass.
+    let mut g_rules = indep_auto.clone();
+    assert!(group_allows_disconnect_cooldown_bypass(&g_rules));
+    assert_eq!(group_required_consecutive_failures(&g_rules, 2), 2);
+
+    g_rules.trigger_rules = vec![TriggerRule {
+        expr: "ok == false".into(),
+        consecutive_failures: 3,
+        bypass_cooldown_on_disconnect: false,
+    }];
+    assert!(!group_allows_disconnect_cooldown_bypass(&g_rules));
+    assert_eq!(group_required_consecutive_failures(&g_rules, 2), 3);
+
+    g_rules.trigger_rules.push(TriggerRule {
+        expr: "latency_ms > 2000".into(),
+        consecutive_failures: 1,
+        bypass_cooldown_on_disconnect: false,
+    });
+    assert_eq!(group_required_consecutive_failures(&g_rules, 2), 1);
+
+    // When `allow_disconnect_bypass == false` and `!cooldown_elapsed`, emergency TotalFailure /
+    // silent drop / storm / bad-backup escape MUST NOT bypass cooldown!
+    let now_cd = Instant::now();
+    let (eff_false, escaped_false) = resolve_effective_watchdog_cooldown_elapsed_with_policy(
+        false,
+        false,
+        Some(Duration::from_secs(60)),
+        DualProbeHealth::TotalFailure,
+        true,
+        true,
+        0,
+        None,
+        now_cd,
+        false,
+    );
+    assert_eq!((eff_false, escaped_false), (false, false));
+
+    // Contrast: with `allow_disconnect_bypass == true`, emergency TotalFailure still bypasses.
+    let (eff_true, escaped_true) = resolve_effective_watchdog_cooldown_elapsed_with_policy(
+        false,
+        false,
+        Some(Duration::from_secs(60)),
+        DualProbeHealth::TotalFailure,
+        true,
+        true,
+        0,
+        None,
+        now_cd,
+        true,
+    );
+    assert!(eff_true && escaped_true);
+    manual_group.trigger_rules = vec![TriggerRule {
+        expr: "ok == false".into(),
+        consecutive_failures: 2,
+        bypass_cooldown_on_disconnect: true,
+    }];
+    assert!(group_allows_disconnect_cooldown_bypass(&manual_group));
+}
+
+#[test]
+fn v0328_task2_benchmark_excludes_same_domain_and_departed_and_blocks_8m_ping_pong() {
+    use super::policy::prioritize_with_topology_and_pool_and_scores_and_departures;
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+
+    let mk_direct = |id: &str, sub: &str, host: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "trojan".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        multiplier: 1.0,
+        preaccel_eligible: true,
+        ..Default::default()
+    };
+    let mk_snap = |id: &str, up: f64, down: f64| {
+        let mut s = ProbeSnapshot {
+            node_id: id.into(),
+            ok: true,
+            latency_ms: Some(90.0),
+            google_clean: Some(true),
+            up_mbps: Some(up),
+            down_mbps: Some(down),
+            ..Default::default()
+        };
+        s.per_probe_ok.insert("builtin_upload".into(), true);
+        s
+    };
+
+    // Reproduce 12-24/25 double-host incident:
+    // - Active fails on `2xp.fireduocc.com`.
+    // - Same-host peer `tw-same-host` (score 1200) and 8m-recently-departed `hk-ip4` (score 1150)
+    //   MUST NOT inflate `best_healthy_score` to crush healthy independent `jp-indep` (score 520).
+    // - Even if `jp-indep` were soft-demoted against a higher-score same-sub-diff-host peer,
+    //   `jp-indep` (tier 2) still ranks strictly AHEAD of 8m-departed `hk-ip4` (tier 3) and
+    //   same-host `tw-same-host` (tier 4)!
+    let active = mk_direct("tw-07", "sub-ys", "2xp.fireduocc.com");
+    let tw_same = mk_direct("tw-same-host", "sub-ys", "2xp.fireduocc.com");
+    let hk_ip4 = mk_direct("hk-ip4", "sub-hk", "hk4.example.invalid");
+    let jp_indep = mk_direct("jp-indep", "sub-jp", "jp1.example.invalid");
+    let nodes = vec![active.clone(), tw_same, hk_ip4, jp_indep];
+    let mut snaps = HashMap::new();
+    let mut topology = CompiledRoutingTopology::default();
+    for n in &nodes {
+        snaps.insert(n.id.clone(), mk_snap(&n.id, 20.0, 80.0));
+        topology
+            .bindings
+            .insert(n.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+    }
+    let scores = HashMap::from([
+        ("tw-same-host".to_string(), 1200.0),
+        ("hk-ip4".to_string(), 1150.0),
+        ("jp-indep".to_string(), 520.0),
+    ]);
+    let departures = HashSet::from(["hk-ip4".to_string()]);
+    let trigger = WatchdogFailoverTrigger::SilentDropStorm {
+        dropped_count: 6,
+        prev_established: 6,
+        distinct_procs: 2,
+        strikes_in_window: 1,
+    };
+
+    let ordered = prioritize_with_topology_and_pool_and_scores_and_departures(
+        vec![
+            ("tw-same-host".into(), 0u8),
+            ("hk-ip4".into(), 0u8),
+            ("jp-indep".into(), 0u8),
+        ],
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        trigger,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+        Some(&departures),
+    );
+    assert_eq!(
+        ordered,
+        vec!["jp-indep", "tw-same-host", "hk-ip4"],
+        "healthy independent jp-indep must NOT be crushed by same-host or 8m-departed high scores, and 8m-departed hk-ip4 yields behind un-departed peers"
+    );
+
+    // P1-5: An 8m-recently-departed node with historical `upload_tier = 0` MUST strictly rank
+    // AFTER a healthy un-departed standby even when that standby has `upload_tier = 1` (e.g.
+    // untested upload), eliminating 8m ping-pong bounce-backs; meanwhile when ALL candidates are
+    // recently departed, ordering gracefully falls back by `upload_tier` / `provider_and_departure_tier`.
+    let mut snaps_tier1 = snaps.clone();
+    if let Some(s) = snaps_tier1.get_mut("jp-indep") {
+        s.up_mbps = None;
+        s.per_probe_ok.remove("builtin_upload");
+    }
+    let ordered_tier1 = prioritize_with_topology_and_pool_and_scores_and_departures(
+        vec![("hk-ip4".into(), 0u8), ("jp-indep".into(), 0u8)],
+        &active,
+        &nodes,
+        &snaps_tier1,
+        &[],
+        trigger,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+        Some(&departures),
+    );
+    assert_eq!(
+        ordered_tier1,
+        vec!["jp-indep", "hk-ip4"],
+        "healthy un-departed upload_tier=1 jp-indep must strictly beat 8m-departed upload_tier=0 hk-ip4"
+    );
+
+    // Slow/untested un-departed independent node still does NOT jump ahead of an un-departed
+    // healthy fast peer on provider label alone (`provider_penalty` stays after `upload_tier`).
+    let ordered_un_departed_tiers = prioritize_with_topology_and_pool_and_scores_and_departures(
+        vec![("jp-indep".into(), 0u8), ("tw-same-host".into(), 0u8)],
+        &active,
+        &nodes,
+        &snaps_tier1,
+        &[],
+        trigger,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+        None,
+    );
+    assert_eq!(
+        ordered_un_departed_tiers,
+        vec!["tw-same-host", "jp-indep"],
+        "untested upload_tier=1 peer must not jump ahead of un-departed fast upload_tier=0 peer"
+    );
+
+    // All-departed fallback: no deadlock, independent hk-ip4 beats same-host tw-same-host.
+    let all_departed = HashSet::from([
+        "hk-ip4".to_string(),
+        "tw-same-host".to_string(),
+        "jp-indep".to_string(),
+    ]);
+    let ordered_all_dep = prioritize_with_topology_and_pool_and_scores_and_departures(
+        vec![
+            ("tw-same-host".into(), 0u8),
+            ("hk-ip4".into(), 0u8),
+            ("jp-indep".into(), 0u8),
+        ],
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        trigger,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+        Some(&all_departed),
+    );
+    assert_eq!(
+        ordered_all_dep.last().map(String::as_str),
+        Some("tw-same-host"),
+        "when all peers are recently departed, independent peers still beat same-host fallback"
+    );
+}
+
+#[test]
+fn v0328_task3_fast_clean_standby_rejects_same_physical_host_shared_front_and_recent_departures() {
+    use super::policy::has_verified_fast_clean_standby_with_topology;
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use catcloud_core::models::ChainDialerTarget;
+
+    let now_utc = chrono::Utc::now();
+    let fresh_ts = (now_utc - chrono::Duration::minutes(2)).to_rfc3339();
+    let mk_direct = |id: &str, sub: &str, host: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "trojan".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+    let mk_chain = |id: &str, sub: &str, host: &str, front_id: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "socks5".into(),
+        server: host.into(),
+        port: 1080,
+        enabled: true,
+        chain_dialer: Some(ChainDialerTarget::Node {
+            node_id: front_id.into(),
+        }),
+        ..Default::default()
+    };
+    let mk_fast_snap = |id: &str| {
+        let mut s = ProbeSnapshot {
+            node_id: id.into(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(80.0),
+            google_clean: Some(true),
+            up_mbps: Some(25.0),
+            down_mbps: Some(100.0),
+            ..Default::default()
+        };
+        s.per_probe_ok.insert("builtin_google_cn".into(), true);
+        s.per_probe_ok.insert("builtin_upload".into(), true);
+        s.per_probe_ok.insert("builtin_download".into(), true);
+        s.per_probe_tested_at
+            .insert("builtin_google_cn".into(), fresh_ts.clone());
+        s.per_probe_tested_at
+            .insert("builtin_upload".into(), fresh_ts.clone());
+        s.per_probe_tested_at
+            .insert("builtin_download".into(), fresh_ts.clone());
+        s
+    };
+
+    // Active `tw-07` on `2xp.fireduocc.com`, clone `tw-07-copy` on DIFFERENT sub yet SAME physical host!
+    let active = mk_direct("tw-07", "sub-a", "2xp.fireduocc.com");
+    let same_host_clone = mk_direct("tw-07-copy", "sub-b", " 2XP.FIREDUOCC.COM ");
+    let indep_departed = mk_direct("hk-departed", "sub-c", "hk4.example.invalid");
+    let indep_clean = mk_direct("jp-clean", "sub-d", "jp1.example.invalid");
+    let front_shared = mk_direct("front-shared", "sub-f", "shared-front.example.invalid");
+    let chain_active = mk_chain("chain-a", "sub-c1", "land-a.example.invalid", "front-shared");
+    let chain_same_front = mk_chain("chain-b", "sub-c2", "land-b.example.invalid", "front-shared");
+
+    let all_nodes = vec![
+        active.clone(),
+        same_host_clone.clone(),
+        indep_departed.clone(),
+        indep_clean.clone(),
+        front_shared.clone(),
+        chain_active.clone(),
+        chain_same_front.clone(),
+    ];
+    let mut snaps = HashMap::new();
+    let mut topo = CompiledRoutingTopology::default();
+    for n in &all_nodes {
+        snaps.insert(n.id.clone(), mk_fast_snap(&n.id));
+        let binding = if n.chain_dialer.is_some() {
+            CompiledDialerBinding::ChainNode {
+                node_id: "front-shared".into(),
+                proxy_name: "front-shared".into(),
+            }
+        } else {
+            CompiledDialerBinding::GlobalPreAccel
+        };
+        topo.bindings.insert(n.id.clone(), binding);
+    }
+
+    let mk_group = |members: &[&str], active_id: &str| MultiGroup {
+        id: "grp-standby".into(),
+        name: "台湾多选组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: members.iter().map(|s| (*s).to_string()).collect(),
+        active_node_id: Some(active_id.to_string()),
+        ..Default::default()
+    };
+
+    let pool = NodeHealthPool::new();
+    let empty_cd = HashSet::new();
+    let recent_dep = HashSet::from(["hk-departed".to_string()]);
+    let protected = vec!["google_clean".to_string()];
+    let now_inst = Instant::now();
+
+    // 1. Same physical host clone across different subscription -> MUST return false!
+    let grp_clone = mk_group(&["tw-07", "tw-07-copy"], "tw-07");
+    assert!(!has_verified_fast_clean_standby_with_topology(
+        &grp_clone,
+        &active.id,
+        &[active.clone(), same_host_clone.clone()],
+        &all_nodes,
+        &snaps,
+        &protected,
+        60,
+        &empty_cd,
+        Some(&recent_dep),
+        &pool,
+        &topo,
+        &[],
+        now_inst,
+        now_utc,
+    ));
+
+    // 2. Only standby is in 10m `recent_failover_departures` -> MUST return false!
+    let grp_dep = mk_group(&["tw-07", "hk-departed"], "tw-07");
+    assert!(!has_verified_fast_clean_standby_with_topology(
+        &grp_dep,
+        &active.id,
+        &[active.clone(), indep_departed.clone()],
+        &all_nodes,
+        &snaps,
+        &protected,
+        60,
+        &empty_cd,
+        Some(&recent_dep),
+        &pool,
+        &topo,
+        &[],
+        now_inst,
+        now_utc,
+    ));
+
+    // 3. Chain landing peers sharing physical entry `front-shared` -> MUST return false!
+    let grp_chain = mk_group(&["chain-a", "chain-b"], "chain-a");
+    assert!(!has_verified_fast_clean_standby_with_topology(
+        &grp_chain,
+        &chain_active.id,
+        &[chain_active.clone(), chain_same_front.clone()],
+        &all_nodes,
+        &snaps,
+        &protected,
+        60,
+        &empty_cd,
+        None,
+        &pool,
+        &topo,
+        &[],
+        now_inst,
+        now_utc,
+    ));
+
+    // 4. True independent fast clean standby `jp-clean` -> MUST return true!
+    let grp_indep = mk_group(&["tw-07", "tw-07-copy", "hk-departed", "jp-clean"], "tw-07");
+    let active_id = active.id.clone();
+    assert!(has_verified_fast_clean_standby_with_topology(
+        &grp_indep,
+        &active_id,
+        &[active.clone(), same_host_clone, indep_departed, indep_clean.clone()],
+        &all_nodes,
+        &snaps,
+        &protected,
+        60,
+        &empty_cd,
+        Some(&recent_dep),
+        &pool,
+        &topo,
+        &[],
+        now_inst,
+        now_utc,
+    ));
+
+    // 5. P2-3: Unknown fault domains (missing active node in `all_nodes`, unknown active host,
+    //    or unknown candidate entry host / unresolved chain front) MUST NOT pass as verified
+    //    independent fast-clean standbys.
+    assert!(
+        !has_verified_fast_clean_standby_with_topology(
+            &grp_indep,
+            "missing-active-node",
+            &[indep_clean.clone()],
+            &[indep_clean.clone()],
+            &snaps,
+            &protected,
+            60,
+            &empty_cd,
+            None,
+            &pool,
+            &topo,
+            &[],
+            now_inst,
+            now_utc,
+        ),
+        "missing active_node in all_nodes must fail closed (never skip fault-domain check)"
+    );
+
+    let unknown_cand = mk_direct("sg-unknown", "sub-sg", "");
+    let mut snaps_unknown = snaps.clone();
+    snaps_unknown.insert("sg-unknown".into(), mk_fast_snap("sg-unknown"));
+    let grp_unknown_cand = mk_group(&["tw-07", "sg-unknown"], "tw-07");
+    let mut topo_unknown = topo.clone();
+    topo_unknown
+        .bindings
+        .insert("sg-unknown".into(), CompiledDialerBinding::GlobalPreAccel);
+    assert!(
+        !has_verified_fast_clean_standby_with_topology(
+            &grp_unknown_cand,
+            &active_id,
+            &[active.clone(), unknown_cand.clone()],
+            &[active.clone(), unknown_cand],
+            &snaps_unknown,
+            &protected,
+            60,
+            &empty_cd,
+            None,
+            &pool,
+            &topo_unknown,
+            &[],
+            now_inst,
+            now_utc,
+        ),
+        "candidate with unknown physical entry domain must fail closed"
+    );
+
+    let unknown_active = mk_direct("tw-unknown", "sub-a", "");
+    let grp_unknown_active = mk_group(&["tw-unknown", "jp-clean"], "tw-unknown");
+    topo_unknown
+        .bindings
+        .insert("tw-unknown".into(), CompiledDialerBinding::GlobalPreAccel);
+    assert!(
+        !has_verified_fast_clean_standby_with_topology(
+            &grp_unknown_active,
+            "tw-unknown",
+            &[unknown_active.clone(), indep_clean.clone()],
+            &[unknown_active, indep_clean],
+            &snaps,
+            &protected,
+            60,
+            &empty_cd,
+            None,
+            &pool,
+            &topo_unknown,
+            &[],
+            now_inst,
+            now_utc,
+        ),
+        "active node with unknown physical entry domain must fail closed"
+    );
+}
+
+#[test]
+fn v0328_task4_storm_75m_long_window_triggers_on_third_19m_spaced_wave_while_preserving_15m_guard() {
+    use super::policy::evaluate_storm_assisted_tick_with_context;
+
+    let t0 = Instant::now();
+    let mk_alert = |at: Instant| SessionStormAlert {
+        group_name: "台湾多选组".to_string(),
+        burst_count: 8,
+        window_secs: 10,
+        triggered_at: at,
+        severe_session_create: false,
+    };
+    let mut strikes: VecDeque<Instant> = VecDeque::new();
+    let mut consec_fail = 0u32;
+    let mut consec_deg = 0u32;
+
+    // Wave 1 (0m): 1/2 short, 1/3 long -> HoldStormFirstStrike.
+    let a1 = mk_alert(t0);
+    let d1 = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&a1),
+        &mut consec_fail,
+        &mut consec_deg,
+        2,
+        true,
+        false,
+        &mut strikes,
+        t0,
+    );
+    assert_eq!(
+        d1,
+        WatchdogTickDecision::HoldStormFirstStrike {
+            burst_count: 8,
+            window_secs: 10,
+            strikes: 1,
+        }
+    );
+    assert_eq!(strikes.len(), 1);
+
+    // Wave 2 (+19m > 15m): 1/2 short, 2/3 long -> MUST still HoldStormFirstStrike (15m guard preserved!).
+    let t2 = t0 + Duration::from_secs(19 * 60);
+    let a2 = mk_alert(t2);
+    let d2 = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&a2),
+        &mut consec_fail,
+        &mut consec_deg,
+        2,
+        true,
+        false,
+        &mut strikes,
+        t2,
+    );
+    assert_eq!(
+        d2,
+        WatchdogTickDecision::HoldStormFirstStrike {
+            burst_count: 8,
+            window_secs: 10,
+            strikes: 1,
+        }
+    );
+    assert_eq!(strikes.len(), 2);
+
+    // Wave 3 (+38m <= 75m): 1/2 short, 3/3 long -> Trigger(RepeatedSessionStorm { strikes_in_window: 3 })!
+    let t3 = t0 + Duration::from_secs(38 * 60);
+    let a3 = mk_alert(t3);
+    let d3 = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&a3),
+        &mut consec_fail,
+        &mut consec_deg,
+        2,
+        true,
+        false,
+        &mut strikes,
+        t3,
+    );
+    assert_eq!(
+        d3,
+        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 8,
+            window_secs: 10,
+            strikes_in_window: 3,
+        })
+    );
+
+    // Separate timeline where wave 1 expires (>75m) before wave 3 arrives (0m -> 40m -> 78m): still holds!
+    let mut exp_strikes: VecDeque<Instant> = VecDeque::new();
+    let mut exp_fail = 0u32;
+    let mut exp_deg = 0u32;
+    let ea1 = mk_alert(t0);
+    let _ = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&ea1),
+        &mut exp_fail,
+        &mut exp_deg,
+        2,
+        true,
+        false,
+        &mut exp_strikes,
+        t0,
+    );
+    let te2 = t0 + Duration::from_secs(40 * 60);
+    let ea2 = mk_alert(te2);
+    let _ = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&ea2),
+        &mut exp_fail,
+        &mut exp_deg,
+        2,
+        true,
+        false,
+        &mut exp_strikes,
+        te2,
+    );
+    let te3 = t0 + Duration::from_secs(78 * 60);
+    let ea3 = mk_alert(te3);
+    let d_exp = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(95),
+        Some(&ea3),
+        &mut exp_fail,
+        &mut exp_deg,
+        2,
+        true,
+        false,
+        &mut exp_strikes,
+        te3,
+    );
+    assert_eq!(
+        d_exp,
+        WatchdogTickDecision::HoldStormFirstStrike {
+            burst_count: 8,
+            window_secs: 10,
+            strikes: 1,
+        }
+    );
+    assert_eq!(exp_strikes.len(), 2);
 }

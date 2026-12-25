@@ -3,21 +3,33 @@ import {
   type CoreRuntimeInfo,
   type GlobalPreAccelStatus,
   type PendingUpdatePromptDto,
+  type ProbeSnapshot,
   type SiteCheckItem,
   catcloudApi,
   formatErrorMessage,
   hasPreviewUpdateModalFlag,
   isTauriEnv,
+  normalizeAccountGuardStatus,
+  normalizeCoreRuntimeInfo,
 } from "../api/tauri";
 import {
   normalizePreAccelInstallState,
   normalizePreAccelVerifyState,
 } from "../utils/preaccelStatus";
+import { mergeProbeSnapshotSafe } from "../utils/probeSnapshotMerge";
+import { formatNodeDisplayName } from "../utils/regions";
+import { formatGroupDisplayName } from "../utils/releaseUrl";
 import {
   canTriggerAutoTrafficBackfill,
   isTrafficTailStaleOnFocus,
 } from "../utils/trafficGap";
-import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "./core";
+import {
+  type StoreCore,
+  alignConfigWithRuntimeTun,
+  hasPrimaryRouteIdentityChanged,
+  mergeGroupsPreservingLocalEdits,
+  mergeIncomingAppConfig,
+} from "./core";
 import { createProbeProgressBatcher } from "./probeBatcher";
 import {
   UI_PREFS_STORAGE_KEY,
@@ -35,6 +47,76 @@ import {
 } from "./themeWallpaper";
 import { TRAFFIC_HISTORY_CAPACITY } from "./trafficRingBuffer";
 import { type NavRouteId, buildPendingExitIp } from "./types";
+
+function getProbeSnapshotFreshnessMs(snap: ProbeSnapshot | undefined): number {
+  if (!snap) return 0;
+  let best = 0;
+  const tested = Date.parse(snap.tested_at ?? "");
+  if (Number.isFinite(tested) && tested > best) {
+    best = tested;
+  }
+  if (snap.per_probe_tested_at) {
+    for (const ts of Object.values(snap.per_probe_tested_at)) {
+      const parsed = Date.parse(ts ?? "");
+      if (Number.isFinite(parsed) && parsed > best) {
+        best = parsed;
+      }
+    }
+  }
+  return best;
+}
+
+function filterProbeMapByValidNodes(
+  map: Record<string, ProbeSnapshot>,
+  validNodeIds: ReadonlySet<string> | null
+): Record<string, ProbeSnapshot> {
+  if (!validNodeIds) return map;
+  const filtered: Record<string, ProbeSnapshot> = {};
+  for (const [nodeId, snap] of Object.entries(map)) {
+    if (validNodeIds.has(nodeId)) {
+      filtered[nodeId] = snap;
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Safely reconcile an incoming probe snapshot table against newer in-memory snapshots
+ * (e.g. from concurrent `probe-progress` events) without rolling back fresher results
+ * or resurrecting nodes deleted in the authoritative node list.
+ */
+function mergeProbeSnapshotMapSafely(
+  prevMap: Record<string, ProbeSnapshot>,
+  incomingMap: Record<string, ProbeSnapshot>,
+  validNodeIds: ReadonlySet<string> | null,
+  latencyProbeIds: ReadonlySet<string>
+): Record<string, ProbeSnapshot> {
+  const next: Record<string, ProbeSnapshot> = {};
+  const allKeys = new Set<string>([
+    ...Object.keys(prevMap),
+    ...Object.keys(incomingMap),
+  ]);
+  for (const nodeId of allKeys) {
+    if (validNodeIds && !validNodeIds.has(nodeId)) {
+      continue;
+    }
+    const prevSnap = prevMap[nodeId];
+    const incSnap = incomingMap[nodeId];
+    if (prevSnap && incSnap) {
+      const prevTs = getProbeSnapshotFreshnessMs(prevSnap);
+      const incTs = getProbeSnapshotFreshnessMs(incSnap);
+      next[nodeId] =
+        prevTs >= incTs
+          ? mergeProbeSnapshotSafe(incSnap, prevSnap, { latencyProbeIds })
+          : mergeProbeSnapshotSafe(prevSnap, incSnap, { latencyProbeIds });
+    } else if (prevSnap) {
+      next[nodeId] = prevSnap;
+    } else if (incSnap) {
+      next[nodeId] = incSnap;
+    }
+  }
+  return next;
+}
 
 export interface BootstrapDeps {
   setNav: (nav: NavRouteId) => void;
@@ -65,6 +147,9 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let disposeNavigate: (() => void) | null = null;
 
   let groupsRefreshDebounceTimer: number | null = null;
+  let groupsConflictReconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  let groupsConflictRetryCount = 0;
+  const MAX_GROUPS_CONFLICT_RETRIES = 2;
   let relaysRefreshDebounceTimer: number | null = null;
   let nodesRefreshDebounceTimer: number | null = null;
   let subscriptionsRefreshDebounceTimer: number | null = null;
@@ -72,6 +157,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let relaysRefreshSeq = 0;
   let nodesRefreshSeq = 0;
   let subscriptionsRefreshSeq = 0;
+  let strategySwitchRefreshSeq = 0;
   let themeClockTimer: number | null = null;
   let trafficBackfillInFlight = false;
   let lastAutoTrafficBackfillAt = 0;
@@ -80,18 +166,66 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
 
   const probeBatcher = createProbeProgressBatcher(core);
 
-  function scheduleGroupsRefresh(): void {
-    if (typeof window === "undefined") {
-      const mySeq = ++groupsRefreshSeq;
-      void catcloudApi
-        .listGroups()
-        .then((latestGroups) => {
-          if (!core.isBootStarted() || mySeq !== groupsRefreshSeq) return;
+  function clearGroupsConflictReconcileTimer(): void {
+    if (groupsConflictReconcileTimer !== null) {
+      clearTimeout(groupsConflictReconcileTimer);
+      groupsConflictReconcileTimer = null;
+    }
+  }
+
+  function runGroupsRefreshNow(): void {
+    clearGroupsConflictReconcileTimer();
+    const mySeq = ++groupsRefreshSeq;
+    const startGroupsVer = core.getDomainVersion("groups");
+    const baselineGroups = core.getState().groups;
+    void catcloudApi
+      .listGroups()
+      .then((latestGroups) => {
+        if (!core.isBootStarted() || mySeq !== groupsRefreshSeq) {
+          return;
+        }
+        if (core.getDomainVersion("groups") === startGroupsVer) {
+          groupsConflictRetryCount = 0;
           core.setState((prev) => ({ ...prev, groups: latestGroups }));
-        })
-        .catch(() => {
-          /* ignore transient cross-window group refresh error */
+          return;
+        }
+
+        // Version conflict: preserve locally edited/created/deleted groups while immediately
+        // merging unrelated groups updated in another window, then schedule a bounded follow-up
+        // full readback once local edits settle.
+        let hadLocalConflict = false;
+        core.setState((prev) => {
+          const reconciled = mergeGroupsPreservingLocalEdits(
+            baselineGroups,
+            prev.groups,
+            latestGroups
+          );
+          hadLocalConflict = reconciled.hadLocalConflict;
+          return { ...prev, groups: reconciled.merged };
         });
+
+        if (hadLocalConflict && groupsConflictRetryCount < MAX_GROUPS_CONFLICT_RETRIES) {
+          groupsConflictRetryCount += 1;
+          clearGroupsConflictReconcileTimer();
+          groupsConflictReconcileTimer = setTimeout(() => {
+            groupsConflictReconcileTimer = null;
+            if (!core.isBootStarted()) return;
+            runGroupsRefreshNow();
+          }, 180);
+        } else if (!hadLocalConflict) {
+          groupsConflictRetryCount = 0;
+        }
+      })
+      .catch(() => {
+        /* ignore transient cross-window group refresh error */
+      });
+  }
+
+  function scheduleGroupsRefresh(): void {
+    groupsConflictRetryCount = 0;
+    clearGroupsConflictReconcileTimer();
+    if (typeof window === "undefined") {
+      runGroupsRefreshNow();
       return;
     }
     if (groupsRefreshDebounceTimer !== null) {
@@ -99,16 +233,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     }
     groupsRefreshDebounceTimer = window.setTimeout(() => {
       groupsRefreshDebounceTimer = null;
-      const mySeq = ++groupsRefreshSeq;
-      void catcloudApi
-        .listGroups()
-        .then((latestGroups) => {
-          if (!core.isBootStarted() || mySeq !== groupsRefreshSeq) return;
-          core.setState((prev) => ({ ...prev, groups: latestGroups }));
-        })
-        .catch(() => {
-          /* ignore transient cross-window group refresh error */
-        });
+      runGroupsRefreshNow();
     }, 100);
   }
 
@@ -146,6 +271,8 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
 
   function runNodesRefreshNow(): void {
     const mySeq = ++nodesRefreshSeq;
+    const startSubsVer = core.getDomainVersion("subscriptions");
+    const startProbesVer = core.getDomainVersion("probes");
     void Promise.allSettled([
       catcloudApi.listNodes(),
       catcloudApi.listSubscriptions(),
@@ -153,12 +280,39 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       deps.refreshRuntime(),
     ]).then(([nodesRes, subsRes, probesRes]) => {
       if (!core.isBootStarted() || mySeq !== nodesRefreshSeq) return;
-      core.setState((prev) => ({
-        ...prev,
-        nodes: nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes,
-        subscriptions: subsRes.status === "fulfilled" ? subsRes.value : prev.subscriptions,
-        probes: probesRes.status === "fulfilled" ? probesRes.value : prev.probes,
-      }));
+      const subsUnchanged = core.getDomainVersion("subscriptions") === startSubsVer;
+      const probesUnchanged = core.getDomainVersion("probes") === startProbesVer;
+      const knownLatencyIds = core.getKnownLatencyProbeIds();
+      core.setState((prev) => {
+        const nextNodes = nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes;
+        const validNodeIds =
+          nodesRes.status === "fulfilled"
+            ? new Set(nextNodes.map((n) => n.id))
+            : null;
+        const nextSubs =
+          subsRes.status === "fulfilled" && subsUnchanged
+            ? subsRes.value
+            : prev.subscriptions;
+        let nextProbes = prev.probes;
+        if (probesRes.status === "fulfilled") {
+          nextProbes = probesUnchanged
+            ? filterProbeMapByValidNodes(probesRes.value, validNodeIds)
+            : mergeProbeSnapshotMapSafely(
+                prev.probes,
+                probesRes.value,
+                validNodeIds,
+                knownLatencyIds
+              );
+        } else if (validNodeIds) {
+          nextProbes = filterProbeMapByValidNodes(prev.probes, validNodeIds);
+        }
+        return {
+          ...prev,
+          nodes: nextNodes,
+          subscriptions: nextSubs,
+          probes: nextProbes,
+        };
+      });
     });
   }
 
@@ -179,10 +333,17 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   function scheduleSubscriptionsRefresh(): void {
     const runNow = () => {
       const mySeq = ++subscriptionsRefreshSeq;
+      const startSubsVer = core.getDomainVersion("subscriptions");
       void catcloudApi
         .listSubscriptions()
         .then((latestSubs) => {
-          if (!core.isBootStarted() || mySeq !== subscriptionsRefreshSeq) return;
+          if (
+            !core.isBootStarted() ||
+            mySeq !== subscriptionsRefreshSeq ||
+            core.getDomainVersion("subscriptions") !== startSubsVer
+          ) {
+            return;
+          }
           core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
         })
         .catch(() => {
@@ -438,6 +599,11 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     const inDesktop = isTauriEnv();
     const initialSnap = core.getState();
     const isMainWindow = initialSnap.windowMode === "main";
+    const startRuntimeVer = core.getDomainVersion("runtime");
+    const startGroupsVer = core.getDomainVersion("groups");
+    const baselineGroups = initialSnap.groups;
+    const startSubsVer = core.getDomainVersion("subscriptions");
+    const startProbesVer = core.getDomainVersion("probes");
     // Never fire outbound network requests (exit IP / site checks) on startup in desktop mode
     // so launching the app consumes 0 B of unexpected traffic until the user explicitly requests a check.
     const results = await Promise.allSettled([
@@ -454,7 +620,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       inDesktop ? Promise.resolve(null) : catcloudApi.getExitIpInfo(),
       inDesktop ? Promise.resolve(null) : catcloudApi.checkQuickSites(),
       isMainWindow ? catcloudApi.getPendingStagedUpdate() : Promise.resolve(null),
-      isMainWindow ? catcloudApi.getAccountGuardStatus() : Promise.resolve(null),
+      catcloudApi.getAccountGuardStatus(),
     ]);
 
     const [
@@ -610,11 +776,19 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     }
     core.setStartupPageApplied(true);
 
-    const resolvedRuntime = runtimeRes.status === "fulfilled" ? runtimeRes.value : state.runtime;
+    const groupsVersionUnchanged = core.getDomainVersion("groups") === startGroupsVer;
+    const subsVersionUnchanged = core.getDomainVersion("subscriptions") === startSubsVer;
+    const probesVersionUnchanged = core.getDomainVersion("probes") === startProbesVer;
 
-    const resolvedGroups = groupsRes.status === "fulfilled" ? groupsRes.value : state.groups;
+    const resolvedGroups =
+      groupsRes.status === "fulfilled" && groupsVersionUnchanged
+        ? groupsRes.value
+        : state.groups;
     const resolvedNodes = nodesRes.status === "fulfilled" ? nodesRes.value : state.nodes;
-    const resolvedSubs = subsRes.status === "fulfilled" ? subsRes.value : state.subscriptions;
+    const resolvedSubs =
+      subsRes.status === "fulfilled" && subsVersionUnchanged
+        ? subsRes.value
+        : state.subscriptions;
     const resolvedRelays =
       relaysRes.status === "fulfilled" ? relaysRes.value : state.preAccelRelays;
     const hasExistingUserData =
@@ -645,7 +819,43 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
           }
         : null;
 
+    const knownLatencyIds = core.getKnownLatencyProbeIds();
+
     core.setState((prev) => {
+      const effectiveRuntime =
+        runtimeRes.status === "fulfilled" &&
+        core.getDomainVersion("runtime") === startRuntimeVer
+          ? normalizeCoreRuntimeInfo(runtimeRes.value)
+          : prev.runtime;
+      const effectiveGroups =
+        groupsRes.status === "fulfilled"
+          ? core.getDomainVersion("groups") === startGroupsVer
+            ? groupsRes.value
+            : mergeGroupsPreservingLocalEdits(baselineGroups, prev.groups, groupsRes.value).merged
+          : prev.groups;
+      const effectiveSubs =
+        subsRes.status === "fulfilled" &&
+        core.getDomainVersion("subscriptions") === startSubsVer
+          ? subsRes.value
+          : prev.subscriptions;
+      const effectiveNodes =
+        nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes;
+      const validNodeIds =
+        nodesRes.status === "fulfilled"
+          ? new Set(effectiveNodes.map((n) => n.id))
+          : null;
+      const effectiveProbes =
+        probesRes.status === "fulfilled"
+          ? probesVersionUnchanged && core.getDomainVersion("probes") === startProbesVer
+            ? filterProbeMapByValidNodes(probesRes.value, validNodeIds)
+            : mergeProbeSnapshotMapSafely(
+                prev.probes,
+                probesRes.value,
+                validNodeIds,
+                knownLatencyIds
+              )
+          : prev.probes;
+
       const resolvedPendingUpdate = hasAuthoritativePendingUpdate
         ? authoritativePendingUpdate
         : prev.pendingUpdate;
@@ -664,14 +874,14 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         initialized: true,
         onboardingHydratedOk: prev.onboardingHydratedOk || configHydratedOk,
         activeNav: startupNav ?? prev.activeNav,
-        config: alignConfigWithRuntimeTun(mergedConfig, resolvedRuntime),
+        config: alignConfigWithRuntimeTun(mergedConfig, effectiveRuntime),
         geoRuleContext: hydratedGeoRuleContext ?? prev.geoRuleContext,
         resolvedTheme: resolved,
-        runtime: resolvedRuntime,
-        groups: resolvedGroups,
-        nodes: resolvedNodes,
-        probes: probesRes.status === "fulfilled" ? probesRes.value : prev.probes,
-        subscriptions: resolvedSubs,
+        runtime: effectiveRuntime,
+        groups: effectiveGroups,
+        nodes: effectiveNodes,
+        probes: effectiveProbes,
+        subscriptions: effectiveSubs,
         preAccelRelays: resolvedRelays,
         globalPreAccel:
           globalPreAccelRes.status === "fulfilled"
@@ -688,15 +898,15 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         updateModalVisible: resolvedUpdateModalVisible,
         accountGuard:
           accountGuardRes.status === "fulfilled" && accountGuardRes.value
-            ? accountGuardRes.value
+            ? normalizeAccountGuardStatus(accountGuardRes.value)
             : prev.accountGuard,
       };
     });
 
-    // Backfill backend 10-minute traffic ring buffer AFTER writing `resolvedRuntime` into store
+    // Backfill backend 10-minute traffic ring buffer AFTER writing `effectiveRuntime` into store
     // state so `backfillTrafficHistory`'s `runtime.running` guard sees the authoritative running
     // flag immediately when a tray-hidden window is rebuilt from scratch.
-    if (inDesktop && resolvedRuntime.running) {
+    if (inDesktop && core.getState().runtime.running) {
       void backfillTrafficHistory(true);
     }
 
@@ -727,6 +937,9 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       initState.windowMode
     );
 
+    clearGroupsConflictReconcileTimer();
+    groupsConflictRetryCount = 0;
+
     if (typeof window !== "undefined") {
       window.addEventListener("hashchange", handleHashChange);
       window.addEventListener("storage", handleStorageSync);
@@ -747,7 +960,8 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       core.recordLiveTrafficSample(sample);
     });
 
-    disposeRuntime = catcloudApi.subscribeRuntimeUpdate((info) => {
+    disposeRuntime = catcloudApi.subscribeRuntimeUpdate((rawInfo) => {
+      const info = normalizeCoreRuntimeInfo(rawInfo);
       const currentState = core.getState();
       const wasRunning = currentState.runtime.running;
       if (wasRunning && !info.running) {
@@ -888,10 +1102,16 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     };
 
     disposeStrategySwitch = catcloudApi.subscribeStrategySwitch((ev) => {
-      const groupLabel = ev.group_name?.trim() || "当前多选组";
-      const toLabel = ev.to_node?.trim() || "最优节点";
-      const reasonText = ev.reason?.trim();
-      const fromLabel = ev.from_node?.trim();
+      const rawGroupLabel = ev.group_name?.trim();
+      const groupLabel = rawGroupLabel
+        ? formatGroupDisplayName(rawGroupLabel)
+        : "当前多选组";
+      const rawToLabel = ev.to_node?.trim();
+      const toLabel = rawToLabel ? formatNodeDisplayName(rawToLabel) : "最优节点";
+      const rawReasonText = ev.reason?.trim();
+      const reasonText = rawReasonText ? formatNodeDisplayName(rawReasonText) : "";
+      const rawFromLabel = ev.from_node?.trim();
+      const fromLabel = rawFromLabel ? formatNodeDisplayName(rawFromLabel) : "";
       const detail = reasonText
         ? reasonText
         : fromLabel
@@ -904,20 +1124,37 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         5000
       );
 
+      const mySwitchSeq = ++strategySwitchRefreshSeq;
+      const startRuntimeVer = core.getDomainVersion("runtime");
+      const startGroupsVer = core.getDomainVersion("groups");
+      const baselineGroups = core.getState().groups;
+
       void Promise.allSettled([
         catcloudApi.getRuntimeInfo(),
         catcloudApi.listGroups(),
       ]).then(([rtRes, groupsRes]) => {
-        if (!core.isBootStarted()) return;
+        if (!core.isBootStarted() || mySwitchSeq !== strategySwitchRefreshSeq) return;
+        const canApplyRuntime =
+          rtRes.status === "fulfilled" &&
+          core.getDomainVersion("runtime") === startRuntimeVer;
+        const hasIncomingGroups = groupsRes.status === "fulfilled";
+        if (!canApplyRuntime && !hasIncomingGroups) return;
         core.setState((prev) => {
-          const nextRuntime = rtRes.status === "fulfilled" ? rtRes.value : prev.runtime;
-          const nextGroups = groupsRes.status === "fulfilled" ? groupsRes.value : prev.groups;
-          const activeNodeChanged = nextRuntime.active_node_id !== prev.runtime.active_node_id;
+          const nextRuntime = canApplyRuntime
+            ? normalizeCoreRuntimeInfo(rtRes.value)
+            : prev.runtime;
+          const nextGroups = hasIncomingGroups
+            ? core.getDomainVersion("groups") === startGroupsVer
+              ? groupsRes.value
+              : mergeGroupsPreservingLocalEdits(baselineGroups, prev.groups, groupsRes.value).merged
+            : prev.groups;
+          const routeChanged =
+            canApplyRuntime && hasPrimaryRouteIdentityChanged(prev.runtime, nextRuntime);
           return {
             ...prev,
             runtime: nextRuntime,
             groups: nextGroups,
-            exitIp: activeNodeChanged
+            exitIp: routeChanged
               ? buildPendingExitIp(nextRuntime.running)
               : prev.exitIp,
           };
@@ -1017,13 +1254,15 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       scheduleSubscriptionsRefresh();
     });
 
+    disposeAccountGuard = catcloudApi.subscribeAccountGuard((status) => {
+      const normalizedStatus = normalizeAccountGuardStatus(status);
+      core.setStateDeferredIfHidden((prev) => ({
+        ...prev,
+        accountGuard: normalizedStatus,
+      }));
+    });
+
     if (initState.windowMode === "main") {
-      disposeAccountGuard = catcloudApi.subscribeAccountGuard((status) => {
-        core.setStateDeferredIfHidden((prev) => ({
-          ...prev,
-          accountGuard: status,
-        }));
-      });
       disposeNavigate = catcloudApi.subscribeNavigate((rawNav) => {
         if (core.getState().windowMode !== "main") return;
         const validNav = normalizeAllowedNavRoute(rawNav);
@@ -1146,6 +1385,9 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     disposeNavigate?.();
     disposeNavigate = null;
 
+    clearGroupsConflictReconcileTimer();
+    groupsConflictRetryCount = 0;
+
     if (typeof window !== "undefined") {
       if (groupsRefreshDebounceTimer !== null) {
         window.clearTimeout(groupsRefreshDebounceTimer);
@@ -1182,6 +1424,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     relaysRefreshSeq += 1;
     nodesRefreshSeq += 1;
     subscriptionsRefreshSeq += 1;
+    strategySwitchRefreshSeq += 1;
 
     deps.disposeProbeRuntime();
     deps.disposeCaptureRuntime();

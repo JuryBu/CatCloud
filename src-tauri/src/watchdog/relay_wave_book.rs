@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use crate::commands::TopologyVersion;
 
 use super::silent_drop::{
-    SILENT_DROP_HIT_MAX_AGE, SILENT_DROP_STRIKE_THRESHOLD, SILENT_DROP_STRIKE_WINDOW,
-    SILENT_DROP_WAVE_DEDUP_COOLDOWN, SilentDropHit,
+    SILENT_DROP_HIT_MAX_AGE, SILENT_DROP_LONG_STRIKE_THRESHOLD, SILENT_DROP_LONG_STRIKE_WINDOW,
+    SILENT_DROP_STRIKE_THRESHOLD, SILENT_DROP_STRIKE_WINDOW, SILENT_DROP_WAVE_DEDUP_COOLDOWN,
+    SilentDropHit,
 };
 
 /// Maximum tracked `(version, group, node, route_fp)` keys kept simultaneously in memory.
@@ -126,6 +127,7 @@ pub(super) enum WaveApplyOutcome {
         group_id: String,
         node_id: String,
         strikes_in_window: u32,
+        long_window_strikes: u32,
         stats: RelayWaveStats,
         evidence_label: &'static str,
     },
@@ -133,6 +135,14 @@ pub(super) enum WaveApplyOutcome {
         hit: SilentDropHit,
         evidence_label: &'static str,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WaveTicketClosure {
+    pub ticket_seq: u64,
+    pub group_id: String,
+    pub node_id: String,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +159,9 @@ pub(super) struct RelayWaveBook {
     pending: HashMap<RelayWaveKey, RelayWaveTicket>,
     /// Currently dispatched single-flight ticket awaiting its synchronous `WaveReviewReceipt`.
     in_flight: Option<RelayWaveTicket>,
+    /// Terminal closures emitted whenever a previously reserved ticket retires without producing
+    /// an `Observed`/`Confirmed` outcome, preserving 1:1 symmetry between queued and settled logs.
+    pending_closures: Vec<WaveTicketClosure>,
     /// Deduplication timestamp of the latest reserved raw wave per key (45s wave cooldown).
     last_reserved_wave_at: HashMap<RelayWaveKey, Instant>,
     /// Verified in-window silent-drop strikes promoted from cleared domestic relay reviews.
@@ -181,6 +194,7 @@ impl RelayWaveBook {
             next_ticket_seq: 1,
             pending: HashMap::new(),
             in_flight: None,
+            pending_closures: Vec::new(),
             last_reserved_wave_at: HashMap::new(),
             verified_strikes: HashMap::new(),
             recurrence_permits: HashMap::new(),
@@ -192,9 +206,29 @@ impl RelayWaveBook {
         }
     }
 
+    fn record_closure(&mut self, ticket: &RelayWaveTicket, reason: &'static str) {
+        self.pending_closures.push(WaveTicketClosure {
+            ticket_seq: ticket.ticket_seq,
+            group_id: ticket.key.group_id.clone(),
+            node_id: ticket.key.node_id.clone(),
+            reason,
+        });
+    }
+
+    /// Drain terminal ticket closures so the runner can emit structured settlement logs for every
+    /// retired/pruned/cleared wave ticket.
+    pub(super) fn drain_closures(&mut self) -> Vec<WaveTicketClosure> {
+        std::mem::take(&mut self.pending_closures)
+    }
+
     pub(super) fn reset_all(&mut self) {
-        self.pending.clear();
-        self.in_flight = None;
+        let mut retired: Vec<RelayWaveTicket> = self.pending.drain().map(|(_, t)| t).collect();
+        if let Some(t) = self.in_flight.take() {
+            retired.push(t);
+        }
+        for t in &retired {
+            self.record_closure(t, "reset_all");
+        }
         self.last_reserved_wave_at.clear();
         self.verified_strikes.clear();
         self.recurrence_permits.clear();
@@ -208,8 +242,13 @@ impl RelayWaveBook {
     /// Clear all domestic-preaccel-coupled pending waves, verified strikes, and recurrence permits
     /// (invoked immediately when `preaccel_guard` switches/degrades a faulty global domestic relay).
     pub(super) fn clear_all_preaccel(&mut self) {
-        self.pending.clear();
-        self.in_flight = None;
+        let mut retired: Vec<RelayWaveTicket> = self.pending.drain().map(|(_, t)| t).collect();
+        if let Some(t) = self.in_flight.take() {
+            retired.push(t);
+        }
+        for t in &retired {
+            self.record_closure(t, "preaccel_cleared");
+        }
         self.last_reserved_wave_at.clear();
         self.verified_strikes.clear();
         self.recurrence_permits.clear();
@@ -226,9 +265,22 @@ impl RelayWaveBook {
                 None,
             )
         };
-        self.pending.retain(|k, _| !matches(k));
+        let mut retired = Vec::new();
+        self.pending.retain(|k, t| {
+            if matches(k) {
+                retired.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
         if self.in_flight.as_ref().is_some_and(|t| matches(&t.key)) {
-            self.in_flight = None;
+            if let Some(t) = self.in_flight.take() {
+                retired.push(t);
+            }
+        }
+        for t in &retired {
+            self.record_closure(t, "relay_fault_cleared");
         }
         self.last_reserved_wave_at.retain(|k, _| !matches(k));
         self.verified_strikes.retain(|k, _| !matches(k));
@@ -239,9 +291,13 @@ impl RelayWaveBook {
     /// Clear ONLY the exact `RelayWaveKey` without touching sibling fingerprints of the same
     /// `(group_id, node_id)`.
     pub(super) fn clear_exact_key(&mut self, key: &RelayWaveKey) {
-        self.pending.remove(key);
+        if let Some(t) = self.pending.remove(key) {
+            self.record_closure(&t, "exact_key_cleared");
+        }
         if self.in_flight.as_ref().is_some_and(|t| &t.key == key) {
-            self.in_flight = None;
+            if let Some(t) = self.in_flight.take() {
+                self.record_closure(&t, "exact_key_cleared");
+            }
         }
         self.last_reserved_wave_at.remove(key);
         self.verified_strikes.remove(key);
@@ -253,9 +309,50 @@ impl RelayWaveBook {
     /// real business switch, confirmed upstream/local hold, or unexpected route change).
     pub(super) fn clear_for_group_node(&mut self, group_id: &str, node_id: &str) {
         let matches = |k: &RelayWaveKey| k.group_id == group_id && k.node_id == node_id;
-        self.pending.retain(|k, _| !matches(k));
+        let mut retired = Vec::new();
+        self.pending.retain(|k, t| {
+            if matches(k) {
+                retired.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
         if self.in_flight.as_ref().is_some_and(|t| matches(&t.key)) {
-            self.in_flight = None;
+            if let Some(t) = self.in_flight.take() {
+                retired.push(t);
+            }
+        }
+        for t in &retired {
+            self.record_closure(t, "group_node_cleared");
+        }
+        self.last_reserved_wave_at.retain(|k, _| !matches(k));
+        self.verified_strikes.retain(|k, _| !matches(k));
+        self.recurrence_permits.retain(|k, _| !matches(k));
+        self.per_key_launches.retain(|k, _| !matches(k));
+    }
+
+    /// Clear all wave-book entries belonging ONLY to `group_id` (e.g. when `account_guard`
+    /// reconciles an out-of-band external controller switch on that specific group without
+    /// disturbing sibling groups).
+    pub(super) fn clear_for_group(&mut self, group_id: &str) {
+        let matches = |k: &RelayWaveKey| k.group_id == group_id;
+        let mut retired = Vec::new();
+        self.pending.retain(|k, t| {
+            if matches(k) {
+                retired.push(t.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if self.in_flight.as_ref().is_some_and(|t| matches(&t.key)) {
+            if let Some(t) = self.in_flight.take() {
+                retired.push(t);
+            }
+        }
+        for t in &retired {
+            self.record_closure(t, "external_reconcile_cleared");
         }
         self.last_reserved_wave_at.retain(|k, _| !matches(k));
         self.verified_strikes.retain(|k, _| !matches(k));
@@ -320,12 +417,18 @@ impl RelayWaveBook {
     /// belonging to older `TopologyVersion`s.
     pub(super) fn prune_stale(&mut self, now: Instant, current_version: TopologyVersion) {
         self.refill_tokens(now);
-        if self
-            .in_flight
-            .as_ref()
-            .is_some_and(|t| t.key.routing_version != current_version || now > t.expires_at)
-        {
-            self.in_flight = None;
+        if let Some(reason) = self.in_flight.as_ref().and_then(|t| {
+            if t.key.routing_version != current_version {
+                Some("version_changed")
+            } else if now > t.expires_at {
+                Some("ticket_expired")
+            } else {
+                None
+            }
+        }) {
+            if let Some(t) = self.in_flight.take() {
+                self.record_closure(&t, reason);
+            }
         }
         self.last_reserved_wave_at.retain(|k, ts| {
             k.routing_version == current_version
@@ -354,15 +457,31 @@ impl RelayWaveBook {
         // occupy the per-key slot for up to 90s and block fresher waves.
         let per_key_launches = &self.per_key_launches;
         let recurrence_permits = &self.recurrence_permits;
+        let mut pruned_pending: Vec<(RelayWaveTicket, &'static str)> = Vec::new();
         self.pending.retain(|k, t| {
-            if k.routing_version != current_version || now > t.expires_at || t.not_before > t.expires_at
-            {
+            if k.routing_version != current_version {
+                pruned_pending.push((t.clone(), "version_changed"));
+                return false;
+            }
+            if now > t.expires_at {
+                pruned_pending.push((t.clone(), "ticket_expired"));
+                return false;
+            }
+            if t.not_before > t.expires_at {
+                pruned_pending.push((t.clone(), "backoff_past_expiry"));
                 return false;
             }
             let key_ready =
                 Self::compute_key_ready_at(per_key_launches, recurrence_permits, t, now);
-            key_ready <= t.expires_at
+            if key_ready > t.expires_at {
+                pruned_pending.push((t.clone(), "window_unlaunchable"));
+                return false;
+            }
+            true
         });
+        for (t, reason) in &pruned_pending {
+            self.record_closure(t, reason);
+        }
     }
 
     /// Reserve one raw `SuspectDomesticRelay` wave for an attributable global-preaccel direct exit.
@@ -608,12 +727,18 @@ impl RelayWaveBook {
                 review_latency_ms,
                 "clearing preaccel wave book after domestic relay mitigation"
             );
+            self.record_closure(&ticket, "relay_mitigated");
             self.clear_all_preaccel();
             return WaveApplyOutcome::NoAction;
         }
         // Check `TopologyVersion` and expiry BEFORE acting on `RelayFault` so an obsolete or
         // expired receipt can never wipe verified strikes belonging to the live generation.
-        if ticket.key.routing_version != current_version || now > ticket.expires_at {
+        if ticket.key.routing_version != current_version {
+            self.record_closure(&ticket, "version_changed");
+            return WaveApplyOutcome::NoAction;
+        }
+        if now > ticket.expires_at {
+            self.record_closure(&ticket, "ticket_expired");
             return WaveApplyOutcome::NoAction;
         }
         if let WaveReviewObservation::RelayFault { active_relay_name } = receipt.observation {
@@ -625,6 +750,7 @@ impl RelayWaveBook {
                 review_latency_ms,
                 "clearing relay-scoped wave book entries after confirmed domestic relay fault"
             );
+            self.record_closure(&ticket, "relay_fault_confirmed");
             self.clear_for_relay(&active_relay_name);
             // Also clear ONLY the exact ticket key (never sibling fingerprints of the same
             // `(group_id, node_id)`) so compact synthetic test fingerprints still settle cleanly.
@@ -641,6 +767,7 @@ impl RelayWaveBook {
                 review_latency_ms,
                 "ignoring wave review receipt due to recent direct outage"
             );
+            self.record_closure(&ticket, "recent_direct_outage");
             return WaveApplyOutcome::NoAction;
         }
 
@@ -675,6 +802,7 @@ impl RelayWaveBook {
                         },
                     );
                 }
+                let mut requeued_ok = false;
                 if ticket.busy_retries < RELAY_WAVE_MAX_BUSY_RETRIES {
                     let backoff = RELAY_WAVE_BUSY_BACKOFFS
                         .get(ticket.busy_retries as usize)
@@ -682,11 +810,15 @@ impl RelayWaveBook {
                         .unwrap_or(Duration::from_secs(30));
                     let next_try = now + backoff;
                     if next_try <= ticket.expires_at {
-                        let mut requeued = ticket;
+                        let mut requeued = ticket.clone();
                         requeued.busy_retries = requeued.busy_retries.saturating_add(1);
                         requeued.not_before = next_try;
                         self.pending.insert(requeued.key.clone(), requeued);
+                        requeued_ok = true;
                     }
+                }
+                if !requeued_ok {
+                    self.record_closure(&ticket, "busy_retries_exhausted_or_expired");
                 }
                 WaveApplyOutcome::NoAction
             }
@@ -700,6 +832,7 @@ impl RelayWaveBook {
                     review_latency_ms,
                     "retiring domestic-relay wave ticket without exit strike"
                 );
+                self.record_closure(&ticket, reason);
                 WaveApplyOutcome::NoAction
             }
             WaveReviewObservation::RelayFault { .. } => unreachable!(),
@@ -768,6 +901,7 @@ impl RelayWaveBook {
         // Strict target + tested-relay ABA guard + live route-fingerprint match before accepting
         // any cleared receipt (prevents relay A -> relay B -> relay A fallback ABA misattribution).
         if reference_group_id != ticket.key.group_id || reference_node_id != ticket.key.node_id {
+            self.record_closure(&ticket, "reference_target_mismatch");
             return WaveApplyOutcome::NoAction;
         }
         if ticket.key.route_fingerprint.contains(":ri:")
@@ -777,12 +911,15 @@ impl RelayWaveBook {
                 None,
             )
         {
+            self.record_closure(&ticket, "tested_relay_aba_mismatch");
             return WaveApplyOutcome::NoAction;
         }
         let Some((live_node_id, live_fp)) = live_group_active.get(&ticket.key.group_id) else {
+            self.record_closure(&ticket, "live_group_inactive");
             return WaveApplyOutcome::NoAction;
         };
         if live_node_id != &ticket.key.node_id || live_fp != &ticket.key.route_fingerprint {
+            self.record_closure(&ticket, "live_route_drifted");
             return WaveApplyOutcome::NoAction;
         }
 
@@ -790,11 +927,13 @@ impl RelayWaveBook {
         Self::prune_strike_deque(entry, now);
         // Idempotency & wave-dedup guard: never double-count the same wave_id or two waves <45s apart.
         if entry.iter().any(|&(_, wid)| wid == ticket.wave_id) {
+            self.record_closure(&ticket, "duplicate_wave_id");
             return WaveApplyOutcome::NoAction;
         }
         if entry.back().is_some_and(|&(prev_ts, _)| {
             ticket.sampled_at.saturating_duration_since(prev_ts) < SILENT_DROP_WAVE_DEDUP_COOLDOWN
         }) {
+            self.record_closure(&ticket, "within_wave_dedup_cooldown");
             return WaveApplyOutcome::NoAction;
         }
         if entry.len() >= 16 {
@@ -802,9 +941,15 @@ impl RelayWaveBook {
         }
         // Always record the ORIGINAL raw wave `sampled_at`, never the review completion instant.
         entry.push_back((ticket.sampled_at, ticket.wave_id));
-        let strikes_in_window = entry.len() as u32;
+        let strikes_15m = entry
+            .iter()
+            .filter(|&&(ts, _)| now.saturating_duration_since(ts) <= SILENT_DROP_STRIKE_WINDOW)
+            .count() as u32;
+        let long_window_strikes = entry.len() as u32;
+        let confirmed_for_failover = strikes_15m >= SILENT_DROP_STRIKE_THRESHOLD
+            || long_window_strikes >= SILENT_DROP_LONG_STRIKE_THRESHOLD;
 
-        if strikes_in_window >= SILENT_DROP_STRIKE_THRESHOLD {
+        if confirmed_for_failover {
             self.recurrence_permits.remove(&ticket.key);
             WaveApplyOutcome::Confirmed {
                 hit: SilentDropHit {
@@ -820,7 +965,8 @@ impl RelayWaveBook {
                     distinct_hosts: ticket.stats.distinct_hosts,
                     new_conn_count: ticket.stats.new_conn_count,
                     correlated_new_conn_count: ticket.stats.correlated_new_conn_count,
-                    strikes_in_window,
+                    strikes_in_window: strikes_15m,
+                    long_window_strikes,
                     confirmed_for_failover: true,
                     chain_front_dropped_count: ticket.stats.chain_front_dropped_count,
                     chain_front_prev_established: ticket.stats.chain_front_prev_established,
@@ -842,7 +988,8 @@ impl RelayWaveBook {
             WaveApplyOutcome::Observed {
                 group_id: ticket.key.group_id,
                 node_id: ticket.key.node_id,
-                strikes_in_window,
+                strikes_in_window: strikes_15m,
+                long_window_strikes,
                 stats: ticket.stats,
                 evidence_label,
             }
@@ -988,7 +1135,7 @@ impl RelayWaveBook {
 
     fn prune_strike_deque(deque: &mut VecDeque<(Instant, u64)>, now: Instant) {
         while let Some(&(front, _)) = deque.front() {
-            if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+            if now.saturating_duration_since(front) > SILENT_DROP_LONG_STRIKE_WINDOW {
                 deque.pop_front();
             } else {
                 break;
@@ -1867,5 +2014,190 @@ mod tests {
             1,
             "RelayFault on relay A must NOT wipe a sibling carrier fingerprint on the same (group, node)"
         );
+    }
+
+    #[test]
+    fn ticket_closures_preserve_one_to_one_accounting_and_group_scoped_external_reconcile_clear() {
+        let mut book = RelayWaveBook::new();
+        let ver = TopologyVersion {
+            core_session_id: 1,
+            topology_gen: 1,
+            route_selection_gen: 1,
+        };
+        let t0 = Instant::now();
+        let key_a = mk_key(ver, "grp-tw", "tw-05", "fp-a");
+        let key_b = mk_key(ver, "grp-jp", "jp-01", "fp-b");
+
+        // 1. Pruned expired ticket emits exactly one `ticket_expired` closure.
+        assert!(book.reserve(key_a.clone(), t0, mk_stats(), 1, t0));
+        book.prune_stale(t0 + SILENT_DROP_HIT_MAX_AGE + Duration::from_secs(1), ver);
+        let c1 = book.drain_closures();
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].group_id, "grp-tw");
+        assert_eq!(c1[0].reason, "ticket_expired");
+        assert!(book.drain_closures().is_empty());
+
+        // 2. Untested / Incomplete / Busy-exhausted tickets each emit a terminal closure.
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(book.reserve(key_a.clone(), t1, mk_stats(), 1, t1));
+        let tk1 = book.take_due_ticket(t1, ver).unwrap();
+        let live = HashMap::new();
+        assert_eq!(
+            book.apply_receipt(
+                WaveReviewReceipt {
+                    ticket_seq: tk1.ticket_seq,
+                    at: t1 + Duration::from_secs(2),
+                    observation: WaveReviewObservation::Incomplete {
+                        reason: "verify_budget_elapsed",
+                    },
+                },
+                t1 + Duration::from_secs(2),
+                ver,
+                &live,
+                false,
+                false,
+            ),
+            WaveApplyOutcome::NoAction
+        );
+        let c2 = book.drain_closures();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].reason, "verify_budget_elapsed");
+
+        // 3. `clear_for_group` clears ONLY the reconciled group and leaves sibling group intact.
+        let t2 = t0 + Duration::from_secs(300);
+        assert!(book.reserve(key_a.clone(), t2, mk_stats(), 1, t2));
+        assert!(book.reserve(key_b.clone(), t2, mk_stats(), 1, t2));
+        book.clear_for_group("grp-tw");
+        let c3 = book.drain_closures();
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].group_id, "grp-tw");
+        assert_eq!(c3[0].reason, "external_reconcile_cleared");
+        assert!(book.has_due_ticket(t2, ver));
+        let tk_b = book.take_due_ticket(t2, ver).unwrap();
+        assert_eq!(tk_b.key.group_id, "grp-jp");
+    }
+
+    #[test]
+    fn v0328_p1_3_relay_cleared_waves_confirm_on_third_19m_spaced_wave_in_75m_long_window() {
+        let mut book = RelayWaveBook::new();
+        let ver = mk_ver(1);
+        let fp = "sess:1:pa:global:ri:live:r1@ep1=Ali-HZ-443:palb:0:cflb:0:cf:";
+        let key = mk_key(ver, "grp-tw", "tw-05", fp);
+        let live = mk_live("grp-tw", "tw-05", fp);
+        let t0 = Instant::now();
+
+        let run_cleared_wave = |book: &mut RelayWaveBook, at: Instant| {
+            assert!(
+                book.reserve(key.clone(), at, mk_stats(), 1, at),
+                "expected wave at +{:?} to reserve",
+                at.saturating_duration_since(t0)
+            );
+            let tk = book.take_due_ticket(at, ver).expect("expected due ticket");
+            book.apply_receipt(
+                WaveReviewReceipt {
+                    ticket_seq: tk.ticket_seq,
+                    at: at + Duration::from_secs(2),
+                    observation: WaveReviewObservation::ControlHealthy {
+                        active_relay_name: "Ali-HZ-443".into(),
+                        reference_group_id: "grp-tw".into(),
+                        reference_node_id: "tw-05".into(),
+                    },
+                },
+                at + Duration::from_secs(2),
+                ver,
+                &live,
+                false,
+                false,
+            )
+        };
+
+        // 1. Wave 1 (0m): 15m=1, 75m=1 -> Observed only.
+        let o1 = run_cleared_wave(&mut book, t0);
+        assert!(
+            matches!(
+                o1,
+                WaveApplyOutcome::Observed {
+                    strikes_in_window: 1,
+                    long_window_strikes: 1,
+                    ..
+                }
+            ),
+            "wave 1 must observe 1/1, got {o1:?}"
+        );
+
+        // 2. Wave 2 (+19m > 15m): 15m=1, 75m=2 -> still Observed (15m guard preserved).
+        let t19 = t0 + Duration::from_secs(19 * 60);
+        let o2 = run_cleared_wave(&mut book, t19);
+        assert!(
+            matches!(
+                o2,
+                WaveApplyOutcome::Observed {
+                    strikes_in_window: 1,
+                    long_window_strikes: 2,
+                    ..
+                }
+            ),
+            "wave 2 (+19m) must observe 15m=1 / 75m=2 without confirming, got {o2:?}"
+        );
+
+        // 3. Wave 3 (+38m <= 75m): 15m=1, 75m=3 -> Confirmed via 75m chronic window!
+        let t38 = t0 + Duration::from_secs(38 * 60);
+        let o3 = run_cleared_wave(&mut book, t38);
+        match o3 {
+            WaveApplyOutcome::Confirmed { hit, .. } => {
+                assert!(hit.relay_reviewed);
+                assert!(hit.confirmed_for_failover);
+                assert_eq!(hit.strikes_in_window, 1);
+                assert_eq!(hit.long_window_strikes, 3);
+                assert_eq!(hit.sampled_at, t38);
+            }
+            other => panic!("wave 3 (+38m) must confirm via 3/75m long window, got {other:?}"),
+        }
+
+        // 4. `retain_latest_strike_for` keeps only wave 3 so wave 4 (+57m, 19m later) counts as
+        //    15m=1 / 75m=2 (Observed, no tight-loop confirmation when backups were temporarily dry).
+        book.retain_latest_strike_for("grp-tw", "tw-05", fp, ver, t38 + Duration::from_secs(5));
+        let t57 = t38 + Duration::from_secs(19 * 60);
+        let o4 = run_cleared_wave(&mut book, t57);
+        assert!(
+            matches!(
+                o4,
+                WaveApplyOutcome::Observed {
+                    strikes_in_window: 1,
+                    long_window_strikes: 2,
+                    ..
+                }
+            ),
+            "wave 4 (+19m after retain_latest_strike_for) must observe 1/2, got {o4:?}"
+        );
+
+        // 5. Wave 1 expiring past 75m (0m -> 40m -> 78m) is pruned so 3rd wave sees only 2/75m.
+        let mut book_exp = RelayWaveBook::new();
+        assert!(matches!(
+            run_cleared_wave(&mut book_exp, t0),
+            WaveApplyOutcome::Observed {
+                strikes_in_window: 1,
+                long_window_strikes: 1,
+                ..
+            }
+        ));
+        let t40 = t0 + Duration::from_secs(40 * 60);
+        assert!(matches!(
+            run_cleared_wave(&mut book_exp, t40),
+            WaveApplyOutcome::Observed {
+                strikes_in_window: 1,
+                long_window_strikes: 2,
+                ..
+            }
+        ));
+        let t78 = t0 + Duration::from_secs(78 * 60);
+        assert!(matches!(
+            run_cleared_wave(&mut book_exp, t78),
+            WaveApplyOutcome::Observed {
+                strikes_in_window: 1,
+                long_window_strikes: 2,
+                ..
+            }
+        ));
     }
 }

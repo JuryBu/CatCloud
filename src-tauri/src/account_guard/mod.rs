@@ -18,13 +18,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use catcloud_core::models::ProxyMode;
+use catcloud_core::models::{AccountGuardConfig, ProxyMode, ProxyNode};
 use chrono::Utc;
 use tauri::{AppHandle, Manager, State};
 
-use crate::commands::{AccountGuardStatusDto, AppState};
+use crate::commands::{self, AccountGuardStatusDto, AccountGuardTargetStatusDto, AppState};
 
-use cycle::{collect_active_guard_targets, reconcile_live_group_active_nodes, run_guard_cycle};
+use cycle::{
+    CircuitOpenTarget, CollectedGuardTargets, UnavailableActiveTarget,
+    build_circuit_open_target_status_dto, build_unavailable_active_target_status_dto,
+    collect_active_guard_targets, reconcile_live_group_active_nodes, run_guard_cycle,
+    select_focus_target_status,
+};
 use policy::{
     GuardBackoffTracker, GuardCycleMode, active_signature_for_targets,
     compute_guard_loop_next_sleep,
@@ -32,10 +37,12 @@ use policy::{
 use probe_exec::{emit_guard_status, is_high_throughput_busy};
 
 pub use probe_exec::{
-    verify_candidate_clean_before_switch, verify_candidate_clean_before_switch_strict_live,
+    verify_candidate_clean_before_switch, verify_candidate_clean_before_switch_strict_fresh_or_live,
+    verify_candidate_clean_before_switch_strict_live,
 };
 pub(crate) use probe_exec::{
-    load_preaccel_probe_plan, partition_probe_nodes_with_chain_affinity,
+    apply_live_relay_guidance_to_probe_relays, load_preaccel_probe_plan,
+    partition_probe_nodes_with_chain_affinity,
 };
 #[allow(unused_imports)]
 pub(crate) use policy::{
@@ -128,6 +135,131 @@ pub(crate) fn should_advance_periodic_after_cycle(
         || (last_periodic_run_at.is_none() && covered_all_targets)
 }
 
+/// Return `true` when the cached `AccountGuardStatusDto` still carries stale target/active/risk
+/// fields after the verified target set has become empty and should be reset to `idle` (#16).
+pub(crate) fn should_publish_empty_target_idle(prev: &AccountGuardStatusDto) -> bool {
+    prev.state != "idle"
+        || prev.running
+        || prev.active_node_id.is_some()
+        || prev.active_node_name.is_some()
+        || prev.exit_country.is_some()
+        || prev.ip_risk_level.is_some()
+        || !prev.targets.is_empty()
+        || !prev.failed_services.is_empty()
+        || !prev.reasons.is_empty()
+        || prev.next_check_at.is_some()
+}
+
+/// Build an authoritative `idle` status DTO when no applicable account-guard target exists (#16):
+/// clears stale `active_node_*`, `exit_country`, `ip_risk_level`, `failed_services`, `reasons`,
+/// `next_check_at`, and `targets`, while preserving historical `recent_events` and `last_checked_at`.
+pub(crate) fn build_idle_no_target_status(
+    prev: &AccountGuardStatusDto,
+    guard_cfg: &AccountGuardConfig,
+) -> AccountGuardStatusDto {
+    let mut idle = AccountGuardStatusDto::initial_for_config(guard_cfg);
+    idle.enabled = guard_cfg.enabled;
+    idle.running = false;
+    idle.state = if guard_cfg.enabled {
+        "idle".to_string()
+    } else {
+        "disabled".to_string()
+    };
+    idle.last_checked_at = prev.last_checked_at.clone();
+    idle.last_action_summary = if guard_cfg.enabled {
+        Some("当前暂无适用的保号验净目标，已转为空闲状态".to_string())
+    } else {
+        None
+    };
+    idle.recent_events = prev.recent_events.clone();
+    idle
+}
+
+/// Build a degraded status DTO when local SQLite storage temporarily fails to read (#16):
+/// preserves the last known `active_node_*`, `targets`, `last_checked_at`, and `recent_events`
+/// (never wiping valid state on transient DB errors), while refusing to keep displaying a false
+/// green (`protected` / `switched`) pill by downgrading it to `inconclusive`.
+pub(crate) fn build_storage_error_status(
+    prev: &AccountGuardStatusDto,
+    err: &str,
+) -> AccountGuardStatusDto {
+    let mut next = prev.clone();
+    next.running = false;
+    let downgraded_from_green =
+        matches!(next.state.as_str(), "protected" | "switched" | "checking");
+    if downgraded_from_green {
+        next.state = "inconclusive".to_string();
+    }
+    let reason = format!("本地存储暂时不可读，暂无法确认当前状态（待重试）：{err}");
+    if downgraded_from_green || next.reasons.is_empty() {
+        next.reasons = vec![reason.clone()];
+    } else if !next.reasons.iter().any(|r| r.contains("本地存储暂时不可读")) {
+        next.reasons.push(reason.clone());
+    }
+    next.last_action_summary = Some(format!("本地存储暂时不可读，保号守卫待重试：{err}"));
+    next
+}
+
+fn build_non_probed_only_status(
+    prev: &AccountGuardStatusDto,
+    guard_cfg: &AccountGuardConfig,
+    circuit_open_targets: &[CircuitOpenTarget],
+    unavailable_targets: &[UnavailableActiveTarget],
+    all_nodes: &[ProxyNode],
+    compiled_name_map: Option<&HashMap<String, String>>,
+) -> AccountGuardStatusDto {
+    let mut target_statuses: Vec<AccountGuardTargetStatusDto> =
+        Vec::with_capacity(circuit_open_targets.len() + unavailable_targets.len());
+    for co in circuit_open_targets {
+        target_statuses.push(build_circuit_open_target_status_dto(co));
+    }
+    for ua in unavailable_targets {
+        target_statuses.push(build_unavailable_active_target_status_dto(
+            ua,
+            all_nodes,
+            compiled_name_map,
+        ));
+    }
+    let overall_state = aggregate_overall_guard_state(guard_cfg.enabled, false, &target_statuses);
+    let focus_target = select_focus_target_status(&target_statuses);
+    let summary = if !circuit_open_targets.is_empty() {
+        Some("受保护分组当前处于 REJECT 严格熔断状态，暂无现役代理出口".to_string())
+    } else {
+        unavailable_targets
+            .first()
+            .map(|ua| format!("当前现役节点订阅不可用或链式前置失效：{}", ua.reason))
+    };
+    AccountGuardStatusDto {
+        enabled: guard_cfg.enabled,
+        running: false,
+        state: overall_state,
+        active_node_id: focus_target.and_then(|t| t.node_id.clone()),
+        active_node_name: focus_target.and_then(|t| t.node_name.clone()),
+        exit_country: None,
+        ip_risk_level: None,
+        checked_services: focus_target
+            .map(|t| t.checked_services.clone())
+            .unwrap_or_default(),
+        failed_services: Vec::new(),
+        reasons: focus_target
+            .map(|t| t.reasons.clone())
+            .unwrap_or_default(),
+        last_checked_at: prev.last_checked_at.clone(),
+        next_check_at: None,
+        last_action_summary: summary.or_else(|| prev.last_action_summary.clone()),
+        last_switched_from: prev.last_switched_from.clone(),
+        last_switched_to: if !circuit_open_targets.is_empty() {
+            Some("REJECT".to_string())
+        } else {
+            prev.last_switched_to.clone()
+        },
+        closed_connections: 0,
+        l1_stale_hours: commands::ACCOUNT_GUARD_L1_STALE_HOURS,
+        targets: target_statuses,
+        recent_events: prev.recent_events.clone(),
+    }
+}
+
 /// Spawn the background runtime AI account-protection guard loop.
 /// Enforces a 12-second cold-start silent window (preserving 0 idle startup traffic),
 /// 12-second resettable switch debounce, periodic low-frequency inspection, and instant wakeup
@@ -191,18 +323,33 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 if res.is_ok() {
                     last_periodic_run_at = Some(Instant::now());
                 }
-                let (post_targets, _, _, _) = collect_active_guard_targets(
+                if let Ok(post) = collect_active_guard_targets(
                     &st,
                     &st.snapshot_config(),
                     Utc::now(),
                     GuardCycleMode::TargetedRetryOrStale,
-                );
-                last_active_sig = active_signature_for_targets(&post_targets);
-                let post_active_ids: HashSet<&str> = post_targets
-                    .iter()
-                    .map(|t| t.active_node.id.as_str())
-                    .collect();
-                backoffs.prune_inactive(&post_active_ids);
+                ) {
+                    last_active_sig = active_signature_for_targets(&post.targets);
+                    let post_active_ids: HashSet<&str> = post
+                        .targets
+                        .iter()
+                        .map(|t| t.active_node.id.as_str())
+                        .collect();
+                    let post_active_scopes: HashSet<(&str, &str)> = post
+                        .targets
+                        .iter()
+                        .map(|t| {
+                            let scope = t
+                                .group
+                                .as_ref()
+                                .map(|g| g.id.as_str())
+                                .unwrap_or("__single__");
+                            (scope, t.active_node.id.as_str())
+                        })
+                        .collect();
+                    backoffs.prune_inactive(&post_active_ids);
+                    backoffs.prune_inactive_scopes(&post_active_scopes);
+                }
                 st.resolve_account_guard_manual_waiters(res.map(|o| o.status));
                 let cur_seq = *st.account_guard_round_tx.borrow();
                 let _ = st.account_guard_round_tx.send(cur_seq.wrapping_add(1));
@@ -245,13 +392,142 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
 
             let now_utc = Utc::now();
             let now_inst = Instant::now();
-            let (mut targets, nodes_for_reconcile, snaps, _defs) = collect_active_guard_targets(
+            let collected = match collect_active_guard_targets(
                 &st,
                 &cfg,
                 now_utc,
                 GuardCycleMode::TargetedRetryOrStale,
-            );
-            let _ = reconcile_live_group_active_nodes(&app_h, &st, &mut targets, &nodes_for_reconcile).await;
+            ) {
+                Ok(c) => c,
+                Err(db_err) => {
+                    // Transient storage error (#16): preserve last valid state without wiping
+                    // `active_node`/`targets`, but never keep displaying a false green pill.
+                    let prev = st.snapshot_account_guard_status();
+                    let next = build_storage_error_status(&prev, &db_err);
+                    if prev.state != next.state
+                        || prev.running
+                        || prev.last_action_summary != next.last_action_summary
+                    {
+                        emit_guard_status(&app_h, &st, next);
+                    }
+                    let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
+                    let _ = tokio::time::timeout(Duration::from_secs(15), notify.notified()).await;
+                    continue;
+                }
+            };
+            let CollectedGuardTargets {
+                mut targets,
+                mut circuit_open_targets,
+                unavailable_targets,
+                nodes: nodes_for_reconcile,
+                snaps,
+                ..
+            } = collected;
+            let reconcile_out = reconcile_live_group_active_nodes(
+                &app_h,
+                &st,
+                &mut targets,
+                &nodes_for_reconcile,
+            )
+            .await;
+            if !reconcile_out.rejected_group_ids.is_empty() {
+                let mut kept = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let is_rejected = t
+                        .group
+                        .as_ref()
+                        .is_some_and(|g| reconcile_out.rejected_group_ids.contains(&g.id));
+                    if is_rejected {
+                        if let Some(group) = t.group {
+                            circuit_open_targets.push(CircuitOpenTarget {
+                                target_kind: t.target_kind,
+                                group,
+                                required_services: t.required_services,
+                            });
+                        }
+                    } else {
+                        kept.push(t);
+                    }
+                }
+                targets = kept;
+            }
+
+            // Confirmed empty applicable target set (#16): publish `idle` clearing stale
+            // `active_node` and `targets` (preserving historical `recent_events`) and reset
+            // expired periodic baseline so the loop never busy-scans every 5 seconds.
+            if targets.is_empty()
+                && circuit_open_targets.is_empty()
+                && unavailable_targets.is_empty()
+            {
+                if !last_active_sig.is_empty() {
+                    for (old_scope, old_nid) in &last_active_sig {
+                        backoffs.clear_node(old_nid);
+                        if old_scope != "__single__" {
+                            backoffs.clear_group_all_dirty(old_scope);
+                        }
+                    }
+                    last_active_sig.clear();
+                }
+                last_periodic_run_at = None;
+                pending_switch_debounce_until = None;
+                busy_deferred_since = None;
+                let prev = st.snapshot_account_guard_status();
+                if should_publish_empty_target_idle(&prev) {
+                    emit_guard_status(&app_h, &st, build_idle_no_target_status(&prev, &guard_cfg));
+                }
+                let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
+                let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
+                continue;
+            }
+
+            // Only CircuitOpen (`REJECT`) or subscription-unavailable targets exist right now:
+            // surface their real status without probing them as active nodes or spinning every 5s.
+            if targets.is_empty() {
+                if !last_active_sig.is_empty() {
+                    for (old_scope, old_nid) in &last_active_sig {
+                        backoffs.clear_node(old_nid);
+                        if old_scope != "__single__" {
+                            backoffs.clear_group_all_dirty(old_scope);
+                        }
+                    }
+                    last_active_sig.clear();
+                }
+                last_periodic_run_at = None;
+                pending_switch_debounce_until = None;
+                busy_deferred_since = None;
+                let compiled_map = st.node_proxy_name_map.read().ok().map(|m| m.clone());
+                let prev = st.snapshot_account_guard_status();
+                let next = build_non_probed_only_status(
+                    &prev,
+                    &guard_cfg,
+                    &circuit_open_targets,
+                    &unavailable_targets,
+                    &nodes_for_reconcile,
+                    compiled_map.as_ref(),
+                );
+                let targets_changed = prev.targets.len() != next.targets.len()
+                    || prev
+                        .targets
+                        .iter()
+                        .zip(next.targets.iter())
+                        .any(|(a, b)| {
+                            a.group_id != b.group_id
+                                || a.node_id != b.node_id
+                                || a.state != b.state
+                                || a.reasons != b.reasons
+                        });
+                if prev.state != next.state
+                    || prev.running
+                    || prev.active_node_id != next.active_node_id
+                    || targets_changed
+                {
+                    emit_guard_status(&app_h, &st, next);
+                }
+                let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
+                let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
+                continue;
+            }
+
             let cur_sig = active_signature_for_targets(&targets);
             let sig_changed = !cur_sig.is_empty() && cur_sig != last_active_sig;
             if sig_changed {
@@ -316,18 +592,39 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 .iter()
                 .map(|t| t.active_node.id.as_str())
                 .collect();
+            let active_scopes: HashSet<(&str, &str)> = targets
+                .iter()
+                .map(|t| {
+                    let scope = t
+                        .group
+                        .as_ref()
+                        .map(|g| g.id.as_str())
+                        .unwrap_or("__single__");
+                    (scope, t.active_node.id.as_str())
+                })
+                .collect();
             backoffs.prune_inactive(&active_node_ids);
+            backoffs.prune_inactive_scopes(&active_scopes);
 
             let any_target_stale = targets.iter().any(|t| {
+                let scope_id = t
+                    .group
+                    .as_ref()
+                    .map(|g| g.id.as_str())
+                    .unwrap_or("__single__");
                 is_l1_snapshot_stale(
                     snaps.get(&t.active_node.id),
                     &t.required_services,
                     guard_cfg.stale_snapshot_min,
                     now_utc,
-                ) && !backoffs.is_node_in_inconclusive_backoff(&t.active_node.id, now_inst)
+                ) && !backoffs.is_scope_node_in_inconclusive_backoff(
+                    scope_id,
+                    &t.active_node.id,
+                    now_inst,
+                )
             });
             let inconclusive_retry_due =
-                backoffs.has_due_inconclusive_retry(&active_node_ids, now_inst);
+                backoffs.has_due_inconclusive_retry_for_scopes(&active_scopes, now_inst);
 
             // Cold-start steady-state fix (A-P0-2): when every active target already has a fresh
             // L1 snapshot on startup, anchor `last_periodic_run_at = Some(now_inst)` instead of
@@ -424,18 +721,33 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 // Sync `last_active_sig` to the post-cycle active nodes so an automatic
                 // risk-failover switch (A -> B) NEVER re-triggers a 12s switch debounce that
                 // would re-probe B and overwrite the `"switched"` banner on Home.
-                let (post_targets, _, _, _) = collect_active_guard_targets(
+                if let Ok(post) = collect_active_guard_targets(
                     &st,
                     &st.snapshot_config(),
                     Utc::now(),
                     GuardCycleMode::TargetedRetryOrStale,
-                );
-                last_active_sig = active_signature_for_targets(&post_targets);
-                let post_active_ids: HashSet<&str> = post_targets
-                    .iter()
-                    .map(|t| t.active_node.id.as_str())
-                    .collect();
-                backoffs.prune_inactive(&post_active_ids);
+                ) {
+                    last_active_sig = active_signature_for_targets(&post.targets);
+                    let post_active_ids: HashSet<&str> = post
+                        .targets
+                        .iter()
+                        .map(|t| t.active_node.id.as_str())
+                        .collect();
+                    let post_active_scopes: HashSet<(&str, &str)> = post
+                        .targets
+                        .iter()
+                        .map(|t| {
+                            let scope = t
+                                .group
+                                .as_ref()
+                                .map(|g| g.id.as_str())
+                                .unwrap_or("__single__");
+                            (scope, t.active_node.id.as_str())
+                        })
+                        .collect();
+                    backoffs.prune_inactive(&post_active_ids);
+                    backoffs.prune_inactive_scopes(&post_active_scopes);
+                }
                 st.resolve_account_guard_manual_waiters(res.map(|o| o.status));
                 let cur_seq = *st.account_guard_round_tx.borrow();
                 let _ = st.account_guard_round_tx.send(cur_seq.wrapping_add(1));
@@ -454,7 +766,8 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
 
             // Compute exact sleep until the next interesting event (debounce deadline,
             // next active inconclusive retry, or periodic interval), guarding against zero-spin.
-            let next_retry_at = backoffs.next_inconclusive_retry_at(&active_node_ids, now_inst);
+            let next_retry_at =
+                backoffs.next_inconclusive_retry_at_for_scopes(&active_scopes, now_inst);
             let next_sleep = compute_guard_loop_next_sleep(
                 now_inst,
                 interval,

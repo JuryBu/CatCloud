@@ -238,6 +238,8 @@ pub struct TraySubscriptionItem {
 pub struct TraySubscriptionSummary {
     pub total_remaining_label: Option<String>,
     pub items: Vec<TraySubscriptionItem>,
+    #[serde(default)]
+    pub has_enabled_url_sub: bool,
 }
 
 /// Complete discrete summary governing the tray context menu.
@@ -474,11 +476,13 @@ pub fn parse_menu_action(id: &str) -> Option<TrayAction> {
                 });
             }
             if let Some(rest) = other.strip_prefix(menu_id::GROUP_SELECT_PREFIX) {
-                if let Some((group_id, node_id)) = rest.split_once("::") {
-                    return Some(TrayAction::SelectGroupNode {
-                        group_id: group_id.to_string(),
-                        node_id: node_id.to_string(),
-                    });
+                if let Some((group_id, node_id)) = rest.rsplit_once("::") {
+                    if !group_id.is_empty() && !node_id.is_empty() {
+                        return Some(TrayAction::SelectGroupNode {
+                            group_id: group_id.to_string(),
+                            node_id: node_id.to_string(),
+                        });
+                    }
                 }
             }
             if let Some(relay_id) = other.strip_prefix(menu_id::PREACCEL_RELAY_PREFIX) {
@@ -928,30 +932,11 @@ pub fn build_tray_menu<R: Runtime>(
         _ => "节点订阅".to_string(),
     };
     let subs_submenu = Submenu::new(app, subs_title, true)?;
-    let has_enabled_url_sub = app
-        .try_state::<crate::commands::AppState>()
-        .and_then(|app_state| {
-            app_state.storage.try_lock().ok().map(|db| {
-                db.list_subscriptions()
-                    .map(|subs| {
-                        subs.iter().any(|s| {
-                            s.enabled
-                                && (s.kind == catcloud_core::models::SubscriptionKind::Url
-                                    || (s.kind == catcloud_core::models::SubscriptionKind::Migrated
-                                        && catcloud_core::storage::is_valid_http_subscription_url(
-                                            &s.url_or_cmd,
-                                        )))
-                        })
-                    })
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or_else(|| !state.subscriptions.items.is_empty());
     let subs_refresh_traffic = MenuItem::with_id(
         app,
         menu_id::SUBS_REFRESH_TRAFFIC,
         "刷新订阅流量（不断流）",
-        has_enabled_url_sub,
+        state.subscriptions.has_enabled_url_sub,
         None::<&str>,
     )?;
     let subs_refresh = MenuItem::with_id(
@@ -1770,5 +1755,42 @@ mod tests {
             ..Default::default()
         };
         assert!(runtime.should_rebuild_menu(&no_relay_menu));
+    }
+
+    #[test]
+    fn parse_menu_action_handles_group_id_containing_double_colon() {
+        assert_eq!(
+            parse_menu_action("tray:group_select:custom::bo::grp::node_bo_01"),
+            Some(TrayAction::SelectGroupNode {
+                group_id: "custom::bo::grp".into(),
+                node_id: "node_bo_01".into(),
+            })
+        );
+        assert_eq!(parse_menu_action("tray:group_select:::node_only"), None);
+        assert_eq!(parse_menu_action("tray:group_select:group_only::"), None);
+    }
+
+    #[test]
+    fn tray_subscription_summary_diff_tracks_precomputed_has_enabled_url_sub() {
+        let mut local_only = TrayMenuState::default();
+        local_only.subscriptions.items.push(TraySubscriptionItem {
+            sub_id: "share-1".into(),
+            name: "分享包导入".into(),
+            remaining_label: "本地/未上报".into(),
+            node_count: 3,
+        });
+        local_only.subscriptions.has_enabled_url_sub = false;
+
+        let runtime = TrayRuntimeState::new(
+            local_only.clone(),
+            (TrayIconPack::A, TrayHealthState::Idle),
+            "CatCloud".into(),
+            TrayClickAction::ToggleMain,
+        );
+        assert!(!runtime.should_rebuild_menu(&local_only));
+
+        let mut with_url = local_only;
+        with_url.subscriptions.has_enabled_url_sub = true;
+        assert!(runtime.should_rebuild_menu(&with_url));
     }
 }

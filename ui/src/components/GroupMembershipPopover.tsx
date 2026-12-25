@@ -19,19 +19,13 @@ import {
 } from "../api/tauri";
 import { normalizeUiLanguage, useUiDict } from "../i18n";
 import { appActions, appStore, useAppSelector } from "../store/appStore";
+import { collectReferencedFrontGroupIds } from "../utils/groupRole";
+import { formatNodeDisplayName } from "../utils/regions";
+import { formatGroupDisplayName } from "../utils/releaseUrl";
 import {
   TITLE_BAR_SAFE_TOP_PX,
   isAnchorVisibleInScrollHierarchy,
 } from "../utils/viewportVisibility";
-
-const FRIENDLY_GROUP_NAME_MAP: Record<string, string> = {
-  流媒体与下载受控均衡: "影音下载均衡组",
-  高优家宽备援池: "备用精选组",
-};
-
-function defaultFormatGroupName(name: string): string {
-  return FRIENDLY_GROUP_NAME_MAP[name] ?? name;
-}
 
 interface PopoverPosition {
   left: number;
@@ -462,6 +456,7 @@ export function enqueueGroupMembershipToggle(
     : currentMembers.filter((id) => id !== node.id);
 
   const groupDisplayName = formatGroupName(currentGroup.name);
+  const nodeDisplayName = formatNodeDisplayName(node.name);
 
   return scheduleGroupMembersUpdate(groupId, nextMembers, {
     onSettled,
@@ -472,15 +467,17 @@ export function enqueueGroupMembershipToggle(
           "ok"
         );
       } else if (desiredInGroup) {
-        appActions.showToast(`已将「${node.name}」加入「${groupDisplayName}」`, "ok");
+        appActions.showToast(`已将「${nodeDisplayName}」加入「${groupDisplayName}」`, "ok");
       } else if (wasActiveNode) {
         appActions.showToast(
-          `已将当前在用节点「${node.name}」移出「${groupDisplayName}」，多选组将自动切换至其它可用节点`,
+          updated.member_node_ids.length > 0
+            ? `已将当前在用节点「${nodeDisplayName}」移出「${groupDisplayName}」，多选组将自动切换至其它可用节点`
+            : `已将当前在用节点「${nodeDisplayName}」移出「${groupDisplayName}」，该组现已无可用节点，请及时补充节点`,
           "info",
           3800
         );
       } else {
-        appActions.showToast(`已将「${node.name}」移出「${groupDisplayName}」`, "info");
+        appActions.showToast(`已将「${nodeDisplayName}」移出「${groupDisplayName}」`, "info");
       }
     },
     onError: (err) => {
@@ -502,10 +499,11 @@ export interface GroupMembershipPopoverProps {
 export function GroupMembershipPopover({
   node,
   variant = "icon",
-  formatGroupName = defaultFormatGroupName,
+  formatGroupName = formatGroupDisplayName,
   className = "",
 }: GroupMembershipPopoverProps): JSX.Element | null {
   const groups = useAppSelector((s) => s.groups);
+  const nodes = useAppSelector((s) => s.nodes);
   const runtime = useAppSelector((s) => s.runtime);
   const activeNav = useAppSelector((s) => s.activeNav);
   const workspaceTab = useAppSelector((s) => s.sessionDrafts.nodesWorkspace.tab);
@@ -541,6 +539,11 @@ export function GroupMembershipPopover({
   const joinedGroupIdSet = useMemo(
     () => new Set(joinedGroups.map((g) => g.id)),
     [joinedGroups]
+  );
+
+  const referencedFrontIds = useMemo(
+    () => collectReferencedFrontGroupIds(nodes),
+    [nodes]
   );
 
   const isTriggerHidden = useCallback((): boolean => {
@@ -773,16 +776,17 @@ export function GroupMembershipPopover({
 
   const joinedCount = joinedGroups.length;
   const isJoinedAny = joinedCount > 0;
+  const nodeDisplayName = formatNodeDisplayName(node.name);
 
   const triggerTitle = isJoinedAny
     ? `所属多选组（${joinedCount}）：${joinedGroups
         .map((g) => formatGroupName(g.name))
         .join("、")}（点击勾选或移出）`
-    : `将「${node.name}」加入多选组（点击任选组别）`;
+    : `将「${nodeDisplayName}」加入多选组（点击任选组别）`;
 
   const triggerAriaLabel = isJoinedAny
-    ? `管理「${node.name}」所属多选组（已在 ${joinedCount} 个组）`
-    : `将「${node.name}」加入多选组`;
+    ? `管理「${nodeDisplayName}」所属多选组（已在 ${joinedCount} 个组）`
+    : `将「${nodeDisplayName}」加入多选组`;
 
   const stopRowBubble = (ev: ReactMouseEvent<HTMLElement>) => {
     ev.stopPropagation();
@@ -909,7 +913,7 @@ export function GroupMembershipPopover({
             ref={popoverRef}
             id={popoverId}
             role="menu"
-            aria-label={`选择「${node.name}」所属多选组`}
+            aria-label={`选择「${nodeDisplayName}」所属多选组`}
             onMouseDown={(ev) => {
               ev.stopPropagation();
             }}
@@ -986,18 +990,38 @@ export function GroupMembershipPopover({
                           {checked && <Check className="h-3 w-3 stroke-[2.5]" />}
                         </span>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             <span
                               className={`truncate text-xs ${
                                 checked ? "font-semibold text-[var(--text)]" : "font-medium"
                               }`}
-                              title={displayName}
+                              title={group.name}
                             >
                               {displayName}
                             </span>
                             {isRunningGroup && (
                               <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--accent)]">
                                 当前运行
+                              </span>
+                            )}
+                            {group.independent_routing && (
+                              <span
+                                title={
+                                  runtime.route_mode === "single"
+                                    ? dict.groups.indepPopoverSingleModeTip
+                                    : dict.groups.indepPopoverGroupModeTip
+                                }
+                                className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--amber)]"
+                              >
+                                {dict.groups.indepBadge}
+                              </span>
+                            )}
+                            {referencedFrontIds.has(group.id) && (
+                              <span
+                                title="链式前置池（被链式落地节点引用）"
+                                className="shrink-0 whitespace-nowrap rounded-full bg-[var(--sky-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--sky)]"
+                              >
+                                前置池
                               </span>
                             )}
                           </div>

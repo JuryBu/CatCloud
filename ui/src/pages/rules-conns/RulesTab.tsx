@@ -33,6 +33,10 @@ import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../../i18n";
 import { appActions, appStore, useAppSelector } from "../../store/appStore";
 import { copyText } from "../../utils/clipboard";
 import {
+  collectReferencedFrontGroupIds,
+  isPureChainRelayGroup,
+} from "../../utils/groupRole";
+import {
   KNOWN_MIHOMO_RULE_TYPES,
   STRICT_LOGICAL_RULE_TYPES,
   isRuleFlagToken,
@@ -71,6 +75,9 @@ interface RulesTabProps {
 
 export function RulesTab({ onRulesCountChange }: RulesTabProps) {
   const groups = useAppSelector((s) => s.groups);
+  const nodes = useAppSelector((s) => s.nodes);
+  const runtimeRouteMode = useAppSelector((s) => s.runtime.route_mode);
+  const runtimeActiveGroupId = useAppSelector((s) => s.runtime.active_group_id);
   const uiLang = useAppSelector((s) =>
     normalizeUiLanguage(s.config.personalization.ui_language)
   );
@@ -85,7 +92,27 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
     appActions.patchSessionDraft("rulesConns", { ruleSearch: value });
   }, []);
 
-  const defaultGroupTarget = groups[0]?.name || "DIRECT";
+  const referencedFrontIds = useMemo(
+    () => collectReferencedFrontGroupIds(nodes, groups),
+    [nodes, groups]
+  );
+
+  const { businessGroups, pureChainRelayGroupNameSet } = useMemo(() => {
+    const activeId = runtimeRouteMode === "group" ? runtimeActiveGroupId : null;
+    const eligible: MultiGroup[] = [];
+    const relayNames = new Set<string>();
+    for (const g of groups) {
+      if (isPureChainRelayGroup(g, groups, nodes, activeId, referencedFrontIds)) {
+        const trimmedName = g.name.trim();
+        if (trimmedName) relayNames.add(trimmedName);
+      } else {
+        eligible.push(g);
+      }
+    }
+    return { businessGroups: eligible, pureChainRelayGroupNameSet: relayNames };
+  }, [groups, nodes, runtimeRouteMode, runtimeActiveGroupId, referencedFrontIds]);
+
+  const defaultGroupTarget = businessGroups[0]?.name || "DIRECT";
 
   // Rules state hydrated from catcloudApi.getFullConfig
   const [aiPresets, setAiPresets] = useState<AiPresetBundle[]>(() =>
@@ -141,8 +168,8 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
   const [inlineYamlVerifiedMsg, setInlineYamlVerifiedMsg] = useState<string | null>(null);
 
   const copiedYamlTimerRef = useRef<number | null>(null);
-  const groupsRef = useRef<MultiGroup[]>(groups);
-  groupsRef.current = groups;
+  const businessGroupsRef = useRef<MultiGroup[]>(businessGroups);
+  businessGroupsRef.current = businessGroups;
   const aiPresetsRef = useRef<AiPresetBundle[]>(aiPresets);
   aiPresetsRef.current = aiPresets;
   const userRulesRef = useRef<ManagedRuleItem[]>(userRules);
@@ -201,7 +228,7 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
       try {
         const fullCfg = await catcloudApi.getFullConfig();
         if (reqSeq !== hydrateReqSeqRef.current) return;
-        const fallbackTarget = groupsRef.current[0]?.name || "DIRECT";
+        const fallbackTarget = businessGroupsRef.current[0]?.name || "DIRECT";
         const savedOverride = fullCfg.rules_override;
         const savedDomesticDirect = savedOverride?.domestic_direct_enabled ?? true;
         const savedGeodataMode = Boolean(fullCfg.geodata_mode);
@@ -302,41 +329,50 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
     };
   }, [hydrateFromFullConfig, inTauri, loadCompiledPreview]);
 
+  const allGroupNameSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of groups) {
+      const trimmed = g.name.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    return set;
+  }, [groups]);
+
   const targetChoices = useMemo(() => {
-    const names = groups
+    const names = businessGroups
       .map((g) => g.name.trim())
       .filter((name) => name.length > 0);
     return Array.from(new Set([...names, "DIRECT", "REJECT"]));
-  }, [groups]);
+  }, [businessGroups]);
 
-  const hadRealGroupsRef = useRef<boolean>(groups.length > 0);
+  const hadRealGroupsRef = useRef<boolean>(businessGroups.length > 0);
 
   useEffect(() => {
-    const firstGroup = groups[0]?.name?.trim();
+    const firstGroup = businessGroups[0]?.name?.trim();
     if (!firstGroup) return;
     const justLoadedGroups = !hadRealGroupsRef.current;
     hadRealGroupsRef.current = true;
 
+    const newTargetIsExistingGroup = Boolean(newTarget && allGroupNameSet.has(newTarget));
     if (
       (justLoadedGroups && !userPickedNewTargetRef.current) ||
-      !targetChoices.includes(newTarget)
+      (!targetChoices.includes(newTarget) && !newTargetIsExistingGroup)
     ) {
       setNewTarget(firstGroup);
     }
+    // Preserve any existing configured preset target (including dual-role / pure-relay group names)
+    // instead of silently rewriting it to the first business group.
     setAiPresets((prev) =>
       prev.map((p) => {
         if (p.enabled) return p;
-        if (
-          !p.targetGroup ||
-          !targetChoices.includes(p.targetGroup) ||
-          (justLoadedGroups && p.targetGroup === "DIRECT")
-        ) {
+        const trimmedTarget = p.targetGroup.trim();
+        if (!trimmedTarget || (justLoadedGroups && trimmedTarget === "DIRECT")) {
           return { ...p, targetGroup: firstGroup };
         }
         return p;
       })
     );
-  }, [groups, newTarget, targetChoices]);
+  }, [allGroupNameSet, businessGroups, newTarget, targetChoices]);
 
   const persistRulesOverride = useCallback(
     async (
@@ -370,8 +406,17 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
   );
 
   const groupBoundRules = useMemo<ManagedRuleItem[]>(
-    () => buildGroupBoundRules(groups),
-    [groups]
+    () =>
+      buildGroupBoundRules(groups, {
+        routeMode: runtimeRouteMode,
+        activeGroupId: runtimeActiveGroupId,
+      }),
+    [groups, runtimeRouteMode, runtimeActiveGroupId]
+  );
+
+  const activeGroupBoundRuleCount = useMemo(
+    () => groupBoundRules.filter((r) => !r.inactiveReason).length,
+    [groupBoundRules]
   );
 
   const enabledAiDomainCount = useMemo(
@@ -382,7 +427,8 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
     [aiPresets]
   );
 
-  const totalRuleCount = userRules.length + groupBoundRules.length + enabledAiDomainCount;
+  const totalRuleCount =
+    userRules.length + activeGroupBoundRuleCount + enabledAiDomainCount;
   useEffect(() => {
     onRulesCountChange(totalRuleCount);
   }, [onRulesCountChange, totalRuleCount]);
@@ -612,8 +658,9 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
     const targetPreset = aiPresets.find((p) => p.id === id);
     if (!targetPreset) return;
     const nextEnabled = !targetPreset.enabled;
-    const nextTarget =
-      targetPreset.targetGroup.trim() || groups[0]?.name || "DIRECT";
+    // Never silently rewrite an existing configured target (e.g. dual-role or front pool) on toggle.
+    const existingTarget = targetPreset.targetGroup.trim();
+    const nextTarget = existingTarget || businessGroups[0]?.name || "DIRECT";
     const nextPresets = aiPresets.map((p) =>
       p.id === id ? { ...p, enabled: nextEnabled, targetGroup: nextTarget } : p
     );
@@ -889,14 +936,18 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
     []
   );
 
-  const ruleTargetOptions = useMemo<AppSelectOption[]>(
-    () =>
-      targetChoices.map((t) => ({
-        value: t,
-        label: formatRuleTargetLabel(t),
-      })),
-    [targetChoices]
-  );
+  const ruleTargetOptions = useMemo<AppSelectOption[]>(() => {
+    const merged =
+      newTarget && !targetChoices.includes(newTarget)
+        ? [newTarget, ...targetChoices]
+        : targetChoices;
+    return merged.map((t) => ({
+      value: t,
+      label: pureChainRelayGroupNameSet.has(t)
+        ? `${formatRuleTargetLabel(t)}（前置池 · 建议改选）`
+        : formatRuleTargetLabel(t),
+    }));
+  }, [newTarget, pureChainRelayGroupNameSet, targetChoices]);
 
   const requiredGeoFileName = geodataMode ? "geoip.dat" : "Country.mmdb";
   const missingGeoDb = Boolean(
@@ -982,6 +1033,7 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {aiPresets.map((preset) => {
+            const isLegacyRelayTarget = pureChainRelayGroupNameSet.has(preset.targetGroup);
             const presetOptions = targetChoices.includes(preset.targetGroup)
               ? targetChoices
               : [preset.targetGroup, ...targetChoices].filter(Boolean);
@@ -1028,7 +1080,17 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
                 </div>
 
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[11px]">
-                  <span className="shrink-0 whitespace-nowrap text-[var(--muted)]">走哪个分组</span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 whitespace-nowrap text-[var(--muted)]">走哪个分组</span>
+                    {isLegacyRelayTarget && (
+                      <span
+                        title="此预设当前指向纯链式前置池，建议改选常规业务分组或独立分流组"
+                        className="shrink-0 whitespace-nowrap rounded bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                      >
+                        前置池（建议改选）
+                      </span>
+                    )}
+                  </div>
                   <AppSelect
                     size="xs"
                     aria-label={`${preset.name} 目标分组`}
@@ -1037,7 +1099,9 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
                     onChange={(val) => void handleChangeAiPresetTarget(preset.id, val)}
                     options={presetOptions.map((t) => ({
                       value: t,
-                      label: formatRuleTargetLabel(t),
+                      label: pureChainRelayGroupNameSet.has(t)
+                        ? `${formatRuleTargetLabel(t)}（前置池 · 建议改选）`
+                        : formatRuleTargetLabel(t),
                     }))}
                     className="min-w-[132px] max-w-[200px]"
                   />
@@ -1639,33 +1703,54 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
                 RULE_TYPE_LABELS[item.ruleType as RuleMatchType] ??
                 EXTRA_RULE_TYPE_LABELS[item.ruleType] ??
                 item.ruleType;
+              const isInactiveRule = Boolean(item.inactiveReason);
+              const isRelayTarget = Boolean(
+                item.target && pureChainRelayGroupNameSet.has(item.target)
+              );
               return (
                 <div
                   key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-[var(--card-hover)]"
+                  className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-[var(--card-hover)] ${
+                    isInactiveRule ? "opacity-65" : ""
+                  }`}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span
+                      title={
+                        item.layer === "group" && item.independentRouting && !isInactiveRule
+                          ? runtimeRouteMode === "single"
+                            ? dict.rules.indepRuleSingleModeTip
+                            : dict.rules.indepRuleGroupModeTip
+                          : undefined
+                      }
                       className="rounded-md px-2 py-0.5 text-[10px] font-medium"
                       style={{
-                        backgroundColor:
-                          item.layer === "prepend"
+                        backgroundColor: isInactiveRule
+                          ? "var(--bg-elevated)"
+                          : item.layer === "prepend"
                             ? "var(--accent-soft)"
                             : item.layer === "group"
-                              ? "var(--sky-soft)"
+                              ? item.independentRouting
+                                ? "var(--amber-soft)"
+                                : "var(--sky-soft)"
                               : "var(--bg-elevated)",
-                        color:
-                          item.layer === "prepend"
+                        color: isInactiveRule
+                          ? "var(--muted)"
+                          : item.layer === "prepend"
                             ? "var(--accent)"
                             : item.layer === "group"
-                              ? "var(--sky)"
+                              ? item.independentRouting
+                                ? "var(--amber)"
+                                : "var(--sky)"
                               : "var(--muted)",
                       }}
                     >
                       {item.layer === "prepend"
                         ? "优先匹配"
                         : item.layer === "group"
-                          ? "分组自带"
+                          ? item.independentRouting && !isInactiveRule
+                            ? "独立分流"
+                            : "分组自带"
                           : "兜底匹配"}
                     </span>
 
@@ -1683,6 +1768,15 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
                     {item.noResolve && (
                       <span className="shrink-0 text-[10px] text-[var(--muted)]">跳过域名解析</span>
                     )}
+                    {item.inactiveReason && (
+                      <span
+                        data-testid="rule-inactive-badge"
+                        title="该分组未开启独立分流且当前非首页主组，此规则暂不生效（未计入生效规则数），请前往「智能多选组」右侧第 5 节开启独立分流"
+                        className="shrink-0 rounded border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+                      >
+                        {item.inactiveReason}
+                      </span>
+                    )}
                     {item.isRawFallback && (
                       <span
                         title="已存在的高级/自定义原始规则，保存其它规则时将原样回写保留"
@@ -1695,12 +1789,22 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
 
                   <div className="flex shrink-0 items-center gap-2.5">
                     {item.target ? (
-                      <span
-                        title={formatRuleTargetLabel(item.target)}
-                        className="max-w-[220px] truncate rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
-                      >
-                        → {formatRuleTargetLabel(item.target)}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          title={item.target}
+                          className="max-w-[220px] truncate rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
+                        >
+                          → {formatRuleTargetLabel(item.target)}
+                        </span>
+                        {isRelayTarget && (
+                          <span
+                            title="此规则指向纯链式前置池，建议改选业务多选组"
+                            className="shrink-0 rounded bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                          >
+                            前置池（建议修正）
+                          </span>
+                        )}
+                      </div>
                     ) : (
                       <span className="rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)]">
                         原样回写

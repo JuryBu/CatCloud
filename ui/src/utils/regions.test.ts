@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 
 import {
   buildContinentRegionStats,
+  formatNodeDisplayName,
   isCapacityGbTrafficNoticeName,
   nodeMatchesContinentAndRegion,
   resolveNodeRegionCode,
 } from "./regions.ts";
+import { formatGroupDisplayName } from "./releaseUrl.ts";
 
 test("reclassifies CN-flagged Taiwan/Hong Kong/Macau nodes even when legacy DB stored CN", () => {
   const cases: ReadonlyArray<{
@@ -172,4 +174,85 @@ test("resolveNodeRegionCode reclassifies legacy UK/GB traffic notices to UNK wit
   const unkEntry = stats.allRegions.find((r) => r.code === "UNK");
   assert.equal(ukEntry?.count, 3);
   assert.equal(unkEntry?.count, 2);
+});
+
+test("formatNodeDisplayName separates degraded Unicode flag pairs without touching plain ASCII region tags", () => {
+  assert.equal(formatNodeDisplayName("🇧🇴玻利维亚"), "[BO] 玻利维亚");
+  assert.equal(formatNodeDisplayName("🇧🇴玻利维亚", { hideLeadingFlagCode: true }), "玻利维亚");
+  // CN flag paired with Taiwan/HK/Macau corrects to real region code rather than misleading [CN]
+  assert.equal(formatNodeDisplayName("🇨🇳 台湾 07 | 2x"), "[TW] 台湾 07 | 2x");
+  assert.equal(formatNodeDisplayName("🇨🇳 香港 IEPL"), "[HK] 香港 IEPL");
+  assert.equal(formatNodeDisplayName("🇨🇳 澳门 01"), "[MO] 澳门 01");
+  assert.equal(formatNodeDisplayName("🇨🇳 上海回国 01"), "[CN] 上海回国 01");
+  assert.equal(
+    formatNodeDisplayName("🇨🇳 台湾 07 | 2x", { hideLeadingFlagCode: true }),
+    "台湾 07 | 2x"
+  );
+  assert.equal(formatNodeDisplayName("🇬🇧 伦敦 01"), "[UK] 伦敦 01");
+  assert.equal(formatNodeDisplayName("中转 🇭🇰 香港"), "中转 [HK] 香港");
+  // Prefixed tags followed by flag matching adjacent badge regionCode strip cleanly without duplicating [XX]
+  assert.equal(
+    formatNodeDisplayName("[VIP] 🇧🇴玻利维亚", { hideLeadingFlagCode: true, regionCode: "BO" }),
+    "[VIP] 玻利维亚"
+  );
+  assert.equal(
+    formatNodeDisplayName("[VIP] 🇧🇴 玻利维亚", { hideLeadingFlagCode: true, regionCode: "BO" }),
+    "[VIP] 玻利维亚"
+  );
+  assert.equal(
+    formatNodeDisplayName("① 🇹🇼台湾 01", { hideLeadingFlagCode: true, regionCode: "TW" }),
+    "① 台湾 01"
+  );
+  assert.equal(
+    formatNodeDisplayName("[VIP] 🇧🇴玻利维亚", { hideLeadingFlagCode: true, regionCode: "US" }),
+    "[VIP] [BO] 玻利维亚"
+  );
+  // Consecutive double flags, variation selector U+FE0F, and stray lone regional indicators
+  assert.equal(formatNodeDisplayName("🇭🇰🇺🇸香港转美国"), "[HK] [US] 香港转美国");
+  assert.equal(formatNodeDisplayName("🇬🇧\uFE0F 伦敦 01"), "[UK] 伦敦 01");
+  assert.equal(formatNodeDisplayName("中转 🇭🇰\uFE0F 香港"), "中转 [HK] 香港");
+  assert.equal(formatNodeDisplayName("🇧玻利维亚"), "B 玻利维亚");
+  assert.equal(formatNodeDisplayName("香港🇦测试"), "香港 A 测试");
+  assert.equal(formatNodeDisplayName("线路🇦\uFE0F"), "线路 A");
+  // Multi-node diagnostic sentences keep CN mainland flags distinct from TW/HK flags
+  assert.equal(
+    formatNodeDisplayName("节点 🇨🇳上海 01 切至 🇹🇼台湾 01"),
+    "节点 [CN] 上海 01 切至 [TW] 台湾 01"
+  );
+  assert.equal(
+    formatNodeDisplayName("节点 🇨🇳台湾 01 超时，切至 🇧🇴玻利维亚"),
+    "节点 [TW] 台湾 01 超时，切至 [BO] 玻利维亚"
+  );
+  // Plain ASCII region codes must NOT be stripped or mangled
+  assert.equal(formatNodeDisplayName("BO 玻利维亚"), "BO 玻利维亚");
+  assert.equal(formatNodeDisplayName("TW-01 | HiNet"), "TW-01 | HiNet");
+  assert.equal(formatNodeDisplayName("BO 玻利维亚", { hideLeadingFlagCode: true }), "BO 玻利维亚");
+});
+
+test("formatNodeDisplayName deduplicates standalone matching ASCII code token after leading flag without touching plain ASCII", () => {
+  assert.equal(formatNodeDisplayName("🇹🇼 TW 01"), "[TW] 01");
+  assert.equal(formatNodeDisplayName("🇹🇼 tw-01 | HiNet"), "[TW] 01 | HiNet");
+  assert.equal(formatNodeDisplayName("🇹🇼 TW_02"), "[TW] 02");
+  assert.equal(formatNodeDisplayName("🇹🇼 TW"), "[TW]");
+  assert.equal(formatNodeDisplayName("🇬🇧 GB 01"), "[UK] 01");
+  assert.equal(formatNodeDisplayName("🇬🇧 UK-London"), "[UK] London");
+  // Must NOT strip partial word prefixes or alphanumerically glued tokens
+  assert.equal(formatNodeDisplayName("🇹🇼 TWO 01"), "[TW] TWO 01");
+  assert.equal(formatNodeDisplayName("🇹🇼 TW01"), "[TW] TW01");
+  // Plain ASCII names without Unicode flags remain untouched
+  assert.equal(formatNodeDisplayName("TW-01"), "TW-01");
+  assert.equal(formatNodeDisplayName("TW 01"), "TW 01");
+});
+
+test("formatGroupDisplayName normalizes regional-indicator flags, preserves friendly aliases, and resists Object.prototype keys", () => {
+  assert.equal(formatGroupDisplayName("🇧🇴玻利维亚独立组"), "[BO] 玻利维亚独立组");
+  assert.equal(formatGroupDisplayName("🇨🇳 台湾专线组"), "[TW] 台湾专线组");
+  assert.equal(formatGroupDisplayName("🇹🇼 TW 专线"), "[TW] 专线");
+  assert.equal(formatGroupDisplayName("流媒体与下载受控均衡"), "影音下载均衡组");
+  assert.equal(formatGroupDisplayName("AI 专线"), "AI 专线");
+  // Prototype property names are valid ASCII group names and must never throw TypeError
+  assert.equal(formatGroupDisplayName("hasOwnProperty"), "hasOwnProperty");
+  assert.equal(formatGroupDisplayName("toString"), "toString");
+  assert.equal(formatGroupDisplayName("constructor"), "constructor");
+  assert.equal(formatGroupDisplayName("__proto__"), "__proto__");
 });

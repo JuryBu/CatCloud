@@ -21,10 +21,13 @@ use chrono::{DateTime, Utc};
 use crate::account_guard::{PreSwitchVerifyOutcome, evaluate_pre_switch_fresh_snapshot};
 use crate::commands::{self, AppState};
 
-use super::silent_drop::SilentDropHit;
+use super::silent_drop::{
+    SILENT_DROP_LONG_STRIKE_THRESHOLD, SILENT_DROP_STRIKE_THRESHOLD, SilentDropHit,
+};
 use super::storm::SessionStormAlert;
 use super::{
     WATCHDOG_DEGRADED_THRESHOLD_ROUNDS, WATCHDOG_MAX_FAILOVER_CANDIDATES,
+    WATCHDOG_STORM_LONG_STRIKE_THRESHOLD, WATCHDOG_STORM_LONG_STRIKE_WINDOW,
     WATCHDOG_STORM_STRIKE_THRESHOLD, WATCHDOG_STORM_STRIKE_WINDOW,
 };
 
@@ -63,6 +66,15 @@ pub(super) enum WatchdogFailoverTrigger {
         strikes_in_window: u32,
     },
     L1StallBlackhole,
+    /// Chronic exit-node degradation: dual-origin 204 still passes (`FullHealthy`) yet BOTH
+    /// independent origins show sustained high latency under strictly quiescent uplink, while a
+    /// verified clean standby beats the active node on both runtime score hysteresis and live
+    /// same-tick dual-204 contrast. Always zero-taint (`Gate::Hold`) and graceful (`Some(false)`).
+    ChronicDegradedHysteresis {
+        active_delay_ms: u64,
+        degraded_rounds: u32,
+        score_gain_pct_x10: u32,
+    },
 }
 
 pub(super) fn classify_dual_probe_health(
@@ -106,8 +118,9 @@ pub(super) fn collect_enabled_group_member_ids(group: &MultiGroup, nodes: &[Prox
                 }
             }
         }
-    } else if matches!(group.mode, MultiGroupMode::ConditionalPool)
-        || group.dynamic_filter.is_some()
+    } else if group.mode != MultiGroupMode::Manual
+        && (matches!(group.mode, MultiGroupMode::ConditionalPool)
+            || group.dynamic_filter.is_some())
     {
         for n in nodes.iter().filter(|n| n.enabled) {
             if seen.insert(n.id.as_str()) {
@@ -132,8 +145,9 @@ pub(super) fn collect_enabled_group_member_ids_from_summaries(
                 }
             }
         }
-    } else if matches!(group.mode, MultiGroupMode::ConditionalPool)
-        || group.dynamic_filter.is_some()
+    } else if group.mode != MultiGroupMode::Manual
+        && (matches!(group.mode, MultiGroupMode::ConditionalPool)
+            || group.dynamic_filter.is_some())
     {
         for n in nodes.iter().filter(|n| n.enabled) {
             if seen.insert(n.id.as_str()) {
@@ -238,15 +252,46 @@ pub(super) fn count_recent_bad_backup_escapes(
     })
 }
 
+/// Return whether `group` permits bypassing its `cooldown_sec` window on confirmed severe
+/// disconnect / storm / silent-drop / bad-backup emergency signals:
+/// - Empty `trigger_rules` preserves legacy default (`true`);
+/// - Non-empty `trigger_rules` honors the user's explicit `bypass_cooldown_on_disconnect` flags
+///   (returning `false` when all rules disable disconnect cooldown bypass).
+pub(super) fn group_allows_disconnect_cooldown_bypass(group: &MultiGroup) -> bool {
+    if group.trigger_rules.is_empty() {
+        return true;
+    }
+    group
+        .trigger_rules
+        .iter()
+        .any(|r| r.bypass_cooldown_on_disconnect)
+}
+
+/// Resolve the consecutive failure threshold required for `group`:
+/// - Non-empty `trigger_rules`: `min(r.consecutive_failures.max(1))`, honoring explicit user
+///   thresholds (including `1` or `>= 3`);
+/// - Empty `trigger_rules`: falls back to `fallback.max(1)` (legacy default `2`).
+pub(super) fn group_required_consecutive_failures(group: &MultiGroup, fallback: u32) -> u32 {
+    if group.trigger_rules.is_empty() {
+        return fallback.max(1);
+    }
+    group
+        .trigger_rules
+        .iter()
+        .map(|r| r.consecutive_failures.max(1))
+        .min()
+        .unwrap_or_else(|| fallback.max(1))
+}
+
 /// Determine effective cooldown satisfaction for an active-node watchdog tick.
 ///
-/// Normally honors the full group cooldown (`normal_cooldown_elapsed`). When `!in_group_backoff`
-/// and the current active node was genuinely switched into recently (`switched_into_active_elapsed`
-/// is `Some(elapsed)` with `25s <= elapsed <= 180s`), allows a bounded emergency escape (at most
-/// 2 escapes per 180s) ONLY on confirmed severe signals (`TotalFailure`, `Degraded + storm`,
-/// repeated `>=2` storm strikes in window, or repeated `failed to create session` handshake
-/// blackholes). All-candidates-failed 180s backoff, non-switch holds, and first self-healed
-/// `FullHealthy` idle-close jitter NEVER bypass full cooldown.
+/// Normally honors the full group cooldown (`normal_cooldown_elapsed`). When `allow_disconnect_bypass`
+/// is true, `!in_group_backoff`, and the current active node was genuinely switched into recently
+/// (`switched_into_active_elapsed` is `Some(elapsed)` with `25s <= elapsed <= 180s`), allows a
+/// bounded emergency escape (at most 2 escapes per 180s) ONLY on confirmed severe signals
+/// (`TotalFailure`, `Degraded + storm`, repeated `>=2` storm strikes in window, or repeated
+/// `failed to create session` handshake blackholes). When `allow_disconnect_bypass == false`,
+/// cooldown is strictly enforced without emergency bypasses.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn resolve_effective_watchdog_cooldown_elapsed(
@@ -273,6 +318,7 @@ pub(super) fn resolve_effective_watchdog_cooldown_elapsed(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn resolve_effective_watchdog_cooldown_elapsed_with_signal(
     normal_cooldown_elapsed: bool,
     in_group_backoff: bool,
@@ -284,10 +330,37 @@ pub(super) fn resolve_effective_watchdog_cooldown_elapsed_with_signal(
     recent_escapes: Option<&VecDeque<Instant>>,
     now: Instant,
 ) -> (bool, bool) {
+    resolve_effective_watchdog_cooldown_elapsed_with_policy(
+        normal_cooldown_elapsed,
+        in_group_backoff,
+        switched_into_active_elapsed,
+        health,
+        has_storm_alert,
+        severe_session_create,
+        prior_valid_strikes,
+        recent_escapes,
+        now,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_effective_watchdog_cooldown_elapsed_with_policy(
+    normal_cooldown_elapsed: bool,
+    in_group_backoff: bool,
+    switched_into_active_elapsed: Option<Duration>,
+    health: DualProbeHealth,
+    has_storm_alert: bool,
+    severe_session_create: bool,
+    prior_valid_strikes: usize,
+    recent_escapes: Option<&VecDeque<Instant>>,
+    now: Instant,
+    allow_disconnect_bypass: bool,
+) -> (bool, bool) {
     if normal_cooldown_elapsed {
         return (true, false);
     }
-    if in_group_backoff {
+    if !allow_disconnect_bypass || in_group_backoff {
         return (false, false);
     }
     let Some(elapsed) = switched_into_active_elapsed else {
@@ -327,7 +400,7 @@ pub(super) fn evaluate_watchdog_active_health_tick(
     required_failures: u32,
     cooldown_elapsed: bool,
 ) -> WatchdogTickDecision {
-    let min_failures = required_failures.max(2);
+    let min_failures = required_failures.max(1);
     match health {
         DualProbeHealth::FullHealthy(_) => {
             *consecutive_failures = 0;
@@ -426,14 +499,14 @@ pub(super) fn evaluate_storm_assisted_tick_with_context(
     };
 
     while let Some(&front) = storm_strikes.front() {
-        if now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
+        if now.saturating_duration_since(front) > WATCHDOG_STORM_LONG_STRIKE_WINDOW {
             storm_strikes.pop_front();
         } else {
             break;
         }
     }
 
-    let min_failures = required_failures.max(2);
+    let min_failures = required_failures.max(1);
     match health {
         DualProbeHealth::TotalFailure => {
             *consecutive_degraded = 0;
@@ -452,7 +525,18 @@ pub(super) fn evaluate_storm_assisted_tick_with_context(
                 storm_strikes.pop_front();
             }
             storm_strikes.push_back(now);
-            let strikes_in_window = storm_strikes.len() as u32;
+            let strikes_15m = storm_strikes
+                .iter()
+                .filter(|&&ts| now.saturating_duration_since(ts) <= WATCHDOG_STORM_STRIKE_WINDOW)
+                .count() as u32;
+            let strikes_75m = storm_strikes.len() as u32;
+            let strikes_in_window = if strikes_15m >= WATCHDOG_STORM_STRIKE_THRESHOLD {
+                strikes_15m
+            } else if strikes_75m >= WATCHDOG_STORM_LONG_STRIKE_THRESHOLD {
+                strikes_75m
+            } else {
+                strikes_15m
+            };
             if !cooldown_elapsed {
                 WatchdogTickDecision::HoldCooldown
             } else {
@@ -470,22 +554,35 @@ pub(super) fn evaluate_storm_assisted_tick_with_context(
                 storm_strikes.pop_front();
             }
             storm_strikes.push_back(now);
-            let strikes_in_window = storm_strikes.len() as u32;
+            let strikes_15m = storm_strikes
+                .iter()
+                .filter(|&&ts| now.saturating_duration_since(ts) <= WATCHDOG_STORM_STRIKE_WINDOW)
+                .count() as u32;
+            let strikes_75m = storm_strikes.len() as u32;
+            let short_reached = strikes_15m >= WATCHDOG_STORM_STRIKE_THRESHOLD;
+            let long_reached = strikes_75m >= WATCHDOG_STORM_LONG_STRIKE_THRESHOLD;
             // A freshly switched-in backup node that immediately suffers a storm dominated by
             // `failed to create session` handshake errors (>= 4 in 180s) is a classic concurrency
             // half-dead dud whose single-stream 204 may still flash green; escape immediately once
             // cooldown / emergency-escape window is satisfied instead of waiting for a 2nd strike.
             let immediate_dud_escape =
                 recently_switched_in_dud_window && alert.severe_session_create;
-            if !immediate_dud_escape && strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
+            if !immediate_dud_escape && !short_reached && !long_reached {
                 WatchdogTickDecision::HoldStormFirstStrike {
                     burst_count: alert.burst_count,
                     window_secs: alert.window_secs,
-                    strikes: strikes_in_window,
+                    strikes: strikes_15m,
                 }
             } else if !cooldown_elapsed {
                 WatchdogTickDecision::HoldCooldown
             } else {
+                let strikes_in_window = if short_reached {
+                    strikes_15m
+                } else if long_reached {
+                    strikes_75m
+                } else {
+                    strikes_15m
+                };
                 WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
                     burst_count: alert.burst_count,
                     window_secs: alert.window_secs,
@@ -555,6 +652,16 @@ pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String 
         WatchdogFailoverTrigger::L1StallBlackhole => {
             "连续多轮保号慢握手超时（L1黑洞），已平滑切向验净热备".to_string()
         }
+        WatchdogFailoverTrigger::ChronicDegradedHysteresis {
+            active_delay_ms,
+            degraded_rounds,
+            score_gain_pct_x10,
+        } => {
+            let gain_pct = (score_gain_pct_x10 as f64) / 10.0;
+            format!(
+                "当前节点在低上行静默态下连续 {degraded_rounds} 轮双源高延迟（{active_delay_ms} ms）且综合分显著落后验净热备（+{gain_pct:.1}%），准备平滑切优"
+            )
+        }
     }
 }
 
@@ -570,7 +677,8 @@ pub(super) fn resolve_watchdog_switch_close_policy(
 ) -> (Option<bool>, bool) {
     let close_old_override = match trigger {
         WatchdogFailoverTrigger::SustainedDegraded { .. }
-        | WatchdogFailoverTrigger::L1StallBlackhole => Some(false),
+        | WatchdogFailoverTrigger::L1StallBlackhole
+        | WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. } => Some(false),
         WatchdogFailoverTrigger::TotalOutage { .. }
         | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
         | WatchdogFailoverTrigger::SilentDropStorm { .. } => None,
@@ -755,9 +863,12 @@ pub(super) fn sustained_upload_tier(snap: Option<&ProbeSnapshot>) -> u8 {
 }
 
 /// Returns true when `group` already holds at least one enabled, non-cooled backup candidate
-/// passing hard gates with fresh clean L1 verdict (0 dirty hits in 24h), non-UDP-only transport,
-/// 0 instability events in 24h, and a fresh (`<= 2h`) verified `builtin_upload >= 5.0 Mbps`.
+/// outside the active node's physical fault domain (different host / entry host / front group)
+/// and outside recent 10m failover departure soft-avoidance, passing hard gates with fresh clean
+/// L1 verdict (0 dirty hits in 24h), non-UDP-only transport, 0 instability events in 24h, and a
+/// fresh (`<= 2h`) verified `builtin_upload >= 5.0 Mbps`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn has_verified_fast_clean_standby(
     group: &MultiGroup,
     active_node_id: &str,
@@ -767,6 +878,42 @@ pub(super) fn has_verified_fast_clean_standby(
     stale_snapshot_min: u32,
     recently_switched_out: &HashSet<String>,
     health_pool: &NodeHealthPool,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let empty_topology = CompiledRoutingTopology::default();
+    has_verified_fast_clean_standby_with_topology(
+        group,
+        active_node_id,
+        nodes,
+        nodes,
+        snaps,
+        protected_services,
+        stale_snapshot_min,
+        recently_switched_out,
+        None,
+        health_pool,
+        &empty_topology,
+        &[],
+        now_inst,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn has_verified_fast_clean_standby_with_topology(
+    group: &MultiGroup,
+    active_node_id: &str,
+    nodes: &[ProxyNode],
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    protected_services: &[String],
+    stale_snapshot_min: u32,
+    recently_switched_out: &HashSet<String>,
+    recent_failover_departures: Option<&HashSet<String>>,
+    health_pool: &NodeHealthPool,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
     now_inst: Instant,
     now_utc: DateTime<Utc>,
 ) -> bool {
@@ -784,11 +931,27 @@ pub(super) fn has_verified_fast_clean_standby(
     );
     let node_by_id: HashMap<&str, &ProxyNode> =
         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut all_node_by_id: HashMap<&str, &ProxyNode> =
+        all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for n in nodes {
+        all_node_by_id.entry(n.id.as_str()).or_insert(n);
+    }
+    let Some(active_id) = all_node_by_id
+        .get(active_node_id)
+        .copied()
+        .map(|active| ActiveEntryIdentity::from_node(active, &all_node_by_id, topology, groups))
+    else {
+        return false;
+    };
+    if !active_id.entry_domain.domain_known {
+        return false;
+    }
     for (cid, rank_bucket) in ranked_bucketed {
         if rank_bucket != 0 {
             continue;
         }
         if recently_switched_out.contains(&cid)
+            || recent_failover_departures.is_some_and(|set| set.contains(&cid))
             || health_pool
                 .get(&cid)
                 .is_some_and(|h| h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst))
@@ -799,6 +962,13 @@ pub(super) fn has_verified_fast_clean_standby(
             continue;
         };
         if !cand.enabled || cand.is_udp_only_transport() {
+            continue;
+        }
+        let (_, cand_entry_domain) =
+            resolve_route_entry_identity(cand, &all_node_by_id, topology, groups);
+        if !cand_entry_domain.domain_known
+            || evaluate_same_fault_domain(&active_id, cand, &cand_entry_domain).0
+        {
             continue;
         }
         let Some(snap) = snaps.get(&cid) else {
@@ -1686,6 +1856,7 @@ impl StratumBenchmark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiversifyDemotionReason {
     RecentInstabilityOrObservation,
+    NonFiniteScore,
     ChainThroughputInsufficient,
     ChainScoreTooLow,
     CrossSubScoreTooLow,
@@ -1714,6 +1885,43 @@ impl ActiveEntryIdentity {
     }
 }
 
+/// Shared physical fault-domain classifier returning `(same_fault_domain, same_front_group)`:
+/// two routes share a physical fault domain whenever their node host, any resolved entry host,
+/// or any bound chain-front group ID intersects (even across different subscriptions).
+fn evaluate_same_fault_domain(
+    active_identity: &ActiveEntryIdentity,
+    cand: &ProxyNode,
+    cand_entry_domain: &RouteEntryFaultDomain,
+) -> (bool, bool) {
+    let cand_host = cand.server.trim().to_ascii_lowercase();
+    let same_node_host = !active_identity.node_host.is_empty()
+        && !cand_host.is_empty()
+        && cand_host == active_identity.node_host.as_str();
+    let same_entry_host = (!active_identity.entry_domain.entry_hosts.is_empty()
+        && !active_identity
+            .entry_domain
+            .entry_hosts
+            .is_disjoint(&cand_entry_domain.entry_hosts))
+        || (!active_identity.node_host.is_empty()
+            && cand_entry_domain
+                .entry_hosts
+                .contains(active_identity.node_host.as_str()))
+        || (!cand_host.is_empty()
+            && active_identity
+                .entry_domain
+                .entry_hosts
+                .contains(cand_host.as_str()));
+    let same_front_group = !active_identity.entry_domain.front_group_ids.is_empty()
+        && !active_identity
+            .entry_domain
+            .front_group_ids
+            .is_disjoint(&cand_entry_domain.front_group_ids);
+    (
+        same_node_host || same_entry_host || same_front_group,
+        same_front_group,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidatePriorityKey {
     gate_stratum: u8,
@@ -1721,33 +1929,36 @@ struct CandidatePriorityKey {
     udp_only: bool,
     instability_tier: u8,
     soft_observation: bool,
+    /// Group-scoped 10m recent failover departure soft-avoidance: placed strictly after outer
+    /// safety strata + runtime soft observation and strictly BEFORE `upload_tier` / `rank_bucket`
+    /// so an 8m-ago failed node with historical `upload_tier = 0` NEVER jumps ahead of a healthy
+    /// un-departed standby (even with `upload_tier = 1`), while still falling back gracefully
+    /// whenever every candidate in the stratum was recently departed.
+    recently_departed_soft: bool,
     upload_tier: u8,
     rank_bucket: u8,
     forced_bare_direct: bool,
     /// Unified ordering tier combining provider/fault-domain avoidance with group-scoped 10m
-    /// recent failover departure soft-avoidance:
-    /// - 0: un-departed cross-provider / independent entry (`provider_penalty == 0`)
-    /// - 1: un-departed same-subscription / unknown domain (`provider_penalty == 1`)
-    /// - 2: recently departed (10m) on an independent entry (`provider_penalty < 2`)
-    /// - 3: confirmed same physical entry / fault domain (`provider_penalty == 2`), un-departed
-    /// - 4: confirmed same physical entry / fault domain (`provider_penalty == 2`), recently departed
-    /// - 5: diversify-demoted weak/unstable candidate (`provider_penalty >= 3`)
-    ///
-    /// Preserves exact equivalence with legacy `provider_penalty` whenever `recently_departed_soft`
-    /// is false, keeps confirmed physical fault-domain risk strictly behind independent-entry
-    /// recently-departed peers, and prevents cross-subscription high-score ping-pong by ranking
-    /// stable un-departed peers ahead of recently departed high-score nodes.
+    /// recent failover departure tie-breaking (when all peers share the same `recently_departed_soft`
+    /// state):
+    /// - 0: un-departed cross-provider / independent entry meeting diversify fast-pass (`provider_penalty == 0`)
+    /// - 1: un-departed same-subscription / unknown domain meeting fast-pass (`provider_penalty == 1`)
+    /// - 2: un-departed healthy verified-independent peer soft-demoted solely for score/chain floor (`provider_penalty == 2`)
+    /// - 3: recently departed (10m) independent-entry peer (`provider_penalty <= 2`, still beats same physical fault domain when all peers are departed)
+    /// - 4: confirmed same physical entry / fault domain (`provider_penalty == 3`), un-departed
+    /// - 5: confirmed same physical entry / fault domain (`provider_penalty == 3`), recently departed
+    /// - 6: hard-demoted unstable / NaN / unverified-demoted candidate (`provider_penalty >= 4`)
     provider_and_departure_tier: u8,
     provider_penalty: u8,
-    recently_departed_soft: bool,
     unverified_or_same_sub_tiebreak: bool,
 }
 
 fn compute_provider_and_departure_tier(provider_penalty: u8, recently_departed_soft: bool) -> u8 {
     match provider_penalty {
-        3.. => 5,
-        2 => if recently_departed_soft { 4 } else { 3 },
-        _ if recently_departed_soft => 2,
+        4.. => 6,
+        3 => if recently_departed_soft { 5 } else { 4 },
+        _ if recently_departed_soft => 3,
+        2 => 2,
         1 => 1,
         _ => 0,
     }
@@ -1863,17 +2074,33 @@ fn has_recent_instability_or_observation(
 #[allow(clippy::too_many_arguments)]
 fn build_stratum_benchmarks<'a>(
     candidates: impl IntoIterator<Item = (&'a str, u8)>,
+    active_identity: &ActiveEntryIdentity,
+    diversify_provider: bool,
     node_by_id: &HashMap<&str, &ProxyNode>,
     snaps: &HashMap<String, ProbeSnapshot>,
     topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
     now_utc: DateTime<Utc>,
     score_map: Option<&HashMap<String, f64>>,
+    recent_failover_departures: Option<&HashSet<String>>,
 ) -> HashMap<OuterSafetyStratum, StratumBenchmark> {
     let mut benchmarks: HashMap<OuterSafetyStratum, StratumBenchmark> = HashMap::new();
     for (cid, rank_bucket) in candidates {
         let cand = node_by_id.get(cid).copied();
+        if diversify_provider {
+            if recent_failover_departures.is_some_and(|set| set.contains(cid)) {
+                continue;
+            }
+            if let Some(node) = cand {
+                let (_, cand_entry_domain) =
+                    resolve_route_entry_identity(node, node_by_id, topology, groups);
+                if evaluate_same_fault_domain(active_identity, node, &cand_entry_domain).0 {
+                    continue;
+                }
+            }
+        }
         let snap = snaps.get(cid);
         let stratum =
             compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
@@ -1977,7 +2204,7 @@ fn evaluate_diversify_demotion(
             // Fail-closed across both positive and all-negative score strata: if a candidate's
             // formula yielded NaN/non-finite (or was omitted from score_map), never grant it a
             // diversify fast-pass over healthy finite-scored standbys.
-            return Some(DiversifyDemotionReason::ChainScoreTooLow);
+            return Some(DiversifyDemotionReason::NonFiniteScore);
         }
         if let Some(best) = best_pos_score {
             if finite_score
@@ -1990,7 +2217,7 @@ fn evaluate_diversify_demotion(
         }
     } else {
         if has_score_map && finite_score.is_none() {
-            return Some(DiversifyDemotionReason::CrossSubScoreTooLow);
+            return Some(DiversifyDemotionReason::NonFiniteScore);
         }
         if let Some(best) = best_pos_score {
             if finite_score.is_some_and(|score| {
@@ -2073,7 +2300,6 @@ fn compute_candidate_priority_key_with_detail(
         0
     } else if let Some(n) = cand {
         let cand_sub = effective_provider_sub_id(&n.sub_id);
-        let cand_host = n.server.trim().to_ascii_lowercase();
         let same_sub = (!active_identity.node_sub.is_empty()
             && ((!cand_sub.is_empty() && cand_sub == active_identity.node_sub.as_str())
                 || cand_entry_domain
@@ -2087,30 +2313,10 @@ fn compute_candidate_priority_key_with_detail(
                     .entry_subs
                     .is_disjoint(&cand_entry_domain.entry_subs));
         same_sub_flag = same_sub;
-        let same_node_host = !active_identity.node_host.is_empty()
-            && !cand_host.is_empty()
-            && cand_host == active_identity.node_host.as_str();
-        let same_entry_host = (!active_identity.entry_domain.entry_hosts.is_empty()
-            && !active_identity
-                .entry_domain
-                .entry_hosts
-                .is_disjoint(&cand_entry_domain.entry_hosts))
-            || (!active_identity.node_host.is_empty()
-                && cand_entry_domain
-                    .entry_hosts
-                    .contains(active_identity.node_host.as_str()))
-            || (!cand_host.is_empty()
-                && active_identity
-                    .entry_domain
-                    .entry_hosts
-                    .contains(cand_host.as_str()));
-        same_front_group = !active_identity.entry_domain.front_group_ids.is_empty()
-            && !active_identity
-                .entry_domain
-                .front_group_ids
-                .is_disjoint(&cand_entry_domain.front_group_ids);
+        let (same_fault_domain, front_overlap) =
+            evaluate_same_fault_domain(active_identity, n, &cand_entry_domain);
+        same_front_group = front_overlap;
         entry_unknown = !both_domains_known;
-        let same_fault_domain = same_node_host || same_entry_host || same_front_group;
         if same_fault_domain {
             2
         } else if same_sub || entry_unknown {
@@ -2124,7 +2330,14 @@ fn compute_candidate_priority_key_with_detail(
     };
 
     let mut demotion_reason = None;
-    let provider_penalty = if diversify_provider && base_provider_penalty < 2 {
+    let provider_penalty = if !diversify_provider {
+        0
+    } else if base_provider_penalty == 2 {
+        // Confirmed same physical fault domain (ranks AFTER healthy verified-independent
+        // soft-demoted peers and AFTER 10m recently-departed independent peers, but BEFORE
+        // genuinely unstable / NaN hard-demoted candidates).
+        3
+    } else {
         let cand_score = score_map.and_then(|m| m.get(cid).copied());
         let stratum_bench = stratum_benchmarks.get(&stratum).copied().unwrap_or_default();
         if let Some(reason) = evaluate_diversify_demotion(
@@ -2140,12 +2353,15 @@ fn compute_candidate_priority_key_with_detail(
             stratum_bench,
         ) {
             demotion_reason = Some(reason);
-            3
+            let hard_demotion = matches!(
+                reason,
+                DiversifyDemotionReason::RecentInstabilityOrObservation
+                    | DiversifyDemotionReason::NonFiniteScore
+            ) || !entry_domain_known;
+            if hard_demotion { 4 } else { 2 }
         } else {
             base_provider_penalty
         }
-    } else {
-        base_provider_penalty
     };
     let unverified_or_same_sub_tiebreak =
         diversify_provider && provider_penalty == 1 && (same_sub_flag || !cand_entry_domain.domain_known);
@@ -2160,12 +2376,12 @@ fn compute_candidate_priority_key_with_detail(
             udp_only: stratum.udp_only,
             instability_tier: stratum.instability_tier,
             soft_observation,
+            recently_departed_soft,
             upload_tier,
             rank_bucket,
             forced_bare_direct,
             provider_and_departure_tier,
             provider_penalty,
-            recently_departed_soft,
             unverified_or_same_sub_tiebreak,
         },
         base_provider_penalty,
@@ -2303,13 +2519,17 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
         ranked_bucketed_ids
             .iter()
             .map(|(cid, bucket)| (cid.as_str(), *bucket)),
+        &active_identity,
+        diversify_provider,
         &node_by_id,
         snaps,
         topology,
+        groups,
         health_pool,
         now,
         now_utc,
         score_map,
+        recent_failover_departures,
     );
 
     struct RankedCandidate {
@@ -2318,6 +2538,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
         key: CandidatePriorityKey,
         base_provider_penalty: u8,
         entry_domain_known: bool,
+        demotion_reason: Option<DiversifyDemotionReason>,
         score: Option<f64>,
     }
 
@@ -2352,6 +2573,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
                 key: eval.key,
                 base_provider_penalty: eval.base_provider_penalty,
                 entry_domain_known: eval.entry_domain_known,
+                demotion_reason: eval.demotion_reason,
                 score,
             }
         })
@@ -2373,7 +2595,8 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
                         && item.key.outer_stratum() == top_stratum
                         && !item.key.soft_observation
                         && !item.key.recently_departed_soft
-                        && item.key.provider_penalty < 3
+                        && item.demotion_reason.is_none()
+                        && item.key.provider_penalty < 4
                         && item.key.rank_bucket <= top_key.rank_bucket
                         && item.key.upload_tier <= top_key.upload_tier
                         && (!item.key.forced_bare_direct || top_key.forced_bare_direct)
@@ -2873,13 +3096,17 @@ fn explain_skipped_unprobed_reason(
                     && super::route_guard::usable(ctx.topology, id.as_str())
             })
             .map(|(id, &bucket)| (id.as_str(), bucket)),
+        &active_identity,
+        diversify,
         &node_by_id,
         snaps,
         ctx.topology,
+        ctx.groups,
         Some(health_pool),
         now,
         now_utc,
         score_map,
+        ctx.recent_failover_departures,
     );
     let cand_eval = compute_candidate_priority_key_with_detail(
         cand_id,
@@ -2981,6 +3208,14 @@ fn explain_skipped_unprobed_reason(
             "顺位靠后，更高顺位备用已实测通过".to_string()
         };
     }
+    if cand_key.recently_departed_soft != sel_key.recently_departed_soft {
+        return if cand_key.recently_departed_soft {
+            "顺位靠后（10 分钟内刚因故障/断流切离，暂软避让排在稳定备用之后），更高顺位备用已实测通过"
+                .to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
     if cand_key.upload_tier != sel_key.upload_tier {
         return if cand_key.upload_tier > sel_key.upload_tier {
             "顺位靠后（持续上传测速档位低于已选目标），更高顺位备用已实测通过".to_string()
@@ -3009,7 +3244,7 @@ fn explain_skipped_unprobed_reason(
         }
         if cand_key.recently_departed_soft
             && !sel_key.recently_departed_soft
-            && (cand_key.provider_penalty < 2 || cand_key.provider_penalty == sel_key.provider_penalty)
+            && (cand_key.provider_penalty <= 2 || cand_key.provider_penalty == sel_key.provider_penalty)
         {
             return "顺位靠后（10 分钟内刚因故障/断流切离，暂软避让排在稳定备用之后），更高顺位备用已实测通过"
                 .to_string();
@@ -3023,7 +3258,7 @@ fn explain_skipped_unprobed_reason(
                 WatchdogFailoverTrigger::L1StallBlackhole => "黑洞避险",
                 _ => "故障避险",
             };
-            if cand_key.provider_penalty >= 3 {
+            if cand_key.provider_penalty == 2 || cand_key.provider_penalty >= 4 {
                 return match cand_demotion {
                     Some(DiversifyDemotionReason::ChainScoreTooLow) => format!(
                         "顺位靠后（链式节点综合分显著低于同安全层最高分，{guard_label}降权不插队），更高顺位备用已实测通过"
@@ -3034,6 +3269,9 @@ fn explain_skipped_unprobed_reason(
                     Some(DiversifyDemotionReason::CrossSubScoreTooLow) => format!(
                         "顺位靠后（非同主机备选综合分显著低于同安全层最高分，{guard_label}降权不插队），更高顺位备用已实测通过"
                     ),
+                    Some(DiversifyDemotionReason::NonFiniteScore) => format!(
+                        "顺位靠后（非同主机备选综合分无效或缺失，{guard_label}降权不插队），更高顺位备用已实测通过"
+                    ),
                     Some(DiversifyDemotionReason::RecentInstabilityOrObservation) => format!(
                         "顺位靠后（近期存在失稳/断流或观察态记录，{guard_label}降权不插队），更高顺位备用已实测通过"
                     ),
@@ -3042,7 +3280,7 @@ fn explain_skipped_unprobed_reason(
                     ),
                 };
             }
-            if cand_key.provider_penalty == 2 {
+            if cand_key.provider_penalty == 3 {
                 if cand_eval.same_front_group {
                     return format!(
                         "顺位靠后（与故障原节点同前置组故障域，{guard_label}优先实测了异域备用且已通过）"
@@ -3270,11 +3508,48 @@ pub(super) fn resolve_l1_stall_override_trigger(
     }
 }
 
-/// Identify high-severity 1st-strike silent drops on 0-RTT or fixed-front chained nodes:
-/// - Either 100% of established flows AND 100% of bound chain-front tunnels (`>= 2`) vanished
-///   together (even outside initial probation);
-/// - Or within the newly-switched-in probation window (`25s..=300s`), `>= 80%` of established
-///   flows dropped (or 100% of bound chain-front tunnels `>= 2` vanished).
+/// Minimum established flow baseline required before a 1st-strike silent drop may trigger a
+/// fast-standby skip when live dual-204 probing still returns `FullHealthy` (prevents small
+/// 8/8 cold-start or post-reload bursts from tripping 1st-strike failover).
+pub(super) const WATCHDOG_FIRST_SILENT_DROP_FULL_HEALTHY_MIN_PREV_ESTABLISHED: usize = 12;
+/// Minimum bound chain-front tunnel baseline required alongside `prev_established >= 12` before
+/// a 1st-strike `FullHealthy` wipe qualifies as high-severity.
+pub(super) const WATCHDOG_FIRST_SILENT_DROP_FULL_HEALTHY_MIN_CHAIN_FRONT_ESTABLISHED: usize = 4;
+
+/// Tightened pure severity gate for `DualProbeHealth::FullHealthy` 1st-strike silent-drop fast
+/// skips (F7): both `total_app_wipe && bound_chain_front_wiped` and `in_probation` branches
+/// strictly require `hit.prev_established >= 12`, and `bound_chain_front_wiped` strictly requires
+/// `hit.chain_front_prev_established >= 4` (with 100% front wipe). Without a genuine group
+/// switch-in timestamp (`switched_into_active_elapsed == None`, e.g. pure L2 reload), probation
+/// is NEVER entered.
+pub(super) fn is_severe_first_silent_drop_for_full_healthy(
+    hit: &SilentDropHit,
+    switched_into_active_elapsed: Option<Duration>,
+) -> bool {
+    if hit.confirmed_for_failover
+        || hit.strikes_in_window == 0
+        || hit.relay_reviewed
+        || hit.escalated_from_chain_front
+        || hit.prev_established < WATCHDOG_FIRST_SILENT_DROP_FULL_HEALTHY_MIN_PREV_ESTABLISHED
+    {
+        return false;
+    }
+    let bound_chain_front_wiped = hit.chain_front_prev_established
+        >= WATCHDOG_FIRST_SILENT_DROP_FULL_HEALTHY_MIN_CHAIN_FRONT_ESTABLISHED
+        && hit.chain_front_dropped_count == hit.chain_front_prev_established;
+    let total_app_wipe = hit.dropped_count >= hit.prev_established;
+    if total_app_wipe && bound_chain_front_wiped {
+        return true;
+    }
+    let in_probation = switched_into_active_elapsed.is_some_and(|elapsed| {
+        elapsed >= Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS)
+            && elapsed <= WATCHDOG_FIRST_SILENT_DROP_PROBATION_WINDOW
+    });
+    in_probation && (hit.dropped_count * 100 >= hit.prev_established * 80 || bound_chain_front_wiped)
+}
+
+/// Legacy v0.3.27 helper kept for existing unit tests in `watchdog/tests.rs`.
+#[cfg(test)]
 pub(super) fn is_severe_first_silent_drop(
     hit: &SilentDropHit,
     switched_into_active_elapsed: Option<Duration>,
@@ -3302,11 +3577,58 @@ pub(super) fn is_severe_first_silent_drop(
 
 /// Evaluate whether an immediate live dual-204 check following a 1st-strike cross-process silent
 /// drop should accelerate recovery without waiting 15 minutes for a 2nd independent wave:
-/// - Branch A: live dual-204 probe is ALREADY failing (`TotalFailure` or `SingleSourceFailure`)
-///   right after the mass drop -> fail over immediately (`is_fast_standby_skip = false`);
-/// - Branch B: live dual-204 probe flickered `FullHealthy`, AND the drop is a severe 1st strike
-///   (probation `>=80%` or 100% bound chain-front wipe), AND a fresh verified fast clean standby
-///   is ready within the escape budget -> skip the 15m observation window (`is_fast_standby_skip = true`).
+/// - Branch A: live dual-204 probe is ALREADY failing (`TotalFailure` or `Degraded`) right after
+///   the mass drop -> fail over immediately (`is_fast_standby_skip = false`);
+/// - Branch B: live dual-204 probe flickered `FullHealthy` -> gated strictly by
+///   `is_severe_first_silent_drop_for_full_healthy` (`prev_established >= 12`, bound chain-front
+///   `>= 4`, genuine switch-in probation), plus fresh fast clean standby and escape budget.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_first_silent_drop_accelerated_trigger_strict(
+    base_trigger: Option<WatchdogFailoverTrigger>,
+    hit: Option<&SilentDropHit>,
+    current_active_node_id: &str,
+    expected_route_fingerprint: &str,
+    health: DualProbeHealth,
+    effective_cooldown_elapsed: bool,
+    switched_into_active_elapsed: Option<Duration>,
+    fast_standby_ready: bool,
+    escape_budget_available: bool,
+) -> Option<(WatchdogFailoverTrigger, bool)> {
+    if base_trigger.is_some() || !effective_cooldown_elapsed {
+        return None;
+    }
+    let hit = hit?;
+    if hit.confirmed_for_failover
+        || hit.node_id != current_active_node_id
+        || hit.route_fingerprint != expected_route_fingerprint
+    {
+        return None;
+    }
+    let make_trigger = || WatchdogFailoverTrigger::SilentDropStorm {
+        dropped_count: hit.dropped_count,
+        prev_established: hit.prev_established,
+        distinct_procs: hit.distinct_procs,
+        strikes_in_window: hit.strikes_in_window,
+    };
+    match health {
+        DualProbeHealth::TotalFailure | DualProbeHealth::Degraded { .. } => {
+            Some((make_trigger(), false))
+        }
+        DualProbeHealth::FullHealthy(_) => {
+            if escape_budget_available
+                && fast_standby_ready
+                && is_severe_first_silent_drop_for_full_healthy(hit, switched_into_active_elapsed)
+            {
+                Some((make_trigger(), true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Legacy v0.3.27 entry kept for existing unit tests in `watchdog/tests.rs`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_first_silent_drop_accelerated_trigger(
     base_trigger: Option<WatchdogFailoverTrigger>,
@@ -3371,11 +3693,18 @@ pub(super) fn resolve_silent_drop_override_trigger(
         && hit.node_id == current_active_node_id
         && hit.route_fingerprint == expected_route_fingerprint
     {
+        let effective_strikes = if hit.strikes_in_window >= SILENT_DROP_STRIKE_THRESHOLD {
+            hit.strikes_in_window
+        } else if hit.long_window_strikes >= SILENT_DROP_LONG_STRIKE_THRESHOLD {
+            hit.long_window_strikes
+        } else {
+            hit.strikes_in_window
+        };
         Some(WatchdogFailoverTrigger::SilentDropStorm {
             dropped_count: hit.dropped_count,
             prev_established: hit.prev_established,
             distinct_procs: hit.distinct_procs,
-            strikes_in_window: hit.strikes_in_window,
+            strikes_in_window: effective_strikes,
         })
     } else {
         None
@@ -3437,7 +3766,12 @@ pub(super) fn evaluate_pre_switch_gate_for_trigger_with_strict(
         PreSwitchVerifyOutcome::Clean => PreSwitchGateAction::Accept,
         PreSwitchVerifyOutcome::RiskDetected { .. } => PreSwitchGateAction::RejectRisk,
         PreSwitchVerifyOutcome::Inconclusive { .. } => {
-            if strict_clean_required || matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole)
+            if strict_clean_required
+                || matches!(
+                    trigger,
+                    WatchdogFailoverTrigger::L1StallBlackhole
+                        | WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. }
+                )
             {
                 PreSwitchGateAction::RejectInconclusiveStrict
             } else {
@@ -3463,7 +3797,8 @@ pub(super) fn trigger_allows_strict_circuit_break_reject(
 ) -> bool {
     match trigger {
         WatchdogFailoverTrigger::L1StallBlackhole
-        | WatchdogFailoverTrigger::SilentDropStorm { .. } => false,
+        | WatchdogFailoverTrigger::SilentDropStorm { .. }
+        | WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. } => false,
         WatchdogFailoverTrigger::TotalOutage { .. } => true,
         WatchdogFailoverTrigger::SustainedDegraded { .. }
         | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => candidates_empty,
@@ -3513,6 +3848,170 @@ pub(super) fn is_watchdog_high_throughput(st: &AppState) -> bool {
     let cutoff_ms = now_ms.saturating_sub(commands::WATCHDOG_HIGH_THROUGHPUT_WINDOW_MS.max(0));
     let (peak_up, peak_down) = st.telemetry.traffic_peak_since(cutoff_ms);
     peak_up.max(peak_down) >= threshold
+}
+
+/// Returns `true` when a probe spanning `[probe_start_ms, now]` may be contaminated by either
+/// active high-throughput traffic (10s window) OR a heavy uplink burst (`>= 512 KiB/s`) within
+/// the 30s residual bufferbloat drain tail prior to `probe_start_ms`.
+pub(super) fn is_watchdog_uplink_burst_or_tail_contaminated(
+    st: &AppState,
+    probe_start_ms: i64,
+) -> bool {
+    if is_watchdog_high_throughput(st) {
+        return true;
+    }
+    let cached_up = st
+        .cached_metrics
+        .read()
+        .map(|m| m.up_bps)
+        .unwrap_or(0);
+    if cached_up >= super::WATCHDOG_UPLINK_BURST_THRESHOLD_BPS {
+        return true;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let anchor_ms = probe_start_ms.min(now_ms);
+    let burst_cutoff_ms = anchor_ms.saturating_sub(super::WATCHDOG_UPLINK_BURST_TAIL_WINDOW_MS);
+    st.telemetry.up_traffic_peak_since(burst_cutoff_ms)
+        >= super::WATCHDOG_UPLINK_BURST_THRESHOLD_BPS
+}
+
+/// Stage A strict uplink quiescence guard for chronic exit-node degradation: requires both
+/// instantaneous uplink and the 45-second uplink peak to stay strictly below `32 KiB/s` so
+/// neither narrow-pipe uploads (`40..240 KiB/s`) nor post-upload WAN queue draining can ever
+/// accumulate chronic high-latency strikes.
+pub(super) fn is_watchdog_uplink_quiescent_for_chronic_eval(st: &AppState) -> bool {
+    if is_watchdog_high_throughput(st) {
+        return false;
+    }
+    let cached_up = st
+        .cached_metrics
+        .read()
+        .map(|m| m.up_bps)
+        .unwrap_or(u64::MAX);
+    if cached_up >= super::WATCHDOG_CHRONIC_QUIESCENT_UP_BPS {
+        return false;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let cutoff_ms = now_ms.saturating_sub(super::WATCHDOG_CHRONIC_QUIESCENT_WINDOW_MS);
+    st.telemetry.up_traffic_peak_since(cutoff_ms) < super::WATCHDOG_CHRONIC_QUIESCENT_UP_BPS
+}
+
+/// Stage B per-origin slowness check for chronic exit-node degradation: requires `FullHealthy`
+/// average `>= 700ms`, BOTH independent origins (Google & Cloudflare) individually `>= 600ms`
+/// (rejecting single-origin skew such as `100ms + 1900ms`), and runtime EWMA `>= 600ms`.
+pub(super) fn active_receipt_is_chronically_slow(
+    receipt: super::probes::DualProbeReceipt,
+    ewma_latency_ms: Option<f64>,
+) -> bool {
+    let DualProbeHealth::FullHealthy(avg_ms) = receipt.health else {
+        return false;
+    };
+    let (Some(p_ms), Some(s_ms)) = (receipt.primary_ms, receipt.secondary_ms) else {
+        return false;
+    };
+    avg_ms >= super::WATCHDOG_CHRONIC_HIGH_DELAY_MS
+        && p_ms >= super::WATCHDOG_CHRONIC_PER_ORIGIN_HIGH_DELAY_MS
+        && s_ms >= super::WATCHDOG_CHRONIC_PER_ORIGIN_HIGH_DELAY_MS
+        && ewma_latency_ms.is_some_and(|ewma| {
+            ewma.is_finite() && ewma >= super::WATCHDOG_CHRONIC_EWMA_DELAY_MS
+        })
+}
+
+/// Stage B+C pure chronic-degradation override evaluator (only runs when all existing fault/storm
+/// /L1/silent-drop triggers returned `None`). Requires:
+/// - `StickyBest` or `ConditionalPool` mode;
+/// - normal cooldown AND chronic cooldown (`>= max(cooldown_sec, 180s)`) elapsed, not in group backoff;
+/// - strictly quiescent uplink before and after the active probe;
+/// - `degraded_rounds >= required_rounds` (`2` with sub-storm drip or L2 upload corroboration, `3` otherwise);
+/// - verified finite runtime strategy score hysteresis `>= max(group.hysteresis_pct, 30%)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_chronic_degradation_override_trigger(
+    base_trigger: Option<WatchdogFailoverTrigger>,
+    group_mode: &MultiGroupMode,
+    in_group_backoff: bool,
+    normal_cooldown_elapsed: bool,
+    chronic_cooldown_elapsed: bool,
+    uplink_quiescent: bool,
+    receipt: super::probes::DualProbeReceipt,
+    ewma_latency_ms: Option<f64>,
+    degraded_rounds: u32,
+    corroborated: bool,
+    active_score: Option<f64>,
+    best_candidate_score: Option<f64>,
+    group_hysteresis_pct: f64,
+) -> Option<WatchdogFailoverTrigger> {
+    if base_trigger.is_some()
+        || in_group_backoff
+        || !normal_cooldown_elapsed
+        || !chronic_cooldown_elapsed
+        || !uplink_quiescent
+        || !matches!(
+            group_mode,
+            MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+        )
+    {
+        return None;
+    }
+    if !active_receipt_is_chronically_slow(receipt, ewma_latency_ms) {
+        return None;
+    }
+    let DualProbeHealth::FullHealthy(active_delay_ms) = receipt.health else {
+        return None;
+    };
+    let required_rounds = if corroborated {
+        super::WATCHDOG_CHRONIC_CORROBORATED_ROUNDS
+    } else {
+        super::WATCHDOG_CHRONIC_REQUIRED_ROUNDS
+    };
+    if degraded_rounds < required_rounds {
+        return None;
+    }
+    let (Some(cur_s), Some(best_s)) = (active_score, best_candidate_score) else {
+        return None;
+    };
+    if !cur_s.is_finite() || !best_s.is_finite() || best_s <= cur_s {
+        return None;
+    }
+    let eff_hyst = group_hysteresis_pct
+        .max(super::WATCHDOG_CHRONIC_MIN_HYSTERESIS_PCT);
+    if !catcloud_core::strategy::arbiter::exceeds_hysteresis(best_s, cur_s, eff_hyst) {
+        return None;
+    }
+    let denom = cur_s.abs().max(1.0);
+    let gain_pct = ((best_s - cur_s) / denom * 100.0).clamp(0.0, 9999.0);
+    let score_gain_pct_x10 = (gain_pct * 10.0).round() as u32;
+    Some(WatchdogFailoverTrigger::ChronicDegradedHysteresis {
+        active_delay_ms,
+        degraded_rounds,
+        score_gain_pct_x10,
+    })
+}
+
+/// Stage D same-tick live dual-204 contrast gate for chronic exit-node degradation:
+/// eliminates common-mode evening-peak congestion and LAN-hidden router bufferbloat by requiring
+/// the candidate probed in the SAME tick to pass BOTH origins cleanly at `<= 380ms`, cut latency
+/// at least in half (`cand_avg * 2 <= active_delay_ms`), and save at least `350ms`.
+pub(super) fn candidate_passes_chronic_live_contrast(
+    active_delay_ms: u64,
+    cand_receipt: super::probes::DualProbeReceipt,
+) -> Option<u64> {
+    let DualProbeHealth::FullHealthy(cand_avg_ms) = cand_receipt.health else {
+        return None;
+    };
+    let (Some(p_ms), Some(s_ms)) = (cand_receipt.primary_ms, cand_receipt.secondary_ms) else {
+        return None;
+    };
+    if p_ms <= super::WATCHDOG_CHRONIC_STANDBY_MAX_DELAY_MS
+        && s_ms <= super::WATCHDOG_CHRONIC_STANDBY_MAX_DELAY_MS
+        && cand_avg_ms <= super::WATCHDOG_CHRONIC_STANDBY_MAX_DELAY_MS
+        && cand_avg_ms.saturating_mul(2) <= active_delay_ms
+        && active_delay_ms.saturating_sub(cand_avg_ms)
+            >= super::WATCHDOG_CHRONIC_MIN_DELAY_REDUCTION_MS
+    {
+        Some(cand_avg_ms)
+    } else {
+        None
+    }
 }
 
 pub(super) fn snapshot_node_needs_high_throughput_recovery(st: &AppState, node_id: &str) -> bool {
@@ -4089,6 +4588,7 @@ mod tests {
             new_conn_count: 3,
             correlated_new_conn_count: 3,
             strikes_in_window: 2,
+            long_window_strikes: 2,
             confirmed_for_failover: true,
             chain_front_dropped_count: 0,
             chain_front_prev_established: 0,
@@ -4430,10 +4930,42 @@ mod tests {
             ordered,
             vec![
                 "tw-diff-host".to_string(),
-                "hk-departed".to_string(),
-                "tw-same-host".to_string()
+                "tw-same-host".to_string(),
+                "hk-departed".to_string()
             ],
-            "un-departed independent host must rank first, then recently-departed independent host, then same physical fault domain"
+            "un-departed independent host ranks first, un-departed peers precede 10m recently-departed peers (P1-5 anti-8m-ping-pong order)"
+        );
+
+        // P1-5: Even when `tw-diff-host` is untested (`upload_tier = 1`), it still strictly beats
+        // 10m recently-departed `hk-departed` (`upload_tier = 0`) because `recently_departed_soft`
+        // precedes `upload_tier`.
+        let mut snaps_untested_diff = snaps.clone();
+        if let Some(s) = snaps_untested_diff.get_mut("tw-diff-host") {
+            s.up_mbps = None;
+        }
+        let ordered_tier1_vs_departed = prioritize_with_topology_and_pool_and_scores_and_departures(
+            vec![
+                ("hk-departed".to_string(), 0u8),
+                ("tw-diff-host".to_string(), 0u8),
+            ],
+            &active_a,
+            &nodes,
+            &snaps_untested_diff,
+            &[],
+            trigger,
+            true,
+            8,
+            &topology,
+            &[],
+            None,
+            now,
+            None,
+            Some(&departures),
+        );
+        assert_eq!(
+            ordered_tier1_vs_departed,
+            vec!["tw-diff-host".to_string(), "hk-departed".to_string()],
+            "un-departed upload_tier=1 peer must strictly rank ahead of 10m recently-departed upload_tier=0 peer"
         );
 
         // When EVERY backup is inside the 10m soft-avoidance window, candidates remain available (no deadlock).
@@ -4504,5 +5036,157 @@ mod tests {
         assert!(st.active_recent_failover_departures_for_group("g-jp", now).is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn f7_full_healthy_first_silent_drop_rejects_small_sample_and_allows_large_or_failing() {
+        let mk_hit = |dropped: usize, prev: usize, cf_drop: usize, cf_prev: usize| SilentDropHit {
+            group_id: "grp-tw".to_string(),
+            node_id: "node-tw-01".to_string(),
+            route_fingerprint: "fp-tw-01".to_string(),
+            uses_domestic_preaccel: false,
+            routing_version: crate::commands::TopologyVersion::default(),
+            sampled_at: Instant::now(),
+            dropped_count: dropped,
+            prev_established: prev,
+            distinct_procs: 3,
+            distinct_hosts: 4,
+            new_conn_count: 2,
+            correlated_new_conn_count: 2,
+            strikes_in_window: 1,
+            long_window_strikes: 1,
+            confirmed_for_failover: false,
+            chain_front_dropped_count: cf_drop,
+            chain_front_prev_established: cf_prev,
+            escalated_from_chain_front: false,
+            relay_reviewed: false,
+        };
+
+        // 1. Live incident regression: 8/8 app + 2/2 bound chain-front + FullHealthy(104ms) at 74s
+        //    probation MUST NOT trigger 1st-strike fast failover (holds strike=1 for observation).
+        let small_8_of_8_and_2_of_2 = mk_hit(8, 8, 2, 2);
+        assert!(
+            !is_severe_first_silent_drop_for_full_healthy(
+                &small_8_of_8_and_2_of_2,
+                Some(Duration::from_secs(74))
+            ),
+            "8/8 + 2/2 must NOT pass tightened FullHealthy 1st-strike threshold"
+        );
+        assert!(
+            resolve_first_silent_drop_accelerated_trigger_strict(
+                None,
+                Some(&small_8_of_8_and_2_of_2),
+                "node-tw-01",
+                "fp-tw-01",
+                DualProbeHealth::FullHealthy(104),
+                true,
+                Some(Duration::from_secs(74)),
+                true,
+                true,
+            )
+            .is_none(),
+            "8/8 + 2/2 + FullHealthy(104ms) at 74s probation must NOT fast-switch on 1st strike"
+        );
+
+        // Even with 4/4 bound chain-front wipe, prev_established=8 (<12) stays gated on FullHealthy.
+        let small_app_large_front = mk_hit(8, 8, 4, 4);
+        assert!(!is_severe_first_silent_drop_for_full_healthy(
+            &small_app_large_front,
+            Some(Duration::from_secs(74))
+        ));
+
+        // Even with prev_established=12, chain_front=2/2 (<4) outside probation stays gated.
+        let large_app_small_front = mk_hit(12, 12, 2, 2);
+        assert!(!is_severe_first_silent_drop_for_full_healthy(
+            &large_app_small_front,
+            None
+        ));
+
+        // Pure L2 reload with NO genuine switch-in record (`None`) MUST NOT enter probation even
+        // for a large 12/12 non-chain drop.
+        let large_no_front = mk_hit(12, 12, 0, 0);
+        assert!(!is_severe_first_silent_drop_for_full_healthy(
+            &large_no_front,
+            None
+        ));
+        assert!(!is_severe_first_silent_drop_for_full_healthy(
+            &large_no_front,
+            Some(Duration::from_secs(24))
+        ));
+        assert!(!is_severe_first_silent_drop_for_full_healthy(
+            &large_no_front,
+            Some(Duration::from_secs(301))
+        ));
+
+        // 2. Large-sample probation (10/12 >= 80% within 25..=300s) and large-sample total app +
+        //    bound chain-front wipe (12/12 + 4/4 even outside probation) still qualify.
+        let large_probation = mk_hit(10, 12, 0, 0);
+        assert!(is_severe_first_silent_drop_for_full_healthy(
+            &large_probation,
+            Some(Duration::from_secs(25))
+        ));
+        assert!(is_severe_first_silent_drop_for_full_healthy(
+            &large_probation,
+            Some(Duration::from_secs(300))
+        ));
+        let large_full_chain_wipe = mk_hit(12, 12, 4, 4);
+        assert!(is_severe_first_silent_drop_for_full_healthy(
+            &large_full_chain_wipe,
+            None
+        ));
+        let (_, is_fast_skip) = resolve_first_silent_drop_accelerated_trigger_strict(
+            None,
+            Some(&large_full_chain_wipe),
+            "node-tw-01",
+            "fp-tw-01",
+            DualProbeHealth::FullHealthy(104),
+            true,
+            None,
+            true,
+            true,
+        )
+        .expect("large 12/12 + 4/4 wipe with fast standby must still accelerate");
+        assert!(is_fast_skip);
+
+        // 3. Small 8/8 sample with live TotalFailure or Degraded MUST still accelerate immediately!
+        let (trig_fail, fast_skip_fail) = resolve_first_silent_drop_accelerated_trigger_strict(
+            None,
+            Some(&small_8_of_8_and_2_of_2),
+            "node-tw-01",
+            "fp-tw-01",
+            DualProbeHealth::TotalFailure,
+            true,
+            None,
+            false,
+            false,
+        )
+        .expect("TotalFailure after 1st silent drop must still accelerate immediately");
+        assert!(!fast_skip_fail);
+        assert!(matches!(
+            trig_fail,
+            WatchdogFailoverTrigger::SilentDropStorm {
+                dropped_count: 8,
+                prev_established: 8,
+                strikes_in_window: 1,
+                ..
+            }
+        ));
+
+        let (_, fast_skip_deg) = resolve_first_silent_drop_accelerated_trigger_strict(
+            None,
+            Some(&small_8_of_8_and_2_of_2),
+            "node-tw-01",
+            "fp-tw-01",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 140,
+                failed_source: "Cloudflare",
+            },
+            true,
+            None,
+            false,
+            false,
+        )
+        .expect("Degraded after 1st silent drop must still accelerate immediately");
+        assert!(!fast_skip_deg);
     }
 }

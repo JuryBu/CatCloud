@@ -24,6 +24,9 @@ const RELAY_DUPLICATE_WINDOW: Duration = Duration::from_millis(500);
 const EARLY_PREACCEL_SUSPECT_WINDOW: Duration = Duration::from_secs(60);
 const EARLY_PREACCEL_SUSPECT_DISTINCT_SOURCES: usize = 4;
 const EARLY_PREACCEL_SUSPECT_COOLDOWN: Duration = Duration::from_secs(90);
+const LOCAL_INTERFACE_TRANSITION_GRACE: Duration = Duration::from_secs(10);
+const LOCAL_INTERFACE_GRACE_HARD_CAP: Duration = Duration::from_secs(12);
+const LOCAL_INTERFACE_REARM_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// Live transport failure hint for a configured domestic relay endpoint. Wakes the
 /// pre-acceleration guard even when the relay's single-hop latency probe is still green.
@@ -98,11 +101,15 @@ pub struct SessionStormAlert {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DialLogClassification {
     Ignore,
+    LocalInterfaceTransition,
     DirectNetworkError,
     ProxyGroupSessionError { group_name: String },
 }
 
-fn is_direct_network_error_payload(lower: &str) -> bool {
+/// Original transport-error keywords shared by both relay transport failure extraction and `DIRECT`
+/// network outage detection. Windows local-route errors (`unreachable host`, etc.) are intentionally
+/// NOT added here so they never generate false domestic relay dial alerts.
+pub(super) fn is_existing_transport_network_error(lower: &str) -> bool {
     [
         "i/o timeout",
         "context deadline exceeded",
@@ -117,6 +124,107 @@ fn is_direct_network_error_payload(lower: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn is_windows_local_unreachable_error(lower: &str) -> bool {
+    [
+        "unreachable host",
+        "unreachable network",
+        "interface not found",
+        "a socket operation was attempted to an unreachable",
+        "the requested address is not valid in its context",
+        "network dropped connection on reset",
+        "an established connection was aborted by the software in your host machine",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_direct_network_error_payload(lower: &str) -> bool {
+    is_existing_transport_network_error(lower) || is_windows_local_unreachable_error(lower)
+}
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let trimmed = name.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    [
+        "vethernet",
+        "wsl",
+        "docker",
+        "hyper-v",
+        "loopback",
+        "catcloud",
+        "wintun",
+        "utun",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+    ]
+    .iter()
+    .any(|kw| trimmed.contains(kw))
+        || trimmed == "tun"
+        || trimmed.starts_with("tun")
+            && trimmed[3..].chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '_'))
+}
+
+/// Strictly match Mihomo TUN default-interface transition events (accepting `info`/`warning`/`warn`/`error`
+/// because `sing-tun` emits `default interface changed by monitor` at `info` level), filtering out
+/// benign same-NIC DHCP re-announcements (`old == new`) and virtual adapters (WSL/Docker/Hyper-V/TUN).
+fn is_tun_default_interface_transition_any_level(level: &str, payload: &str) -> bool {
+    let level = level.trim();
+    if !["info", "warning", "warn", "error"]
+        .iter()
+        .any(|accepted| level.eq_ignore_ascii_case(accepted))
+        || payload.trim_start().starts_with(crate::app_log::APP_EVENT_PREFIX)
+    {
+        return false;
+    }
+    let lower = payload.to_ascii_lowercase();
+    is_tun_default_interface_transition(&lower)
+}
+
+fn is_tun_default_interface_transition(lower: &str) -> bool {
+    let trimmed = lower.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[tun] default interface lost by monitor") {
+        return rest.is_empty()
+            || rest.starts_with(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ',' | ':' | ';' | '(' | '[')
+            });
+    }
+    if let Some(rest) = trimmed.strip_prefix("[tun] default interface changed by monitor") {
+        let valid_delim = rest.is_empty()
+            || rest.starts_with(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ',' | ':' | ';' | '(' | '[')
+            });
+        if !valid_delim {
+            return false;
+        }
+        if let Some((lhs, rhs)) = rest.split_once("=>") {
+            let old_nic = lhs
+                .trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ':' | ';'))
+                .trim();
+            let new_nic = rhs
+                .split([',', ';', '(', '['])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !old_nic.is_empty() && !new_nic.is_empty() && old_nic.eq_ignore_ascii_case(new_nic) {
+                return false;
+            }
+            if is_virtual_adapter_name(new_nic)
+                || (!old_nic.is_empty() && is_virtual_adapter_name(old_nic) && new_nic.is_empty())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if trimmed.contains("auto detect interface for ") && trimmed.contains("get empty name") {
+        return true;
+    }
+    false
 }
 
 fn is_severe_session_create_payload(lower: &str) -> bool {
@@ -146,6 +254,9 @@ fn is_proxy_session_storm_payload(lower: &str) -> bool {
 /// - Extracts proxy-group dial/session burst errors (e.g., AnyTLS zombie session storms).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogClassification {
+    if is_tun_default_interface_transition_any_level(level, payload) {
+        return DialLogClassification::LocalInterfaceTransition;
+    }
     let Some(lower) = mihomo_warning_payload(level, payload) else {
         return DialLogClassification::Ignore;
     };
@@ -153,6 +264,9 @@ pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogCla
 }
 
 fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification {
+    if is_tun_default_interface_transition(lower) {
+        return DialLogClassification::LocalInterfaceTransition;
+    }
     let Some(lower_tail) = transport::dial_log_tail(lower) else {
         return DialLogClassification::Ignore;
     };
@@ -169,16 +283,30 @@ fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification 
         _ => after_dial.split_whitespace().next().unwrap_or("").trim(),
     };
     if group_name.is_empty()
-        || (arrow_pos.is_none()
-            && transport::is_network_protocol(group_name.trim_end_matches(':')))
         || group_name.eq_ignore_ascii_case("REJECT")
         || group_name.eq_ignore_ascii_case("REJECT-DROP")
     {
         return DialLogClassification::Ignore;
     }
+    if arrow_pos.is_none()
+        && transport::is_network_protocol(group_name.trim_end_matches(':'))
+    {
+        if is_windows_local_unreachable_error(lower_tail)
+            || lower_tail.contains("network is unreachable")
+            || lower_tail.contains("no route to host")
+        {
+            return DialLogClassification::DirectNetworkError;
+        }
+        return DialLogClassification::Ignore;
+    }
 
     if group_name.eq_ignore_ascii_case("DIRECT") {
-        if is_direct_network_error_payload(lower) {
+        // Inspect only the error cause region (after ` --> ` or after the group token) so proxy
+        // group names or hostnames can never accidentally match error keywords.
+        let cause_region = arrow_pos
+            .map(|ap| &lower_tail[ap + " --> ".len()..])
+            .unwrap_or(&lower_tail[group_name.len()..]);
+        if is_direct_network_error_payload(cause_region) {
             return DialLogClassification::DirectNetworkError;
         }
         return DialLogClassification::Ignore;
@@ -236,12 +364,26 @@ pub struct SessionStormTracker {
     last_triggered_at: HashMap<String, Instant>,
     pending_alerts: HashMap<String, SessionStormAlert>,
     relay_failover_suppress_until: Option<Instant>,
+    /// Separate bounded suppression window armed strictly by Mihomo `[TUN] default interface
+    /// lost/changed by monitor` / `get empty name` events (never conflated with
+    /// `relay_failover_suppress_until` or `planned_close_started_at`), with a 12s non-sliding hard
+    /// cap and 20s re-arm cooldown to prevent DHCP/RA blind-spot DoS.
+    interface_grace_started_at: Option<Instant>,
+    interface_grace_until: Option<Instant>,
+    last_interface_grace_end_at: Option<Instant>,
+    /// Monotonic epoch bumped whenever a trusted local interface transition occurs or `DIRECT`
+    /// network failures cross the local-outage threshold, invalidating already-drained alerts.
+    local_network_epoch: u64,
     planned_close_started_at: Option<Instant>,
     known_relay_endpoints: HashSet<String>,
     relay_dial_errors: HashMap<String, RelayErrorWindow>,
     pending_relay_dial_alerts: HashMap<String, RelayDialAlert>,
     early_suspect_sources: HashMap<String, VecDeque<(Instant, String)>>,
     last_early_suspect_at: HashMap<String, Instant>,
+    /// Read-only bounded 15-minute sliding window of sub-storm proxy-group transport errors
+    /// (used strictly as corroboration for chronic-degradation evaluation; never emits alerts or
+    /// alters existing storm thresholds).
+    substorm_group_errors: HashMap<String, VecDeque<Instant>>,
 }
 
 impl SessionStormTracker {
@@ -285,6 +427,33 @@ impl SessionStormTracker {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn suppress_planned_closes(&mut self, now: Instant) {
         self.planned_close_started_at = Some(now);
+    }
+
+    fn clear_transient_evidence(&mut self) {
+        self.group_errors.clear();
+        self.session_create_errors.clear();
+        self.sustained_group_errors.clear();
+        self.pending_alerts.clear();
+        self.relay_dial_errors.clear();
+        self.pending_relay_dial_alerts.clear();
+        self.early_suspect_sources.clear();
+        self.substorm_group_errors.clear();
+    }
+
+    /// Monotonic local-network transition/outage epoch for consumer-side stale-signal rejection.
+    pub fn local_network_epoch(&self) -> u64 {
+        self.local_network_epoch
+    }
+
+    /// Return `true` while the 15-second local TUN default-interface transition grace window is active.
+    pub fn is_in_local_interface_grace(&self, now: Instant) -> bool {
+        self.interface_grace_until.is_some_and(|until| now < until)
+    }
+
+    /// Return `true` when either a local interface transition grace window OR the `DIRECT` outage
+    /// threshold is currently active (suppressing proxy/relay blame without altering `is_in_relay_failover_grace`).
+    pub fn local_transition_or_direct_outage(&mut self, now: Instant) -> bool {
+        self.is_in_local_interface_grace(now) || self.has_recent_direct_outage(now)
     }
 
     /// Observe one live Mihomo log line and return a `SessionStormAlert` when a proxy group
@@ -332,6 +501,36 @@ impl SessionStormTracker {
             WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
         );
 
+        if is_tun_default_interface_transition_any_level(level, payload) {
+            if let Some(until) = self.interface_grace_until {
+                if now >= until {
+                    self.last_interface_grace_end_at = Some(until);
+                    self.interface_grace_until = None;
+                    self.interface_grace_started_at = None;
+                }
+            }
+            if let Some(started) = self.interface_grace_started_at {
+                // Already inside an active window: cap total span at 12s (non-sliding).
+                let hard_cap = started + LOCAL_INTERFACE_GRACE_HARD_CAP;
+                let next_until = (now + LOCAL_INTERFACE_TRANSITION_GRACE).min(hard_cap);
+                self.interface_grace_until = Some(
+                    self.interface_grace_until
+                        .map_or(next_until, |cur| cur.max(next_until)),
+                );
+                self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
+                self.clear_transient_evidence();
+            } else if self
+                .last_interface_grace_end_at
+                .is_none_or(|ended| now.saturating_duration_since(ended) >= LOCAL_INTERFACE_REARM_COOLDOWN)
+            {
+                self.interface_grace_started_at = Some(now);
+                self.interface_grace_until = Some(now + LOCAL_INTERFACE_TRANSITION_GRACE);
+                self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
+                self.clear_transient_evidence();
+            }
+            return (None, None, None);
+        }
+
         let Some(lower) = mihomo_warning_payload(level, payload) else {
             return (None, None, None);
         };
@@ -349,7 +548,15 @@ impl SessionStormTracker {
         }
 
         let classification = classify_mihomo_warning(payload, &lower);
+        if matches!(classification, DialLogClassification::LocalInterfaceTransition) {
+            self.interface_grace_until = Some(now + LOCAL_INTERFACE_TRANSITION_GRACE);
+            self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
+            self.clear_transient_evidence();
+            return (None, None, None);
+        }
         if matches!(classification, DialLogClassification::DirectNetworkError) {
+            let was_outage =
+                self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD;
             if self.direct_errors.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
                 self.direct_errors.pop_front();
             }
@@ -357,24 +564,34 @@ impl SessionStormTracker {
             if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
                 // Physical upstream internet outage detected: suppress proxy-group storm and
                 // relay-dial triggers so we never blame healthy relays/nodes for ISP disconnects.
-                self.group_errors.clear();
-                self.session_create_errors.clear();
-                self.sustained_group_errors.clear();
-                self.pending_alerts.clear();
-                self.relay_dial_errors.clear();
-                self.pending_relay_dial_alerts.clear();
-                self.early_suspect_sources.clear();
+                if !was_outage {
+                    self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
+                }
+                self.clear_transient_evidence();
                 return (None, None, None);
             }
-            let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
-            return (None, relay_alert, None);
+            if self.is_in_local_interface_grace(now) {
+                return (None, None, None);
+            }
+            // Never escalate local `DIRECT` / `[DNS]` network failures into domestic relay dial alerts.
+            return (None, None, None);
         }
 
-        let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
+        if self.is_in_local_interface_grace(now) {
+            return (None, None, None);
+        }
+
+        let relay_alert = if is_windows_local_unreachable_error(&lower) {
+            None
+        } else {
+            self.maybe_record_relay_dial_error(transport_error, now)
+        };
         let mut early_suspect_group: Option<String> = None;
 
         let storm_alert = match classification {
-            DialLogClassification::Ignore | DialLogClassification::DirectNetworkError => None,
+            DialLogClassification::Ignore
+            | DialLogClassification::LocalInterfaceTransition
+            | DialLogClassification::DirectNetworkError => None,
             DialLogClassification::ProxyGroupSessionError { group_name } => {
                 if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
                     return (None, None, None);
@@ -521,6 +738,33 @@ impl SessionStormTracker {
                 sustained.push_back(now);
                 let sustained_count = sustained.len();
 
+                if !self.substorm_group_errors.contains_key(&group_name)
+                    && self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                {
+                    self.substorm_group_errors.retain(|_, q| {
+                        Self::prune_deque(q, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
+                        !q.is_empty()
+                    });
+                    if self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                        && let Some(oldest_key) = self
+                            .substorm_group_errors
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied())
+                            .map(|(k, _)| k.clone())
+                    {
+                        self.substorm_group_errors.remove(&oldest_key);
+                    }
+                }
+                let substorm = self
+                    .substorm_group_errors
+                    .entry(group_name.clone())
+                    .or_default();
+                Self::prune_deque(substorm, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
+                if substorm.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                    substorm.pop_front();
+                }
+                substorm.push_back(now);
+
                 let triggered = if burst_count >= WATCHDOG_STORM_BURST_THRESHOLD {
                     Some((burst_count, WATCHDOG_STORM_BURST_WINDOW.as_secs()))
                 } else if sustained_count >= WATCHDOG_STORM_SUSTAINED_THRESHOLD {
@@ -631,6 +875,7 @@ impl SessionStormTracker {
         now: Instant,
     ) -> Option<RelayDialAlert> {
         if self.known_relay_endpoints.is_empty()
+            || self.is_in_local_interface_grace(now)
             || self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD
             || self
                 .relay_failover_suppress_until
@@ -731,7 +976,29 @@ impl SessionStormTracker {
         self.sustained_group_errors.remove(key);
         self.pending_alerts.remove(key);
         self.early_suspect_sources.remove(key);
+        self.substorm_group_errors.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
+    }
+
+    /// Read-only count of sub-storm proxy-group transport errors observed within `window`.
+    pub fn recent_substorm_error_count(
+        &self,
+        group_name: &str,
+        window: Duration,
+        now: Instant,
+    ) -> usize {
+        let key = group_name.trim();
+        if key.is_empty() {
+            return 0;
+        }
+        self.substorm_group_errors
+            .get(key)
+            .map(|q| {
+                q.iter()
+                    .filter(|&&ts| now.saturating_duration_since(ts) <= window)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Clear all buffered per-group dial errors and pending storm alerts, and enter a short
@@ -748,6 +1015,7 @@ impl SessionStormTracker {
         self.pending_relay_dial_alerts.clear();
         self.early_suspect_sources.clear();
         self.last_early_suspect_at.clear();
+        self.substorm_group_errors.clear();
         self.relay_failover_suppress_until = Some(now + WATCHDOG_STORM_WAKE_COOLDOWN);
     }
 
@@ -772,5 +1040,82 @@ impl SessionStormTracker {
             WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
         );
         self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD
+    }
+}
+
+#[cfg(test)]
+mod local_transition_tests {
+    use super::*;
+
+    #[test]
+    fn windows_direct_and_dns_connectex_unreachable_suppress_without_relay_blame() {
+        let mut tracker = SessionStormTracker::new();
+        tracker.set_known_relay_endpoints(HashSet::from(["198.51.100.10:443".to_string()]));
+        let t0 = Instant::now();
+
+        let direct_line = "[TCP] dial DIRECT (match DomainSuffix/example.cn) 127.0.0.1:51001 --> 223.5.5.5:443 error: connectex: A socket operation was attempted to an unreachable host.";
+        let dns_line = "[DNS] resolve example.com failed: dial udp 192.168.1.5:52011->223.5.5.5:53: connectex: A socket operation was attempted to an unreachable network.";
+        let proxy_unreachable = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:51002 --> google.com:443 error: dial tcp 198.51.100.10:443: connectex: A socket operation was attempted to an unreachable network.";
+
+        // First 2 local unreachable lines must NOT trigger any relay dial alert.
+        let (s1, r1) = tracker.observe_log_with_relay("warning", direct_line, t0);
+        assert!(s1.is_none() && r1.is_none());
+        let (s2, r2) = tracker.observe_log_with_relay("warning", dns_line, t0 + Duration::from_millis(50));
+        assert!(s2.is_none() && r2.is_none());
+        let (s_p, r_p) = tracker.observe_log_with_relay("warning", proxy_unreachable, t0 + Duration::from_millis(80));
+        assert!(s_p.is_none() && r_p.is_none(), "Windows local unreachable on proxy dial must NEVER blame domestic relay");
+
+        // 3rd local unreachable crosses DIRECT outage threshold and bumps local_network_epoch.
+        let epoch_before = tracker.local_network_epoch();
+        let (s3, r3) = tracker.observe_log_with_relay("warning", direct_line, t0 + Duration::from_millis(100));
+        assert!(s3.is_none() && r3.is_none());
+        assert!(tracker.has_recent_direct_outage(t0 + Duration::from_millis(120)));
+        assert_eq!(tracker.local_network_epoch(), epoch_before + 1);
+    }
+
+    #[test]
+    fn tun_interface_info_level_arms_bounded_grace_and_filters_same_nic_or_virtual() {
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+
+        // Benign DHCP same-NIC re-announcement and virtual adapter changes MUST NOT arm grace.
+        tracker.observe_log_with_relay(
+            "info",
+            "[TUN] default interface changed by monitor, WLAN => WLAN",
+            t0,
+        );
+        tracker.observe_log_with_relay(
+            "info",
+            "[TUN] default interface changed by monitor, WLAN => vEthernet (WSL)",
+            t0 + Duration::from_millis(50),
+        );
+        assert!(!tracker.is_in_local_interface_grace(t0 + Duration::from_millis(100)));
+        assert_eq!(tracker.local_network_epoch(), 0);
+
+        // Real physical NIC switch at `info` level arms 10s grace, bumps epoch, and suppresses 6 teardowns.
+        tracker.observe_log_with_relay(
+            "info",
+            "[TUN] default interface changed by monitor, Hotspot => WLAN",
+            t0 + Duration::from_millis(200),
+        );
+        assert!(tracker.is_in_local_interface_grace(t0 + Duration::from_secs(5)));
+        assert_eq!(tracker.local_network_epoch(), 1);
+        for i in 0..8 {
+            let (s, r) = tracker.observe_log_with_relay(
+                "warning",
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:52000 --> google.com:443 error: use of closed network connection",
+                t0 + Duration::from_secs(1) + Duration::from_millis(i * 30),
+            );
+            assert!(s.is_none() && r.is_none());
+        }
+
+        // Repeated flips during active grace cannot slide past the 12s hard cap from start.
+        tracker.observe_log_with_relay(
+            "warning",
+            "[TUN] default interface lost by monitor",
+            t0 + Duration::from_secs(8),
+        );
+        assert!(tracker.is_in_local_interface_grace(t0 + Duration::from_secs(11)));
+        assert!(!tracker.is_in_local_interface_grace(t0 + Duration::from_secs(13)));
     }
 }

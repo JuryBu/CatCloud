@@ -26,9 +26,11 @@ use std::time::{Duration, Instant};
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::core_adapter::config_compiler::{CompiledDialerBinding, CompiledRoutingTopology};
 use catcloud_core::models::{
-    AppConfig, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProbeDefinition,
-    ProbeKind, ProbeResultRecord, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode,
-    SwitchMode, is_cheap_multiplier_priority_formula, is_ipv6_only_node, node_instability_tier,
+    AppConfig, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelDispatchStrategy,
+    PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, ProxyMode,
+    ProxyNode, RouteTargetMode, SubscriptionRecord, SwitchMode,
+    is_cheap_multiplier_priority_formula, is_ipv6_only_node, node_instability_tier,
+    node_instability_tier_at,
 };
 use catcloud_core::preaccel::generator::{
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
@@ -53,13 +55,14 @@ use chrono::{DateTime, Utc};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::account_guard::{
-    PreSwitchVerifyOutcome, evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot,
-    load_preaccel_probe_plan, partition_probe_nodes_with_chain_affinity,
+    PreSwitchVerifyOutcome, apply_live_relay_guidance_to_probe_relays,
+    evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot, load_preaccel_probe_plan,
+    partition_probe_nodes_with_chain_affinity,
 };
 use crate::commands::{self, AppState, EVENT_STRATEGY_SWITCH};
 use crate::watchdog::{
-    LivePreAccelRelayGuidance, first_route_entry, is_unaccelerated_fallback_active,
-    node_uses_domestic_preaccel,
+    LivePreAccelRelayGuidance, disambiguate_node_display_name_with_map, first_route_entry,
+    is_unaccelerated_fallback_active, node_uses_domestic_preaccel,
 };
 
 /// Strict cold-start silence before any background throughput check may run (preserves 0 idle
@@ -234,6 +237,220 @@ fn compute_usable_preaccel_relay_names(
         }
     }
     (valid_relays, id_to_compiled, usable_names)
+}
+
+/// Minimum distinct physical entry hosts required before declaring a simultaneous
+/// `< 2.0 Mbps` pre-acceleration collapse a shared domestic-relay outage rather than a
+/// single-node/single-upstream slowdown.
+const POOL_MAINT_DIRTY_PREACCEL_MIN_DISTINCT_HOSTS: usize = 2;
+/// Sustained upload ceiling (Mbps) below which a domestic-preaccel sample counts as collapsed.
+const POOL_MAINT_DIRTY_PREACCEL_COLLAPSE_UP_MBPS: f64 = 2.0;
+/// Minimum prior SQLite upload speed (Mbps) on at least one collapsed node required to prove
+/// the pool previously had real high-speed capacity before the shared relay outage.
+const POOL_MAINT_DIRTY_PREACCEL_PRIOR_HIGH_UP_MBPS: f64 = 5.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreaccelNodeSpeedSampleObs {
+    pub(crate) entry_host: String,
+    pub(crate) up_ok: bool,
+    pub(crate) up_mbps: Option<f64>,
+    pub(crate) prior_up_mbps: Option<f64>,
+}
+
+/// Guard against overwriting SQLite historical high-speed snapshots with dirty collapsed numbers
+/// when the shared domestic pre-acceleration relay degrades during background node maintenance:
+/// returns `true` iff this domestic-preaccel bucket measured nodes spanning at least 2 distinct
+/// physical entry hosts, 100% of those nodes failed upload or measured `< 2.0 Mbps`, AND at least
+/// one of them previously held a valid SQLite upload snapshot `>= 5.0 Mbps`.
+pub(crate) fn should_abort_dirty_preaccel_node_speed_writes(
+    obs: &[PreaccelNodeSpeedSampleObs],
+) -> bool {
+    if obs.len() < POOL_MAINT_DIRTY_PREACCEL_MIN_DISTINCT_HOSTS {
+        return false;
+    }
+    let mut distinct_hosts: HashSet<String> = HashSet::new();
+    let mut any_prior_high = false;
+    for item in obs {
+        let collapsed = !item.up_ok
+            || item
+                .up_mbps
+                .is_none_or(|v| !v.is_finite() || v < POOL_MAINT_DIRTY_PREACCEL_COLLAPSE_UP_MBPS);
+        if !collapsed {
+            return false;
+        }
+        let host = item.entry_host.trim().to_ascii_lowercase();
+        if !host.is_empty() {
+            distinct_hosts.insert(host);
+        }
+        if item
+            .prior_up_mbps
+            .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_DIRTY_PREACCEL_PRIOR_HIGH_UP_MBPS)
+        {
+            any_prior_high = true;
+        }
+    }
+    distinct_hosts.len() >= POOL_MAINT_DIRTY_PREACCEL_MIN_DISTINCT_HOSTS && any_prior_high
+}
+
+/// Under `cfg.preaccel.enabled && preaccel_relays.is_empty()` (runtime `degraded_direct` mode),
+/// filter out nodes whose compiled topology traverses domestic pre-acceleration so bare-direct
+/// degraded measurements never overwrite historical high-speed snapshots, pollute `fresh_samples`,
+/// or emit false active L2 degradation hints. Native direct nodes continue normal maintenance.
+pub(crate) fn filter_pool_maintenance_nodes_for_degraded_direct(
+    target_nodes: &[ProxyNode],
+    preaccel_enabled: bool,
+    preaccel_relays_empty: bool,
+    nodes_by_id: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    all_groups: &[MultiGroup],
+) -> Vec<ProxyNode> {
+    if preaccel_enabled && preaccel_relays_empty {
+        target_nodes
+            .iter()
+            .filter(|node| !node_uses_domestic_preaccel(node, nodes_by_id, topology, all_groups))
+            .cloned()
+            .collect()
+    } else {
+        target_nodes.to_vec()
+    }
+}
+
+/// When background maintenance yields early due to preemption (`yielded_early == true`) after
+/// probing fewer than 2 distinct physical entry hosts in a domestic-preaccel bucket, skip writing
+/// an unverified isolated collapse (`!up_ok` or `< 2.0 Mbps`) that would overwrite a valid prior
+/// high-speed SQLite snapshot (`>= 5.0 Mbps`), while still persisting healthy samples normally.
+pub(crate) fn should_skip_preempted_unverified_preaccel_collapse(
+    yielded_early: bool,
+    obs_batch: &[PreaccelNodeSpeedSampleObs],
+    item: &PreaccelNodeSpeedSampleObs,
+) -> bool {
+    if !yielded_early {
+        return false;
+    }
+    let distinct_hosts: HashSet<String> = obs_batch
+        .iter()
+        .map(|o| o.entry_host.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if distinct_hosts.len() >= POOL_MAINT_DIRTY_PREACCEL_MIN_DISTINCT_HOSTS {
+        return false;
+    }
+    let collapsed = !item.up_ok
+        || item
+            .up_mbps
+            .is_none_or(|v| !v.is_finite() || v < POOL_MAINT_DIRTY_PREACCEL_COLLAPSE_UP_MBPS);
+    let had_prior_high = item
+        .prior_up_mbps
+        .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_DIRTY_PREACCEL_PRIOR_HIGH_UP_MBPS);
+    collapsed && had_prior_high
+}
+
+/// Only wake global domestic pre-acceleration E2E/throughput audits after a multi-entry
+/// dirty-write abort when at least one blocked node in the batch actually routes through
+/// `GlobalPreAccel` (pure affinity-only buckets still keep dirty-write snapshot protection without
+/// disturbing global relays).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_notify_global_preaccel_audit_on_dirty_write(
+    has_global_preaccel_evidence: bool,
+    already_notified: bool,
+    preaccel_enabled: bool,
+    preaccel_auto_failover: bool,
+    is_direct_mode: bool,
+    routing_version_unchanged: bool,
+    has_local_network_suppression: bool,
+) -> bool {
+    has_global_preaccel_evidence
+        && !already_notified
+        && preaccel_enabled
+        && preaccel_auto_failover
+        && !is_direct_mode
+        && routing_version_unchanged
+        && !has_local_network_suppression
+}
+
+/// Resolve the normalized physical entry host for a background-probed node (using its outermost
+/// chain entry relay server when chained, falling back to `node.server` for direct nodes).
+pub(crate) fn resolve_node_physical_entry_host(
+    node: &ProxyNode,
+    nodes_by_id: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> String {
+    first_route_entry(node, nodes_by_id, topology, groups)
+        .map(|entry| entry.server.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| node.server.trim().to_ascii_lowercase())
+}
+
+/// Determine whether a node probed inside a bucket actually traversed domestic pre-acceleration
+/// (used to scope the shared-relay dirty-write guard strictly to domestic-preaccel traffic so
+/// unaccelerated direct nodes never mask a relay collapse and are never blocked from persisting).
+pub(crate) fn probe_node_traverses_domestic_preaccel(
+    bucket_has_relays: bool,
+    node: &ProxyNode,
+    nodes_by_id: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> bool {
+    if !bucket_has_relays {
+        return false;
+    }
+    if topology.bindings.is_empty() {
+        return true;
+    }
+    if node.preaccel_override == Some(true) && !node.has_effective_chain_dialer() {
+        return true;
+    }
+    node_uses_domestic_preaccel(node, nodes_by_id, topology, groups)
+}
+
+/// Align canonical enabled pre-acceleration relays with live runtime `preaccel_guard` guidance
+/// using the exact same `lb_active` and dispatch-strategy derivation as `account_guard::probe_exec`.
+pub(crate) fn align_pool_maintenance_probe_relays(
+    cfg: &AppConfig,
+    mut enabled_relays: Vec<PreAccelRelay>,
+    last_known_degraded_direct: bool,
+    live_guidance: Option<&LivePreAccelRelayGuidance>,
+) -> (Vec<PreAccelRelay>, PreAccelDispatchStrategy) {
+    if !cfg.preaccel.enabled
+        || last_known_degraded_direct
+        || live_guidance.is_some_and(|g| g.degraded_direct)
+    {
+        return (Vec::new(), cfg.preaccel.dispatch_strategy);
+    }
+    enabled_relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    if let Some(aid) = cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pos) = enabled_relays.iter().position(|r| r.id == aid) {
+            let chosen = enabled_relays.remove(pos);
+            enabled_relays.insert(0, chosen);
+        }
+    }
+    let host_sel = catcloud_core::preaccel::select_physical_host_relays(&enabled_relays);
+    let has_valid_active = commands::has_existing_enabled_active_relay(
+        cfg.preaccel.active_relay_id.as_deref(),
+        &enabled_relays,
+    );
+    let lb_active = commands::is_preaccel_pool_lb_effective(
+        cfg.preaccel.dispatch_strategy,
+        cfg.preaccel.active_relay_id.as_deref(),
+        &enabled_relays,
+        host_sel.distinct_host_count,
+    );
+    let dispatch = if lb_active {
+        cfg.preaccel.dispatch_strategy
+    } else if cfg.preaccel.dispatch_strategy == PreAccelDispatchStrategy::Auto && has_valid_active {
+        PreAccelDispatchStrategy::Fallback
+    } else {
+        cfg.preaccel.dispatch_strategy
+    };
+    apply_live_relay_guidance_to_probe_relays(enabled_relays, dispatch, lb_active, live_guidance)
 }
 
 /// Pure fail-closed predicate verifying domestic pre-acceleration actually has at least one usable
@@ -483,29 +700,356 @@ async fn confirm_live_preaccel_selector_not_direct(
     }
 }
 
-/// Resolve the active primary multi-group ID while excluding pure chain-front groups (matching
-/// `watchdog/runner.rs` so chain-only pools are never mistakenly treated as the main exit group).
+/// Resolve the active primary multi-group ID via the shared verified resolver (excluding pure
+/// chain-front groups and never fabricating a primary group from arbitrary DB enumeration order).
 fn resolve_primary_non_chain_group_id(
     cfg: &AppConfig,
     groups: &[MultiGroup],
+    nodes: &[ProxyNode],
     topology: &CompiledRoutingTopology,
 ) -> Option<String> {
-    cfg.active_group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|aid| {
-            groups
-                .iter()
-                .find(|g| g.id == aid && !topology.chain_only_group_ids.contains(&g.id))
-                .map(|g| g.id.clone())
-        })
-        .or_else(|| {
-            groups
-                .iter()
-                .find(|g| !topology.chain_only_group_ids.contains(&g.id))
-                .map(|g| g.id.clone())
-        })
+    commands::resolve_verified_primary_group_id(cfg, groups, nodes, Some(topology))
+}
+
+/// Pick the shortest deterministic entity-ID suffix (starting at 6 chars and growing until
+/// collision-free across `colliding_ids`, falling back to full `target_id` if needed).
+fn unique_stable_node_id_suffix(target_id: &str, colliding_ids: &[&str]) -> String {
+    fn strip_prefix(id: &str) -> &str {
+        let trimmed = id.trim();
+        let stripped = trimmed.strip_prefix("node_").unwrap_or(trimmed);
+        if stripped.is_empty() {
+            trimmed
+        } else {
+            stripped
+        }
+    }
+    let target_tok = strip_prefix(target_id);
+    let other_toks: Vec<&str> = colliding_ids
+        .iter()
+        .copied()
+        .filter(|id| *id != target_id)
+        .map(strip_prefix)
+        .collect();
+    let target_len = target_tok.chars().count();
+    if target_len == 0 {
+        return target_id.trim().to_string();
+    }
+    if other_toks.is_empty() {
+        return target_tok.chars().take(6).collect();
+    }
+    let start_len = 6.min(target_len);
+    for len in start_len..=target_len {
+        let cand: String = target_tok.chars().take(len).collect();
+        let collides = other_toks
+            .iter()
+            .any(|other| other.chars().take(len).collect::<String>() == cand);
+        if !collides {
+            return cand;
+        }
+    }
+    target_id.trim().to_string()
+}
+
+/// Format a human-readable display name for `node_id` in pool maintenance and relay reference logs:
+/// - Keeps unique raw names clean without extra noise.
+/// - Disambiguates duplicate raw names by attaching `[订阅名]`, checking final rendered-label
+///   collisions across ALL subscriptions (so two distinct `sub_id`s sharing the same subscription
+///   display name still collide and get progressively lengthened unique stable entity IDs).
+pub(crate) fn format_disambiguated_node_name_for_log(
+    node_id: &str,
+    nodes: &[ProxyNode],
+    subs: &[SubscriptionRecord],
+    compiled_name_map: Option<&HashMap<String, String>>,
+) -> String {
+    let Some(node) = nodes.iter().find(|n| n.id == node_id) else {
+        return disambiguate_node_display_name_with_map(node_id, nodes, compiled_name_map);
+    };
+    let target_name = node.name.trim();
+    let peers: Vec<&ProxyNode> = nodes
+        .iter()
+        .filter(|n| (n.enabled || n.id == node_id) && n.name.trim() == target_name)
+        .collect();
+    if peers.len() <= 1 {
+        return node.name.clone();
+    }
+    let sub_name_of = |n: &ProxyNode| -> Option<&str> {
+        subs.iter()
+            .find(|s| s.id == n.sub_id)
+            .map(|s| s.name.trim())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(sub_name) = sub_name_of(node) {
+        // Check collision by FINAL rendered label (`[sub_name]`), catching both same-sub duplicates
+        // and distinct `sub_id`s that happen to share the same subscription display name.
+        let same_label_ids: Vec<&str> = peers
+            .iter()
+            .filter(|p| sub_name_of(p) == Some(sub_name))
+            .map(|p| p.id.as_str())
+            .collect();
+        if same_label_ids.len() <= 1 {
+            return format!("{target_name} [{sub_name}]");
+        }
+        let unique_id = unique_stable_node_id_suffix(node_id, &same_label_ids);
+        if !unique_id.is_empty() {
+            return format!("{target_name} [{sub_name} #{unique_id}]");
+        }
+    }
+    if let Some(compiled) = compiled_name_map
+        .and_then(|m| m.get(node_id))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != target_name)
+    {
+        let compiled_collides = peers.iter().any(|p| {
+            p.id != node_id
+                && compiled_name_map
+                    .and_then(|m| m.get(&p.id))
+                    .map(|s| s.trim())
+                    == Some(compiled)
+        });
+        if !compiled_collides {
+            return compiled.to_string();
+        }
+    }
+    let all_peer_ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
+    let unique_id = unique_stable_node_id_suffix(node_id, &all_peer_ids);
+    if !unique_id.is_empty() {
+        return format!("{target_name} (#{unique_id})");
+    }
+    disambiguate_node_display_name_with_map(node_id, nodes, compiled_name_map)
+}
+
+/// Decide whether `group` should occupy a high-frequency L2 maintenance slot (#5):
+/// - The primary routing group is always included.
+/// - Non-primary `independent_routing` groups are included ONLY when they have at least 2 enabled
+///   members (can actually fail over / select better backups); single-node dedicated listener
+///   groups (e.g. `grp-bolivia` with 1 member) are skipped so they never crowd out primary/multi-
+///   member maintenance slots.
+pub(crate) fn should_include_group_in_l2_maintenance(
+    group: &MultiGroup,
+    is_primary: bool,
+    nodes: &[ProxyNode],
+    topology: Option<&CompiledRoutingTopology>,
+) -> bool {
+    if is_primary {
+        return true;
+    }
+    if !group.independent_routing {
+        return false;
+    }
+    let enabled_members = if let Some(mids) = topology.and_then(|t| t.group_members.get(&group.id))
+        && !mids.is_empty()
+    {
+        mids.iter()
+            .filter(|mid| nodes.iter().any(|n| n.id == **mid && n.enabled))
+            .count()
+    } else {
+        commands::count_enabled_group_members(group, nodes)
+    };
+    enabled_members >= 2
+}
+
+fn domain_operand_matches_suffix(operand: &str, suffix: &str) -> bool {
+    let op = operand.trim().trim_start_matches('.').trim_end_matches('.');
+    let suf = suffix.trim().trim_start_matches('.').trim_end_matches('.');
+    if op.is_empty() || suf.is_empty() {
+        return false;
+    }
+    op == suf
+        || (op.len() > suf.len()
+            && op.ends_with(suf)
+            && op.as_bytes()[op.len() - suf.len() - 1] == b'.')
+}
+
+/// Resolve the exact `AccountGuardService` set required for `group` inside pool maintenance (#10),
+/// aligned with `account_guard`'s group-scoped service pruning policy:
+/// - Primary group (`is_primary == true`): full global `protected_services` union `group.hard_gates`.
+/// - Non-primary `independent_routing` group: only services declared in `group.hard_gates` or
+///   matched by `group.match_rules` (using domain-boundary matching on domain operands, and
+///   fail-closed union with global `protected_services` when opaque/process rules exist).
+/// - Dedicated listener-only or non-AI streaming independent groups return an empty service set
+///   (retaining global `proxy_risk` protection without false-rejecting candidates for unrelated AI
+///   services).
+pub(crate) fn resolve_pool_group_required_services(
+    is_primary: bool,
+    group: &MultiGroup,
+    protected_services: &[String],
+) -> Vec<AccountGuardService> {
+    if is_primary {
+        return AccountGuardService::collect_from_tokens_and_gates(
+            protected_services,
+            &group.hard_gates,
+        );
+    }
+
+    let enabled_global: HashSet<AccountGuardService> = if protected_services.is_empty() {
+        [
+            AccountGuardService::GoogleClean,
+            AccountGuardService::Gemini,
+            AccountGuardService::Claude,
+            AccountGuardService::ChatGpt,
+        ]
+        .into_iter()
+        .collect()
+    } else {
+        let mut s: HashSet<AccountGuardService> = protected_services
+            .iter()
+            .filter_map(|t| AccountGuardService::from_token(t))
+            .collect();
+        if s.is_empty() {
+            s.extend([
+                AccountGuardService::GoogleClean,
+                AccountGuardService::Gemini,
+                AccountGuardService::Claude,
+                AccountGuardService::ChatGpt,
+            ]);
+        } else {
+            s.insert(AccountGuardService::GoogleClean);
+        }
+        s
+    };
+
+    let mut selected: HashSet<AccountGuardService> = HashSet::new();
+    for gate in &group.hard_gates {
+        let lower = gate.to_ascii_lowercase();
+        if lower.contains("google_clean") {
+            selected.insert(AccountGuardService::GoogleClean);
+        }
+        if lower.contains("gemini") || lower.contains("ai_studio") || lower.contains("google_ai") {
+            selected.insert(AccountGuardService::Gemini);
+        }
+        if lower.contains("claude") || lower.contains("anthropic") {
+            selected.insert(AccountGuardService::Claude);
+        }
+        if lower.contains("chatgpt") || lower.contains("openai") || lower.contains("codex") {
+            selected.insert(AccountGuardService::ChatGpt);
+        }
+        if lower.contains("windsurf") || lower.contains("devin") || lower.contains("codeium") {
+            selected.insert(AccountGuardService::Windsurf);
+        }
+    }
+
+    let mut has_opaque_or_process_rule = false;
+    for rule in &group.match_rules {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let mut parts = lower.split(',');
+        let rule_type = parts.next().unwrap_or("").trim();
+        let operand = parts.next().unwrap_or("").trim();
+        if matches!(
+            rule_type,
+            "process-name"
+                | "process-name-regex"
+                | "process-path"
+                | "process-path-regex"
+                | "rule-set"
+                | "geosite"
+                | "and"
+                | "or"
+                | "not"
+                | "sub-rule"
+                | "match"
+        ) {
+            has_opaque_or_process_rule = true;
+            continue;
+        }
+        let is_domain_exact_or_suffix =
+            matches!(rule_type, "domain" | "domain-suffix" | "host" | "host-suffix");
+        let match_target = |domains: &[&str]| -> bool {
+            if is_domain_exact_or_suffix {
+                domains
+                    .iter()
+                    .any(|d| domain_operand_matches_suffix(operand, d))
+            } else {
+                domains.iter().any(|d| operand.contains(d))
+            }
+        };
+        if match_target(&[
+            "gemini.google.com",
+            "generativelanguage.googleapis.com",
+            "aistudio.google.com",
+            "antigravity.google",
+            "cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+            "aiplatform.googleapis.com",
+            "ai.google.dev",
+            "makersuite.google.com",
+            "deepmind.com",
+            "deepmind.google",
+            "googleapis.com",
+        ]) {
+            if enabled_global.contains(&AccountGuardService::Gemini) {
+                selected.insert(AccountGuardService::Gemini);
+            }
+            if enabled_global.contains(&AccountGuardService::GoogleClean) {
+                selected.insert(AccountGuardService::GoogleClean);
+            }
+        }
+        if match_target(&[
+            "google.com",
+            "gstatic.com",
+            "googleusercontent.com",
+            "accounts.google.com",
+        ]) && enabled_global.contains(&AccountGuardService::GoogleClean)
+        {
+            selected.insert(AccountGuardService::GoogleClean);
+        }
+        if match_target(&[
+            "anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "clau.de",
+            "claudeusercontent.com",
+        ]) && enabled_global.contains(&AccountGuardService::Claude)
+        {
+            selected.insert(AccountGuardService::Claude);
+        }
+        if match_target(&[
+            "openai.com",
+            "chatgpt.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+        ]) && enabled_global.contains(&AccountGuardService::ChatGpt)
+        {
+            selected.insert(AccountGuardService::ChatGpt);
+        }
+        if match_target(&[
+            "windsurf.com",
+            "codeium.com",
+            "devin.ai",
+            "cognition.ai",
+            "exafunction.com",
+        ]) && enabled_global.contains(&AccountGuardService::Windsurf)
+        {
+            selected.insert(AccountGuardService::Windsurf);
+        }
+    }
+
+    if has_opaque_or_process_rule {
+        for svc in AccountGuardService::collect_from_tokens_and_gates(
+            protected_services,
+            &group.hard_gates,
+        ) {
+            selected.insert(svc);
+        }
+    }
+
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let canonical = [
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+        AccountGuardService::Windsurf,
+    ];
+    canonical
+        .into_iter()
+        .filter(|s| selected.contains(s))
+        .collect()
 }
 
 enum PreAccelReturnGateFilter {
@@ -756,10 +1300,9 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
 ) -> HashSet<String> {
     let mut out = HashSet::new();
     // O(1) lock-light fast-path: skip all SQLite reads during steady state with zero AutoFailover groups.
-    if !st.has_any_auto_failover_group()
-        || cfg.route_mode != RouteTargetMode::Group
-        || !is_domestic_preaccel_live_healthy(st, cfg)
-    {
+    // Note: intentionally allow `RouteTargetMode::Single` so independent-routing split groups can
+    // still return to recovered pre-accelerated primaries while `primary_gid` remains strictly `None`.
+    if !st.has_any_auto_failover_group() || !is_domestic_preaccel_live_healthy(st, cfg) {
         return out;
     }
     let (_, topology) = st.routing_snapshot();
@@ -780,7 +1323,7 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
         let custom_snaps = load_custom_primary_probe_snaps(&db, &node_ids, &groups);
         (groups, nodes, subs, default_snaps, custom_snaps)
     };
-    let primary_gid = resolve_primary_non_chain_group_id(cfg, &groups, &topology);
+    let primary_gid = resolve_primary_non_chain_group_id(cfg, &groups, &nodes, &topology);
 
     let health_pool = st.snapshot_node_health_pool();
     let all_node_by_id: HashMap<&str, &ProxyNode> =
@@ -838,10 +1381,8 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
         if exclusion.all_excluded_fallback {
             continue;
         }
-        let req_svcs = AccountGuardService::collect_from_tokens_and_gates(
-            &cfg.account_guard.protected_services,
-            &g.hard_gates,
-        );
+        let req_svcs =
+            resolve_pool_group_required_services(is_primary, g, &cfg.account_guard.protected_services);
         let group_snaps = snaps_for_group(g, &default_snaps, &custom_snaps);
         let gate_filter = compute_preaccel_return_non_speed_gate_filter(
             g,
@@ -1766,18 +2307,35 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority(
         .iter()
         .map(|n| (n.id.as_str(), n))
         .collect();
-    let mut active_ids: HashSet<&str> = HashSet::new();
-    let mut active_preaccel_recheck_ids: HashSet<String> = HashSet::new();
-    let mut return_priority_ids: HashSet<String> = HashSet::new();
-    let mut preaccel_return_eligible_ids: HashSet<String> = HashSet::new();
-    let mut force_fresh_probe_ids: HashSet<String> = HashSet::new();
-    let mut force_unconditional_probe_ids: HashSet<String> = HashSet::new();
-    let mut not_in_switch_cooldown_ids: HashSet<String> = HashSet::new();
-    // Map each candidate node ID to all owning group required-service lists; a shared node is
-    // eligible as long as it is clean in at least one active owning group.
-    let mut member_service_lists: HashMap<String, Vec<&[AccountGuardService]>> = HashMap::new();
-    let mut member_snap_lookup: HashMap<String, &ProbeSnapshot> = HashMap::new();
-    let mut member_order: Vec<String> = Vec::new();
+    let node_by_id: HashMap<&str, &ProxyNode> = all_nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+
+    // Order-independent global active set: a node actively serving ANY group is never filtered out
+    // by standby-only cooldowns or dirty checks when evaluated across sibling groups.
+    let global_active_ids: HashSet<&str> = active_groups
+        .iter()
+        .map(|(_, active_node, _)| active_node.id.as_str())
+        .collect();
+
+    // Evaluate each `(group_id, node_id)` pair strictly against that group's own snapshot map
+    // (`primary_probe_id`), `required_services`, switch cooldowns, and return eligibility, then
+    // union-deduplicate by keeping the minimum (highest-priority) rank key per node ID (#15).
+    // Because `min` is commutative and associative, the final candidate set and order are 100%
+    // invariant to `active_groups` enumeration order.
+    let mut best_rank_by_node_id: HashMap<String, (u8, u8, u8, i64)> = HashMap::new();
+    let mut merge_candidate = |node_id: &str, key: (u8, u8, u8, i64)| {
+        best_rank_by_node_id
+            .entry(node_id.to_string())
+            .and_modify(|cur| {
+                if key < *cur {
+                    *cur = key;
+                }
+            })
+            .or_insert(key);
+    };
 
     for (group, active_node, req_svcs) in active_groups {
         let group_snaps = snaps_for_group(group, snaps, custom_snaps_map);
@@ -1800,205 +2358,167 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority(
         } else {
             None
         };
-        active_ids.insert(active_node.id.as_str());
-        if preaccel_return_group {
-            active_preaccel_recheck_ids.insert(active_node.id.clone());
-        }
-        if let Some(s) = group_snaps.get(&active_node.id) {
-            member_snap_lookup.entry(active_node.id.clone()).or_insert(s);
-        }
-        member_service_lists
-            .entry(active_node.id.clone())
-            .or_insert_with(|| {
-                member_order.push(active_node.id.clone());
-                Vec::new()
-            })
-            .push(req_svcs.as_slice());
 
+        // 1. Evaluate this group's active exit node against THIS group's snapshot & stale policy.
+        if node_by_id.contains_key(active_node.id.as_str()) {
+            let active_snap = group_snaps
+                .get(&active_node.id)
+                .or_else(|| snaps.get(&active_node.id));
+            let oldest_l2 = oldest_l2_speed_tested_at(active_snap);
+            let eff_stale_secs = if preaccel_return_group {
+                stale_secs.min(POOL_MAINT_PREACCEL_ACTIVE_RECHECK_SECS)
+            } else {
+                stale_secs
+            };
+            let needs_probe = match oldest_l2 {
+                None => true,
+                Some(ts) => now_utc.signed_duration_since(ts).num_seconds() >= eff_stale_secs,
+            };
+            if needs_probe {
+                let missing_rank = if oldest_l2.is_none() { 0u8 } else { 1u8 };
+                let oldest_ts = oldest_l2.map(|t| t.timestamp()).unwrap_or(i64::MIN);
+                merge_candidate(&active_node.id, (0u8, 1u8, missing_rank, oldest_ts));
+            }
+        }
+
+        // 2. Evaluate each enabled standby member strictly within `(group, node)` scope.
         for node in all_nodes {
             if !node.enabled || node.id == active_node.id {
                 continue;
             }
-            if commands::is_valid_group_member(group, &node.id, all_nodes) {
-                // For `preaccel_return_group`, evaluate `dynamic_filter` through the unified
-                // `preaccel_gate_filter` (which lifts stale L2 speed fields so recovered primaries
-                // in speed-filtered `dynamic_filter.expr` pools are never locked out).
-                let is_preaccel_eligible = preaccel_return_group
-                    && topology.is_some_and(|topo| {
-                        preaccel_gate_filter.as_ref().is_some_and(|gate_filter| {
-                            is_preaccel_return_candidate_probe_eligible(
-                                group,
-                                &active_node.id,
-                                node,
-                                all_nodes,
-                                &topo_node_by_id,
-                                topo,
-                                all_groups,
-                                group_snaps,
-                                health_pool,
-                                gate_filter,
-                                req_svcs,
-                                stale_snapshot_min,
-                                group_switch_cool,
-                                now_inst,
-                                now_utc,
-                            )
-                        })
-                    });
-                if !is_preaccel_eligible
-                    && let Some(ref filter) = group.dynamic_filter
-                    && !evaluate_dynamic_filter_for_probe(
-                        node,
-                        group_snaps.get(&node.id),
-                        filter,
-                        group.primary_probe_id.as_deref(),
-                    )
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if !group_switch_cool.contains(&node.id) {
-                    not_in_switch_cooldown_ids.insert(node.id.clone());
-                }
-                if cheap_first_group
-                    && !group_switch_cool.contains(&node.id)
-                    && node.multiplier.is_finite()
-                    && node.multiplier >= 0.0
-                    && node.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < active_node.multiplier
-                {
-                    return_priority_ids.insert(node.id.clone());
-                }
-                if is_preaccel_eligible {
-                    return_priority_ids.insert(node.id.clone());
-                    preaccel_return_eligible_ids.insert(node.id.clone());
-                    // Require fresh live L2 verification (older than 3m -> re-probe) for all
-                    // eligible preaccel-return standbys so a 25-minute-old pre-outage DB snapshot
-                    // can never bounce back onto a still-broken same-entry primary.
-                    force_fresh_probe_ids.insert(node.id.clone());
-                    // Unconditionally force fresh L2 probing even if a <180s DB entry exists when:
-                    // 1) Tier-1 candidate (`runtime_instability_tier > 0`, requires `fresh_samples`), OR
-                    // 2) Candidate ALREADY has an L2 timestamp (`oldest_l2.is_some()`, so `<180s`
-                    //    would otherwise skip it) AND its latest snapshot/L2 explicitly failed while
-                    //    runtime recovered `FullHealthy`. Never include never-L2-tested cold standbys
-                    //    (`oldest_l2.is_none()`), preserving their lower `missing_rank = 1` priority.
-                    let csnap = group_snaps.get(&node.id);
-                    let l2_failed_needs_fresh = csnap.is_some_and(|s| {
-                        oldest_l2_speed_tested_at(Some(s)).is_some()
-                            && (!s.ok
-                                || s.per_probe_ok.get("builtin_upload") == Some(&false)
-                                || s.per_probe_ok.get("builtin_download") == Some(&false))
-                    });
-                    if health_pool.is_some_and(|p| p.runtime_instability_tier(&node.id, now_inst) > 0)
-                        || l2_failed_needs_fresh
-                    {
-                        force_unconditional_probe_ids.insert(node.id.clone());
-                    }
-                    if let Some(s) = csnap {
-                        member_snap_lookup.insert(node.id.clone(), s);
-                    }
-                } else if let Some(s) = group_snaps.get(&node.id) {
-                    member_snap_lookup.entry(node.id.clone()).or_insert(s);
-                }
-                member_service_lists
-                    .entry(node.id.clone())
-                    .or_insert_with(|| {
-                        member_order.push(node.id.clone());
-                        Vec::new()
+            if !commands::is_valid_group_member(group, &node.id, all_nodes) {
+                continue;
+            }
+            let is_preaccel_eligible = preaccel_return_group
+                && topology.is_some_and(|topo| {
+                    preaccel_gate_filter.as_ref().is_some_and(|gate_filter| {
+                        is_preaccel_return_candidate_probe_eligible(
+                            group,
+                            &active_node.id,
+                            node,
+                            all_nodes,
+                            &topo_node_by_id,
+                            topo,
+                            all_groups,
+                            group_snaps,
+                            health_pool,
+                            gate_filter,
+                            req_svcs,
+                            stale_snapshot_min,
+                            group_switch_cool,
+                            now_inst,
+                            now_utc,
+                        )
                     })
-                    .push(req_svcs.as_slice());
-            }
-        }
-    }
-
-    let mut scored: Vec<(u8, u8, u8, i64, String, ProxyNode)> = Vec::new();
-    for nid in member_order {
-        let Some(node) = all_nodes.iter().find(|n| n.id == nid && n.enabled) else {
-            continue;
-        };
-        let is_active = active_ids.contains(node.id.as_str());
-        let snap = member_snap_lookup
-            .get(&node.id)
-            .copied()
-            .or_else(|| snaps.get(&node.id));
-
-        if !is_active {
-            if !switch_cooldowns_by_group.is_empty() && !not_in_switch_cooldown_ids.contains(&node.id)
+                });
+            if !is_preaccel_eligible
+                && let Some(ref filter) = group.dynamic_filter
+                && !evaluate_dynamic_filter_for_probe(
+                    node,
+                    group_snaps.get(&node.id),
+                    filter,
+                    group.primary_probe_id.as_deref(),
+                )
+                .unwrap_or(false)
             {
                 continue;
             }
-            let service_lists = member_service_lists
+
+            let is_global_active = global_active_ids.contains(node.id.as_str());
+            let csnap = group_snaps
                 .get(&node.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if let Some(s) = snap {
-                let compliant_in_any_group = service_lists.iter().any(|req| {
-                    let risk_free = evaluate_fresh_snapshot_risk(s, req).is_none();
-                    let not_chronic_repeater = !req.contains(&AccountGuardService::GoogleClean)
+                .or_else(|| snaps.get(&node.id));
+            if !is_global_active {
+                if group_switch_cool.contains(&node.id) {
+                    continue;
+                }
+                if let Some(s) = csnap {
+                    let risk_free = evaluate_fresh_snapshot_risk(s, req_svcs).is_none();
+                    let not_chronic_repeater = !req_svcs.contains(&AccountGuardService::GoogleClean)
                         || s.recent_google_dirty_count < 3;
-                    risk_free && not_chronic_repeater
-                });
-                if !compliant_in_any_group {
+                    if !risk_free || !not_chronic_repeater {
+                        continue;
+                    }
+                }
+                if health_pool
+                    .and_then(|pool| pool.get(&node.id))
+                    .is_some_and(|h| {
+                        h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst)
+                    })
+                {
                     continue;
                 }
             }
-            if health_pool
-                .and_then(|pool| pool.get(&node.id))
-                .is_some_and(|h| h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst))
-            {
+
+            let is_cheap_return_priority = cheap_first_group
+                && !group_switch_cool.contains(&node.id)
+                && node.multiplier.is_finite()
+                && node.multiplier >= 0.0
+                && node.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < active_node.multiplier;
+            let is_return_priority = is_cheap_return_priority || is_preaccel_eligible;
+            let oldest_l2 = oldest_l2_speed_tested_at(csnap);
+            let l2_failed_needs_fresh = is_preaccel_eligible
+                && csnap.is_some_and(|s| {
+                    oldest_l2.is_some()
+                        && (!s.ok
+                            || s.per_probe_ok.get("builtin_upload") == Some(&false)
+                            || s.per_probe_ok.get("builtin_download") == Some(&false))
+                });
+            let force_unconditional = is_preaccel_eligible
+                && (health_pool.is_some_and(|p| p.runtime_instability_tier(&node.id, now_inst) > 0)
+                    || l2_failed_needs_fresh);
+            let eff_stale_secs = if is_global_active && preaccel_return_group {
+                stale_secs.min(POOL_MAINT_PREACCEL_ACTIVE_RECHECK_SECS)
+            } else if !is_global_active && is_preaccel_eligible {
+                stale_secs.min(POOL_MAINT_PREACCEL_RETURN_INTERVAL_SECS as i64)
+            } else {
+                stale_secs
+            };
+            let needs_probe = if !is_global_active && force_unconditional {
+                true
+            } else {
+                match oldest_l2 {
+                    None => true,
+                    Some(ts) => now_utc.signed_duration_since(ts).num_seconds() >= eff_stale_secs,
+                }
+            };
+            if !needs_probe {
                 continue;
             }
-        }
 
-        let oldest_l2 = oldest_l2_speed_tested_at(snap);
-        let eff_stale_secs = if is_active && active_preaccel_recheck_ids.contains(&node.id) {
-            stale_secs.min(POOL_MAINT_PREACCEL_ACTIVE_RECHECK_SECS)
-        } else if !is_active && force_fresh_probe_ids.contains(&node.id) {
-            stale_secs.min(POOL_MAINT_PREACCEL_RETURN_INTERVAL_SECS as i64)
-        } else {
-            stale_secs
-        };
-        let needs_probe = if !is_active && force_unconditional_probe_ids.contains(&node.id) {
-            true
-        } else {
-            match oldest_l2 {
-                None => true,
-                Some(ts) => now_utc.signed_duration_since(ts).num_seconds() >= eff_stale_secs,
-            }
-        };
-        if !needs_probe {
-            continue;
-        }
-
-        let active_rank = if is_active { 0u8 } else { 1u8 };
-        let return_priority_rank = if !is_active && return_priority_ids.contains(&node.id) {
-            0u8
-        } else {
-            1u8
-        };
-        // For eligible preaccel-return primaries, prioritize already-characterized / Tier-1
-        // primaries ahead of never-L2-tested standbys so cold untested nodes cannot crowd out
-        // proven primaries from the 6-slot cap; preserve existing missing-first order elsewhere.
-        let missing_rank = if !is_active && preaccel_return_eligible_ids.contains(&node.id) {
-            if oldest_l2.is_some() || force_unconditional_probe_ids.contains(&node.id) {
+            let active_rank = if is_global_active { 0u8 } else { 1u8 };
+            let return_priority_rank = if !is_global_active && is_return_priority {
                 0u8
             } else {
                 1u8
-            }
-        } else if oldest_l2.is_none() {
-            0u8
-        } else {
-            1u8
-        };
-        let oldest_ts = oldest_l2.map(|t| t.timestamp()).unwrap_or(i64::MIN);
-        scored.push((
-            active_rank,
-            return_priority_rank,
-            missing_rank,
-            oldest_ts,
-            node.id.clone(),
-            node.clone(),
-        ));
+            };
+            let missing_rank = if !is_global_active && is_preaccel_eligible {
+                if oldest_l2.is_some() || force_unconditional {
+                    0u8
+                } else {
+                    1u8
+                }
+            } else if oldest_l2.is_none() {
+                0u8
+            } else {
+                1u8
+            };
+            let oldest_ts = oldest_l2.map(|t| t.timestamp()).unwrap_or(i64::MIN);
+            merge_candidate(
+                &node.id,
+                (active_rank, return_priority_rank, missing_rank, oldest_ts),
+            );
+        }
     }
+
+    let mut scored: Vec<(u8, u8, u8, i64, String, ProxyNode)> = best_rank_by_node_id
+        .into_iter()
+        .filter_map(|(nid, (a, r, m, ts))| {
+            node_by_id
+                .get(nid.as_str())
+                .map(|node| (a, r, m, ts, nid, (*node).clone()))
+        })
+        .collect();
 
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -2472,6 +2992,9 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
             h.is_in_cooldown(now_inst)
                 || h.is_in_l1_stall_cooldown(now_inst)
                 || h.needs_recovery_attention()
+                || h.ewma_latency_ms.is_some_and(|ewma| {
+                    ewma.is_finite() && ewma >= crate::watchdog::WATCHDOG_CHRONIC_EWMA_DELAY_MS
+                })
                 || matches!(
                     h.last_health,
                     Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
@@ -2711,6 +3234,9 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
             h.is_in_cooldown(now_inst)
                 || h.is_in_l1_stall_cooldown(now_inst)
                 || h.needs_recovery_attention()
+                || h.ewma_latency_ms.is_some_and(|ewma| {
+                    ewma.is_finite() && ewma >= crate::watchdog::WATCHDOG_CHRONIC_EWMA_DELAY_MS
+                })
                 || matches!(
                     h.last_health,
                     Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
@@ -2847,7 +3373,20 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
         }
     }
 
-    let (tier, _, to_up_mbps, to_down_mbps, _, best_node) = best?;
+    let (tier, best_score, to_up_mbps, to_down_mbps, _, best_node) = best?;
+    // Guard against bouncing back onto a chronically degraded `[G]` node when the currently active
+    // fallback `[A]` node already beats it by the group's hysteresis margin.
+    if let Some(&active_score) = eval_scores.get(&active_node.id)
+        && active_score.is_finite()
+        && best_score.is_finite()
+        && catcloud_core::strategy::arbiter::exceeds_hysteresis(
+            active_score,
+            best_score,
+            group.hysteresis_pct,
+        )
+    {
+        return None;
+    }
     Some(PreAccelReturnDecision {
         from_node_id: active_node.id.clone(),
         from_node_name: active_node.name.clone(),
@@ -2857,6 +3396,36 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
         to_down_mbps,
         recovered_from_recent_storm: tier > 0,
     })
+}
+
+/// Gate whether an upload-probe total failure (`!up_ok`) should immediately alert global domestic
+/// pre-acceleration (`request_preaccel_suspect_e2e_check` + `request_active_relay_throughput_audit`).
+/// Strictly requires the failed node to belong to the **primary** routing group so auxiliary
+/// independent-routing groups (e.g. a dedicated niche region group for one app/browser) never
+/// trigger whole-host domestic relay speed checks or E2E reviews.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_preaccel_upload_stall_review(
+    is_primary_active_node: bool,
+    up_ok: bool,
+    has_enabled_relays: bool,
+    preaccel_enabled: bool,
+    preaccel_auto_failover: bool,
+    is_direct_mode: bool,
+    routing_version_unchanged: bool,
+    degraded_direct: bool,
+    recent_direct_outage: bool,
+    uses_global_preaccel: bool,
+) -> bool {
+    is_primary_active_node
+        && !up_ok
+        && has_enabled_relays
+        && preaccel_enabled
+        && preaccel_auto_failover
+        && !is_direct_mode
+        && routing_version_unchanged
+        && !degraded_direct
+        && !recent_direct_outage
+        && uses_global_preaccel
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3101,6 +3670,7 @@ pub(crate) enum RelayModerateDipDebounceOutcome {
 ///   (`prev_db_up_mbps >= 3.0`) so an unmeasured relay never holds a `None` upload baseline.
 /// - Sharing one monotonic streak across both directions prevents oscillating relays
 ///   (up dip -> down dip -> up dip) from staying debounced indefinitely.
+#[cfg(test)]
 pub(crate) fn apply_relay_moderate_dip_debounce<F>(
     up_mbps: Option<f64>,
     down_mbps: Option<f64>,
@@ -3207,6 +3777,264 @@ where
     }
 }
 
+/// Convert pool-maintenance moderate dip direction to the persisted streak direction stored in
+/// `AppState::relay_low_down_streaks`.
+pub(crate) fn dip_direction_to_streak_direction(
+    dir: RelayModerateDipDirection,
+) -> commands::RelayModerateDipStreakDirection {
+    match dir {
+        RelayModerateDipDirection::UpOnly => commands::RelayModerateDipStreakDirection::UpOnly,
+        RelayModerateDipDirection::DownOnly => commands::RelayModerateDipStreakDirection::DownOnly,
+    }
+}
+
+/// Direction- and 20-minute TTL-aware 2-strike debounce for moderate one-way relay throughput dips
+/// (`1.0 <= weak < 3.0 && strong >= 3.0`):
+/// - Accumulates `prev_streak` ONLY when `prev_streak > 0`, `prev_elapsed` is within
+///   [`commands::RELAY_MODERATE_DIP_STREAK_TTL`] (20 minutes), AND `prev_direction` matches the
+///   current dip direction (`UpOnly` vs `DownOnly`).
+/// - An opposite-direction glitch (e.g. an upload-only dip followed by a download-only dip) OR an
+///   expired observation (`> 20m` ago) resets the effective prior streak to `0` and holds round 1
+///   for the new direction instead of falsely declaring "consecutive 2 rounds confirmed".
+/// - Returns `(outcome, next_streak_to_persist, next_direction_to_persist)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_relay_moderate_dip_debounce_with_direction_and_ttl(
+    up_mbps: Option<f64>,
+    down_mbps: Option<f64>,
+    prev_db_up_mbps: Option<f64>,
+    prev_db_down_mbps: Option<f64>,
+    prev_relay_degraded: bool,
+    prev_streak: u32,
+    prev_direction: commands::RelayModerateDipStreakDirection,
+    prev_elapsed: Option<Duration>,
+) -> (
+    RelayModerateDipDebounceOutcome,
+    u32,
+    commands::RelayModerateDipStreakDirection,
+) {
+    let healthy_up = up_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let healthy_down =
+        down_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let moderate_up = up_mbps.filter(|v| {
+        v.is_finite()
+            && *v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+            && *v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+    });
+    let moderate_down = down_mbps.filter(|v| {
+        v.is_finite()
+            && *v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+            && *v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+    });
+
+    let one_way_dip = match (healthy_up, moderate_up, healthy_down, moderate_down) {
+        (Some(obs_up), None, None, Some(obs_down)) => {
+            Some((RelayModerateDipDirection::DownOnly, obs_up, obs_down))
+        }
+        (None, Some(obs_up), Some(obs_down), None) => {
+            Some((RelayModerateDipDirection::UpOnly, obs_up, obs_down))
+        }
+        _ => None,
+    };
+
+    let Some((direction, obs_up, obs_down)) = one_way_dip else {
+        return (
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: up_mbps,
+                effective_down_mbps: down_mbps,
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            },
+            0,
+            commands::RelayModerateDipStreakDirection::Any,
+        );
+    };
+
+    let prev_up_healthy = prev_db_up_mbps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let prev_down_healthy = prev_db_down_mbps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let has_trusted_up_baseline = prev_db_up_mbps
+        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let has_trusted_down_baseline = prev_db_down_mbps
+        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    if prev_relay_degraded
+        || !prev_up_healthy
+        || !prev_down_healthy
+        || (direction == RelayModerateDipDirection::UpOnly && !has_trusted_up_baseline)
+        || (direction == RelayModerateDipDirection::DownOnly && !has_trusted_down_baseline)
+    {
+        return (
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: up_mbps,
+                effective_down_mbps: down_mbps,
+                confirmed_after_debounce: false,
+                confirmed_direction: None,
+                reset_streak: true,
+            },
+            0,
+            commands::RelayModerateDipStreakDirection::Any,
+        );
+    }
+
+    let cur_streak_dir = dip_direction_to_streak_direction(direction);
+    let ttl_valid = prev_elapsed.is_none_or(|e| e <= commands::RELAY_MODERATE_DIP_STREAK_TTL);
+    let same_dir = prev_direction == cur_streak_dir;
+    let effective_prev = if prev_streak > 0 && ttl_valid && same_dir {
+        prev_streak
+    } else {
+        0
+    };
+    let next_streak = effective_prev.saturating_add(1);
+    if next_streak < RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED {
+        let (effective_up_mbps, effective_down_mbps) = match direction {
+            RelayModerateDipDirection::DownOnly => (
+                up_mbps,
+                prev_db_down_mbps
+                    .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
+            ),
+            RelayModerateDipDirection::UpOnly => (
+                prev_db_up_mbps
+                    .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
+                down_mbps,
+            ),
+        };
+        (
+            RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                direction,
+                effective_up_mbps,
+                effective_down_mbps,
+                observed_up_mbps: obs_up,
+                observed_down_mbps: obs_down,
+            },
+            next_streak,
+            cur_streak_dir,
+        )
+    } else {
+        (
+            RelayModerateDipDebounceOutcome::Persist {
+                effective_up_mbps: up_mbps,
+                effective_down_mbps: down_mbps,
+                confirmed_after_debounce: true,
+                confirmed_direction: Some(direction),
+                reset_streak: true,
+            },
+            0,
+            commands::RelayModerateDipStreakDirection::Any,
+        )
+    }
+}
+
+/// Direction- and TTL-aware planned moderate-dip transition produced from a pre-probe raw
+/// streak snapshot evaluated at a shared `now` instant (identical to the CAS commit timestamp).
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedRelayModerateDipTransition {
+    pub outcome: RelayModerateDipDebounceOutcome,
+    pub expected_prev_streak: u32,
+    pub expected_prev_fp: String,
+    pub expected_prev_batch_seq: u64,
+    pub expected_prev_gen: u64,
+    pub expected_prev_dir: commands::RelayModerateDipStreakDirection,
+    pub commit_next_streak: u32,
+    pub commit_next_dir: commands::RelayModerateDipStreakDirection,
+}
+
+/// Production planning helper shared by `run_background_relay_speed_check` and unit tests:
+/// evaluates the pre-probe raw streak entry at the exact same `now` instant passed to
+/// `AppState::try_commit_relay_streak_transaction_with_dir`, preserving direction isolation,
+/// 20-minute TTL expiry, legacy `Any` non-confirmation, and immediate severe collapse.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_relay_moderate_dip_transition_at(
+    up_mbps: Option<f64>,
+    down_mbps: Option<f64>,
+    prev_db_up_mbps: Option<f64>,
+    prev_db_down_mbps: Option<f64>,
+    prev_relay_degraded: bool,
+    pre_probe_raw_entry: Option<&commands::RelayModerateDipStreakEntry>,
+    now: Instant,
+) -> PlannedRelayModerateDipTransition {
+    let (
+        expected_prev_streak,
+        expected_prev_fp,
+        expected_prev_batch_seq,
+        expected_prev_gen,
+        expected_prev_dir,
+        prev_elapsed,
+    ) = commands::AppState::effective_relay_low_down_streak_from_raw(pre_probe_raw_entry, now);
+    let (outcome, commit_next_streak, commit_next_dir) =
+        apply_relay_moderate_dip_debounce_with_direction_and_ttl(
+            up_mbps,
+            down_mbps,
+            prev_db_up_mbps,
+            prev_db_down_mbps,
+            prev_relay_degraded,
+            expected_prev_streak,
+            expected_prev_dir,
+            prev_elapsed,
+        );
+    PlannedRelayModerateDipTransition {
+        outcome,
+        expected_prev_streak,
+        expected_prev_fp,
+        expected_prev_batch_seq,
+        expected_prev_gen,
+        expected_prev_dir,
+        commit_next_streak,
+        commit_next_dir,
+    }
+}
+
+/// Production transactional E2E + direction-aware streak CAS commit helper invoked while holding
+/// `st.storage.lock()` with the exact same `commit_now` instant as
+/// [`plan_relay_moderate_dip_transition_at`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_planned_relay_e2e_update_at(
+    st: &AppState,
+    db: &catcloud_core::storage::Storage,
+    relay_id: &str,
+    exp_identity: &catcloud_core::storage::PreAccelRelayDialIdentity,
+    effective_write_rtt: Option<f64>,
+    up_mbps: Option<f64>,
+    down_mbps: Option<f64>,
+    ref_node_label: &str,
+    expected_prev_streak: u32,
+    expected_prev_fp: &str,
+    expected_prev_batch_seq: u64,
+    expected_prev_gen: u64,
+    expected_prev_dir: commands::RelayModerateDipStreakDirection,
+    commit_next_streak: u32,
+    commit_next_dir: commands::RelayModerateDipStreakDirection,
+    fp: &str,
+    batch_seq: u64,
+    commit_now: Instant,
+) -> catcloud_core::CatResult<commands::RelayStreakTxOutcome> {
+    st.try_commit_relay_streak_transaction_with_dir(
+        relay_id,
+        expected_prev_streak,
+        expected_prev_fp,
+        expected_prev_batch_seq,
+        expected_prev_gen,
+        expected_prev_dir,
+        commit_next_streak,
+        fp,
+        batch_seq,
+        commit_next_dir,
+        commit_now,
+        || {
+            db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                relay_id,
+                exp_identity,
+                effective_write_rtt,
+                up_mbps,
+                down_mbps,
+                Some(Some(ref_node_label)),
+            )
+        },
+    )
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RelayLowDownDebounceOutcome {
@@ -3273,10 +4101,303 @@ where
     }
 }
 
+/// Filter a mutable node slice in-place to exclude any node belonging to an already-exhausted
+/// or expired subscription. Production relay-reference selectors must invoke this on the live DB
+/// snapshot before selecting overseas reference nodes.
+pub(crate) fn retain_subscription_eligible_nodes(
+    nodes: &mut Vec<ProxyNode>,
+    unavailable: &HashMap<String, catcloud_core::models::SubscriptionUnavailableReason>,
+) {
+    if unavailable.is_empty() {
+        return;
+    }
+    nodes.retain(|n| !unavailable.contains_key(&n.sub_id));
+}
+
+/// Maximum future clock skew tolerance (5 minutes) before a probe timestamp is rejected from
+/// the strong-evidence relay reference tier (#7).
+const POOL_MAINT_RELAY_REF_FUTURE_SKEW_SECS: i64 = 5 * 60;
+/// Latency tier thresholds (ms) for ranking overseas relay reference exits (#6):
+/// `< 200ms` preferred low-latency tier, `200..300ms` (or unknown) neutral, `>= 300ms` demoted.
+const POOL_MAINT_RELAY_REF_LOW_LATENCY_MS: f64 = 200.0;
+const POOL_MAINT_RELAY_REF_HIGH_LATENCY_MS: f64 = 300.0;
+
+/// Return `true` when `node` belongs to a remote/obscure non-low-latency region (regardless of
+/// billing multiplier) so reference selection strictly prefers nearby low-latency regions
+/// (`TW/HK/SG/JP/KR/US`) over distant regions (e.g. Bolivia/South America/Europe) (#6).
+fn is_remote_non_preferred_ref_region(node: &ProxyNode) -> bool {
+    let rc = node.region_code.trim().to_ascii_uppercase();
+    if !rc.is_empty() {
+        return !matches!(rc.as_str(), "TW" | "HK" | "SG" | "JP" | "KR" | "US");
+    }
+    let lower = node.name.to_ascii_lowercase();
+    const REMOTE_NAME_HINTS: &[&str] = &[
+        "bolivia",
+        "玻利维亚",
+        "玻利維亞",
+        "argentina",
+        "阿根廷",
+        "brazil",
+        "巴西",
+        "chile",
+        "智利",
+        "colombia",
+        "哥伦比亚",
+        "peru",
+        "秘鲁",
+        "mexico",
+        "墨西哥",
+        "nigeria",
+        "尼日利亚",
+        "turkey",
+        "土耳其",
+        "south africa",
+        "南非",
+        "egypt",
+        "埃及",
+        "india",
+        "印度",
+        "russia",
+        "俄罗斯",
+        "俄羅斯",
+        "germany",
+        "德国",
+        "德國",
+        "france",
+        "法国",
+        "法國",
+        "netherlands",
+        "荷兰",
+        "荷蘭",
+        "united kingdom",
+        "英国",
+        "英國",
+    ];
+    REMOTE_NAME_HINTS.iter().any(|h| lower.contains(h))
+}
+
+/// Compute strict bidirectional snapshot age (seconds) for the strong-evidence relay reference
+/// tier (#7):
+/// - When both `builtin_upload` and `builtin_download` timestamps are present in
+///   `per_probe_tested_at`, takes the OLDER (`min`) timestamp (matching
+///   [`oldest_l2_speed_tested_at`]) AND rejects if EITHER direction is more than 5 minutes in the
+///   future relative to `now_utc`.
+/// - When only one direction carries a `per_probe_tested_at` key (missing the sibling direction),
+///   returns `None` so a fresh upload never masks an unmeasured/stale download.
+/// - When neither direction key exists in `per_probe_tested_at` (legacy snapshot format), accepts
+///   valid non-future top-level `snap.tested_at`.
+/// - Missing, unparseable, or significantly future (`> 5m`) timestamps always return `None`.
+pub(crate) fn relay_ref_bidirectional_age_secs(
+    snap: &ProbeSnapshot,
+    now_utc: DateTime<Utc>,
+) -> Option<i64> {
+    let parse_non_future = |raw: &str| -> Option<DateTime<Utc>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = DateTime::parse_from_rfc3339(trimmed)
+            .ok()?
+            .with_timezone(&Utc);
+        if parsed.signed_duration_since(now_utc).num_seconds()
+            > POOL_MAINT_RELAY_REF_FUTURE_SKEW_SECS
+        {
+            return None;
+        }
+        Some(parsed)
+    };
+
+    let has_up_key = snap.per_probe_tested_at.contains_key("builtin_upload");
+    let has_down_key = snap.per_probe_tested_at.contains_key("builtin_download");
+    if has_up_key || has_down_key {
+        if !(has_up_key && has_down_key) {
+            return None;
+        }
+        let up_ts = parse_non_future(snap.per_probe_tested_at.get("builtin_upload")?)?;
+        let down_ts = parse_non_future(snap.per_probe_tested_at.get("builtin_download")?)?;
+        let oldest = up_ts.min(down_ts);
+        return Some(now_utc.signed_duration_since(oldest).num_seconds().max(0));
+    }
+
+    let ts = parse_non_future(&snap.tested_at)?;
+    Some(now_utc.signed_duration_since(ts).num_seconds().max(0))
+}
+
+/// Snapshot age helper for fallback degraded-history expiration (`> 6h` bad snapshots expire):
+/// when `snap.ok` is true and L2 speed timestamps (`builtin_upload` / `builtin_download`) exist,
+/// evaluates age strictly from those L2 timestamps so routine L0/L1 latency refreshes updating
+/// top-level `tested_at` never immortalize an expired (> 6h) speed dip. Falls back to top-level
+/// `tested_at` when `!snap.ok` or when no L2 speed timestamps are recorded.
+fn relay_ref_fallback_bad_age_secs(snap: &ProbeSnapshot, now_utc: DateTime<Utc>) -> Option<i64> {
+    let newest_of = |candidates: &[Option<&str>]| -> Option<DateTime<Utc>> {
+        let mut newest: Option<DateTime<Utc>> = None;
+        for raw in candidates.iter().flatten() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+                let utc = dt.with_timezone(&Utc);
+                newest = Some(match newest {
+                    Some(cur) if cur >= utc => cur,
+                    _ => utc,
+                });
+            }
+        }
+        newest
+    };
+
+    let l2_newest = newest_of(&[
+        snap.per_probe_tested_at
+            .get("builtin_upload")
+            .map(String::as_str),
+        snap.per_probe_tested_at
+            .get("builtin_download")
+            .map(String::as_str),
+    ]);
+
+    let chosen = if !snap.ok {
+        newest_of(&[
+            snap.per_probe_tested_at
+                .get("builtin_upload")
+                .map(String::as_str),
+            snap.per_probe_tested_at
+                .get("builtin_download")
+                .map(String::as_str),
+            Some(snap.tested_at.as_str()),
+        ])
+    } else {
+        l2_newest.or_else(|| newest_of(&[Some(snap.tested_at.as_str())]))
+    };
+
+    chosen.map(|ts| now_utc.signed_duration_since(ts).num_seconds().max(0))
+}
+
+/// Stable endpoint fingerprint for an overseas reference node used to verify mid-batch validity
+/// before committing negative domestic relay attributions (supplemental audit fix).
+pub(crate) fn relay_reference_node_endpoint_fingerprint(node: &ProxyNode) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        node.protocol.trim().to_ascii_lowercase(),
+        node.server.trim().to_ascii_lowercase(),
+        node.port,
+        node.has_effective_chain_dialer()
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RelayReferenceLease {
+    pub node_id: String,
+    pub sub_id: String,
+    pub endpoint_fp: String,
+    pub display_name: String,
+}
+
+impl RelayReferenceLease {
+    pub(crate) fn from_node(node: &ProxyNode, display_name: String) -> Self {
+        Self {
+            node_id: node.id.clone(),
+            sub_id: node.sub_id.clone(),
+            endpoint_fp: relay_reference_node_endpoint_fingerprint(node),
+            display_name,
+        }
+    }
+}
+
+/// Re-verify immediately before committing negative domestic relay attributions that the overseas
+/// reference exit sampled at batch start is still enabled, non-chained, unchanged in endpoint
+/// identity, and backed by an available (neither expired nor quota-exhausted) subscription.
+pub(crate) fn verify_relay_reference_lease_in_db(
+    db: &Storage,
+    lease: &RelayReferenceLease,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let Ok(Some(live_node)) = db.get_node(&lease.node_id) else {
+        return false;
+    };
+    if !live_node.enabled
+        || live_node.has_effective_chain_dialer()
+        || relay_reference_node_endpoint_fingerprint(&live_node) != lease.endpoint_fp
+    {
+        return false;
+    }
+    let Ok(subs) = db.list_subscriptions() else {
+        return false;
+    };
+    let unavailable = catcloud_core::models::collect_unavailable_subscription_ids(&subs, now_utc);
+    if unavailable.contains_key(&live_node.sub_id) || unavailable.contains_key(&lease.sub_id) {
+        return false;
+    }
+    true
+}
+
+/// Downgrade negative / non-bidirectional-healthy relay actions when the shared overseas reference
+/// node became invalid mid-batch: preserves independently verifiable direct-hop RTT measurements
+/// (`UpdateDirectRttOnly`) and never penalizes or debounces domestic relays on a dead reference.
+pub(crate) fn downgrade_relay_actions_for_invalidated_reference(
+    observations: &[RelayMaintObservation],
+    actions: Vec<RelayMaintAction>,
+) -> Vec<RelayMaintAction> {
+    let rtt_by_id: HashMap<&str, f64> = observations
+        .iter()
+        .filter_map(|o| {
+            o.direct_rtt_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|ms| (o.relay_id.as_str(), ms))
+        })
+        .collect();
+    actions
+        .into_iter()
+        .map(|action| match action {
+            RelayMaintAction::UpdateE2eMetrics {
+                relay_id,
+                direct_rtt_ms,
+                up_mbps,
+                down_mbps,
+            } => {
+                let both_healthy = up_mbps
+                    .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
+                    && down_mbps
+                        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+                if both_healthy {
+                    RelayMaintAction::UpdateE2eMetrics {
+                        relay_id,
+                        direct_rtt_ms,
+                        up_mbps,
+                        down_mbps,
+                    }
+                } else if let Some(ms) = direct_rtt_ms
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| rtt_by_id.get(relay_id.as_str()).copied())
+                {
+                    RelayMaintAction::UpdateDirectRttOnly {
+                        relay_id,
+                        direct_rtt_ms: ms,
+                    }
+                } else {
+                    RelayMaintAction::NoOp
+                }
+            }
+            RelayMaintAction::MarkFailed { relay_id, .. } => {
+                if let Some(ms) = rtt_by_id.get(relay_id.as_str()).copied() {
+                    RelayMaintAction::UpdateDirectRttOnly {
+                        relay_id,
+                        direct_rtt_ms: ms,
+                    }
+                } else {
+                    RelayMaintAction::NoOp
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
 /// Choose the healthiest non-UDP, non-chained overseas reference node for domestic relay throughput
-/// checks. Prefers a recently verified high-upload (`>= 10 Mbps`) TCP node over a currently
-/// throttled homepage node so a slow exit node never falsely condemns healthy domestic relays,
+/// checks. Prefers a recently verified, stable, low-latency bidirectional TCP node over a high-RTT
+/// or obscure-region node so a slow/unstable exit never falsely condemns healthy domestic relays,
 /// and strictly excludes chained landing nodes (`has_effective_chain_dialer()`).
+#[cfg(test)]
 pub(crate) fn select_healthy_relay_reference_node(
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
@@ -3286,15 +4407,18 @@ pub(crate) fn select_healthy_relay_reference_node(
     active_group_id: Option<&str>,
     relays_support_ipv6: bool,
 ) -> Option<ProxyNode> {
-    select_healthy_relay_reference_node_with_recovery_mode(
+    select_healthy_relay_reference_node_with_runtime(
         groups,
         nodes,
         snaps,
+        None,
         route_mode,
         active_single_node_id,
         active_group_id,
         relays_support_ipv6,
         false,
+        Instant::now(),
+        Utc::now(),
     )
 }
 
@@ -3309,6 +4433,48 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
     relays_support_ipv6: bool,
     allow_degraded_fallback_for_recovery: bool,
 ) -> Option<ProxyNode> {
+    select_healthy_relay_reference_node_with_runtime(
+        groups,
+        nodes,
+        snaps,
+        None,
+        route_mode,
+        active_single_node_id,
+        active_group_id,
+        relays_support_ipv6,
+        allow_degraded_fallback_for_recovery,
+        Instant::now(),
+        Utc::now(),
+    )
+}
+
+/// Full stability-, latency-, runtime-health-, and strict-bidirectional-freshness-aware overseas
+/// reference selector shared by off-peak relay maintenance and manual batch relay speed checks
+/// (#6 & #7):
+/// - Excludes runtime-cooling / L1-stall-cooling / `Failed` nodes in `health_pool` from strong
+///   evidence and routine fallback tiers.
+/// - Ranks strong bidirectional candidates strictly by:
+///   `(stability_tier, latency_tier [<200ms < 200..300ms/unknown < >=300ms], region_rank
+///    [preferred low-latency region < remote obscure region], group_pref_rank, -speed_score,
+///    latency_ms, node_id)`.
+/// - Uses the older (`min`) timestamp of `(builtin_upload, builtin_download)` and rejects missing,
+///   unparseable, or significantly future (`> 5m`) timestamps from the strong-evidence tier.
+/// - In `RouteTargetMode::Single`, completely ignores stale `active_group_id` and honors only
+///   `active_single_node_id`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_healthy_relay_reference_node_with_runtime(
+    groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    route_mode: RouteTargetMode,
+    active_single_node_id: Option<&str>,
+    active_group_id: Option<&str>,
+    relays_support_ipv6: bool,
+    allow_degraded_fallback_for_recovery: bool,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> Option<ProxyNode> {
     let is_eligible_ref = |n: &ProxyNode| -> bool {
         if !n.enabled
             || n.is_udp_only_transport()
@@ -3318,7 +4484,7 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         {
             return false;
         }
-        if !relays_support_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true) {
+        if !relays_support_ipv6 && is_ipv6_only_node(n) {
             return false;
         }
         if n.preaccel_override == Some(false) {
@@ -3333,25 +4499,27 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         true
     };
 
-    // First look inside the active group (then fresh dual-direction fast nodes outside the active
-    // group) for a proven bidirectional healthy node, strictly excluding half-dead download nodes
-    // (`down_mbps < 4.0`) and days-old stale non-group snapshots.
-    let now_utc = Utc::now();
-    let snapshot_age_secs = |snap: &ProbeSnapshot| -> Option<i64> {
-        let raw_ts = snap
-            .per_probe_tested_at
-            .get("builtin_upload")
-            .or_else(|| snap.per_probe_tested_at.get("builtin_download"))
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                let t = snap.tested_at.trim();
-                (!t.is_empty()).then_some(t)
-            })?;
-        DateTime::parse_from_rfc3339(raw_ts)
-            .ok()
-            .map(|dt| now_utc.signed_duration_since(dt.with_timezone(&Utc)).num_seconds().max(0))
+    let is_runtime_blocked = |node_id: &str| -> bool {
+        health_pool
+            .and_then(|pool| pool.get(node_id))
+            .is_some_and(|h| {
+                h.is_in_cooldown(now_inst)
+                    || h.is_in_l1_stall_cooldown(now_inst)
+                    || matches!(h.last_health, Some(RuntimeDualHealth::Failed))
+            })
     };
+
+    let effective_latency_ms = |node_id: &str, snap: Option<&ProbeSnapshot>| -> Option<f64> {
+        health_pool
+            .and_then(|pool| pool.get(node_id))
+            .and_then(|h| h.ewma_latency_ms.or(h.last_raw_latency_ms))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                snap.and_then(|s| s.latency_ms)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+    };
+
     let is_known_half_dead_down = |snap: &ProbeSnapshot| -> bool {
         snap.per_probe_ok.get("builtin_download") == Some(&false)
             || snap
@@ -3359,14 +4527,42 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
                 .is_some_and(|d| !d.is_finite() || d < POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS)
     };
 
-    let mut best_fast: Option<(f64, &ProxyNode)> = None;
-    let active_group_members: HashSet<&str> = active_group_id
+    // Only honor `active_group_id` in `RouteTargetMode::Group`; in `Single` mode ignore any
+    // lingering `active_group_id` and prefer only `active_single_node_id` (#7).
+    let effective_active_group_id = if route_mode == RouteTargetMode::Group {
+        active_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let active_group_members: HashSet<&str> = effective_active_group_id
         .and_then(|aid| groups.iter().find(|g| g.id == aid))
         .map(|g| g.member_node_ids.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let trimmed_single_id = if route_mode == RouteTargetMode::Single {
+        active_single_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    #[derive(Clone)]
+    struct StrongRefCandidate<'a> {
+        stability_tier: u8,
+        latency_tier: u8,
+        region_rank: u8,
+        group_pref_rank: u8,
+        speed_score: f64,
+        latency_sort_ms: f64,
+        node: &'a ProxyNode,
+    }
+
+    let mut best_fast: Option<StrongRefCandidate<'_>> = None;
 
     for n in nodes {
-        if !is_eligible_ref(n) {
+        if !is_eligible_ref(n) || is_runtime_blocked(&n.id) {
             continue;
         }
         let Some(snap) = snaps.get(&n.id) else {
@@ -3380,9 +4576,23 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         {
             continue;
         }
-        let in_active_group = active_group_members.contains(n.id.as_str());
-        let age_secs = snapshot_age_secs(snap);
-        let min_up = if in_active_group {
+        // Strong-evidence tier strictly requires valid non-future bidirectional timestamp AND
+        // verified download speed (`>= 4.0 Mbps`).
+        let Some(age_secs) = relay_ref_bidirectional_age_secs(snap, now_utc) else {
+            continue;
+        };
+        let proven_down_ok = snap
+            .down_mbps
+            .is_some_and(|d| d.is_finite() && d >= POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS);
+        if !proven_down_ok {
+            continue;
+        }
+
+        let is_preferred_route_member = match route_mode {
+            RouteTargetMode::Group => active_group_members.contains(n.id.as_str()),
+            RouteTargetMode::Single => trimmed_single_id == Some(n.id.as_str()),
+        };
+        let min_up = if is_preferred_route_member {
             POOL_MAINT_RELAY_REF_ACTIVE_MIN_UP_MBPS
         } else {
             POOL_MAINT_RELAY_REF_MIN_UP_MBPS
@@ -3390,27 +4600,47 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         let Some(up) = snap.up_mbps.filter(|v| v.is_finite() && *v >= min_up) else {
             continue;
         };
-        let proven_down_ok = snap
-            .down_mbps
-            .is_some_and(|d| d.is_finite() && d >= POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS);
+        if !is_preferred_route_member && age_secs > POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS {
+            continue;
+        }
 
-        let tier_bonus = if in_active_group {
-            let freshness = match age_secs {
-                None => 3000.0,
-                Some(age) if age <= POOL_MAINT_RELAY_REF_FRESH_ACTIVE_SECS => 3000.0,
-                Some(age) if age <= POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS => 2000.0,
-                Some(_) => 500.0,
-            };
-            freshness + if proven_down_ok { 200.0 } else { 0.0 }
+        let hp = health_pool.and_then(|pool| pool.get(&n.id));
+        let runtime_degraded_or_unstable = hp.is_some_and(|h| {
+            h.runtime_instability_tier(now_inst) > 0
+                || h.needs_recovery_attention()
+                || h.effective_penalty_score(now_inst) > 1e-6
+                || matches!(h.last_health, Some(RuntimeDualHealth::Degraded))
+        });
+        let stability_tier = if runtime_degraded_or_unstable
+            || node_instability_tier_at(Some(snap), now_utc) > 0
+            || snap.recent_google_dirty_count > 0
+        {
+            1u8
         } else {
-            // Outside-active-group reference candidates MUST be fresh (<= 24h) AND bidirectionally
-            // verified (`down_mbps >= 4.0`) so stale or download-broken library nodes never condemn
-            // healthy domestic relays.
-            let fresh_enough = age_secs.is_none_or(|age| age <= POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS);
-            if !fresh_enough || !proven_down_ok {
-                continue;
+            0u8
+        };
+
+        let eff_lat = effective_latency_ms(&n.id, Some(snap));
+        let latency_tier = match eff_lat {
+            Some(ms) if ms < POOL_MAINT_RELAY_REF_LOW_LATENCY_MS => 0u8,
+            Some(ms) if ms >= POOL_MAINT_RELAY_REF_HIGH_LATENCY_MS => 2u8,
+            _ => 1u8,
+        };
+        let region_rank = if is_remote_non_preferred_ref_region(n) {
+            1u8
+        } else {
+            0u8
+        };
+        let group_pref_rank = if is_preferred_route_member {
+            if age_secs <= POOL_MAINT_RELAY_REF_FRESH_ACTIVE_SECS {
+                0u8
+            } else if age_secs <= POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS {
+                1u8
+            } else {
+                3u8
             }
-            1000.0
+        } else {
+            2u8
         };
 
         let down_bonus = snap
@@ -3419,11 +4649,7 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
             .unwrap_or(0.0)
             .min(50.0)
             * 0.5;
-        // Apply a modest non-AnyTLS tie-break bonus ONLY when the node is already proven fast
-        // bidirectionally (`up >= 15M && down >= 10M`), so a slow/unverified/stale non-AnyTLS node
-        // can NEVER outrank a fast fresh bidirectional AnyTLS node.
         let non_anytls_bonus = if !n.protocol.eq_ignore_ascii_case("anytls")
-            && proven_down_ok
             && up >= 15.0
             && snap.down_mbps.is_some_and(|d| d.is_finite() && d >= 10.0)
         {
@@ -3431,21 +4657,50 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         } else {
             0.0
         };
-        let score = tier_bonus + non_anytls_bonus + up.min(100.0) + down_bonus;
-        if best_fast.is_none_or(|(best_s, _)| score > best_s) {
-            best_fast = Some((score, n));
+        let speed_score = up.min(100.0) + down_bonus + non_anytls_bonus;
+        let cand = StrongRefCandidate {
+            stability_tier,
+            latency_tier,
+            region_rank,
+            group_pref_rank,
+            speed_score,
+            latency_sort_ms: eff_lat.unwrap_or(f64::INFINITY),
+            node: n,
+        };
+
+        let is_better = match &best_fast {
+            None => true,
+            Some(cur) => {
+                (
+                    cand.stability_tier,
+                    cand.latency_tier,
+                    cand.region_rank,
+                    cand.group_pref_rank,
+                )
+                    .cmp(&(
+                        cur.stability_tier,
+                        cur.latency_tier,
+                        cur.region_rank,
+                        cur.group_pref_rank,
+                    ))
+                    .then_with(|| cur.speed_score.total_cmp(&cand.speed_score))
+                    .then_with(|| cand.latency_sort_ms.total_cmp(&cur.latency_sort_ms))
+                    .then_with(|| cand.node.id.cmp(&cur.node.id))
+                    .is_lt()
+            }
+        };
+        if is_better {
+            best_fast = Some(cand);
         }
     }
 
-    if let Some((_, fast_node)) = best_fast {
-        return Some(fast_node.clone());
+    if let Some(best) = best_fast {
+        return Some(best.node.clone());
     }
 
     // Three-tier fallback path:
-    // 1. Prefer eligible nodes with NO known degraded snapshot at any age (so healthy/untested
-    //    nodes always beat 5-day-old half-dead download nodes).
-    // 2. If none remain, allow nodes whose bad snapshot expired (> 6h old) so Single-mode pools
-    //    recover naturally after past outages without letting fresh (<6h) collapsed nodes judge.
+    // 1. Prefer eligible non-runtime-blocked nodes with NO known degraded snapshot at any age.
+    // 2. If none remain, allow non-runtime-blocked nodes whose bad snapshot expired (> 6h old).
     // 3. If all eligible nodes have recent (<6h) bad snapshots AND we are in all-degraded recovery
     //    mode (`allow_degraded_fallback_for_recovery`), fall back to any eligible non-chained node
     //    so recovery can never deadlock permanently (batch reference guard still protects DB).
@@ -3459,25 +4714,47 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
             || is_known_half_dead_down(snap)
     };
     let is_recently_degraded_ref = |snap: &ProbeSnapshot| -> bool {
-        let recent = snapshot_age_secs(snap)
+        let recent = relay_ref_fallback_bad_age_secs(snap, now_utc)
             .is_none_or(|age| age <= POOL_MAINT_RELAY_REF_RECENT_BAD_AGE_SECS);
         recent && is_any_degraded_ref(snap)
     };
+    let prefer_healthy_low_latency_subset = |pool: Vec<ProxyNode>| -> Vec<ProxyNode> {
+        let preferred: Vec<ProxyNode> = pool
+            .iter()
+            .filter(|n| {
+                !is_remote_non_preferred_ref_region(n)
+                    && effective_latency_ms(&n.id, snaps.get(&n.id))
+                        .is_none_or(|ms| ms < POOL_MAINT_RELAY_REF_HIGH_LATENCY_MS)
+                    && health_pool
+                        .and_then(|hp| hp.get(&n.id))
+                        .is_none_or(|h| !matches!(h.last_health, Some(RuntimeDualHealth::Degraded)))
+            })
+            .cloned()
+            .collect();
+        if !preferred.is_empty() {
+            preferred
+        } else {
+            pool
+        }
+    };
+
     let tier1_never_degraded: Vec<ProxyNode> = nodes
         .iter()
         .filter(|n| {
             is_eligible_ref(n)
+                && !is_runtime_blocked(&n.id)
                 && snaps.get(&n.id).is_none_or(|s| !is_any_degraded_ref(s))
         })
         .cloned()
         .collect();
     let fallback_pool = if !tier1_never_degraded.is_empty() {
-        tier1_never_degraded
+        prefer_healthy_low_latency_subset(tier1_never_degraded)
     } else {
         let tier2_expired_bad_ok: Vec<ProxyNode> = nodes
             .iter()
             .filter(|n| {
                 is_eligible_ref(n)
+                    && !is_runtime_blocked(&n.id)
                     && snaps
                         .get(&n.id)
                         .is_none_or(|s| !is_recently_degraded_ref(s))
@@ -3485,7 +4762,7 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
             .cloned()
             .collect();
         if !tier2_expired_bad_ok.is_empty() {
-            tier2_expired_bad_ok
+            prefer_healthy_low_latency_subset(tier2_expired_bad_ok)
         } else if allow_degraded_fallback_for_recovery {
             let eligible_any: Vec<ProxyNode> = nodes
                 .iter()
@@ -3506,7 +4783,7 @@ pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
         &fallback_pool,
         route_mode,
         active_single_node_id,
-        active_group_id,
+        effective_active_group_id,
         None,
         relays_support_ipv6,
     )
@@ -3654,37 +4931,19 @@ async fn run_pool_maintenance_pass(
     if cfg.proxy_mode == ProxyMode::Direct {
         return (true, HashSet::new());
     }
-    if cfg.route_mode != RouteTargetMode::Group {
-        if fast_preaccel_return_filter.is_some() {
-            return (true, HashSet::new());
-        }
-        return (
-            run_background_relay_speed_check(app, st, &cfg, relay_cursor, false, None).await
-                != RelaySpeedCheckOutcome::YieldedOrBusy,
-            HashSet::new(),
-        );
-    }
-
-    let extra_candidates = st.extra_binary_candidates();
-    let Ok(resolution) = resolve_mihomo_binary(&cfg, &st.paths, &extra_candidates, false) else {
-        return (false, HashSet::new());
-    };
-    let Some(mihomo_bin) = resolution.path else {
-        return (false, HashSet::new());
-    };
-
-    let temp_root = st.paths.runtime_dir.join("probe_sandbox");
-    if std::fs::create_dir_all(&temp_root).is_err() {
-        return (false, HashSet::new());
-    }
 
     let now_utc = Utc::now();
     let now_inst = Instant::now();
     let health_pool = st.snapshot_node_health_pool();
-    let (_, live_topology) = st.routing_snapshot();
+    // Capture `initial_routing_ver` AND `live_topology` from the exact same generation BEFORE
+    // deriving `primary_gid`, `active_group_specs`, and `primary_active_node_ids_set` (#5).
+    // Under `RouteTargetMode::Single`, `resolve_primary_non_chain_group_id` strictly returns `None`
+    // while `independent_routing == true` split groups still receive L2 maintenance & failover guard.
+    let (initial_routing_ver, live_topology) = st.routing_snapshot();
     let preaccel_live_healthy = is_domestic_preaccel_live_healthy(st, &cfg);
 
     let (
+        primary_gid,
         active_group_specs,
         all_nodes,
         all_groups,
@@ -3708,13 +4967,15 @@ async fn run_pool_maintenance_pass(
         let custom_snaps = load_custom_primary_probe_snaps(&db, &node_ids, &groups);
         let affinities = db.list_host_relay_affinities().ok();
 
-        let primary_gid = resolve_primary_non_chain_group_id(&cfg, &groups, &live_topology);
+        let primary_gid = resolve_primary_non_chain_group_id(&cfg, &groups, &nodes, &live_topology);
 
         let mut specs: Vec<(MultiGroup, ProxyNode, Vec<AccountGuardService>)> = Vec::new();
         let mut seen_gids: HashSet<String> = HashSet::new();
         for g in &groups {
             let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
-            if !(is_primary || g.independent_routing) || !seen_gids.insert(g.id.clone()) {
+            if !should_include_group_in_l2_maintenance(g, is_primary, &nodes, Some(&live_topology))
+                || !seen_gids.insert(g.id.clone())
+            {
                 continue;
             }
             if let Some(filter) = fast_preaccel_return_filter
@@ -3727,14 +4988,25 @@ async fn run_pool_maintenance_pass(
                 continue;
             }
             if let Some(active) = commands::resolve_valid_group_active_node(g, &nodes) {
-                let req_svcs = AccountGuardService::collect_from_tokens_and_gates(
+                let req_svcs = resolve_pool_group_required_services(
+                    is_primary,
+                    g,
                     &cfg.account_guard.protected_services,
-                    &g.hard_gates,
                 );
                 specs.push((g.clone(), active.clone(), req_svcs));
             }
         }
-        (specs, nodes, groups, subs, snaps, custom_snaps, defs, affinities)
+        (
+            primary_gid,
+            specs,
+            nodes,
+            groups,
+            subs,
+            snaps,
+            custom_snaps,
+            defs,
+            affinities,
+        )
     };
 
     let all_node_by_id: HashMap<&str, &ProxyNode> =
@@ -3780,6 +5052,14 @@ async fn run_pool_maintenance_pass(
         .iter()
         .map(|(_, active, _)| active.id.clone())
         .collect();
+    // Strictly isolate the primary routing group's active node(s) for global domestic-preaccel
+    // upload-stall escalation so auxiliary independent-routing groups (e.g. a dedicated niche
+    // region group for one browser) never trigger global domestic relay E2E/speed audits.
+    let primary_active_node_ids_set: HashSet<String> = active_group_specs
+        .iter()
+        .filter(|(g, _, _)| primary_gid.as_deref() == Some(g.id.as_str()))
+        .map(|(_, active, _)| active.id.clone())
+        .collect();
     let active_refs: Vec<(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)> = active_group_specs
         .iter()
         .map(|(g, a, req)| (g, a, req.clone()))
@@ -3815,6 +5095,18 @@ async fn run_pool_maintenance_pass(
     let mut switched_group_ids: HashSet<String> = HashSet::new();
 
     if !target_nodes.is_empty() {
+        let extra_candidates = st.extra_binary_candidates();
+        let Ok(resolution) = resolve_mihomo_binary(&cfg, &st.paths, &extra_candidates, false) else {
+            return (false, HashSet::new());
+        };
+        let Some(mihomo_bin) = resolution.path else {
+            return (false, HashSet::new());
+        };
+        let temp_root = st.paths.runtime_dir.join("probe_sandbox");
+        if std::fs::create_dir_all(&temp_root).is_err() {
+            return (false, HashSet::new());
+        }
+
         let Ok(_iso_guard) = st.isolated_probe_lock.try_lock() else {
             return (false, HashSet::new());
         };
@@ -3830,18 +5122,66 @@ async fn run_pool_maintenance_pass(
             return (false, HashSet::new());
         }
 
-        let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, &cfg);
-        let bucket_inputs: Vec<(ProxyNode, ())> =
-            target_nodes.iter().map(|node| (node.clone(), ())).collect();
-        let buckets = partition_probe_nodes_with_chain_affinity(
-            &bucket_inputs,
-            &all_nodes,
+        let (mut preaccel_relays, mut dispatch_strategy) = load_preaccel_probe_plan(st, &cfg);
+        let live_guidance = st
+            .chain_runtime
+            .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+        let last_known_degraded_direct = st.chain_runtime.last_known_degraded_direct();
+        if last_known_degraded_direct
+            || live_guidance.as_ref().is_some_and(|g| g.degraded_direct)
+        {
+            preaccel_relays.clear();
+        } else if cfg.preaccel.enabled && live_guidance.is_some() {
+            let raw_enabled = st
+                .storage
+                .lock()
+                .ok()
+                .and_then(|db| db.list_preaccel_relays(true).ok())
+                .unwrap_or_default();
+            let (aligned_relays, aligned_strategy) = align_pool_maintenance_probe_relays(
+                &cfg,
+                raw_enabled,
+                last_known_degraded_direct,
+                live_guidance.as_ref(),
+            );
+            preaccel_relays = aligned_relays;
+            dispatch_strategy = aligned_strategy;
+        }
+        let effective_target_nodes = filter_pool_maintenance_nodes_for_degraded_direct(
+            &target_nodes,
+            cfg.preaccel.enabled,
+            preaccel_relays.is_empty(),
+            &all_node_by_id,
+            &live_topology,
             &all_groups,
-            &preaccel_relays,
-            dispatch_strategy,
-            cfg.preaccel.skip_443_native,
-            host_affinities.as_ref(),
         );
+        if cfg.preaccel.enabled
+            && preaccel_relays.is_empty()
+            && effective_target_nodes.len() < target_nodes.len()
+        {
+            tracing::debug!(
+                skipped = target_nodes.len() - effective_target_nodes.len(),
+                remaining = effective_target_nodes.len(),
+                "skipped domestic-preaccel nodes during degraded_direct pool maintenance to avoid bare-direct snapshot pollution"
+            );
+        }
+        let bucket_inputs: Vec<(ProxyNode, ())> = effective_target_nodes
+            .iter()
+            .map(|node| (node.clone(), ()))
+            .collect();
+        let buckets = if bucket_inputs.is_empty() {
+            Vec::new()
+        } else {
+            partition_probe_nodes_with_chain_affinity(
+                &bucket_inputs,
+                &all_nodes,
+                &all_groups,
+                &preaccel_relays,
+                dispatch_strategy,
+                cfg.preaccel.skip_443_native,
+                host_affinities.as_ref(),
+            )
+        };
 
         let up_def = default_upload_probe_def(&probe_defs);
         let dl_def = default_download_probe_def(&probe_defs);
@@ -3861,9 +5201,22 @@ async fn run_pool_maintenance_pass(
             max_payload_bytes: 2 * 1024 * 1024,
         };
 
+        struct PendingNodeMaintenanceWrite {
+            node_id: String,
+            obs: PreaccelNodeSpeedSampleObs,
+            uses_global_preaccel: bool,
+            recs: Vec<ProbeResultRecord>,
+            sample: SustainedUploadSample,
+            is_primary_active: bool,
+            up_ok: bool,
+            up_mbps: Option<f64>,
+            down_mbps: Option<f64>,
+            summary_entry: String,
+        }
+
         let mut any_written = false;
         let mut probed_summary: Vec<String> = Vec::new();
-        let (initial_routing_ver, initial_topology) = st.routing_snapshot();
+        let initial_topology = live_topology.clone();
         let maint_node_by_id: HashMap<&str, &ProxyNode> =
             all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         let mut notified_preaccel_upload_stall = false;
@@ -3873,6 +5226,8 @@ async fn run_pool_maintenance_pass(
                 yielded_early = true;
                 break;
             }
+            let bucket_has_relays = !bucket.relays.is_empty();
+            let mut pending_preaccel_writes: Vec<PendingNodeMaintenanceWrite> = Vec::new();
             let bucket_nodes: Vec<ProxyNode> =
                 bucket.items.into_iter().map(|(n, _)| n).collect();
             let probe_core = match tokio::select! {
@@ -3990,43 +5345,51 @@ async fn run_pool_maintenance_pass(
                     break;
                 }
 
-                // First-hand active upload stall signal: when an active node traversing the global
-                // domestic pre-acceleration domain completes its upload probe with total failure
-                // (`!up_rec.ok`, strictly AFTER completion and NOT preempted by `cancel_rx`) while
-                // routing version stayed unchanged and the host is not in a local DIRECT outage,
-                // immediately alert `preaccel_guard` for a read-only A/B check & throughput audit
-                // BEFORE the download phase (which may legitimately `yielded_early` for higher
-                // priority tasks like `account_guard`). Never grants switch authority directly.
+                // First-hand active upload stall signal: when the PRIMARY routing group's active
+                // node traversing the global domestic pre-acceleration domain completes its upload
+                // probe with total failure (`!up_rec.ok`, strictly AFTER completion and NOT
+                // preempted by `cancel_rx`) while routing version stayed unchanged and the host is
+                // not in a local DIRECT outage, immediately alert `preaccel_guard` for a read-only
+                // A/B check & throughput audit BEFORE the download phase. Auxiliary independent
+                // groups (e.g. single-app/niche region groups) are intentionally excluded so a
+                // remote niche node never triggers global relay speed checks.
                 if !notified_preaccel_upload_stall
-                    && !up_rec.ok
-                    && active_node_ids_set.contains(&node.id)
-                    && !bucket.relays.is_empty()
-                    && cfg.preaccel.enabled
-                    && cfg.preaccel.auto_failover
-                    && cfg.proxy_mode != catcloud_core::models::ProxyMode::Direct
-                    && st.is_routing_version(initial_routing_ver)
-                    && !st.chain_runtime.last_known_degraded_direct()
-                    && !st.has_recent_direct_outage()
-                    && crate::watchdog::node_uses_global_domestic_preaccel(
-                        node,
-                        &maint_node_by_id,
-                        &initial_topology,
-                        &all_groups,
+                    && should_trigger_preaccel_upload_stall_review(
+                        primary_active_node_ids_set.contains(&node.id),
+                        up_rec.ok,
+                        bucket_has_relays,
+                        cfg.preaccel.enabled,
+                        cfg.preaccel.auto_failover,
+                        cfg.proxy_mode == catcloud_core::models::ProxyMode::Direct,
+                        st.is_routing_version(initial_routing_ver),
+                        st.chain_runtime.last_known_degraded_direct(),
+                        st.has_local_network_suppression(),
+                        crate::watchdog::node_uses_global_domestic_preaccel(
+                            node,
+                            &maint_node_by_id,
+                            &initial_topology,
+                            &all_groups,
+                        ),
                     )
                 {
                     let active_relay_hint = st
                         .chain_runtime
-                        .live_preaccel_relay_guidance(Duration::from_secs(180))
+                        .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE)
                         .and_then(|g| g.active_relay_name);
                     st.request_preaccel_suspect_e2e_check();
                     st.request_active_relay_throughput_audit(active_relay_hint, false);
                     notified_preaccel_upload_stall = true;
+                    let node_display_name = format_disambiguated_node_name_for_log(
+                        &node.id,
+                        &all_nodes,
+                        &all_subs,
+                        Some(&initial_topology.node_names),
+                    );
                     st.log_app_event(
                         "info",
                         "后台体检",
                         &format!(
-                            "错峰体检实测现役国内提速节点「{}」上行失速/超时，已立即联动国内提速看门狗执行端到端轻检与定向吞吐复核",
-                            node.name
+                            "错峰体检实测现役国内提速节点「{node_display_name}」上行失速/超时，已立即联动国内提速看门狗执行端到端轻检与定向吞吐复核",
                         ),
                     );
                 }
@@ -4089,35 +5452,24 @@ async fn run_pool_maintenance_pass(
                     }
                 }
 
-                // Persist completed upload (and confirmed/healthy download) consistently before yielding.
+                // Build completed upload + download write bundle.
                 let mut recs = vec![up_rec.clone()];
                 if let Some(ref d) = dl_rec {
                     recs.push(d.clone());
                 }
-                if let Ok(mut db) = st.storage.lock() {
-                    if db.insert_probe_results_batch(&recs).is_ok() {
-                        any_written = true;
-                        let _ = db.prune_old_probe_results(POOL_MAINT_PRUNE_KEEP_PER_PROBE);
-                    }
-                }
-
                 let down_ok = dl_rec.as_ref().is_some_and(|d| d.ok);
                 let down_mbps = dl_rec
                     .as_ref()
                     .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0));
-                fresh_samples.insert(
-                    node.id.clone(),
-                    SustainedUploadSample {
-                        ok: up_rec.ok,
-                        up_mbps: up_rec.up_mbps,
-                        down_ok,
-                        down_mbps,
-                        latency_ms: up_rec.latency_ms,
-                        confirmed_slow,
-                        confirmed_slow_down,
-                    },
-                );
-
+                let sample = SustainedUploadSample {
+                    ok: up_rec.ok,
+                    up_mbps: up_rec.up_mbps,
+                    down_ok,
+                    down_mbps,
+                    latency_ms: up_rec.latency_ms,
+                    confirmed_slow,
+                    confirmed_slow_down,
+                };
                 let up_txt = up_rec
                     .up_mbps
                     .filter(|v| up_rec.ok && v.is_finite() && *v > 0.0)
@@ -4128,10 +5480,201 @@ async fn run_pool_maintenance_pass(
                     .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0))
                     .map(|v| format!("↓{v:.1}M"))
                     .unwrap_or_else(|| "↓--".to_string());
-                probed_summary.push(format!("{}({up_txt}/{dl_txt})", node.name));
+                let node_display_name = format_disambiguated_node_name_for_log(
+                    &node.id,
+                    &all_nodes,
+                    &all_subs,
+                    Some(&initial_topology.node_names),
+                );
+                let summary_entry = format!("{node_display_name}({up_txt}/{dl_txt})");
+
+                let node_uses_preaccel_in_bucket = probe_node_traverses_domestic_preaccel(
+                    bucket_has_relays,
+                    node,
+                    &maint_node_by_id,
+                    &initial_topology,
+                    &all_groups,
+                );
+                if node_uses_preaccel_in_bucket {
+                    // Defer domestic-preaccel SQLite writes until the bucket finishes so a shared
+                    // relay outage collapsing >= 2 distinct physical entry hosts (< 2.0 Mbps) can
+                    // never poison historical high-speed node snapshots.
+                    let entry_host = resolve_node_physical_entry_host(
+                        node,
+                        &maint_node_by_id,
+                        &initial_topology,
+                        &all_groups,
+                    );
+                    let prior_up_mbps = all_snaps
+                        .get(&node.id)
+                        .and_then(|s| s.up_mbps)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    let uses_global_preaccel = crate::watchdog::node_uses_global_domestic_preaccel(
+                        node,
+                        &maint_node_by_id,
+                        &initial_topology,
+                        &all_groups,
+                    );
+                    pending_preaccel_writes.push(PendingNodeMaintenanceWrite {
+                        node_id: node.id.clone(),
+                        obs: PreaccelNodeSpeedSampleObs {
+                            entry_host,
+                            up_ok: up_rec.ok,
+                            up_mbps: up_rec.up_mbps,
+                            prior_up_mbps,
+                        },
+                        uses_global_preaccel,
+                        recs,
+                        sample,
+                        is_primary_active: primary_active_node_ids_set.contains(&node.id),
+                        up_ok: up_rec.ok,
+                        up_mbps: up_rec.up_mbps,
+                        down_mbps,
+                        summary_entry,
+                    });
+                } else {
+                    // Unaccelerated direct nodes persist immediately without domestic-preaccel guard.
+                    if let Ok(mut db) = st.storage.lock() {
+                        if db.insert_probe_results_batch(&recs).is_ok() {
+                            any_written = true;
+                            let _ = db.prune_old_probe_results(POOL_MAINT_PRUNE_KEEP_PER_PROBE);
+                        }
+                    }
+                    fresh_samples.insert(node.id.clone(), sample);
+                    if primary_active_node_ids_set.contains(&node.id)
+                        && st.is_routing_version(initial_routing_ver)
+                    {
+                        let soft_up = up_rec
+                            .up_mbps
+                            .filter(|v| up_rec.ok && v.is_finite() && *v > 0.0);
+                        if !up_rec.ok
+                            || soft_up
+                                .is_some_and(|v| v < crate::watchdog::WATCHDOG_CHRONIC_L2_SOFT_UP_MBPS)
+                        {
+                            st.record_active_l2_degradation_hint(&node.id, soft_up, down_mbps);
+                        } else if soft_up.is_some() {
+                            st.clear_active_l2_degradation_hint(&node.id);
+                        }
+                    }
+                    probed_summary.push(summary_entry);
+                }
 
                 if yielded_early {
                     break;
+                }
+            }
+
+            // Flush or abort buffered domestic-preaccel node writes for this bucket.
+            if !pending_preaccel_writes.is_empty() {
+                let obs_batch: Vec<PreaccelNodeSpeedSampleObs> = pending_preaccel_writes
+                    .iter()
+                    .map(|p| p.obs.clone())
+                    .collect();
+                if should_abort_dirty_preaccel_node_speed_writes(&obs_batch) {
+                    let distinct_hosts: HashSet<String> = obs_batch
+                        .iter()
+                        .map(|o| o.entry_host.trim().to_ascii_lowercase())
+                        .filter(|h| !h.is_empty())
+                        .collect();
+                    let blocked_entries: Vec<String> = pending_preaccel_writes
+                        .iter()
+                        .map(|p| p.summary_entry.clone())
+                        .collect();
+                    let has_global_preaccel_evidence = pending_preaccel_writes
+                        .iter()
+                        .any(|p| p.uses_global_preaccel);
+                    let notified_global_now = should_notify_global_preaccel_audit_on_dirty_write(
+                        has_global_preaccel_evidence,
+                        notified_preaccel_upload_stall,
+                        cfg.preaccel.enabled,
+                        cfg.preaccel.auto_failover,
+                        cfg.proxy_mode == ProxyMode::Direct,
+                        st.is_routing_version(initial_routing_ver),
+                        st.has_local_network_suppression(),
+                    );
+                    if notified_global_now {
+                        let active_relay_hint = st
+                            .chain_runtime
+                            .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE)
+                            .and_then(|g| g.active_relay_name);
+                        st.request_preaccel_suspect_e2e_check();
+                        st.request_active_relay_throughput_audit(active_relay_hint, false);
+                        notified_preaccel_upload_stall = true;
+                    }
+                    let audit_note = if has_global_preaccel_evidence {
+                        "并联动提速看门狗复核"
+                    } else {
+                        "（仅涉及亲和独立中转池，未触发全局提速复核）"
+                    };
+                    st.log_app_event(
+                        "warning",
+                        "后台体检",
+                        &format!(
+                            "国内提速错峰体检防脏写拦截：{} 个节点（覆盖 {} 个独立物理入口主机）全部上行失速或低于 {:.1} Mbps 且存在历史高速快照，疑似共享国内中转劣化，已跳过本批落库与样本覆盖{audit_note}：{}",
+                            pending_preaccel_writes.len(),
+                            distinct_hosts.len(),
+                            POOL_MAINT_DIRTY_PREACCEL_COLLAPSE_UP_MBPS,
+                            blocked_entries.join("、"),
+                        ),
+                    );
+                } else {
+                    let mut kept_writes: Vec<PendingNodeMaintenanceWrite> =
+                        Vec::with_capacity(pending_preaccel_writes.len());
+                    let mut skipped_preempted: Vec<String> = Vec::new();
+                    for pending in pending_preaccel_writes {
+                        if should_skip_preempted_unverified_preaccel_collapse(
+                            yielded_early,
+                            &obs_batch,
+                            &pending.obs,
+                        ) {
+                            skipped_preempted.push(pending.summary_entry);
+                        } else {
+                            kept_writes.push(pending);
+                        }
+                    }
+                    if !skipped_preempted.is_empty() {
+                        st.log_app_event(
+                            "info",
+                            "后台体检",
+                            &format!(
+                                "国内提速错峰体检因抢占提前让路仅测得单入口样本，已跳过覆盖存在历史高速快照的孤立失速/低速样本：{}",
+                                skipped_preempted.join("、"),
+                            ),
+                        );
+                    }
+                    let batch_recs: Vec<ProbeResultRecord> = kept_writes
+                        .iter()
+                        .flat_map(|p| p.recs.iter().cloned())
+                        .collect();
+                    if !batch_recs.is_empty()
+                        && let Ok(mut db) = st.storage.lock()
+                        && db.insert_probe_results_batch(&batch_recs).is_ok()
+                    {
+                        any_written = true;
+                        let _ = db.prune_old_probe_results(POOL_MAINT_PRUNE_KEEP_PER_PROBE);
+                    }
+                    for pending in kept_writes {
+                        fresh_samples.insert(pending.node_id.clone(), pending.sample);
+                        if pending.is_primary_active && st.is_routing_version(initial_routing_ver) {
+                            let soft_up = pending
+                                .up_mbps
+                                .filter(|v| pending.up_ok && v.is_finite() && *v > 0.0);
+                            if !pending.up_ok
+                                || soft_up.is_some_and(|v| {
+                                    v < crate::watchdog::WATCHDOG_CHRONIC_L2_SOFT_UP_MBPS
+                                })
+                            {
+                                st.record_active_l2_degradation_hint(
+                                    &pending.node_id,
+                                    soft_up,
+                                    pending.down_mbps,
+                                );
+                            } else if soft_up.is_some() {
+                                st.clear_active_l2_degradation_hint(&pending.node_id);
+                            }
+                        }
+                        probed_summary.push(pending.summary_entry);
+                    }
                 }
             }
 
@@ -4166,13 +5709,14 @@ async fn run_pool_maintenance_pass(
         }
     }
 
-    // Evaluate optional zero-disconnect smooth switch if an explicitly active node in a healthy
-    // group was double-confirmed severely upload-throttled while a Tier-0 clean standby passing
-    // all group gates measures >= 10 Mbps (>= 3x). Note: smooth switch preserves all in-flight
-    // connections (`close_old_override = Some(false)`) and never checks main-core `/traffic` right
+    // Evaluate optional slow-active switch if an explicitly active node in a healthy
+    // group was double-confirmed severely upload/download-throttled while a Tier-0 clean standby
+    // passing all group gates measures >= 10 Mbps (>= 3x). Honors `group.switch_mode`
+    // (`close_old_override = None`, so `ForceCloseOld` drains legacy slow streams while
+    // `GracefulNewOnly` preserves them) and never checks main-core `/traffic` right
     // after our own probe just pushed 2 MiB through TUN-DIRECT.
     if !yielded_early && !active_group_specs.is_empty() {
-        let (latest_snaps, latest_custom_snaps) = st
+        let (latest_snaps, latest_custom_snaps, latest_subs) = st
             .storage
             .lock()
             .ok()
@@ -4180,9 +5724,10 @@ async fn run_pool_maintenance_pass(
                 let ids: Vec<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
                 let default_s = db.get_probe_snapshots_batch(&ids, None).unwrap_or_default();
                 let custom_s = load_custom_primary_probe_snaps(&db, &ids, &all_groups);
-                (default_s, custom_s)
+                let subs_s = db.list_subscriptions().unwrap_or_else(|_| all_subs.clone());
+                (default_s, custom_s, subs_s)
             })
-            .unwrap_or((all_snaps, custom_snaps));
+            .unwrap_or((all_snaps, custom_snaps, all_subs));
         let latest_pool = st.snapshot_node_health_pool();
         let (_, latest_topology) = st.routing_snapshot();
         let latest_preaccel_cfg = st.snapshot_config();
@@ -4191,6 +5736,10 @@ async fn run_pool_maintenance_pass(
         let now_switch_utc = Utc::now();
 
         for (group, active_node, required_services) in &active_group_specs {
+            // Manual-pinned groups never undergo automatic slow, cheap, or preaccel-return switches.
+            if group.mode == MultiGroupMode::Manual {
+                continue;
+            }
             let group_snaps = snaps_for_group(group, &latest_snaps, &latest_custom_snaps);
             let slow_cool_dur = Duration::from_secs(
                 group
@@ -4219,10 +5768,16 @@ async fn run_pool_maintenance_pass(
             let (effective_switch_nodes, exclusion) = commands::effective_nodes_for_group_selection(
                 group,
                 &all_nodes,
-                &all_subs,
+                &latest_subs,
                 &all_groups,
                 now_switch_utc,
             );
+            // Enforce the all-excluded fallback gate BEFORE EVERY automatic switch branch (#12):
+            // when every member's subscription is exhausted/expired or chain-broken, never use the
+            // all-excluded fallback list as evidence to perform automatic slow/cheap/preaccel switches.
+            if exclusion.all_excluded_fallback {
+                continue;
+            }
             if !slow_cooldown_blocked
                 && let Some(decision) = decide_slow_active_smooth_switch(
                     group,
@@ -4357,11 +5912,14 @@ async fn run_pool_maintenance_pass(
                             }),
                         );
                     }
-                    Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                    Err(err)
+                        if err.starts_with("ACTIVE_NODE_CHANGED")
+                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                    {
                         st.log_app_event(
                             "info",
                             "后台体检",
-                            &format!("分组「{}」已手动切线，跳过后台慢速平滑切优", group.name),
+                            &format!("分组「{}」已手动切线或切为手动固定模式，跳过后台慢速平滑切优", group.name),
                         );
                     }
                     Err(err) => {
@@ -4374,9 +5932,6 @@ async fn run_pool_maintenance_pass(
             // Cheap-first (data-saver) groups: when active sits on a higher multiplier,
             // gracefully migrate new traffic back to a recovered strictly-cheaper standby
             // without severing any in-flight streams (`close_old_override = Some(false)`).
-            if exclusion.all_excluded_fallback {
-                continue;
-            }
             if !slow_cooldown_blocked
                 && let Some(cheap_dec) = decide_cheaper_multiplier_smooth_switch(
                     group,
@@ -4463,11 +6018,14 @@ async fn run_pool_maintenance_pass(
                             }),
                         );
                     }
-                    Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                    Err(err)
+                        if err.starts_with("ACTIVE_NODE_CHANGED")
+                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                    {
                         st.log_app_event(
                             "info",
                             "省流切优",
-                            &format!("分组「{}」已手动切线，跳过省流低倍率回切", group.name),
+                            &format!("分组「{}」已手动切线或切为手动固定模式，跳过省流低倍率回切", group.name),
                         );
                     }
                     Err(err) => {
@@ -4609,11 +6167,14 @@ async fn run_pool_maintenance_pass(
                         }),
                     );
                 }
-                Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                Err(err)
+                    if err.starts_with("ACTIVE_NODE_CHANGED")
+                        || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                {
                     st.log_app_event(
                         "info",
                         "自动切优",
-                        &format!("分组「{}」已手动切线，跳过预加速主力温和回切", group.name),
+                        &format!("分组「{}」已手动切线或切为手动固定模式，跳过预加速主力温和回切", group.name),
                     );
                 }
                 Err(err) => {
@@ -4689,6 +6250,7 @@ async fn run_background_relay_speed_check(
     let (
         enabled_relays,
         reference_node,
+        reference_node_display,
         pre_probe_up_by_id,
         pre_probe_down_by_id,
         pre_probe_degraded_by_id,
@@ -4704,6 +6266,18 @@ async fn run_background_relay_speed_check(
         let Ok(mut relays) = db.list_preaccel_relays(true) else {
             return RelaySpeedCheckOutcome::YieldedOrBusy;
         };
+        let Ok(subs) = db.list_subscriptions() else {
+            return RelaySpeedCheckOutcome::YieldedOrBusy;
+        };
+        let Ok(groups) = db.list_multi_groups() else {
+            return RelaySpeedCheckOutcome::YieldedOrBusy;
+        };
+        let Ok(mut nodes) = db.list_nodes() else {
+            return RelaySpeedCheckOutcome::YieldedOrBusy;
+        };
+        let unavailable_subs =
+            catcloud_core::models::collect_unavailable_subscription_ids(&subs, Utc::now());
+        retain_subscription_eligible_nodes(&mut nodes, &unavailable_subs);
         relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
         relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let allow_recovery_fallback = expedited_recovery
@@ -4758,14 +6332,12 @@ async fn run_background_relay_speed_check(
             .iter()
             .map(|r| (r.id.clone(), st.snapshot_relay_health_row_version(&r.id)))
             .collect();
-        let streaks: HashMap<String, (u32, String, u64, u64)> = batch_relays
+        let streaks: HashMap<String, Option<commands::RelayModerateDipStreakEntry>> = batch_relays
             .iter()
-            .map(|r| (r.id.clone(), st.peek_relay_low_down_streak_entry(&r.id)))
+            .map(|r| (r.id.clone(), st.peek_relay_low_down_streak_raw(&r.id)))
             .collect();
         let pre_soft_hold_ver = st.relay_batch_soft_hold_version();
         let relays_support_ipv6 = batch_relays.iter().all(|r| r.supports_ipv6);
-        let groups = db.list_multi_groups().unwrap_or_default();
-        let nodes = db.list_nodes().unwrap_or_default();
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
             .get_probe_snapshots_batch(&node_ids, None)
@@ -4780,9 +6352,13 @@ async fn run_background_relay_speed_check(
             relays_support_ipv6,
             allow_recovery_fallback,
         );
+        let ref_node_display = ref_node
+            .as_ref()
+            .map(|r| format_disambiguated_node_name_for_log(&r.id, &nodes, &subs, None));
         (
             batch_relays,
             ref_node,
+            ref_node_display,
             ups,
             downs,
             degs,
@@ -4802,6 +6378,8 @@ async fn run_background_relay_speed_check(
         );
         return RelaySpeedCheckOutcome::SkippedNoReference;
     };
+    let ref_node_display = reference_node_display.unwrap_or_else(|| ref_node.name.clone());
+    let ref_lease = RelayReferenceLease::from_node(&ref_node, ref_node_display.clone());
 
     let extra_candidates = st.extra_binary_candidates();
     let Ok(resolution) = resolve_mihomo_binary(cfg, &st.paths, &extra_candidates, false) else {
@@ -5028,7 +6606,23 @@ async fn run_background_relay_speed_check(
         };
     }
 
-    let actions = classify_background_relay_batch(&observations);
+    let mut actions = classify_background_relay_batch(&observations);
+    let reference_lease_valid = st
+        .storage
+        .lock()
+        .ok()
+        .is_none_or(|db| verify_relay_reference_lease_in_db(&db, &ref_lease, Utc::now()));
+    if !reference_lease_valid {
+        actions = downgrade_relay_actions_for_invalidated_reference(&observations, actions);
+        st.log_app_event(
+            "info",
+            "后台体检",
+            &format!(
+                "本轮中转错峰体检期间参考节点「{}」已变更、停用或所属订阅不可用，已降级仅保留独立直连延迟，避免误伤健康国内中转",
+                ref_lease.display_name
+            ),
+        );
+    }
     let mut any_updated = false;
     let mut any_substantive_health_change = false;
     let mut any_degradation_change_or_degraded = false;
@@ -5051,7 +6645,9 @@ async fn run_background_relay_speed_check(
             expected_prev_fp: String,
             expected_prev_batch_seq: u64,
             expected_prev_gen: u64,
+            expected_prev_dir: commands::RelayModerateDipStreakDirection,
             commit_next_streak: u32,
+            commit_next_dir: commands::RelayModerateDipStreakDirection,
         },
         MarkFailed {
             relay_id: &'a str,
@@ -5061,6 +6657,7 @@ async fn run_background_relay_speed_check(
             expected_prev_fp: String,
             expected_prev_batch_seq: u64,
             expected_prev_gen: u64,
+            expected_prev_dir: commands::RelayModerateDipStreakDirection,
         },
         UpdateDirectRttOnly {
             relay_id: &'a str,
@@ -5069,6 +6666,10 @@ async fn run_background_relay_speed_check(
         },
     }
 
+    // Shared timestamp across direction-aware debounce planning AND transactional CAS commits so
+    // TTL expiry boundaries (`<= 20m` vs `> 20m`) stay mathematically identical between planning
+    // and commit.
+    let batch_commit_now = Instant::now();
     let mut persist_ops: Vec<ResolvedRelayPersistOp<'_>> = Vec::with_capacity(observations.len());
     let mut debounced_this_batch_ids: HashSet<String> = HashSet::new();
 
@@ -5089,31 +6690,22 @@ async fn run_background_relay_speed_check(
                     .get(relay_id.as_str())
                     .copied()
                     .unwrap_or(false);
-                // Read pre-probe streak metadata without mutating shared state; commit atomically
-                // inside `st.storage.lock()` right after the conditional SQLite write succeeds so
-                // DB lock/SQL errors leave zero leaked streaks and zero `DB(healthy)+streak(0)` gap.
-                let (
-                    expected_prev_streak,
-                    expected_prev_fp,
-                    expected_prev_batch_seq,
-                    expected_prev_gen,
-                ) = pre_probe_streak_entry_by_id
+                // Evaluate pre-probe raw streak metadata at the shared `batch_commit_now` without
+                // mutating shared state; commit atomically inside `st.storage.lock()` with the
+                // same direction, generation, and `batch_commit_now`.
+                let pre_probe_raw = pre_probe_streak_entry_by_id
                     .get(relay_id.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| (0, String::new(), 0, 0));
-                let mut local_streak = expected_prev_streak;
-                let debounce = apply_relay_moderate_dip_debounce(
+                    .and_then(|opt| opt.as_ref());
+                let planned = plan_relay_moderate_dip_transition_at(
                     *up_mbps,
                     *down_mbps,
                     prev_up,
                     prev_down,
                     prev_degraded,
-                    || {
-                        local_streak = local_streak.saturating_add(1);
-                        local_streak
-                    },
+                    pre_probe_raw,
+                    batch_commit_now,
                 );
-                match debounce {
+                match planned.outcome {
                     RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
                         direction,
                         effective_up_mbps,
@@ -5133,11 +6725,13 @@ async fn run_background_relay_speed_check(
                             observed_up_mbps: Some(observed_up_mbps),
                             observed_down_mbps: Some(observed_down_mbps),
                             confirmed_after_debounce: false,
-                            expected_prev_streak,
-                            expected_prev_fp,
-                            expected_prev_batch_seq,
-                            expected_prev_gen,
-                            commit_next_streak: local_streak,
+                            expected_prev_streak: planned.expected_prev_streak,
+                            expected_prev_fp: planned.expected_prev_fp,
+                            expected_prev_batch_seq: planned.expected_prev_batch_seq,
+                            expected_prev_gen: planned.expected_prev_gen,
+                            expected_prev_dir: planned.expected_prev_dir,
+                            commit_next_streak: planned.commit_next_streak,
+                            commit_next_dir: planned.commit_next_dir,
                         });
                     }
                     RelayModerateDipDebounceOutcome::Persist {
@@ -5145,7 +6739,7 @@ async fn run_background_relay_speed_check(
                         effective_down_mbps,
                         confirmed_after_debounce,
                         confirmed_direction,
-                        reset_streak,
+                        reset_streak: _,
                     } => {
                         persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
                             relay_id: relay_id.as_str(),
@@ -5158,11 +6752,13 @@ async fn run_background_relay_speed_check(
                             observed_up_mbps: *up_mbps,
                             observed_down_mbps: *down_mbps,
                             confirmed_after_debounce,
-                            expected_prev_streak,
-                            expected_prev_fp,
-                            expected_prev_batch_seq,
-                            expected_prev_gen,
-                            commit_next_streak: if reset_streak { 0 } else { local_streak },
+                            expected_prev_streak: planned.expected_prev_streak,
+                            expected_prev_fp: planned.expected_prev_fp,
+                            expected_prev_batch_seq: planned.expected_prev_batch_seq,
+                            expected_prev_gen: planned.expected_prev_gen,
+                            expected_prev_dir: planned.expected_prev_dir,
+                            commit_next_streak: planned.commit_next_streak,
+                            commit_next_dir: planned.commit_next_dir,
                         });
                     }
                 }
@@ -5171,15 +6767,20 @@ async fn run_background_relay_speed_check(
                 relay_id,
                 failed_probe_ms,
             } => {
+                let pre_probe_raw = pre_probe_streak_entry_by_id
+                    .get(relay_id.as_str())
+                    .and_then(|opt| opt.as_ref());
                 let (
                     expected_prev_streak,
                     expected_prev_fp,
                     expected_prev_batch_seq,
                     expected_prev_gen,
-                ) = pre_probe_streak_entry_by_id
-                    .get(relay_id.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| (0, String::new(), 0, 0));
+                    expected_prev_dir,
+                    _,
+                ) = commands::AppState::effective_relay_low_down_streak_from_raw(
+                    pre_probe_raw,
+                    batch_commit_now,
+                );
                 persist_ops.push(ResolvedRelayPersistOp::MarkFailed {
                     relay_id: relay_id.as_str(),
                     relay_name: obs.relay_name.as_str(),
@@ -5188,6 +6789,7 @@ async fn run_background_relay_speed_check(
                     expected_prev_fp,
                     expected_prev_batch_seq,
                     expected_prev_gen,
+                    expected_prev_dir,
                 });
             }
             RelayMaintAction::UpdateDirectRttOnly {
@@ -5300,7 +6902,6 @@ async fn run_background_relay_speed_check(
     };
 
     let batch_seq = st.next_preaccel_maint_batch_seq();
-    let batch_commit_now = Instant::now();
     let mut committed_collapsed_ids: Vec<&str> = Vec::new();
     let mut committed_e2e_ids: HashSet<String> = HashSet::new();
     let mut committed_relay_dial_fps: HashMap<String, String> = HashMap::new();
@@ -5353,7 +6954,9 @@ async fn run_background_relay_speed_check(
                     expected_prev_fp,
                     expected_prev_batch_seq,
                     expected_prev_gen,
+                    expected_prev_dir,
                     commit_next_streak,
+                    commit_next_dir,
                 } => {
                     // Under `st.storage.lock()`, verify the 5 throughput columns separately from
                     // `last_probe_ms`:
@@ -5403,25 +7006,25 @@ async fn run_background_relay_speed_check(
                             continue;
                         }
                     };
-                    match st.try_commit_relay_streak_transaction(
+                    match commit_planned_relay_e2e_update_at(
+                        st,
+                        &db,
                         relay_id,
+                        exp_identity,
+                        effective_write_rtt,
+                        up_mbps,
+                        down_mbps,
+                        ref_node_display.as_str(),
                         expected_prev_streak,
                         &expected_prev_fp,
                         expected_prev_batch_seq,
                         expected_prev_gen,
+                        expected_prev_dir,
                         commit_next_streak,
+                        commit_next_dir,
                         fp,
                         batch_seq,
-                        || {
-                            db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
-                                relay_id,
-                                exp_identity,
-                                effective_write_rtt,
-                                up_mbps,
-                                down_mbps,
-                                Some(Some(ref_node.name.as_str())),
-                            )
-                        },
+                        batch_commit_now,
                     ) {
                         Ok(commands::RelayStreakTxOutcome::Committed) => {
                             st.bump_relay_health_row_version(
@@ -5532,6 +7135,7 @@ async fn run_background_relay_speed_check(
                     expected_prev_fp,
                     expected_prev_batch_seq,
                     expected_prev_gen,
+                    expected_prev_dir,
                 } => {
                     let effective_failed_rtt = match db.get_preaccel_relay(relay_id) {
                         Ok(Some(cur_row)) => {
@@ -5571,15 +7175,18 @@ async fn run_background_relay_speed_check(
                             continue;
                         }
                     };
-                    match st.try_commit_relay_streak_transaction(
+                    match st.try_commit_relay_streak_transaction_with_dir(
                         relay_id,
                         expected_prev_streak,
                         &expected_prev_fp,
                         expected_prev_batch_seq,
                         expected_prev_gen,
+                        expected_prev_dir,
                         0,
                         fp,
                         batch_seq,
+                        commands::RelayModerateDipStreakDirection::Any,
+                        batch_commit_now,
                         || {
                             db.mark_preaccel_relay_probe_failed_if_endpoint_matches(
                                 relay_id,
@@ -5772,7 +7379,7 @@ async fn run_background_relay_speed_check(
             "后台体检",
             &format!(
                 "国内提速中转错峰上下行体检完成（参考节点「{}」）：{}",
-                ref_node.name,
+                ref_node_display,
                 summary_parts.join("、")
             ),
         );
@@ -10107,5 +11714,1063 @@ mod tests {
             ),
             "single debouncing relay with zero confirmed degraded relays must not break debounce window"
         );
+    }
+
+    #[test]
+    fn preaccel_upload_stall_review_excludes_auxiliary_independent_groups() {
+        // Primary routing group's active node failing upload over global preaccel MUST trigger review.
+        assert!(should_trigger_preaccel_upload_stall_review(
+            true, false, true, true, true, false, true, false, false, true,
+        ));
+        // Auxiliary independent-routing group (e.g. dedicated Bolivia browser group) MUST NOT
+        // trigger whole-host domestic relay E2E / full relay speed checks when its niche node fails.
+        assert!(!should_trigger_preaccel_upload_stall_review(
+            false, false, true, true, true, false, true, false, false, true,
+        ));
+        // Healthy upload, Direct mode, or local DIRECT outage must also suppress review.
+        assert!(!should_trigger_preaccel_upload_stall_review(
+            true, true, true, true, true, false, true, false, false, true,
+        ));
+        assert!(!should_trigger_preaccel_upload_stall_review(
+            true, false, true, true, true, true, true, false, false, true,
+        ));
+        assert!(!should_trigger_preaccel_upload_stall_review(
+            true, false, true, true, true, false, true, false, true, true,
+        ));
+    }
+
+    #[test]
+    fn preaccel_return_refuses_chronically_high_ewma_g_node() {
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+        let active_bare = ProxyNode {
+            id: "node-a".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Node-A [A]".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.10".to_string(),
+            port: 443,
+            enabled: true,
+            multiplier: 1.0,
+            preaccel_eligible: false,
+            ..Default::default()
+        };
+        let slow_g = ProxyNode {
+            id: "node-g".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Node-G".to_string(),
+            protocol: "trojan".to_string(),
+            server: "198.51.100.20".to_string(),
+            port: 443,
+            enabled: true,
+            multiplier: 1.0,
+            preaccel_eligible: true,
+            ..Default::default()
+        };
+        let all_nodes = vec![active_bare.clone(), slow_g.clone()];
+        let group = MultiGroup {
+            id: "grp-1".to_string(),
+            name: "Main".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["node-a".to_string(), "node-g".to_string()],
+            active_node_id: Some("node-a".to_string()),
+            hysteresis_pct: 20.0,
+            ..Default::default()
+        };
+        let mut snaps = HashMap::new();
+        let clean_snap = |nid: &str, up: f64, down: f64, lat: f64| ProbeSnapshot {
+            node_id: nid.to_string(),
+            ok: true,
+            latency_ms: Some(lat),
+            up_mbps: Some(up),
+            down_mbps: Some(down),
+            google_clean: Some(true),
+            cf_loc: Some("TW".to_string()),
+            tested_at: now_utc.to_rfc3339(),
+            ..Default::default()
+        };
+        snaps.insert("node-a".to_string(), clean_snap("node-a", 12.0, 20.0, 90.0));
+        snaps.insert("node-g".to_string(), clean_snap("node-g", 10.0, 20.0, 80.0));
+
+        let mut topology = CompiledRoutingTopology::default();
+        topology.bindings.insert(
+            "node-g".to_string(),
+            CompiledDialerBinding::GlobalPreAccel,
+        );
+        topology.bindings.insert(
+            "node-a".to_string(),
+            CompiledDialerBinding::Direct,
+        );
+
+        let mut pool = NodeHealthPool::new();
+        // Push `node-g` EWMA latency above `WATCHDOG_CHRONIC_EWMA_DELAY_MS` (600ms) while remaining
+        // `FullHealthy` (no hard cooldown / no failure), reproducing the 180s bounce-back trap.
+        for _ in 0..8 {
+            pool.record_probe_result("node-g", RuntimeDualHealth::FullHealthy, Some(950.0), now_inst);
+        }
+        let decision = decide_preaccel_return_smooth_switch(
+            &group,
+            &active_bare,
+            &all_nodes,
+            &all_nodes,
+            std::slice::from_ref(&group),
+            &snaps,
+            &HashMap::new(),
+            Some(&pool),
+            &topology,
+            true,
+            true,
+            &[],
+            60,
+            &HashSet::new(),
+            now_inst,
+            now_utc,
+        );
+        assert!(
+            decision.is_none(),
+            "must NOT bounce back from healthy bare node onto a chronically high-EWMA `[G]` node"
+        );
+    }
+
+    #[test]
+    fn retain_subscription_eligible_nodes_excludes_exhausted_and_expired_subs() {
+        use catcloud_core::models::SubscriptionUnavailableReason;
+
+        let mk_sub_node = |id: &str, sub_id: &str| ProxyNode {
+            id: id.to_string(),
+            sub_id: sub_id.to_string(),
+            name: id.to_string(),
+            protocol: "trojan".to_string(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. Mixed pool: exhausted & expired subs are stripped; healthy sub remains intact.
+        let mut nodes = vec![
+            mk_sub_node("tw-exhausted-1", "sub-new-ys"),
+            mk_sub_node("tw-exhausted-2", "sub-new-ys"),
+            mk_sub_node("tw-expired-1", "sub-old"),
+            mk_sub_node("tw-healthy-1", "sub-ys2"),
+            mk_sub_node("hk-healthy-2", "sub-luoyun"),
+        ];
+        let mut unavailable = HashMap::new();
+        unavailable.insert(
+            "sub-new-ys".to_string(),
+            SubscriptionUnavailableReason::Exhausted,
+        );
+        unavailable.insert(
+            "sub-old".to_string(),
+            SubscriptionUnavailableReason::Expired,
+        );
+        retain_subscription_eligible_nodes(&mut nodes, &unavailable);
+        let kept_ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(kept_ids, vec!["tw-healthy-1", "hk-healthy-2"]);
+
+        // 2. All-unavailable pool reduces cleanly to empty (so relay reference check skips instead
+        //    of condemning healthy domestic relays through dead subscription exits).
+        unavailable.insert(
+            "sub-ys2".to_string(),
+            SubscriptionUnavailableReason::Exhausted,
+        );
+        unavailable.insert(
+            "sub-luoyun".to_string(),
+            SubscriptionUnavailableReason::Expired,
+        );
+        retain_subscription_eligible_nodes(&mut nodes, &unavailable);
+        assert!(nodes.is_empty());
+
+        // 3. Empty unavailable map leaves all nodes untouched.
+        let mut fresh = vec![mk_sub_node("tw-1", "sub-ys2")];
+        retain_subscription_eligible_nodes(&mut fresh, &HashMap::new());
+        assert_eq!(fresh.len(), 1);
+    }
+
+    #[test]
+    fn relay_moderate_dip_production_plan_and_commit_enforces_direction_ttl_legacy_any_and_stale_gen()
+    {
+        use std::sync::Arc;
+        use catcloud_core::models::PreAccelRelay;
+        use catcloud_core::paths::AppPaths;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::{PreAccelRelayDialIdentity, Storage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-p103-prod-debounce-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+
+        let relay = PreAccelRelay {
+            id: "relay-1".into(),
+            name: "Relay-SH".into(),
+            server: "192.0.2.10".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            last_up_mbps: Some(6.0),
+            last_down_mbps: Some(6.0),
+            ..Default::default()
+        };
+        storage.upsert_preaccel_relay(&relay).unwrap();
+        let ident = PreAccelRelayDialIdentity::from_relay(&relay);
+        let fp = ident.fingerprint();
+
+        let state = AppState::new(
+            paths,
+            AppConfig::default(),
+            storage,
+            Arc::new(JobGuard::new().unwrap()),
+        );
+        let t0 = Instant::now();
+
+        let run_prod_round = |up: f64, down: f64, seq: u64, now: Instant| {
+            let db = state.storage.lock().unwrap();
+            let cur = db.get_preaccel_relay("relay-1").unwrap().unwrap();
+            let pre_raw = state.peek_relay_low_down_streak_raw("relay-1");
+            let planned = plan_relay_moderate_dip_transition_at(
+                Some(up),
+                Some(down),
+                cur.last_up_mbps,
+                cur.last_down_mbps,
+                is_relay_throughput_degraded(&cur),
+                pre_raw.as_ref(),
+                now,
+            );
+            let (eff_up, eff_down, hold, confirmed) = match &planned.outcome {
+                RelayModerateDipDebounceOutcome::HoldBaselineForDebounce {
+                    effective_up_mbps,
+                    effective_down_mbps,
+                    ..
+                } => (*effective_up_mbps, *effective_down_mbps, true, false),
+                RelayModerateDipDebounceOutcome::Persist {
+                    effective_up_mbps,
+                    effective_down_mbps,
+                    confirmed_after_debounce,
+                    ..
+                } => (
+                    *effective_up_mbps,
+                    *effective_down_mbps,
+                    false,
+                    *confirmed_after_debounce,
+                ),
+            };
+            let tx = commit_planned_relay_e2e_update_at(
+                &state,
+                &db,
+                "relay-1",
+                &ident,
+                Some(20.0),
+                eff_up,
+                eff_down,
+                "Ref-TW",
+                planned.expected_prev_streak,
+                &planned.expected_prev_fp,
+                planned.expected_prev_batch_seq,
+                planned.expected_prev_gen,
+                planned.expected_prev_dir,
+                planned.commit_next_streak,
+                planned.commit_next_dir,
+                &fp,
+                seq,
+                now,
+            )
+            .unwrap();
+            let after = db.get_preaccel_relay("relay-1").unwrap().unwrap();
+            (tx, hold, confirmed, after)
+        };
+
+        // 1. Alternating directions (2/6 UpOnly at t0, then 6/2 DownOnly at t0+1m):
+        //    MUST NOT confirm consecutive 2 rounds; round 2 resets to round-1 DownOnly hold!
+        let (tx1, hold1, conf1, after1) = run_prod_round(2.0, 6.0, 1, t0);
+        assert_eq!(tx1, commands::RelayStreakTxOutcome::Committed);
+        assert!(hold1 && !conf1);
+        assert_eq!(after1.last_up_mbps, Some(6.0));
+        assert_eq!(
+            state.peek_relay_low_down_streak_entry_at("relay-1", t0).4,
+            commands::RelayModerateDipStreakDirection::UpOnly
+        );
+
+        let t_1m = t0 + Duration::from_secs(60);
+        let (tx2, hold2, conf2, after2) = run_prod_round(6.0, 2.0, 2, t_1m);
+        assert_eq!(tx2, commands::RelayStreakTxOutcome::Committed);
+        assert!(
+            hold2 && !conf2,
+            "alternating UpOnly -> DownOnly MUST restart debounce as round 1 DownOnly"
+        );
+        assert_eq!(after2.last_down_mbps, Some(6.0));
+        let (s2, _, _, _, dir2) = state.peek_relay_low_down_streak_entry_at("relay-1", t_1m);
+        assert_eq!((s2, dir2), (1, commands::RelayModerateDipStreakDirection::DownOnly));
+
+        // 2. Same direction at EXACT 20m boundary (`t_1m + 20m`): MUST confirm round 2!
+        let t_exact_20m = t_1m + commands::RELAY_MODERATE_DIP_STREAK_TTL;
+        let (tx3, hold3, conf3, after3) = run_prod_round(6.0, 2.0, 3, t_exact_20m);
+        assert_eq!(tx3, commands::RelayStreakTxOutcome::Committed);
+        assert!(
+            !hold3 && conf3,
+            "same-direction DownOnly at exact 20m TTL boundary must confirm consecutive 2 rounds"
+        );
+        assert_eq!(after3.last_down_mbps, Some(2.0));
+        assert_eq!(
+            state
+                .peek_relay_low_down_streak_entry_at("relay-1", t_exact_20m)
+                .0,
+            0
+        );
+
+        // Restore healthy baseline (6/6) to test >20m TTL expiry, legacy `Any`, severe collapse, and stale gen.
+        let t_restore = t_exact_20m + Duration::from_secs(10);
+        let (tx_res, _, _, _) = run_prod_round(6.0, 6.0, 4, t_restore);
+        assert_eq!(tx_res, commands::RelayStreakTxOutcome::Committed);
+
+        // 3. Same direction BEYOND 20m TTL (`+20m1s`): MUST expire and hold as round 1 (not confirm)!
+        let t_base2 = t_restore + Duration::from_secs(10);
+        let (_, hold_u1, _, _) = run_prod_round(2.0, 6.0, 5, t_base2);
+        assert!(hold_u1);
+        let t_over_20m = t_base2 + commands::RELAY_MODERATE_DIP_STREAK_TTL + Duration::from_secs(1);
+        let (tx_over, hold_over, conf_over, after_over) = run_prod_round(2.0, 6.0, 6, t_over_20m);
+        assert_eq!(tx_over, commands::RelayStreakTxOutcome::Committed);
+        assert!(
+            hold_over && !conf_over,
+            "same-direction dip after >20m TTL must restart as round 1 hold"
+        );
+        assert_eq!(after_over.last_up_mbps, Some(6.0));
+
+        // 4. Stale generation conflict: simulate a concurrent writer bumping generation between
+        //    pre-probe snapshot and commit -> CAS MUST return StreakConflict and skip DB write.
+        let stale_raw = state.peek_relay_low_down_streak_raw("relay-1");
+        let t_concurrent = t_over_20m + Duration::from_secs(30);
+        // Concurrent reset bumps tombstone generation.
+        state.reset_relay_low_down_streak("relay-1");
+        let stale_planned = plan_relay_moderate_dip_transition_at(
+            Some(2.0),
+            Some(6.0),
+            Some(6.0),
+            Some(6.0),
+            false,
+            stale_raw.as_ref(),
+            t_concurrent,
+        );
+        {
+            let db = state.storage.lock().unwrap();
+            let tx_stale = commit_planned_relay_e2e_update_at(
+                &state,
+                &db,
+                "relay-1",
+                &ident,
+                Some(20.0),
+                Some(2.0),
+                Some(6.0),
+                "Ref-TW",
+                stale_planned.expected_prev_streak,
+                &stale_planned.expected_prev_fp,
+                stale_planned.expected_prev_batch_seq,
+                stale_planned.expected_prev_gen,
+                stale_planned.expected_prev_dir,
+                stale_planned.commit_next_streak,
+                stale_planned.commit_next_dir,
+                &fp,
+                7,
+                t_concurrent,
+            )
+            .unwrap();
+            assert_eq!(
+                tx_stale,
+                commands::RelayStreakTxOutcome::StreakConflict,
+                "stale generation commit must be rejected before writing SQLite"
+            );
+            assert_eq!(db.get_preaccel_relay("relay-1").unwrap().unwrap().last_up_mbps, Some(6.0));
+        }
+
+        // 5. Legacy `Any` entry MUST NEVER be confirmed as round 2 by a directional dip.
+        let t_any = t_concurrent + Duration::from_secs(30);
+        let (_, _, _, cur_gen, cur_dir) = state.peek_relay_low_down_streak_entry_at("relay-1", t_any);
+        assert_eq!(cur_dir, commands::RelayModerateDipStreakDirection::Any);
+        let legacy_tx = state
+            .try_commit_relay_streak_transaction_with_dir(
+                "relay-1",
+                0,
+                "",
+                0,
+                cur_gen,
+                commands::RelayModerateDipStreakDirection::Any,
+                1,
+                &fp,
+                8,
+                commands::RelayModerateDipStreakDirection::Any,
+                t_any,
+                || Ok::<bool, ()>(true),
+            )
+            .unwrap();
+        assert_eq!(legacy_tx, commands::RelayStreakTxOutcome::Committed);
+        let t_after_any = t_any + Duration::from_secs(30);
+        let (tx_any_next, hold_any_next, conf_any_next, after_any_next) =
+            run_prod_round(6.0, 2.0, 9, t_after_any);
+        assert_eq!(tx_any_next, commands::RelayStreakTxOutcome::Committed);
+        assert!(
+            hold_any_next && !conf_any_next,
+            "legacy Any streak entry must NOT be retroactively confirmed as round 2"
+        );
+        assert_eq!(after_any_next.last_down_mbps, Some(6.0));
+
+        // 6. Severe collapse (< 1.0 Mbps) MUST still take effect immediately without debounce!
+        let t_collapse = t_after_any + Duration::from_secs(30);
+        let (tx_col, hold_col, conf_col, after_col) = run_prod_round(6.0, 0.5, 10, t_collapse);
+        assert_eq!(tx_col, commands::RelayStreakTxOutcome::Committed);
+        assert!(!hold_col && !conf_col);
+        assert_eq!(after_col.last_down_mbps, Some(0.5));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disambiguated_node_log_label_resolves_duplicate_sub_names_and_long_id_prefix_collisions() {
+        let mk_sub = |id: &str, name: &str| SubscriptionRecord {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mk_node = |id: &str, sub_id: &str, name: &str| ProxyNode {
+            id: id.into(),
+            sub_id: sub_id.into(),
+            name: name.into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. Two DISTINCT subscriptions both named "日常", each with a node named "出口 A":
+        //    labels MUST disambiguate with progressively unique entity IDs instead of colliding on "出口 A [日常]".
+        let subs = vec![mk_sub("sub-1", "日常"), mk_sub("sub-2", "日常")];
+        let nodes = vec![
+            mk_node("node_abcdef1111", "sub-1", "出口 A"),
+            mk_node("node_abcdef2222", "sub-2", "出口 A"),
+            mk_node("node_unique999", "sub-1", "唯一节点"),
+        ];
+        let label1 = format_disambiguated_node_name_for_log("node_abcdef1111", &nodes, &subs, None);
+        let label2 = format_disambiguated_node_name_for_log("node_abcdef2222", &nodes, &subs, None);
+        assert_ne!(
+            label1, label2,
+            "duplicate sub display names and 6-char ID prefix collision MUST still yield unique labels"
+        );
+        assert_eq!(label1, "出口 A [日常 #abcdef1]");
+        assert_eq!(label2, "出口 A [日常 #abcdef2]");
+
+        // 2. Non-colliding raw name stays untouched.
+        assert_eq!(
+            format_disambiguated_node_name_for_log("node_unique999", &nodes, &subs, None),
+            "唯一节点"
+        );
+
+        // 3. Same-subscription nodes with identical 6-char prefix also grow until unique.
+        let same_sub_nodes = vec![
+            mk_node("node_123456aa", "sub-1", "出口 B"),
+            mk_node("node_123456ab", "sub-1", "出口 B"),
+        ];
+        let s1 = format_disambiguated_node_name_for_log("node_123456aa", &same_sub_nodes, &subs, None);
+        let s2 = format_disambiguated_node_name_for_log("node_123456ab", &same_sub_nodes, &subs, None);
+        assert_ne!(s1, s2);
+        assert_eq!(s1, "出口 B [日常 #123456aa]");
+        assert_eq!(s2, "出口 B [日常 #123456ab]");
+    }
+
+    #[test]
+    fn manual_mode_blocks_all_automatic_pool_maintenance_switches_and_single_mode_wakes_independent_preaccel_return() {
+        use catcloud_core::AppPaths;
+        use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+        use catcloud_core::models::{AppConfig, DEFAULT_CHEAP_FIRST_FORMULA};
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::Storage;
+        use std::sync::Arc;
+
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+        let fresh_ts = (now_utc - chrono::Duration::minutes(2)).to_rfc3339();
+
+        let mk_node = |id: &str, host: &str, mult: f64, bare: bool| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: id.into(),
+            protocol: "trojan".into(),
+            server: host.into(),
+            port: 443,
+            multiplier: mult,
+            entry_direct_verified: bare,
+            preaccel_eligible: !bare,
+            enabled: true,
+            ..Default::default()
+        };
+        let mk_clean_snap = |id: &str, up: f64, down: f64| {
+            let mut s = ProbeSnapshot {
+                node_id: id.into(),
+                tested_at: fresh_ts.clone(),
+                ok: true,
+                latency_ms: Some(80.0),
+                google_clean: Some(true),
+                up_mbps: Some(up),
+                down_mbps: Some(down),
+                ..Default::default()
+            };
+            s.per_probe_ok.insert("builtin_latency".into(), true);
+            s.per_probe_ok.insert("builtin_google_cn".into(), true);
+            s.per_probe_ok.insert("builtin_upload".into(), true);
+            s.per_probe_ok.insert("builtin_download".into(), true);
+            s.per_probe_tested_at
+                .insert("builtin_google_cn".into(), fresh_ts.clone());
+            s.per_probe_tested_at
+                .insert("builtin_upload".into(), fresh_ts.clone());
+            s.per_probe_tested_at
+                .insert("builtin_download".into(), fresh_ts.clone());
+            s
+        };
+
+        let n_active = mk_node("n-active", "active.example.invalid", 2.0, true);
+        let n_fast = mk_node("n-fast", "fast.example.invalid", 0.5, false);
+        let nodes = vec![n_active.clone(), n_fast.clone()];
+        let mut snaps = HashMap::new();
+        snaps.insert("n-active".into(), mk_clean_snap("n-active", 1.0, 1.0));
+        snaps.insert("n-fast".into(), mk_clean_snap("n-fast", 40.0, 120.0));
+        let mut fresh_samples = HashMap::new();
+        fresh_samples.insert(
+            "n-active".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(1.0),
+                down_ok: true,
+                down_mbps: Some(1.0),
+                latency_ms: Some(80.0),
+                confirmed_slow: true,
+                confirmed_slow_down: true,
+            },
+        );
+        fresh_samples.insert(
+            "n-fast".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(40.0),
+                down_ok: true,
+                down_mbps: Some(120.0),
+                latency_ms: Some(60.0),
+                confirmed_slow: false,
+                confirmed_slow_down: false,
+            },
+        );
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings
+            .insert("n-active".into(), CompiledDialerBinding::Direct);
+        topo.bindings
+            .insert("n-fast".into(), CompiledDialerBinding::GlobalPreAccel);
+
+        let mut manual_group = MultiGroup {
+            id: "grp-manual".into(),
+            name: "手动固定组".into(),
+            mode: MultiGroupMode::Manual,
+            state: MultiGroupState::Healthy,
+            member_node_ids: vec!["n-active".into(), "n-fast".into()],
+            active_node_id: Some("n-active".into()),
+            formula_expr: DEFAULT_CHEAP_FIRST_FORMULA.to_string(),
+            independent_routing: true,
+            ..Default::default()
+        };
+        let empty_cd = HashSet::new();
+        let req_svcs = vec![AccountGuardService::GoogleClean];
+        // 1. Manual group MUST NEVER trigger slow, cheap-return, or preaccel-return switches.
+        assert!(
+            decide_slow_active_smooth_switch(
+                &manual_group,
+                &n_active,
+                &nodes,
+                &snaps,
+                &fresh_samples,
+                None,
+                &req_svcs,
+                60,
+                &empty_cd,
+                now_inst,
+                now_utc,
+            )
+            .is_none()
+        );
+        assert!(
+            decide_cheaper_multiplier_smooth_switch(
+                &manual_group,
+                &n_active,
+                &nodes,
+                &snaps,
+                &fresh_samples,
+                None,
+                &req_svcs,
+                60,
+                &empty_cd,
+                now_inst,
+                now_utc,
+            )
+            .is_none()
+        );
+        manual_group.formula_expr = catcloud_core::models::DEFAULT_COST_EFFECTIVE_FORMULA.into();
+        assert!(
+            decide_preaccel_return_smooth_switch(
+                &manual_group,
+                &n_active,
+                &nodes,
+                &nodes,
+                std::slice::from_ref(&manual_group),
+                &snaps,
+                &fresh_samples,
+                None,
+                &topo,
+                true,
+                true,
+                &req_svcs,
+                60,
+                &empty_cd,
+                now_inst,
+                now_utc,
+            )
+            .is_none()
+        );
+
+        // 2. Under `RouteTargetMode::Single`, `collect_pending_preaccel_return_group_ids` wakes
+        //    non-Manual `independent_routing == true` groups while ignoring non-independent and Manual groups.
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_single_indep_return_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("create temp AppPaths");
+        let mut db = Storage::open(&paths.db_path).expect("open temp sqlite storage");
+        let job_guard = Arc::new(JobGuard::new().expect("create JobGuard"));
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Single;
+        cfg.proxy_mode = ProxyMode::Rule;
+        cfg.preaccel.enabled = true;
+        cfg.active_group_id = Some("grp-non-indep".into());
+        cfg.active_single_node_id = Some("n-active".into());
+        cfg.account_guard.protected_services = vec!["google_clean".into()];
+
+        let indep_auto = MultiGroup {
+            id: "grp-indep-auto".into(),
+            name: "独立自动组".into(),
+            mode: MultiGroupMode::StickyBest,
+            state: MultiGroupState::Healthy,
+            member_node_ids: vec!["n-active".into(), "n-fast".into()],
+            active_node_id: Some("n-active".into()),
+            independent_routing: true,
+            ..Default::default()
+        };
+        let non_indep_auto = MultiGroup {
+            id: "grp-non-indep".into(),
+            name: "普通非独立组".into(),
+            mode: MultiGroupMode::StickyBest,
+            state: MultiGroupState::Healthy,
+            member_node_ids: vec!["n-active".into(), "n-fast".into()],
+            active_node_id: Some("n-active".into()),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let sub = SubscriptionRecord {
+            id: "sub-1".into(),
+            name: "Test Sub".into(),
+            kind: catcloud_core::models::SubscriptionKind::Url,
+            url_or_cmd: "https://example.invalid/sub.yaml".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let relay = PreAccelRelay {
+            id: "relay-hz".into(),
+            name: "Ali-HZ".into(),
+            server: "203.0.113.88".into(),
+            port: 443,
+            enabled: true,
+            last_probe_ms: Some(30.0),
+            last_up_mbps: Some(25.0),
+            last_down_mbps: Some(25.0),
+            ..Default::default()
+        };
+        db.seed_builtin_probes().unwrap();
+        db.upsert_subscription(&sub).unwrap();
+        db.upsert_node(&n_active).unwrap();
+        db.upsert_node(&n_fast).unwrap();
+        db.upsert_multi_group(&indep_auto).unwrap();
+        db.upsert_multi_group(&non_indep_auto).unwrap();
+        db.upsert_multi_group(&manual_group).unwrap();
+        db.upsert_preaccel_relay(&relay).unwrap();
+        db.insert_probe_results_batch(&[
+            ProbeResultRecord {
+                node_id: "n-fast".into(),
+                probe_id: "builtin_latency".into(),
+                tested_at: fresh_ts.clone(),
+                ok: true,
+                latency_ms: Some(60.0),
+                ..Default::default()
+            },
+            ProbeResultRecord {
+                node_id: "n-fast".into(),
+                probe_id: "builtin_google_cn".into(),
+                tested_at: fresh_ts.clone(),
+                ok: true,
+                google_clean: Some(true),
+                ..Default::default()
+            },
+            ProbeResultRecord {
+                node_id: "n-fast".into(),
+                probe_id: "builtin_upload".into(),
+                tested_at: fresh_ts,
+                ok: false,
+                up_mbps: Some(0.5),
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+        let state = AppState::new(paths, cfg.clone(), db, job_guard);
+        state.publish_test_topology(topo.clone());
+        {
+            let mut pool = state.node_health_pool.write().unwrap();
+            pool.record_probe_result("n-fast", RuntimeDualHealth::FullHealthy, Some(60.0), now_inst);
+        }
+        state.record_group_auto_failover_node("grp-indep-auto", "n-active");
+        state.record_group_auto_failover_node("grp-non-indep", "n-active");
+        state.record_group_auto_failover_node("grp-manual", "n-active");
+
+        let pending = collect_pending_preaccel_return_group_ids(
+            &state,
+            &cfg,
+            &HashMap::new(),
+            now_inst,
+            now_utc,
+        );
+        assert!(
+            pending.contains("grp-indep-auto"),
+            "Single mode must still wake independent_routing auto group, got {pending:?}"
+        );
+        assert!(
+            !pending.contains("grp-non-indep"),
+            "Single mode must NOT promote non-independent active_group_id into primary, got {pending:?}"
+        );
+        assert!(
+            !pending.contains("grp-manual"),
+            "Manual group must never wake for automatic preaccel return, got {pending:?}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dirty_preaccel_node_speed_write_guard_and_live_relay_alignment() {
+        use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+        use catcloud_core::models::{AppConfig, ChainDialerTarget, PreAccelDispatchStrategy};
+
+        // 1. >= 2 distinct physical entry hosts, 100% failed or < 2.0 Mbps, >= 1 prior >= 5.0 -> ABORT.
+        assert!(should_abort_dirty_preaccel_node_speed_writes(&[
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "2xp.example.invalid".into(),
+                up_ok: true,
+                up_mbps: Some(0.8),
+                prior_up_mbps: Some(28.0),
+            },
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "hk-alt.example.invalid".into(),
+                up_ok: false,
+                up_mbps: None,
+                prior_up_mbps: Some(3.0),
+            },
+        ]));
+
+        // 2. Single physical entry host (case-insensitive duplicates) -> DO NOT abort (real single-host slowdown).
+        assert!(!should_abort_dirty_preaccel_node_speed_writes(&[
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "2xp.example.invalid".into(),
+                up_ok: true,
+                up_mbps: Some(0.5),
+                prior_up_mbps: Some(25.0),
+            },
+            PreaccelNodeSpeedSampleObs {
+                entry_host: " 2XP.EXAMPLE.INVALID ".into(),
+                up_ok: false,
+                up_mbps: None,
+                prior_up_mbps: Some(20.0),
+            },
+        ]));
+
+        // 3. Any node >= 2.0 Mbps -> DO NOT abort (shared relay is not collapsed).
+        assert!(!should_abort_dirty_preaccel_node_speed_writes(&[
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "2xp.example.invalid".into(),
+                up_ok: true,
+                up_mbps: Some(0.4),
+                prior_up_mbps: Some(25.0),
+            },
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "hk-alt.example.invalid".into(),
+                up_ok: true,
+                up_mbps: Some(2.0),
+                prior_up_mbps: Some(22.0),
+            },
+        ]));
+
+        // 4. Zero nodes held prior >= 5.0 Mbps -> DO NOT abort (chronically slow / untested pool).
+        assert!(!should_abort_dirty_preaccel_node_speed_writes(&[
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "2xp.example.invalid".into(),
+                up_ok: true,
+                up_mbps: Some(0.9),
+                prior_up_mbps: Some(4.9),
+            },
+            PreaccelNodeSpeedSampleObs {
+                entry_host: "hk-alt.example.invalid".into(),
+                up_ok: false,
+                up_mbps: None,
+                prior_up_mbps: None,
+            },
+        ]));
+
+        // 5. Chain landing node resolves outer first-hop physical entry host; unaccelerated bucket
+        //    and direct-bound nodes are strictly excluded from the domestic-preaccel write guard.
+        let front = ProxyNode {
+            id: "front-hk".into(),
+            name: "Front-HK".into(),
+            server: "FRONT-ENTRY.Example.Invalid".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let landing = ProxyNode {
+            id: "landing-tw".into(),
+            name: "Landing-TW".into(),
+            server: "landing-only.example.invalid".into(),
+            port: 1080,
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Node {
+                node_id: "front-hk".into(),
+            }),
+            ..Default::default()
+        };
+        let bare = ProxyNode {
+            id: "bare-direct".into(),
+            name: "Bare-Direct".into(),
+            server: "bare.example.invalid".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let all_nodes = vec![front.clone(), landing.clone(), bare.clone()];
+        let node_map: HashMap<&str, &ProxyNode> =
+            all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings
+            .insert("front-hk".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings.insert(
+            "landing-tw".into(),
+            CompiledDialerBinding::ChainNode {
+                node_id: "front-hk".into(),
+                proxy_name: "Front-HK".into(),
+            },
+        );
+        topo.bindings
+            .insert("bare-direct".into(), CompiledDialerBinding::Direct);
+
+        assert_eq!(
+            resolve_node_physical_entry_host(&landing, &node_map, &topo, &[]),
+            "front-entry.example.invalid"
+        );
+        assert!(probe_node_traverses_domestic_preaccel(
+            true, &landing, &node_map, &topo, &[]
+        ));
+        assert!(!probe_node_traverses_domestic_preaccel(
+            false, &landing, &node_map, &topo, &[]
+        ));
+        assert!(!probe_node_traverses_domestic_preaccel(
+            true, &bare, &node_map, &topo, &[]
+        ));
+
+        // 6. Live relay guidance alignment honors `degraded_direct`, `last_known_degraded_direct`,
+        //    and `pinned_single_relay` backup promotion without stale duplicate-name drift.
+        let mut cfg = AppConfig::default();
+        cfg.preaccel.enabled = true;
+        cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Auto;
+        let mk_relay = |id: &str, name: &str, host: &str, prio: i32| PreAccelRelay {
+            id: id.into(),
+            name: name.into(),
+            server: host.into(),
+            port: 443,
+            priority: prio,
+            enabled: true,
+            ..Default::default()
+        };
+        let relays = vec![
+            mk_relay("r1", "阿里云443", "hz.example.invalid", 1),
+            mk_relay("r2", "阿里云443", "sh.example.invalid", 2),
+        ];
+        let compiled_names = build_compiled_relay_id_to_proxy_name(&relays);
+        let pinned_backup = LivePreAccelRelayGuidance {
+            degraded_direct: false,
+            pinned_single_relay: true,
+            active_relay_name: Some(compiled_names["r2"].clone()),
+            hard_unhealthy_relay_names: HashSet::from([compiled_names["r1"].clone()]),
+            ..Default::default()
+        };
+        let (aligned, strat) = align_pool_maintenance_probe_relays(
+            &cfg,
+            relays.clone(),
+            false,
+            Some(&pinned_backup),
+        );
+        assert_eq!(strat, PreAccelDispatchStrategy::Fallback);
+        assert_eq!(
+            aligned.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r2"]
+        );
+
+        let (direct_empty, _) =
+            align_pool_maintenance_probe_relays(&cfg, relays.clone(), true, None);
+        assert!(direct_empty.is_empty());
+
+        let degraded_guidance = LivePreAccelRelayGuidance {
+            degraded_direct: true,
+            ..Default::default()
+        };
+        let (direct_from_guidance, _) = align_pool_maintenance_probe_relays(
+            &cfg,
+            relays,
+            false,
+            Some(&degraded_guidance),
+        );
+        assert!(direct_from_guidance.is_empty());
+    }
+
+    #[test]
+    fn v0328_p1_2_p2_1_p2_2_degraded_direct_filter_preempted_collapse_guard_and_affinity_audit_scope() {
+        use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+
+        // P1-2: Under `preaccel.enabled && preaccel_relays.is_empty()` (`degraded_direct`),
+        // domestic-preaccel nodes (both GlobalPreAccel & AffinityPreAccel, including chained
+        // landings whose front uses domestic preaccel) MUST be filtered out while native Direct
+        // nodes are preserved.
+        let mk_node = |id: &str, host: &str| ProxyNode {
+            id: id.into(),
+            name: id.into(),
+            server: host.into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_global = mk_node("n-global", "tw-global.example.invalid");
+        let n_affinity = mk_node("n-affinity", "hk-aff.example.invalid");
+        let n_direct = mk_node("n-direct", "jp-direct.example.invalid");
+        let all_nodes = vec![n_global.clone(), n_affinity.clone(), n_direct.clone()];
+        let node_map: HashMap<&str, &ProxyNode> =
+            all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings
+            .insert("n-global".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings.insert(
+            "n-affinity".into(),
+            CompiledDialerBinding::AffinityPreAccel("AFF-POOL-1".into()),
+        );
+        topo.bindings
+            .insert("n-direct".into(), CompiledDialerBinding::Direct);
+
+        let filtered_degraded = filter_pool_maintenance_nodes_for_degraded_direct(
+            &all_nodes,
+            true,
+            true,
+            &node_map,
+            &topo,
+            &[],
+        );
+        assert_eq!(
+            filtered_degraded.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            vec!["n-direct"],
+            "degraded_direct MUST exclude global & affinity preaccel nodes and keep only native direct nodes"
+        );
+        // When relays are healthy (`preaccel_relays_empty == false`) or preaccel is disabled,
+        // all target nodes remain untouched.
+        assert_eq!(
+            filter_pool_maintenance_nodes_for_degraded_direct(
+                &all_nodes,
+                true,
+                false,
+                &node_map,
+                &topo,
+                &[],
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            filter_pool_maintenance_nodes_for_degraded_direct(
+                &all_nodes,
+                false,
+                true,
+                &node_map,
+                &topo,
+                &[],
+            )
+            .len(),
+            3
+        );
+
+        // P2-1: Preempted early exit (`yielded_early == true`) with < 2 distinct entry hosts
+        // MUST skip an isolated collapsed sample that had a prior >= 5.0 Mbps snapshot, while
+        // still persisting healthy samples or nodes without a prior high-speed snapshot.
+        let collapsed_with_high_prior = PreaccelNodeSpeedSampleObs {
+            entry_host: "2xp.example.invalid".into(),
+            up_ok: true,
+            up_mbps: Some(0.6),
+            prior_up_mbps: Some(24.0),
+        };
+        let healthy_sample = PreaccelNodeSpeedSampleObs {
+            entry_host: "2xp.example.invalid".into(),
+            up_ok: true,
+            up_mbps: Some(12.5),
+            prior_up_mbps: Some(24.0),
+        };
+        let collapsed_without_high_prior = PreaccelNodeSpeedSampleObs {
+            entry_host: "2xp.example.invalid".into(),
+            up_ok: false,
+            up_mbps: None,
+            prior_up_mbps: Some(3.2),
+        };
+        let single_host_batch = vec![
+            collapsed_with_high_prior.clone(),
+            healthy_sample.clone(),
+            collapsed_without_high_prior.clone(),
+        ];
+        assert!(should_skip_preempted_unverified_preaccel_collapse(
+            true,
+            &single_host_batch,
+            &collapsed_with_high_prior
+        ));
+        assert!(!should_skip_preempted_unverified_preaccel_collapse(
+            true,
+            &single_host_batch,
+            &healthy_sample
+        ));
+        assert!(!should_skip_preempted_unverified_preaccel_collapse(
+            true,
+            &single_host_batch,
+            &collapsed_without_high_prior
+        ));
+        // Full completion (`yielded_early == false`) does NOT trigger preempted-skip.
+        assert!(!should_skip_preempted_unverified_preaccel_collapse(
+            false,
+            &single_host_batch,
+            &collapsed_with_high_prior
+        ));
+
+        // P2-2: Dirty-write abort wakes global preaccel audit ONLY when at least one blocked node
+        // belongs to GlobalPreAccel; pure AffinityPreAccel batches never wake global relay audit.
+        assert!(!should_notify_global_preaccel_audit_on_dirty_write(
+            false, false, true, true, false, true, false
+        ));
+        assert!(should_notify_global_preaccel_audit_on_dirty_write(
+            true, false, true, true, false, true, false
+        ));
+        assert!(!should_notify_global_preaccel_audit_on_dirty_write(
+            true, true, true, true, false, true, false
+        ));
     }
 }

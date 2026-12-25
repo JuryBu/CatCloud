@@ -378,7 +378,7 @@ struct CompiledTrigger<'a> {
 /// Steps performed:
 /// 1. Pre-parse dynamic filter expression, all `hard_gates`, `formula_expr`, and `trigger_rules`.
 /// 2. Assemble the group candidate pool according to `group.mode` (`StickyBest`, `ConditionalPool`,
-///    `LoadBalanceConsistentHash`, `LoadBalanceRoundRobin`).
+///    `LoadBalanceConsistentHash`, `LoadBalanceRoundRobin`, `Manual`).
 /// 3. Enforce every hard gate expression (all must evaluate to `true`).
 /// 4. Score passing candidates using `group.formula_expr` and sort descending with NaN pushed to the
 ///    bottom and deterministic `node_id` tie-breaking.
@@ -430,6 +430,10 @@ pub fn evaluate_group_candidates_with_runtime(
         }
     }
 
+    // Compile only trigger rules with a non-empty formula expression. Entries with an empty or
+    // whitespace-only `expr` deliberately skip AST compilation (without raising a syntax error)
+    // while remaining in `group.trigger_rules` so `assess_active_node` still honors their
+    // `consecutive_failures` and `bypass_cooldown_on_disconnect` settings independently.
     let mut compiled_triggers = Vec::with_capacity(group.trigger_rules.len());
     for (idx, rule) in group.trigger_rules.iter().enumerate() {
         let trimmed = rule.expr.trim();
@@ -501,6 +505,7 @@ pub fn evaluate_group_candidates_with_runtime(
                     false
                 }
             }
+            MultiGroupMode::Manual => member_set.contains(node.id.as_str()),
         };
 
         if !in_pool {
@@ -736,6 +741,11 @@ fn assess_active_node(
     let Some(node) = nodes.iter().find(|n| n.id == active_id) else {
         let allow_bypass = all_rules.is_empty()
             || all_rules.iter().any(|r| r.bypass_cooldown_on_disconnect);
+        let required_consecutive_failures = all_rules
+            .iter()
+            .map(|r| r.consecutive_failures.max(1))
+            .min()
+            .unwrap_or(1);
         return Ok(ActiveNodeAssessment {
             node_id: active_id.to_string(),
             in_candidate_pool: false,
@@ -745,7 +755,7 @@ fn assess_active_node(
             is_disconnected: true,
             triggered_rules: Vec::new(),
             any_rule_triggered: false,
-            required_consecutive_failures: 1,
+            required_consecutive_failures,
             bypass_cooldown: allow_bypass,
         });
     };
@@ -1925,5 +1935,167 @@ mod tests {
             (active_score - raw_blackhole_score).abs() < 1e-6,
             "expired pure l1_stall_cooldown must not keep deducting 180.0 in active_assessment"
         );
+    }
+
+    #[test]
+    fn empty_expr_trigger_rule_independently_controls_bypass_cooldown_and_consecutive_failures() {
+        let nodes = vec![
+            test_node("n-active", "JP-Active", "JP"),
+            test_node("n-backup", "SG-Backup", "SG"),
+        ];
+        let mut snaps = HashMap::new();
+        // Active node is disconnected (`ok == false`).
+        snaps.insert(
+            "n-active".to_string(),
+            ProbeSnapshot {
+                node_id: "n-active".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: false,
+                latency_ms: None,
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-backup".to_string(),
+            ProbeSnapshot {
+                node_id: "n-backup".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(20.0),
+                down_mbps: Some(100.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let group = MultiGroup {
+            id: "grp-empty-trigger".to_string(),
+            name: "Empty-Trigger-Policy".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-active".to_string(), "n-backup".to_string()],
+            active_node_id: Some("n-active".to_string()),
+            trigger_rules: vec![TriggerRule {
+                expr: String::new(),
+                consecutive_failures: 4,
+                bypass_cooldown_on_disconnect: false,
+            }],
+            ..Default::default()
+        };
+
+        // 1. Evaluator must not error on empty `expr`, must not mark any rule triggered,
+        //    must retain `consecutive_failures == 4`, and must disable `bypass_cooldown`.
+        let rep = evaluate_group_candidates(&group, &nodes, &snaps)
+            .expect("empty-expr trigger rule must evaluate without syntax error");
+        let active = rep.active_assessment.as_ref().expect("active assessment");
+        assert!(active.is_disconnected);
+        assert!(!active.any_rule_triggered);
+        assert!(active.triggered_rules.is_empty());
+        assert_eq!(active.required_consecutive_failures, 4);
+        assert!(!active.bypass_cooldown);
+
+        // 2. Whitespace-only `expr` behaves identically.
+        let mut ws_group = group.clone();
+        ws_group.trigger_rules[0].expr = "   \t  ".to_string();
+        let ws_rep = evaluate_group_candidates(&ws_group, &nodes, &snaps)
+            .expect("whitespace-only trigger rule must evaluate without syntax error");
+        let ws_active = ws_rep.active_assessment.as_ref().expect("active assessment");
+        assert!(!ws_active.any_rule_triggered);
+        assert_eq!(ws_active.required_consecutive_failures, 4);
+        assert!(!ws_active.bypass_cooldown);
+
+        // 3. Storage roundtrip must preserve empty `expr` TriggerRule entries verbatim.
+        let db = crate::storage::Storage::open_in_memory().expect("open in-memory storage");
+        db.upsert_multi_group(&group).expect("persist empty-expr trigger group");
+        let loaded = db
+            .get_multi_group(&group.id)
+            .expect("load persisted group")
+            .expect("group must exist");
+        assert_eq!(loaded.trigger_rules.len(), 1);
+        assert_eq!(loaded.trigger_rules[0].expr, "");
+        assert_eq!(loaded.trigger_rules[0].consecutive_failures, 4);
+        assert!(!loaded.trigger_rules[0].bypass_cooldown_on_disconnect);
+    }
+
+    #[test]
+    fn manual_mode_evaluates_member_scores_without_dynamic_full_pool_fallback() {
+        let nodes = vec![
+            test_node("n-m1", "JP-Manual-1", "JP"),
+            test_node("n-m2", "SG-Manual-2", "SG"),
+            test_node("n-outside", "US-Outside", "US"),
+        ];
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-m1".to_string(),
+            ProbeSnapshot {
+                node_id: "n-m1".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(55.0),
+                up_mbps: Some(10.0),
+                down_mbps: Some(80.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-m2".to_string(),
+            ProbeSnapshot {
+                node_id: "n-m2".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(25.0),
+                up_mbps: Some(30.0),
+                down_mbps: Some(150.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-outside".to_string(),
+            ProbeSnapshot {
+                node_id: "n-outside".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(10.0),
+                up_mbps: Some(100.0),
+                down_mbps: Some(500.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let group = MultiGroup {
+            id: "grp-manual-eval".to_string(),
+            name: "Manual-Eval".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: vec!["n-m1".to_string(), "n-m2".to_string()],
+            // Even if a stale `dynamic_filter` remains on the struct, `Manual` strictly evaluates
+            // `member_node_ids` without pulling outside nodes or filtering members out.
+            dynamic_filter: Some(DynamicFilterSpec {
+                region_codes: vec!["US".to_string()],
+                ..Default::default()
+            }),
+            active_node_id: Some("n-m1".to_string()),
+            formula_expr: "up_mbps * 10 - ping_ms * 0.1".to_string(),
+            ..Default::default()
+        };
+
+        let rep = evaluate_group_candidates(&group, &nodes, &snaps).expect("manual eval ok");
+        assert_eq!(rep.mode, MultiGroupMode::Manual);
+        assert_eq!(rep.pool_size, 2);
+        let ranked_ids: Vec<&str> = rep.gate_passed.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ranked_ids, vec!["n-m2", "n-m1"]);
+        assert!(!ranked_ids.contains(&"n-outside"));
+
+        // Empty `member_node_ids` on `Manual` never triggers ConditionalPool full-library fallback.
+        let empty_manual = MultiGroup {
+            member_node_ids: Vec::new(),
+            ..group
+        };
+        let empty_rep = evaluate_group_candidates(&empty_manual, &nodes, &snaps).unwrap();
+        assert_eq!(empty_rep.pool_size, 0);
+        assert!(empty_rep.gate_passed.is_empty());
     }
 }

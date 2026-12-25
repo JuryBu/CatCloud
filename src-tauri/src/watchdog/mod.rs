@@ -55,6 +55,8 @@ pub(super) const WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW: Duration = Duration::from_
 pub(super) const WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD: usize = 3;
 pub(super) const WATCHDOG_STORM_STRIKE_WINDOW: Duration = Duration::from_secs(900);
 pub(super) const WATCHDOG_STORM_STRIKE_THRESHOLD: u32 = 2;
+pub(super) const WATCHDOG_STORM_LONG_STRIKE_WINDOW: Duration = Duration::from_secs(75 * 60);
+pub(super) const WATCHDOG_STORM_LONG_STRIKE_THRESHOLD: u32 = 3;
 pub(super) const WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP: usize = 64;
 pub(super) const WATCHDOG_STORM_MAX_TRACKED_GROUPS: usize = 32;
 pub(super) const WATCHDOG_STORM_WAKE_DEBOUNCE_MS: u64 = 1200;
@@ -62,3 +64,29 @@ pub(super) const WATCHDOG_RELAY_DIAL_WINDOW: Duration = Duration::from_secs(120)
 pub(super) const WATCHDOG_RELAY_DIAL_ALERT_TTL: Duration = Duration::from_secs(60);
 pub(super) const WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS: usize = 32;
 pub(super) const WATCHDOG_RELAY_DIAL_MAX_TIMESTAMPS: usize = 32;
+
+/// Uplink burst threshold and residual bufferbloat tail window used to avoid mistaking
+/// heavy multimodal/file uploads (e.g. 15–27 MB bursts causing transient WAN queueing) for
+/// domestic relay degradation.
+pub(super) const WATCHDOG_UPLINK_BURST_THRESHOLD_BPS: u64 = 512 * 1024;
+pub(super) const WATCHDOG_UPLINK_BURST_TAIL_WINDOW_MS: i64 = 30_000;
+
+/// Conservative 4-stage conjunctive guard constants for chronic exit-node degradation
+/// (`FullHealthy` dual-204 yet sustained high per-origin latency + verified significantly faster
+/// clean standby). Always zero-taint (`Gate::Hold`) and graceful (`close_old_override=Some(false)`).
+pub(super) const WATCHDOG_CHRONIC_QUIESCENT_UP_BPS: u64 = 32 * 1024;
+pub(super) const WATCHDOG_CHRONIC_QUIESCENT_WINDOW_MS: i64 = 45_000;
+pub(super) const WATCHDOG_CHRONIC_PER_ORIGIN_HIGH_DELAY_MS: u64 = 600;
+pub(super) const WATCHDOG_CHRONIC_HIGH_DELAY_MS: u64 = 700;
+pub(crate) const WATCHDOG_CHRONIC_EWMA_DELAY_MS: f64 = 600.0;
+pub(super) const WATCHDOG_CHRONIC_REQUIRED_ROUNDS: u32 = 3;
+pub(super) const WATCHDOG_CHRONIC_CORROBORATED_ROUNDS: u32 = 2;
+pub(super) const WATCHDOG_CHRONIC_MIN_COOLDOWN_SECS: u64 = 180;
+pub(super) const WATCHDOG_CHRONIC_MIN_HYSTERESIS_PCT: f64 = 30.0;
+pub(super) const WATCHDOG_CHRONIC_STANDBY_MAX_DELAY_MS: u64 = 380;
+pub(super) const WATCHDOG_CHRONIC_MIN_DELAY_REDUCTION_MS: u64 = 350;
+pub(super) const WATCHDOG_CHRONIC_DEPARTURE_SHIELD_TTL: Duration = Duration::from_secs(600);
+pub(super) const WATCHDOG_SUBSTORM_DRIP_WINDOW: Duration = Duration::from_secs(900);
+pub(super) const WATCHDOG_SUBSTORM_CORROBORATION_THRESHOLD: usize = 2;
+pub(crate) const WATCHDOG_CHRONIC_L2_SOFT_UP_MBPS: f64 = 8.0;
+pub(super) const WATCHDOG_CHRONIC_L2_HINT_TTL: Duration = Duration::from_secs(35 * 60);

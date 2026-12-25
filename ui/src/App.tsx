@@ -179,15 +179,117 @@ export function App() {
     };
   }, []);
 
-  // Pause all CSS animations/transitions whenever the window is hidden or minimized.
+  // Pause all CSS animations/transitions whenever the window is hidden or minimized,
+  // and enter silent idle power-saving mode (`data-window-idle="on"`) after 8s unfocused
+  // without pointer hover to eliminate 259Hz high-refresh background GPU compositor burn.
   useEffect(() => {
-    if (typeof document === "undefined") return;
-    const syncPausedState = () => {
-      document.documentElement.setAttribute("data-paused", document.hidden ? "on" : "off");
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const WINDOW_IDLE_DELAY_MS = 8_000;
+    const root = document.documentElement;
+    let idleTimer: number | null = null;
+    let pointerInside = false;
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+        idleTimer = null;
+      }
     };
+
+    const setWindowIdle = (idle: boolean) => {
+      if (idle) {
+        if (root.getAttribute("data-window-idle") !== "on") {
+          root.setAttribute("data-window-idle", "on");
+        }
+      } else if (root.hasAttribute("data-window-idle")) {
+        root.removeAttribute("data-window-idle");
+      }
+    };
+
+    const wakeFromIdle = () => {
+      clearIdleTimer();
+      setWindowIdle(false);
+    };
+
+    const scheduleIdleIfUnfocused = () => {
+      clearIdleTimer();
+      if (document.hidden) {
+        setWindowIdle(true);
+        return;
+      }
+      if (document.hasFocus() || pointerInside) {
+        setWindowIdle(false);
+        return;
+      }
+      idleTimer = window.setTimeout(() => {
+        idleTimer = null;
+        if (document.hidden || (!document.hasFocus() && !pointerInside)) {
+          setWindowIdle(true);
+        }
+      }, WINDOW_IDLE_DELAY_MS);
+    };
+
+    const syncPausedState = () => {
+      root.setAttribute("data-paused", document.hidden ? "on" : "off");
+      if (document.hidden) {
+        clearIdleTimer();
+        setWindowIdle(true);
+      } else if (document.hasFocus() || pointerInside) {
+        wakeFromIdle();
+      } else {
+        scheduleIdleIfUnfocused();
+      }
+    };
+
+    const onWindowFocus = () => {
+      wakeFromIdle();
+    };
+
+    const onWindowBlur = () => {
+      scheduleIdleIfUnfocused();
+    };
+
+    const onPointerEnter = () => {
+      pointerInside = true;
+      wakeFromIdle();
+    };
+
+    const onPointerLeave = () => {
+      pointerInside = false;
+      if (!document.hasFocus()) {
+        scheduleIdleIfUnfocused();
+      }
+    };
+
+    const onPointerDown = () => {
+      pointerInside = true;
+      wakeFromIdle();
+    };
+
+    root.setAttribute("data-window-idle-managed", "on");
     syncPausedState();
+    if (!document.hidden && !document.hasFocus()) {
+      scheduleIdleIfUnfocused();
+    }
+
     document.addEventListener("visibilitychange", syncPausedState);
-    return () => document.removeEventListener("visibilitychange", syncPausedState);
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("blur", onWindowBlur);
+    root.addEventListener("pointerenter", onPointerEnter);
+    root.addEventListener("pointerleave", onPointerLeave);
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
+
+    return () => {
+      clearIdleTimer();
+      document.removeEventListener("visibilitychange", syncPausedState);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
+      root.removeEventListener("pointerenter", onPointerEnter);
+      root.removeEventListener("pointerleave", onPointerLeave);
+      window.removeEventListener("pointerdown", onPointerDown);
+      root.removeAttribute("data-window-idle-managed");
+      root.removeAttribute("data-window-idle");
+    };
   }, []);
 
   // Force wallpaper & glass layers off in capsule mode so the 300x64 floating window never decodes wallpapers.

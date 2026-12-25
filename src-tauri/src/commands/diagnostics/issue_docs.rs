@@ -294,7 +294,387 @@ fn is_generic_protocol_or_mode_token(token: &str) -> bool {
 }
 
 
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+const REDACTED_NAME_PLACEHOLDER: &str = "<REDACTED_NAME>";
+
+#[inline]
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_non_ascii_word_char(ch: char) -> bool {
+    !ch.is_ascii() && ch.is_alphabetic()
+}
+
+fn is_single_char_label_eligible(ch: char) -> bool {
+    if ch.is_whitespace() || ch.is_control() || ch.is_ascii_punctuation() || ch.is_ascii_digit() {
+        return false;
+    }
+    !matches!(
+        ch,
+        '「' | '」'
+            | '『'
+            | '』'
+            | '【'
+            | '】'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '〈'
+            | '〉'
+            | '，'
+            | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '…'
+            | '—'
+            | '·'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '～'
+            | '￥'
+            | '　'
+    )
+}
+
+/// High-frequency CJK function / quantifier / diagnostic template single characters that should
+/// only be redacted when appearing inside explicit structured label delimiters or field prefixes
+/// (e.g. `「云」`, `节点 云`, `node=云`) rather than arbitrary free-text occurrences.
+fn is_common_cjk_function_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '是'
+            | '在'
+            | '不'
+            | '有'
+            | '和'
+            | '与'
+            | '或'
+            | '为'
+            | '中'
+            | '上'
+            | '下'
+            | '前'
+            | '后'
+            | '内'
+            | '外'
+            | '里'
+            | '到'
+            | '从'
+            | '至'
+            | '向'
+            | '对'
+            | '由'
+            | '被'
+            | '把'
+            | '将'
+            | '以'
+            | '及'
+            | '等'
+            | '个'
+            | '条'
+            | '次'
+            | '项'
+            | '段'
+            | '行'
+            | '页'
+            | '台'
+            | '名'
+            | '种'
+            | '类'
+            | '组'
+            | '点'
+            | '线'
+            | '面'
+            | '年'
+            | '月'
+            | '日'
+            | '时'
+            | '分'
+            | '秒'
+            | '周'
+            | '天'
+            | '号'
+            | '版'
+            | '级'
+            | '层'
+            | '步'
+            | '轮'
+            | '批'
+            | '端'
+            | '侧'
+            | '区'
+            | '国'
+            | '省'
+            | '市'
+            | '共'
+            | '约'
+            | '仅'
+            | '仍'
+            | '均'
+            | '已'
+            | '未'
+            | '无'
+            | '非'
+            | '可'
+            | '能'
+            | '会'
+            | '要'
+            | '多'
+            | '少'
+            | '大'
+            | '小'
+            | '高'
+            | '低'
+            | '快'
+            | '慢'
+            | '新'
+            | '旧'
+            | '好'
+            | '坏'
+            | '真'
+            | '假'
+            | '开'
+            | '关'
+            | '启'
+            | '停'
+            | '第'
+            | '每'
+            | '各'
+            | '该'
+            | '此'
+            | '其'
+            | '本'
+            | '所'
+            | '而'
+            | '但'
+            | '却'
+            | '若'
+            | '如'
+            | '则'
+            | '因'
+            | '故'
+            | '且'
+            | '并'
+            | '又'
+            | '再'
+            | '更'
+            | '最'
+            | '很'
+            | '太'
+            | '较'
+            | '都'
+            | '全'
+            | '半'
+            | '一'
+            | '二'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+            | '万'
+            | '零'
+            | '两'
+            | '按'
+            | '用'
+            | '经'
+            | '于'
+            | '之'
+            | '着'
+            | '过'
+            | '得'
+            | '地'
+            | '们'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '这'
+            | '那'
+            | '哪'
+            | '谁'
+            | '何'
+            | '请'
+            | '见'
+            | '看'
+            | '读'
+            | '写'
+            | '查'
+            | '切'
+            | '换'
+            | '走'
+            | '出'
+            | '入'
+            | '来'
+            | '去'
+            | '回'
+            | '做'
+            | '作'
+            | '云'
+            | '网'
+            | '卡'
+    )
+}
+
+fn is_in_structured_single_label_context(
+    haystack: &str,
+    start: usize,
+    end: usize,
+    is_ascii_target: bool,
+) -> bool {
+    let before = &haystack[..start];
+    let after = &haystack[end..];
+    let prev_char = before.chars().next_back();
+    let next_char = after.chars().next();
+
+    if matches!(
+        (prev_char, next_char),
+        (Some('「'), Some('」'))
+            | (Some('『'), Some('』'))
+            | (Some('【'), Some('】'))
+            | (Some('['), Some(']'))
+            | (Some('（'), Some('）'))
+            | (Some('('), Some(')'))
+            | (Some('“'), Some('”'))
+            | (Some('‘'), Some('’'))
+            | (Some('"'), Some('"'))
+            | (Some('\''), Some('\''))
+            | (Some('`'), Some('`'))
+    ) {
+        return true;
+    }
+
+    let right_boundary_ok = if is_ascii_target {
+        next_char.is_none_or(|n| !n.is_ascii() || !is_ascii_word_byte(n as u8))
+    } else {
+        next_char.is_none_or(|n| !is_non_ascii_word_char(n))
+    };
+    if !right_boundary_ok {
+        return false;
+    }
+
+    let before_trim_ws = before.trim_end();
+    let mut had_sep = before_trim_ws.len() < before.len();
+    let before_trim_sep = before_trim_ws.trim_end_matches(|c: char| matches!(c, ':' | '：' | '='));
+    if before_trim_sep.len() < before_trim_ws.len() {
+        had_sep = true;
+    }
+    let prefix_part = before_trim_sep.trim_end();
+    if prefix_part.is_empty() {
+        return false;
+    }
+
+    if prefix_part.ends_with("-->") || prefix_part.ends_with("->") || prefix_part.ends_with('→') {
+        return true;
+    }
+    if !had_sep {
+        return false;
+    }
+
+    const ZH_LABEL_PREFIXES: &[&str] = &[
+        "节点", "分组", "多选组", "订阅", "中转", "线路", "出口", "代理", "机场", "备注",
+    ];
+    if ZH_LABEL_PREFIXES
+        .iter()
+        .any(|prefix| prefix_part.ends_with(prefix))
+    {
+        return true;
+    }
+
+    const EN_LABEL_PREFIXES: &[&str] = &[
+        "subscription",
+        "provider",
+        "group",
+        "proxy",
+        "relay",
+        "using",
+        "node",
+        "dial",
+        "sub",
+    ];
+    let prefix_bytes = prefix_part.as_bytes();
+    for en_prefix in EN_LABEL_PREFIXES {
+        let p_bytes = en_prefix.as_bytes();
+        if prefix_bytes.len() >= p_bytes.len()
+            && prefix_bytes[prefix_bytes.len() - p_bytes.len()..].eq_ignore_ascii_case(p_bytes)
+        {
+            let boundary_pos = prefix_bytes.len() - p_bytes.len();
+            if boundary_pos == 0 || !is_ascii_word_byte(prefix_bytes[boundary_pos - 1]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn replace_single_char_label(haystack: &str, ch: char, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let mut idx = 0usize;
+    let is_ascii_target = ch.is_ascii();
+    let target_ascii_byte = if is_ascii_target { ch as u8 } else { 0 };
+    while idx < haystack.len() {
+        if haystack[idx..].starts_with(REDACTED_NAME_PLACEHOLDER) {
+            out.push_str(REDACTED_NAME_PLACEHOLDER);
+            idx += REDACTED_NAME_PLACEHOLDER.len();
+            continue;
+        }
+        let Some(c) = haystack[idx..].chars().next() else {
+            break;
+        };
+        let next_idx = idx + c.len_utf8();
+        let matched = if is_ascii_target {
+            c.is_ascii()
+                && (c as u8).eq_ignore_ascii_case(&target_ascii_byte)
+                && is_in_structured_single_label_context(haystack, idx, next_idx, true)
+        } else if c == ch {
+            if is_in_structured_single_label_context(haystack, idx, next_idx, false) {
+                true
+            } else if !is_common_cjk_function_char(ch) {
+                let prev_ok = haystack[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|p| !is_non_ascii_word_char(p));
+                let next_ok = haystack[next_idx..]
+                    .chars()
+                    .next()
+                    .is_none_or(|n| !is_non_ascii_word_char(n));
+                prev_ok && next_ok
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if matched {
+            out.push_str(replacement);
+        } else {
+            out.push(c);
+        }
+        idx = next_idx;
+    }
+    out
+}
+
+fn replace_ascii_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    require_word_boundaries: bool,
+) -> String {
     if needle.is_empty() || !needle.is_ascii() {
         return haystack.replace(needle, replacement);
     }
@@ -306,16 +686,31 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     let mut out = String::with_capacity(haystack.len());
     let mut i = 0;
     while i < h_bytes.len() {
+        if haystack[i..].starts_with(REDACTED_NAME_PLACEHOLDER) {
+            out.push_str(REDACTED_NAME_PLACEHOLDER);
+            i += REDACTED_NAME_PLACEHOLDER.len();
+            continue;
+        }
         if i + needle_bytes.len() <= h_bytes.len()
             && h_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
         {
-            out.push_str(replacement);
-            i += needle_bytes.len();
-        } else {
-            let ch = haystack[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
+            let boundary_ok = if require_word_boundaries {
+                let prev_ok = i == 0 || !is_ascii_word_byte(h_bytes[i - 1]);
+                let next_idx = i + needle_bytes.len();
+                let next_ok = next_idx == h_bytes.len() || !is_ascii_word_byte(h_bytes[next_idx]);
+                prev_ok && next_ok
+            } else {
+                true
+            };
+            if boundary_ok {
+                out.push_str(replacement);
+                i += needle_bytes.len();
+                continue;
+            }
         }
+        let ch = haystack[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -323,35 +718,67 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
 
 /// Strip all user-defined node / multi-group / relay / subscription remark names from text
 /// and apply full `sanitize_log_line` redaction so public GitHub Issues never leak private names.
+///
+/// - Multi-character labels (`>= 2` chars) are redacted first (longest-first), enforcing ASCII
+///   word boundaries (including `_` so `snake_case` identifiers like `us_east` are never damaged)
+///   for short ASCII labels (`len <= 3`).
+/// - Single-character custom labels (such as single-hanzi node/subscription remarks like `岚`)
+///   are redacted in structured contexts and standalone non-CJK-word boundaries without corrupting
+///   ordinary multi-character words or common prose/template characters.
 fn strip_user_custom_labels(raw: &str, custom_labels: &[String]) -> String {
-    let mut labels: Vec<String> = Vec::with_capacity(custom_labels.len() * 2);
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut multi_labels: Vec<String> = Vec::with_capacity(custom_labels.len() * 2);
+    let mut single_labels: Vec<char> = Vec::new();
+    let mut seen_multi: HashSet<String> = HashSet::new();
+    let mut seen_single: HashSet<char> = HashSet::new();
+
+    let mut push_candidate = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || is_generic_protocol_or_mode_token(trimmed) {
+            return;
+        }
+        let mut chars = trimmed.chars();
+        let Some(first) = chars.next() else {
+            return;
+        };
+        if chars.next().is_none() {
+            if is_single_char_label_eligible(first) {
+                let dedupe_key = if first.is_ascii() {
+                    first.to_ascii_lowercase()
+                } else {
+                    first
+                };
+                if seen_single.insert(dedupe_key) {
+                    single_labels.push(first);
+                }
+            }
+        } else if seen_multi.insert(trimmed.to_string()) {
+            multi_labels.push(trimmed.to_string());
+        }
+    };
+
     for raw_label in custom_labels {
-        let trimmed = raw_label.trim();
-        if trimmed.chars().count() < 2 || is_generic_protocol_or_mode_token(trimmed) {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
-            labels.push(trimmed.to_string());
-        }
-        let sanitized_variant = app_log::sanitize_log_line(trimmed);
-        let sv_trim = sanitized_variant.trim();
-        if sv_trim.chars().count() >= 2
-            && !is_generic_protocol_or_mode_token(sv_trim)
-            && seen.insert(sv_trim.to_string())
-        {
-            labels.push(sv_trim.to_string());
-        }
+        push_candidate(raw_label);
+        let sanitized_variant = app_log::sanitize_log_line(raw_label.trim());
+        push_candidate(&sanitized_variant);
     }
-    labels.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    multi_labels.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     let mut out = raw.to_string();
-    for label in &labels {
+    for label in &multi_labels {
         if label.is_ascii() {
-            out = replace_ascii_case_insensitive(&out, label, "<REDACTED_NAME>");
+            let require_word_boundaries = label.len() <= 3;
+            out = replace_ascii_case_insensitive(
+                &out,
+                label,
+                REDACTED_NAME_PLACEHOLDER,
+                require_word_boundaries,
+            );
         } else {
-            out = out.replace(label.as_str(), "<REDACTED_NAME>");
+            out = out.replace(label.as_str(), REDACTED_NAME_PLACEHOLDER);
         }
+    }
+    for &ch in &single_labels {
+        out = replace_single_char_label(&out, ch, REDACTED_NAME_PLACEHOLDER);
     }
     sanitize_log_text(&out)
 }
@@ -435,9 +862,19 @@ pub(in crate::commands) fn build_github_issue_draft(
         (None, _) => "[反馈] 猫猫云梯使用问题反馈".to_string(),
     };
 
-    let eff_tun = cfg.tun.enabled && tun_privilege_ready;
-    let tun_need_elev = cfg.tun.enabled && !tun_privilege_ready;
-    let tun_active = rt.running && eff_tun;
+    let eff_tun = if rt.running {
+        cfg.tun.enabled && tun_privilege_ready && rt.tun_active_in_core
+    } else {
+        cfg.tun.enabled && tun_privilege_ready
+    };
+    let tun_need_elev =
+        cfg.tun.enabled && !tun_privilege_ready && !(rt.running && rt.tun_active_in_core);
+    let tun_active = rt.running && eff_tun && rt.tun_active_in_core;
+    let effective_proxy_mode = if rt.running {
+        &rt.proxy_mode
+    } else {
+        &cfg.proxy_mode
+    };
     let tun_display_zh = if eff_tun {
         "true"
     } else if tun_need_elev {
@@ -522,7 +959,7 @@ pub(in crate::commands) fn build_github_issue_draft(
              ```text\n\
              {events_block}\n\
              ```\n",
-            cfg.proxy_mode.as_str(),
+            effective_proxy_mode.as_str(),
             cfg.route_mode.as_str(),
             cfg.system_proxy.enabled,
             tun_display_zh,
@@ -557,7 +994,7 @@ pub(in crate::commands) fn build_github_issue_draft(
              ```text\n\
              {events_block}\n\
              ```\n",
-            cfg.proxy_mode.as_str(),
+            effective_proxy_mode.as_str(),
             cfg.route_mode.as_str(),
             cfg.system_proxy.enabled,
             tun_display_en,
@@ -582,7 +1019,7 @@ pub(in crate::commands) fn build_github_issue_draft(
         };
         let env_line = format!(
             "Env: CatCloud v{app_version} | {os_label} | mode={} | core={core_state} | tun={} | preaccel={preaccel_state}",
-            cfg.proxy_mode.as_str(),
+            effective_proxy_mode.as_str(),
             tun_url_flag,
         );
         if is_zh {
@@ -604,7 +1041,7 @@ pub(in crate::commands) fn build_github_issue_draft(
         if sum_limit == 0 {
             url_body = format!(
                 "Env: CatCloud v{app_version} | {os_label} | mode={} | core={}\n(Paste sanitized report from clipboard via Ctrl+V)",
-                cfg.proxy_mode.as_str(),
+                effective_proxy_mode.as_str(),
                 if rt.running { "running" } else { "stopped" },
             );
             if url_body.chars().count() > GITHUB_ISSUE_URL_BODY_MAX_CHARS {
@@ -721,5 +1158,135 @@ pub async fn build_github_issue_url(
         summary.as_deref(),
         norm_lang,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_user_custom_labels_enforces_word_boundaries_for_short_ascii_labels() {
+        let labels = vec!["BO".to_string(), "AR".to_string(), "in".to_string()];
+        let sample = "[warning] request body failed in BO-01 and [AR] during startup";
+        let redacted = strip_user_custom_labels(sample, &labels);
+
+        // Must preserve English words containing short substrings ("warning", "body").
+        assert!(redacted.contains("[warning]"), "corrupted warning: {redacted}");
+        assert!(redacted.contains("request body"), "corrupted body: {redacted}");
+        // Standalone / delimiter-bounded short labels are still redacted.
+        assert!(
+            redacted.contains("<REDACTED_NAME>-01"),
+            "expected BO to be redacted: {redacted}"
+        );
+        assert!(
+            redacted.contains("[<REDACTED_NAME>]"),
+            "expected AR to be redacted: {redacted}"
+        );
+        assert!(
+            redacted.contains("failed <REDACTED_NAME> <REDACTED_NAME>-01"),
+            "expected standalone `in` and `BO` redacted: {redacted}"
+        );
+    }
+
+    #[test]
+    fn p2_2_redacts_single_char_custom_labels_and_protects_snake_case_and_common_words() {
+        // 1. Short ASCII word-boundary matching treats `_` as an intra-word character so
+        //    `snake_case` field names (`us_east`, `my_us_01`, `bo_west`) are never corrupted.
+        let direct_us = replace_ascii_case_insensitive(
+            "region=us_east backup=my_us_01 target=us-01 [US] us",
+            "us",
+            REDACTED_NAME_PLACEHOLDER,
+            true,
+        );
+        assert_eq!(
+            direct_us,
+            "region=us_east backup=my_us_01 target=<REDACTED_NAME>-01 [<REDACTED_NAME>] <REDACTED_NAME>"
+        );
+
+        let labels = vec![
+            "岚".to_string(),
+            "云".to_string(),
+            "BO".to_string(),
+            "eu".to_string(),
+            "X".to_string(),
+            "a".to_string(),
+            "1".to_string(),
+        ];
+
+        // 2. Single-hanzi custom node/group/subscription labels are redacted while preserving
+        //    ordinary Chinese words (`山岚`, `猫猫云梯`) and `snake_case` identifiers (`bo_west`, `eu_central`).
+        let sample = "节点 岚 连接超时，分组「岚」回退；dial 岚-01 via BO-01 (node=岚, [BO])；\
+                      山岚雾气正常，猫猫云梯正常，分组「云」异常，订阅 云 刷新失败；\
+                      fields bo_west eu_central my_eu_01 and standalone eu-02；\
+                      a request failed on 节点 X and 分组「a」, x_axis and a_b untouched；\
+                      本地资产数量：订阅 1 · 节点 2";
+        let redacted = strip_user_custom_labels(sample, &labels);
+
+        assert!(redacted.contains("节点 <REDACTED_NAME> 连接超时"), "missed 节点 岚: {redacted}");
+        assert!(redacted.contains("分组「<REDACTED_NAME>」回退"), "missed 分组「岚」: {redacted}");
+        assert!(
+            redacted.contains("dial <REDACTED_NAME>-01 via <REDACTED_NAME>-01 (node=<REDACTED_NAME>, [<REDACTED_NAME>])"),
+            "mixed CJK+ASCII redaction mismatch: {redacted}"
+        );
+        assert!(redacted.contains("山岚雾气正常"), "corrupted ordinary word 山岚: {redacted}");
+        assert!(redacted.contains("猫猫云梯正常"), "corrupted ordinary word 猫猫云梯: {redacted}");
+        assert!(redacted.contains("分组「<REDACTED_NAME>」异常"), "missed structured 「云」: {redacted}");
+        assert!(redacted.contains("订阅 <REDACTED_NAME> 刷新失败"), "missed prefixed 订阅 云: {redacted}");
+        assert!(
+            redacted.contains("fields bo_west eu_central my_eu_01 and standalone <REDACTED_NAME>-02"),
+            "snake_case protection failed: {redacted}"
+        );
+        assert!(
+            redacted.contains("a request failed on 节点 <REDACTED_NAME> and 分组「<REDACTED_NAME>」, x_axis and a_b untouched"),
+            "single-char ASCII context isolation failed: {redacted}"
+        );
+        assert!(
+            redacted.contains("本地资产数量：订阅 1 · 节点 2"),
+            "numeric single-char label must not corrupt counts: {redacted}"
+        );
+    }
+
+    #[test]
+    fn github_issue_draft_requires_live_tun_active_in_core_when_running() {
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        cfg.preaccel.enabled = true;
+        let rt = CoreRuntimeStatus {
+            running: true,
+            tun_active_in_core: false,
+            version: Some("v1.19.0".into()),
+            ..Default::default()
+        };
+        let geodata = serde_json::json!({});
+        let draft = build_github_issue_draft(
+            "JuryBu/CatCloud",
+            "0.1.0",
+            "windows x86_64",
+            true,
+            true,
+            true,
+            &cfg,
+            &rt,
+            &GlobalPreAccelStatus::default(),
+            (1, 2, 1, 1),
+            &geodata,
+            None,
+            &[],
+            &[],
+            None,
+            "en",
+        );
+
+        assert!(
+            draft.clipboard_markdown.contains("TUN=`false`"),
+            "failed TUN must not report true: {}",
+            draft.clipboard_markdown
+        );
+        assert!(
+            !draft.clipboard_markdown.contains("state=`managed_by_tun`"),
+            "failed TUN must not report managed_by_tun: {}",
+            draft.clipboard_markdown
+        );
+    }
 }
 

@@ -881,6 +881,7 @@ pub fn run_with_paths(paths: AppPaths) {
             spawn_auto_update_loop(&handle);
             // Spawn background subscription traffic-only auto-refresh loop (30s cold-start silence).
             spawn_subscription_traffic_refresh_loop(&handle);
+            spawn_expedited_subscription_traffic_worker(&handle);
             // Asynchronously classify any unclassified node entry IPs after cold startup
             // ONLY when domestic pre-acceleration is actively enabled,
             // preserving strict 0 outbound traffic on idle startup.
@@ -1689,6 +1690,52 @@ fn spawn_subscription_traffic_refresh_loop(app: &tauri::AppHandle) {
             tokio::select! {
                 _ = tokio::time::sleep(sleep_dur) => {}
                 _ = wake_notify.notified() => {}
+            }
+        }
+    });
+}
+
+fn spawn_expedited_subscription_traffic_worker(app: &tauri::AppHandle) {
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        const HINT_MAX_AGE: Duration = Duration::from_secs(60);
+        let Some(mut rx) = app_h
+            .try_state::<AppState>()
+            .and_then(|st| st.take_expedited_sub_traffic_rx())
+        else {
+            return;
+        };
+        let mut last_attempt: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        while let Some(first) = rx.recv().await {
+            let mut batch: Vec<commands::ExpeditedSubTrafficHint> = vec![first];
+            while batch.len() < 16 {
+                match rx.try_recv() {
+                    Ok(hint) => batch.push(hint),
+                    Err(_) => break,
+                }
+            }
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for hint in batch {
+                let Some(st) = app_h.try_state::<AppState>() else {
+                    return;
+                };
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                if hint.observed_at.elapsed() > HINT_MAX_AGE {
+                    continue;
+                }
+                if !seen.insert(hint.sub_id.clone()) {
+                    continue;
+                }
+                commands::process_expedited_sub_traffic_hint(
+                    &app_h,
+                    &st,
+                    &hint.sub_id,
+                    &mut last_attempt,
+                )
+                .await;
             }
         }
     });

@@ -261,12 +261,15 @@ select optgroup {
   background-position: center;
   background-repeat: no-repeat;
   opacity: var(--wallpaper-opacity);
+  contain: strict;
+  will-change: transform;
+  backface-visibility: hidden;
 }
 
 /* Blur the static wallpaper once on its single underlay layer (0 per-frame GPU cost) */
 [data-wallpaper="on"][data-glass="on"] .cc-wallpaper-layer {
   filter: blur(calc(var(--glass-blur) * 0.65)) saturate(1.08);
-  transform: scale(1.04);
+  transform: translate3d(0, 0, 0) scale(1.04);
 }
 
 .cc-surface {
@@ -364,6 +367,27 @@ select optgroup {
 [data-paused="on"] .cc-capsule-dot-alert::after {
   animation: none !important;
   display: none !important;
+}
+
+/* Unfocused background window idle power-saving mode (prevents 259Hz GPU compositor burn) */
+[data-window-idle="on"] *,
+[data-window-idle="on"] *::before,
+[data-window-idle="on"] *::after {
+  animation-play-state: paused !important;
+}
+
+[data-window-idle="on"] .animate-spin,
+[data-window-idle="on"] .animate-pulse,
+[data-window-idle="on"] .animate-bounce,
+[data-window-idle="on"] .animate-ping,
+[data-window-idle="on"] .cc-capsule-dot-work::after,
+[data-window-idle="on"] .cc-capsule-dot-alert::after {
+  animation-play-state: paused !important;
+}
+
+[data-window-idle="on"] .cc-capsule-dot-work::after,
+[data-window-idle="on"] .cc-capsule-dot-alert::after {
+  opacity: 0 !important;
 }
 
 [data-animations="off"] *,

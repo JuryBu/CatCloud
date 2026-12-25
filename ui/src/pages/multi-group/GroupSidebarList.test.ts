@@ -231,6 +231,13 @@ describe("GroupSidebarList - github_download template, match rules & store union
     );
     assert.equal(evaluateFormulaSafely(FORMULA_MAX_PERF, ctx).ok, true);
 
+    // AI template must enable independentRouting so its 12 prefilled AI match_rules actually take effect (P2-1)
+    const aiTpl = mustExist(
+      templates.find((t) => t.id === "ai"),
+      "Expected ai template to exist"
+    );
+    assert.equal(aiTpl.independentRouting, true);
+
     // Legacy download template must preserve original load_balance_round_robin semantics
     const legacyDownload = mustExist(
       templates.find((t) => t.id === "download"),

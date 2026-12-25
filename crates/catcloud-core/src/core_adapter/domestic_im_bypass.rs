@@ -42,16 +42,22 @@ pub const APPLIED_TUN_ROUTE_EXCLUDE_META_FILENAME: &str = "tun-route-exclude-app
 const APPLIED_TUN_META_SCHEMA_VERSION: u32 = 1;
 const MAX_APPLIED_TUN_META_BYTES: u64 = 64 * 1024;
 
-/// Maximum number of `/24` CIDRs retained in the rolling domestic IM bypass cache.
-pub const MAX_DOMESTIC_IM_BYPASS_CIDRS: usize = 48;
+/// Maximum number of CIDRs (`/24` or narrow `/32`) retained in the rolling domestic IM & remote-desktop bypass cache.
+pub const MAX_DOMESTIC_IM_BYPASS_CIDRS: usize = 72;
 
-/// Time-to-live for each cached `/24` entry (7 days).
+/// Time-to-live for each cached bypass entry (7 days).
 pub const DOMESTIC_IM_BYPASS_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+/// Maximum tolerated future clock skew for cached `last_seen` timestamps (15 minutes).
+/// Entries stamped further in the future (e.g. after system clock rollback) are rejected so they
+/// cannot outlive TTL indefinitely.
+pub const MAX_ALLOWED_FUTURE_CLOCK_SKEW_SECS: i64 = 15 * 60;
 
 /// Refresh interval after which the cache is considered stale (6 hours).
 pub const DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS: i64 = 6 * 3600;
 
-/// Well-known domestic IM (QQ / WeChat) access hostnames queried via direct AliDNS DoH.
+/// Well-known domestic IM (QQ / WeChat) and domestic remote-desktop (ToDesk / GameViewer)
+/// access hostnames queried via direct AliDNS DoH.
 pub const DOMESTIC_IM_BYPASS_DOMAINS: &[&str] = &[
     "msfwifi.3g.qq.com",
     "configsvr.msf.3g.qq.com",
@@ -61,6 +67,9 @@ pub const DOMESTIC_IM_BYPASS_DOMAINS: &[&str] = &[
     "long.weixin.qq.com",
     "szshort.weixin.qq.com",
     "szlong.weixin.qq.com",
+    "abtest.todesk.com",
+    "nrd-file.fp.ps.netease.com",
+    "sig-3303-e.nrd.nie.163.com",
 ];
 
 /// Domestic IM desktop process names eligible for runtime TUN-bypass `/24` observation.
@@ -76,6 +85,36 @@ const DOMESTIC_IM_OBSERVED_PROCESSES: &[&str] = &[
     "weixin",
 ];
 
+/// Domestic remote-desktop service/client processes whose high-FPS UDP/TCP relay & P2P streams
+/// should bypass userspace Wintun directly over the physical NIC once validated as CN public `/24`.
+const DOMESTIC_REMOTE_DESKTOP_OBSERVED_PROCESSES: &[&str] = &[
+    "todesk.exe",
+    "todesk_service.exe",
+    "todesk_session.exe",
+    "todesk_desktop.exe",
+    "gameviewer.exe",
+    "gameviewerserver.exe",
+    "gameviewerhealthd.exe",
+    "gameviewerservice.exe",
+    "sunloginclient.exe",
+    "orayremote.exe",
+    "todesk",
+    "gameviewer",
+];
+
+/// Self-hosted / P2P game & desktop streaming clients (Moonlight / Sunshine / Apollo).
+/// Because these clients can connect to arbitrary hosts worldwide, runtime observation ONLY emits
+/// exact `/32` host routes (never widened to `/24`) and only after strict `Country.mmdb` CN validation
+/// on pure `DIRECT` TUN connections.
+const DOMESTIC_STREAMING_HOST_ONLY_PROCESSES: &[&str] = &[
+    "moonlight.exe",
+    "sunshine.exe",
+    "apollo.exe",
+    "moonlight",
+    "sunshine",
+    "apollo",
+];
+
 /// Standard Tencent QQ / WeChat bare-IP access ports accepted when NTQQ/WeChat connects
 /// directly to built-in IP pools without DNS (`conn.host` empty).
 const DOMESTIC_IM_BARE_IP_PORTS: &[&str] = &["80", "443", "8000", "8080", "14000", "14001", "14080"];
@@ -87,6 +126,16 @@ const DOMESTIC_IM_HOST_SUFFIXES: &[&str] = &[
     ".tcdnos.com",
     ".qpic.cn",
     ".myqcloud.com",
+];
+
+/// Known domestic remote-desktop domain suffixes accepted when `conn.host` is populated.
+const DOMESTIC_REMOTE_DESKTOP_HOST_SUFFIXES: &[&str] = &[
+    ".todesk.com",
+    ".nrd.nie.163.com",
+    ".fp.ps.netease.com",
+    ".uu.163.com",
+    ".oray.com",
+    ".oray.net",
 ];
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -313,6 +362,65 @@ fn slash24_overlaps_any_range(net_u32: u32, fake_ip_ranges: &[&str]) -> bool {
     false
 }
 
+fn slash32_overlaps_any_range(ip_u32: u32, fake_ip_ranges: &[&str]) -> bool {
+    for &raw_range in fake_ip_ranges {
+        let Some((range_net, range_prefix)) = parse_ipv4_cidr(raw_range) else {
+            continue;
+        };
+        if ipv4_cidrs_overlap(ip_u32, 32, range_net, range_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a cached or candidate bypass CIDR strictly:
+/// - accepts canonical public IPv4 `/24` (`a.b.c.0/24`) or exact public host `/32` (`a.b.c.d/32`),
+/// - rejects internal whitespace, leading zeros, private/reserved endpoints, or Fake-IP overlap.
+fn validate_bypass_cidr_str(raw: &str, fake_ip_ranges: &[&str]) -> Option<String> {
+    let trimmed = raw.trim();
+    let (ip_part, prefix_part) = trimmed.split_once('/')?;
+    match prefix_part {
+        "24" => validate_bypass_slash24_str(trimmed, fake_ip_ranges),
+        "32" => {
+            let ip = ip_part.parse::<Ipv4Addr>().ok()?;
+            let canonical = format!("{ip}/32");
+            if trimmed != canonical {
+                return None;
+            }
+            if is_reserved_or_non_public_v4(ip) {
+                return None;
+            }
+            if slash32_overlaps_any_range(u32::from(ip), fake_ip_ranges) {
+                return None;
+            }
+            Some(canonical)
+        }
+        _ => None,
+    }
+}
+
+/// Verify that the entire `/24` containing `ip` is uniformly China Mainland public space.
+/// Samples the observed IP plus spread points across the `/24` (`.0`, `.1`, `.64`, `.128`,
+/// `.192`, `.254`, `.255`) so split/mixed-country `/24` blocks never widen non-CN sub-prefixes
+/// into physical NIC bypass routes.
+fn is_slash24_uniformly_cn_for_tun_bypass(
+    ip: Ipv4Addr,
+    mmdb: Option<&MmdbCountryReader>,
+) -> bool {
+    if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
+        return false;
+    }
+    let o = ip.octets();
+    for last in [0u8, 1, 64, 128, 192, 254, 255] {
+        let probe = Ipv4Addr::new(o[0], o[1], o[2], last);
+        if !is_ip_strictly_cn_for_tun_bypass(probe, mmdb) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validate a cached or candidate `/24` string strictly:
 /// - must be a canonical IPv4 `/24` (`a.b.c.0/24`) with no internal whitespace or leading zeros,
 /// - both `.0` and `.255` endpoints must be public routable addresses,
@@ -343,18 +451,21 @@ fn validate_bypass_slash24_str(raw: &str, fake_ip_ranges: &[&str]) -> Option<Str
     Some(canonical)
 }
 
-/// Strictly validate that `raw` is a canonical China Mainland public IPv4 `/24` safe for domestic
-/// IM TUN bypass (used as a defense-in-depth fallback only when authoritative applied metadata is
-/// absent during legacy-version upgrades).
+/// Strictly validate that `raw` is a canonical China Mainland public IPv4 `/24` (or `/32`) safe for
+/// domestic IM/remote-desktop TUN bypass.
 pub fn is_valid_cn_im_bypass_slash24(
     raw: &str,
     fake_ip_ranges: &[&str],
     mmdb: Option<&MmdbCountryReader>,
 ) -> Option<String> {
-    let canonical = validate_bypass_slash24_str(raw, fake_ip_ranges)?;
-    let (ip_part, _) = canonical.split_once('/')?;
+    let canonical = validate_bypass_cidr_str(raw, fake_ip_ranges)?;
+    let (ip_part, prefix_part) = canonical.split_once('/')?;
     let ip = ip_part.parse::<Ipv4Addr>().ok()?;
-    if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
+    if prefix_part == "24" {
+        if !is_slash24_uniformly_cn_for_tun_bypass(ip, mmdb) {
+            return None;
+        }
+    } else if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
         return None;
     }
     Some(canonical)
@@ -393,7 +504,7 @@ pub fn is_ip_strictly_cn_for_tun_bypass(
 /// Convert a validated China Mainland IPv4 address into a safe `/24` TUN route-exclude CIDR.
 ///
 /// Rejects the address and returns `None` if:
-/// - `is_ip_strictly_cn_for_tun_bypass(ip, mmdb)` is `false`;
+/// - `is_slash24_uniformly_cn_for_tun_bypass(ip, mmdb)` is `false` (including split/mixed `/24`s);
 /// - either the `/24` network address (`.0`) or broadcast address (`.255`) falls in any
 ///   private, loopback, link-local, CGNAT, Fake-IP, multicast, or reserved block;
 /// - the `/24` overlaps any CIDR in `fake_ip_ranges` (including partial/narrow sub-ranges).
@@ -402,7 +513,7 @@ pub fn ipv4_to_validated_bypass_slash24(
     mmdb: Option<&MmdbCountryReader>,
     fake_ip_ranges: &[&str],
 ) -> Option<String> {
-    if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
+    if !is_slash24_uniformly_cn_for_tun_bypass(ip, mmdb) {
         return None;
     }
     let o = ip.octets();
@@ -415,6 +526,31 @@ pub fn ipv4_to_validated_bypass_slash24(
         return None;
     }
     Some(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+}
+
+/// Convert a validated China Mainland IPv4 address into the safest TUN route-exclude CIDR:
+/// - When `allow_slash24` is true and the entire `/24` is uniformly CN public space without
+///   Fake-IP overlap, emits canonical `a.b.c.0/24`.
+/// - Otherwise, if the observed `ip` itself is strictly CN public space without Fake-IP overlap,
+///   narrows to exact host route `a.b.c.d/32` instead of widening uncertain sibling addresses.
+pub fn ipv4_to_validated_bypass_cidr(
+    ip: Ipv4Addr,
+    mmdb: Option<&MmdbCountryReader>,
+    fake_ip_ranges: &[&str],
+    allow_slash24: bool,
+) -> Option<String> {
+    if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
+        return None;
+    }
+    if allow_slash24 {
+        if let Some(slash24) = ipv4_to_validated_bypass_slash24(ip, mmdb, fake_ip_ranges) {
+            return Some(slash24);
+        }
+    }
+    if slash32_overlaps_any_range(u32::from(ip), fake_ip_ranges) {
+        return None;
+    }
+    Some(format!("{ip}/32"))
 }
 
 fn format_utc_rfc3339(ts: DateTime<Utc>) -> String {
@@ -474,14 +610,16 @@ fn load_cache_snapshot_at(data_dir: &Path, now: DateTime<Utc>) -> LoadedCacheSna
     let mut seen: HashSet<String> = HashSet::new();
     let mut active_entries: Vec<CachedBypassCidrEntry> = Vec::new();
     for entry in parsed.entries {
-        let Some(canonical_cidr) = validate_bypass_slash24_str(&entry.cidr, &[]) else {
+        let Some(canonical_cidr) = validate_bypass_cidr_str(&entry.cidr, &[]) else {
             continue;
         };
         let Some(last_seen_dt) = parse_rfc3339_utc(&entry.last_seen) else {
             continue;
         };
         let age_secs = now.signed_duration_since(last_seen_dt).num_seconds();
-        if age_secs >= DOMESTIC_IM_BYPASS_CACHE_TTL_SECS {
+        if age_secs >= DOMESTIC_IM_BYPASS_CACHE_TTL_SECS
+            || age_secs < -MAX_ALLOWED_FUTURE_CLOCK_SKEW_SECS
+        {
             continue;
         }
         if seen.insert(canonical_cidr.clone()) {
@@ -558,7 +696,7 @@ fn load_effective_cidrs_at(
     let snap = load_cache_snapshot_at(data_dir, now);
     snap.active_entries
         .into_iter()
-        .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+        .filter_map(|e| validate_bypass_cidr_str(&e.cidr, fake_ip_ranges))
         .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
         .collect()
 }
@@ -863,7 +1001,7 @@ fn merge_and_persist_cache_at(
     let mut validated_fresh: Vec<String> = Vec::new();
     let mut fresh_set: HashSet<String> = HashSet::new();
     for raw in fresh_cidrs {
-        let Some(canonical) = validate_bypass_slash24_str(raw, fake_ip_ranges) else {
+        let Some(canonical) = validate_bypass_cidr_str(raw, fake_ip_ranges) else {
             continue;
         };
         if fresh_set.insert(canonical.clone()) {
@@ -877,7 +1015,7 @@ fn merge_and_persist_cache_at(
         let preserved: Vec<String> = snap
             .active_entries
             .into_iter()
-            .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+            .filter_map(|e| validate_bypass_cidr_str(&e.cidr, fake_ip_ranges))
             .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
             .collect();
         let total_count = preserved.len();
@@ -914,7 +1052,7 @@ fn merge_and_persist_cache_at(
         if merged_entries.len() >= MAX_DOMESTIC_IM_BYPASS_CIDRS {
             break;
         }
-        let Some(valid_cidr) = validate_bypass_slash24_str(&existing.cidr, fake_ip_ranges) else {
+        let Some(valid_cidr) = validate_bypass_cidr_str(&existing.cidr, fake_ip_ranges) else {
             continue;
         };
         if merged_seen.insert(valid_cidr.clone()) {
@@ -1084,7 +1222,14 @@ pub async fn refresh_domestic_im_bypass_cache(
     )
 }
 
-fn is_domestic_im_process_name(raw_process: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedBypassProcessKind {
+    DomesticIm,
+    DomesticRemoteDesktop,
+    DomesticStreamingHostOnly,
+}
+
+fn classify_observed_bypass_process(raw_process: &str) -> Option<ObservedBypassProcessKind> {
     let base = raw_process
         .trim()
         .rsplit(['\\', '/'])
@@ -1092,11 +1237,27 @@ fn is_domestic_im_process_name(raw_process: &str) -> bool {
         .unwrap_or("")
         .trim();
     if base.is_empty() {
-        return false;
+        return None;
     }
-    DOMESTIC_IM_OBSERVED_PROCESSES
+    if DOMESTIC_IM_OBSERVED_PROCESSES
         .iter()
         .any(|p| p.eq_ignore_ascii_case(base))
+    {
+        return Some(ObservedBypassProcessKind::DomesticIm);
+    }
+    if DOMESTIC_REMOTE_DESKTOP_OBSERVED_PROCESSES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(base))
+    {
+        return Some(ObservedBypassProcessKind::DomesticRemoteDesktop);
+    }
+    if DOMESTIC_STREAMING_HOST_ONLY_PROCESSES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(base))
+    {
+        return Some(ObservedBypassProcessKind::DomesticStreamingHostOnly);
+    }
+    None
 }
 
 fn is_pure_direct_chain(chains: &[String]) -> bool {
@@ -1113,19 +1274,40 @@ fn is_domestic_im_host_or_bare_port(host: &str, dst_port: &str) -> bool {
         .any(|suffix| h.ends_with(suffix) || h == suffix.trim_start_matches('.'))
 }
 
-/// Extract deduplicated public IPv4 destinations observed on live TUN `DIRECT` connections
-/// owned by domestic IM desktop clients (QQ / TIM / WeChat).
-///
-/// Captures built-in carrier IP pools that NTQQ dials directly without DNS (e.g. China Mobile
-/// `:443` / `:14000` endpoints after Wi-Fi roaming) while rejecting proxied traffic, non-IM
-/// apps, embedded-browser third-party sites, and non-public/Fake-IP addresses.
-pub fn extract_observed_domestic_im_direct_ipv4s(connections: &[ActiveConnection]) -> Vec<Ipv4Addr> {
-    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
-    let mut out: Vec<Ipv4Addr> = Vec::new();
+fn is_domestic_remote_desktop_host_or_bare_port(host: &str, dst_port: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.parse::<IpAddr>().is_ok() {
+        // Remote-desktop relays & P2P streams (e.g. ToDesk UDP :41234, GameViewer high UDP/TCP)
+        // dial bare CN public IPs on dynamic ports; downstream MMDB still enforces strict CN-only `/24`.
+        return dst_port.trim().parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    DOMESTIC_REMOTE_DESKTOP_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| h.ends_with(suffix) || h == suffix.trim_start_matches('.'))
+}
+
+/// Observed live TUN `DIRECT` destination candidate paired with whether `/24` widening is
+/// permitted (`true` for domestic IM & carrier-pool remote desktop; `false` for self-hosted
+/// streaming apps like Moonlight/Sunshine/Apollo which must remain exact `/32` host routes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObservedBypassTarget {
+    pub ip: Ipv4Addr,
+    pub allow_slash24: bool,
+}
+
+/// Extract deduplicated public IPv4 destinations (with `/24` vs `/32` widening policy) observed on
+/// live TUN `DIRECT` connections owned by domestic IM clients (QQ / TIM / WeChat), domestic
+/// remote-desktop services (ToDesk / GameViewer / Sunlogin), and self-hosted streaming apps
+/// (Moonlight / Sunshine / Apollo, strictly `/32`-only).
+pub fn extract_observed_domestic_bypass_targets(
+    connections: &[ActiveConnection],
+) -> Vec<ObservedBypassTarget> {
+    let mut by_ip: HashMap<Ipv4Addr, usize> = HashMap::new();
+    let mut out: Vec<ObservedBypassTarget> = Vec::new();
     for conn in connections {
-        if !is_domestic_im_process_name(&conn.process) {
+        let Some(kind) = classify_observed_bypass_process(&conn.process) else {
             continue;
-        }
+        };
         if !is_pure_direct_chain(&conn.chains) {
             continue;
         }
@@ -1134,7 +1316,28 @@ pub fn extract_observed_domestic_im_direct_ipv4s(connections: &[ActiveConnection
         if !ctype.is_empty() && !ctype.to_ascii_lowercase().contains("tun") {
             continue;
         }
-        if !is_domestic_im_host_or_bare_port(&conn.host, &conn.destination_port) {
+        let (host_ok, allow_slash24) = match kind {
+            ObservedBypassProcessKind::DomesticIm => (
+                is_domestic_im_host_or_bare_port(&conn.host, &conn.destination_port),
+                true,
+            ),
+            ObservedBypassProcessKind::DomesticRemoteDesktop => (
+                is_domestic_remote_desktop_host_or_bare_port(&conn.host, &conn.destination_port),
+                true,
+            ),
+            ObservedBypassProcessKind::DomesticStreamingHostOnly => {
+                // Only bare-IP or resolved direct endpoints on non-zero ports; strictly `/32`.
+                let h = conn.host.trim();
+                let bare_or_ip = h.is_empty() || h.parse::<IpAddr>().is_ok();
+                let port_ok = conn
+                    .destination_port
+                    .trim()
+                    .parse::<u16>()
+                    .is_ok_and(|p| p > 0);
+                (bare_or_ip && port_ok, false)
+            }
+        };
+        if !host_ok {
             continue;
         }
         let Ok(ip) = conn.destination_ip.trim().parse::<Ipv4Addr>() else {
@@ -1143,11 +1346,31 @@ pub fn extract_observed_domestic_im_direct_ipv4s(connections: &[ActiveConnection
         if is_reserved_or_non_public_v4(ip) {
             continue;
         }
-        if seen.insert(ip) {
-            out.push(ip);
+        if let Some(&idx) = by_ip.get(&ip) {
+            // Upgrade policy only if a carrier-pool process also observed the same IP.
+            if allow_slash24 {
+                out[idx].allow_slash24 = true;
+            }
+        } else {
+            by_ip.insert(ip, out.len());
+            out.push(ObservedBypassTarget { ip, allow_slash24 });
         }
     }
     out
+}
+
+/// Extract deduplicated public IPv4 destinations observed on live TUN `DIRECT` connections
+/// owned by domestic IM desktop clients (QQ / TIM / WeChat) and domestic remote-desktop
+/// services (ToDesk / GameViewer / Sunlogin).
+///
+/// Captures built-in carrier IP pools and UDP/TCP relay endpoints while rejecting proxied
+/// traffic, non-allowlisted apps, embedded-browser third-party sites, and non-public/Fake-IPs.
+pub fn extract_observed_domestic_im_direct_ipv4s(connections: &[ActiveConnection]) -> Vec<Ipv4Addr> {
+    extract_observed_domestic_bypass_targets(connections)
+        .into_iter()
+        .filter(|t| t.allow_slash24)
+        .map(|t| t.ip)
+        .collect()
 }
 
 /// Strictly validate observed domestic IM IPv4 addresses against `Country.mmdb` (never falling
@@ -1174,6 +1397,25 @@ pub fn record_observed_domestic_im_ips(
     )
 }
 
+/// Strictly validate observed domestic IM / remote-desktop / self-hosted streaming targets
+/// against `Country.mmdb` and merge validated CIDRs (`/24` only when uniformly CN and allowed,
+/// otherwise exact `/32`) into the rolling disk cache.
+pub fn record_observed_domestic_bypass_targets(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    fake_ip_ranges: &[&str],
+    targets: &[ObservedBypassTarget],
+) -> DomesticImBypassRefreshResult {
+    record_observed_domestic_bypass_targets_with_mmdb_at(
+        data_dir,
+        runtime_dir,
+        fake_ip_ranges,
+        targets,
+        None,
+        Utc::now(),
+    )
+}
+
 fn record_observed_domestic_im_ips_with_mmdb_at(
     data_dir: &Path,
     runtime_dir: &Path,
@@ -1182,7 +1424,32 @@ fn record_observed_domestic_im_ips_with_mmdb_at(
     injected_mmdb: Option<&MmdbCountryReader>,
     now: DateTime<Utc>,
 ) -> DomesticImBypassRefreshResult {
-    if observed_ips.is_empty() {
+    let targets: Vec<ObservedBypassTarget> = observed_ips
+        .iter()
+        .map(|&ip| ObservedBypassTarget {
+            ip,
+            allow_slash24: true,
+        })
+        .collect();
+    record_observed_domestic_bypass_targets_with_mmdb_at(
+        data_dir,
+        runtime_dir,
+        fake_ip_ranges,
+        &targets,
+        injected_mmdb,
+        now,
+    )
+}
+
+fn record_observed_domestic_bypass_targets_with_mmdb_at(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    fake_ip_ranges: &[&str],
+    observed_targets: &[ObservedBypassTarget],
+    injected_mmdb: Option<&MmdbCountryReader>,
+    now: DateTime<Utc>,
+) -> DomesticImBypassRefreshResult {
+    if observed_targets.is_empty() {
         let status = read_cache_status_at(data_dir, now);
         return DomesticImBypassRefreshResult {
             total_count: status.count,
@@ -1196,28 +1463,44 @@ fn record_observed_domestic_im_ips_with_mmdb_at(
     }
 
     // Quick check against current active cache: skip loading Country.mmdb & rewriting disk
-    // if every observed `/24` is already cached.
+    // ONLY when every observed IP is already covered by a fresh (age < refresh interval) active
+    // `/24` or `/32` entry. Never deduplicate unvalidated IPs by `/24` before country check!
     let snap = load_cache_snapshot_at(data_dir, now);
-    let existing_set: HashSet<String> = snap
+    let existing_age_map: HashMap<String, i64> = snap
         .active_entries
         .iter()
         .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
-        .map(|e| e.cidr.clone())
+        .filter_map(|e| {
+            let dt = parse_rfc3339_utc(&e.last_seen)?;
+            Some((e.cidr.clone(), now.signed_duration_since(dt).num_seconds()))
+        })
         .collect();
-    let mut unseen_ips: Vec<Ipv4Addr> = Vec::new();
-    let mut unseen_cidrs_seen: HashSet<String> = HashSet::new();
-    for &ip in observed_ips {
-        let o = ip.octets();
-        let candidate_cidr = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
-        if !existing_set.contains(&candidate_cidr) && unseen_cidrs_seen.insert(candidate_cidr) {
-            unseen_ips.push(ip);
+
+    let mut targets_to_check: Vec<ObservedBypassTarget> = Vec::new();
+    let mut seen_ips: HashSet<Ipv4Addr> = HashSet::new();
+    for &target in observed_targets {
+        if !seen_ips.insert(target.ip) {
+            continue;
+        }
+        let o = target.ip.octets();
+        let slash24 = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+        let slash32 = format!("{}/32", target.ip);
+        let covered_fresh = (target.allow_slash24
+            && existing_age_map
+                .get(&slash24)
+                .is_some_and(|&age| age < DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS))
+            || existing_age_map
+                .get(&slash32)
+                .is_some_and(|&age| age < DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS);
+        if !covered_fresh {
+            targets_to_check.push(target);
         }
     }
-    if unseen_ips.is_empty() {
+    if targets_to_check.is_empty() {
         let preserved: Vec<String> = snap
             .active_entries
             .into_iter()
-            .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+            .filter_map(|e| validate_bypass_cidr_str(&e.cidr, fake_ip_ranges))
             .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
             .collect();
         let total_count = preserved.len();
@@ -1239,17 +1522,27 @@ fn record_observed_domestic_im_ips_with_mmdb_at(
     };
     let mmdb_ref = injected_mmdb.or(owned_mmdb.as_ref());
 
+    // Validate EVERY distinct IP first, then deduplicate validated CIDRs so a non-CN IP appearing
+    // earlier in the same `/24` can never drop a subsequent valid CN IP.
     let mut fresh_cidrs: Vec<String> = Vec::new();
-    for ip in unseen_ips {
-        if let Some(cidr) = ipv4_to_validated_bypass_slash24(ip, mmdb_ref, fake_ip_ranges) {
-            fresh_cidrs.push(cidr);
+    let mut fresh_seen: HashSet<String> = HashSet::new();
+    for target in targets_to_check {
+        if let Some(cidr) = ipv4_to_validated_bypass_cidr(
+            target.ip,
+            mmdb_ref,
+            fake_ip_ranges,
+            target.allow_slash24,
+        ) {
+            if fresh_seen.insert(cidr.clone()) {
+                fresh_cidrs.push(cidr);
+            }
         }
     }
     if fresh_cidrs.is_empty() {
         let preserved: Vec<String> = snap
             .active_entries
             .into_iter()
-            .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+            .filter_map(|e| validate_bypass_cidr_str(&e.cidr, fake_ip_ranges))
             .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
             .collect();
         let total_count = preserved.len();
@@ -1668,9 +1961,12 @@ mod tests {
             Some(format_utc_rfc3339(t_stale).as_str())
         );
 
-        // Cap enforcement (48 entries) + newest hits placed first.
+        // Cap enforcement (`MAX_DOMESTIC_IM_BYPASS_CIDRS` entries) + newest hits placed first.
         let cap_dir = TempTestDir::new("cap");
-        let batch_initial: Vec<String> = (0u8..55u8).map(|i| make_public_slash24(5, i)).collect();
+        let overflow_count = (MAX_DOMESTIC_IM_BYPASS_CIDRS + 8) as u8;
+        let batch_initial: Vec<String> = (0u8..overflow_count)
+            .map(|i| make_public_slash24(5, i))
+            .collect();
         let res_cap = merge_and_persist_cache_at(
             cap_dir.path(),
             &batch_initial,
@@ -1698,7 +1994,10 @@ mod tests {
         assert_eq!(res_roll.added_count, 5);
         assert_eq!(&res_roll.cidrs[..5], batch_newer.as_slice());
         assert_eq!(res_roll.cidrs[5], make_public_slash24(5, 0));
-        assert!(!res_roll.cidrs.contains(&make_public_slash24(5, 47)));
+        assert!(!res_roll.cidrs.contains(&make_public_slash24(
+            5,
+            (MAX_DOMESTIC_IM_BYPASS_CIDRS - 1) as u8
+        )));
     }
 
     #[test]
@@ -1950,5 +2249,115 @@ mod tests {
             Some(&["192.168.0.0/16".to_string(), foreign_manual, cn_a.clone()]),
         );
         assert_eq!(fallback_adopted, vec![cn_a]);
+    }
+
+    #[test]
+    fn runtime_observed_domestic_remote_desktop_connections_capture_udp_and_reject_noise() {
+        let mk_conn = |process: &str,
+                       chains: &[&str],
+                       conn_type: &str,
+                       host: &str,
+                       dst_ip: String,
+                       dst_port: &str| ActiveConnection {
+            process: process.to_string(),
+            chains: chains.iter().map(|s| s.to_string()).collect(),
+            conn_type: conn_type.to_string(),
+            host: host.to_string(),
+            destination_ip: dst_ip,
+            destination_port: dst_port.to_string(),
+            ..Default::default()
+        };
+
+        let ip_todesk_udp = Ipv4Addr::new(120, 221, 179, 10);
+        let ip_gv_host = Ipv4Addr::new(36, 151, 63, 20);
+        let ip_gv_foreign = Ipv4Addr::new(203, 0, 113, 8);
+        let ip_todesk_bad_host = Ipv4Addr::new(111, 48, 61, 5);
+
+        let conns = vec![
+            mk_conn("ToDesk.exe", &["DIRECT"], "Tun", "", ip_todesk_udp.to_string(), "41234"),
+            mk_conn(
+                "GameViewerServer.exe",
+                &["DIRECT"],
+                "Tun",
+                "sig-3303-e.nrd.nie.163.com",
+                ip_gv_host.to_string(),
+                "443",
+            ),
+            mk_conn(
+                "GameViewerService.exe",
+                &["DIRECT"],
+                "Tun",
+                "",
+                ip_gv_foreign.to_string(),
+                "62806",
+            ),
+            // Unrelated third-party hostname from ToDesk must still be rejected.
+            mk_conn(
+                "ToDesk.exe",
+                &["DIRECT"],
+                "Tun",
+                "random.example.org",
+                ip_todesk_bad_host.to_string(),
+                "443",
+            ),
+        ];
+
+        let extracted = extract_observed_domestic_im_direct_ipv4s(&conns);
+        assert_eq!(extracted, vec![ip_todesk_udp, ip_gv_host]);
+    }
+
+    #[test]
+    fn moonlight_streaming_targets_stay_narrow_slash32_and_reject_future_clock_skew() {
+        let tmp = TempTestDir::new("moonlight-skew");
+        let now = Utc::now();
+        // Inject a future-dated entry (1 day ahead of clock) -> must be evicted on load.
+        let future_ts = format_utc_rfc3339(now + TimeDelta::days(1));
+        let stale_payload = DomesticImBypassCacheFile {
+            version: CACHE_SCHEMA_VERSION,
+            updated_at: Some(format_utc_rfc3339(now)),
+            entries: vec![CachedBypassCidrEntry {
+                cidr: make_public_slash24(5, 6),
+                last_seen: future_ts,
+            }],
+        };
+        std::fs::write(
+            cache_file_path(tmp.path()),
+            serde_json::to_vec(&stale_payload).unwrap(),
+        )
+        .unwrap();
+        let status = read_cache_status_at(tmp.path(), now);
+        assert!(status.cached_cidrs.is_empty(), "far-future entry must be rejected");
+
+        // Moonlight direct connection to a CN-classified public IP must only learn `/32`, never `/24`.
+        let mmdb_bytes = build_two_branch_test_mmdb(Some("US"), "CN");
+        let mmdb = MmdbCountryReader::from_bytes(mmdb_bytes).unwrap();
+        let ip_ml = Ipv4Addr::new(223, 5, 5, 44);
+        let expected_ml = format!("{ip_ml}/32");
+        let conns = vec![ActiveConnection {
+            process: "Moonlight.exe".to_string(),
+            chains: vec!["DIRECT".to_string()],
+            conn_type: "Tun".to_string(),
+            host: String::new(),
+            destination_ip: ip_ml.to_string(),
+            destination_port: "47989".to_string(),
+            ..Default::default()
+        }];
+        let targets = extract_observed_domestic_bypass_targets(&conns);
+        assert_eq!(
+            targets,
+            vec![ObservedBypassTarget {
+                ip: ip_ml,
+                allow_slash24: false
+            }]
+        );
+        let res = record_observed_domestic_bypass_targets_with_mmdb_at(
+            tmp.path(),
+            tmp.path(),
+            &["198.18.0.0/15"],
+            &targets,
+            Some(&mmdb),
+            now,
+        );
+        assert_eq!(res.cidrs, vec![expected_ml]);
     }
 }

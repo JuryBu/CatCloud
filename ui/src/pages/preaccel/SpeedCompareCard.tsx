@@ -1,7 +1,13 @@
 import { AlertTriangle, Clock, Gauge, RefreshCw, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import type { PreAccelComparisonResult, ProxyNode } from "../../api/tauri";
+import type {
+  PreAccelComparisonResult,
+  PreAccelRelay,
+  ProxyNode,
+} from "../../api/tauri";
 import { AppSelect } from "../../components/AppSelect";
+import type { PrimaryRelaySelection } from "../../store/actions/preaccelActions";
+import { formatNodeDisplayName } from "../../utils/regions";
 import {
   formatClockStamp,
   formatLatencyDisplay,
@@ -22,6 +28,8 @@ export interface SpeedCompareCardProps {
     probedCount: number;
     bestMs: number | null;
   };
+  primaryRelay?: PreAccelRelay | null;
+  primaryRelaySource?: PrimaryRelaySelection["source"];
   benchmarkableNodes: ProxyNode[];
   otherBenchmarkableNodes: ProxyNode[];
   homeCurrentNode: ProxyNode | null;
@@ -41,6 +49,8 @@ export function SpeedCompareCard({
   isOtherProbeRunning,
   isProbeEngineBusy,
   relayLatencyStats,
+  primaryRelay = null,
+  primaryRelaySource = "none",
   benchmarkableNodes,
   otherBenchmarkableNodes,
   homeCurrentNode,
@@ -189,6 +199,13 @@ export function SpeedCompareCard({
               · 最快 {formatLatencyDisplay(relayLatencyStats.bestMs)}
             </span>
           )}
+          {primaryRelay && (
+            <span className="text-[var(--muted)]">
+              {" "}
+              · {primaryRelaySource === "runtime" ? "对比主力" : "对比首选"}{" "}
+              <strong className="font-medium text-[var(--text)]">{primaryRelay.name}</strong>
+            </span>
+          )}
         </span>
 
         <div className="flex items-center gap-1.5">
@@ -204,12 +221,12 @@ export function SpeedCompareCard({
                 {
                   value: "",
                   label: homeCurrentNode
-                    ? `跟随首页当前节点（${homeCurrentNode.name}）`
-                    : "跟随首页当前节点",
+                    ? `跟随首页当前节点（${formatNodeDisplayName(homeCurrentNode.name)}）`
+                    : "自动选择（首页尚未选定节点）",
                 },
                 ...otherBenchmarkableNodes.map((node) => ({
                   value: node.id,
-                  label: node.name,
+                  label: formatNodeDisplayName(node.name),
                 })),
               ]}
               className="max-w-[240px]"
@@ -221,7 +238,7 @@ export function SpeedCompareCard({
         </div>
       </div>
 
-      {resolvedCompareNodeId === "" && isHomeCurrentNodeUdpOnly && (
+      {resolvedCompareNodeId === "" && homeCurrentNode && isHomeCurrentNodeUdpOnly && (
         <div className="mb-3 flex items-start gap-2 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/55 px-3.5 py-2 text-[11px] leading-relaxed text-[var(--amber)]">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>

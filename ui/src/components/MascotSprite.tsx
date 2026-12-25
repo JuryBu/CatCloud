@@ -194,6 +194,11 @@ export function MascotSprite({
   const [isVisible, setIsVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible"
   );
+  const [isWindowIdle, setIsWindowIdle] = useState<boolean>(() =>
+    typeof document === "undefined"
+      ? false
+      : document.documentElement.getAttribute("data-window-idle") === "on"
+  );
   const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
     typeof window === "undefined" || !window.matchMedia
       ? false
@@ -215,14 +220,91 @@ export function MascotSprite({
     (animationsEnabled ?? globalAnimations) &&
     !prefersReducedMotion &&
     isVisible &&
+    !isWindowIdle &&
     compiled.stepFrames.length > 1;
 
-  // Listen to document.visibilityState and prefers-reduced-motion
+  // Listen to document.visibilityState, window background-idle state, and prefers-reduced-motion
   useEffect(() => {
+    const WINDOW_IDLE_FALLBACK_MS = 8_000;
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    let fallbackIdleTimer: number | null = null;
+    let pointerInside = false;
+
+    const clearFallbackTimer = () => {
+      if (fallbackIdleTimer !== null) {
+        window.clearTimeout(fallbackIdleTimer);
+        fallbackIdleTimer = null;
+      }
+    };
+
+    const syncIdleAttr = () => {
+      if (!root) return;
+      setIsWindowIdle(root.getAttribute("data-window-idle") === "on");
+    };
+
     const onVisibility = () => {
       setIsVisible(document.visibilityState === "visible");
+      if (root?.getAttribute("data-window-idle-managed") === "on") {
+        syncIdleAttr();
+      } else if (document.visibilityState !== "visible") {
+        clearFallbackTimer();
+        setIsWindowIdle(true);
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
+
+    let observer: MutationObserver | null = null;
+    if (root && typeof MutationObserver !== "undefined") {
+      observer = new MutationObserver(syncIdleAttr);
+      observer.observe(root, {
+        attributes: true,
+        attributeFilter: ["data-window-idle"],
+      });
+      syncIdleAttr();
+    }
+
+    const onFocusOrEnter = () => {
+      clearFallbackTimer();
+      if (root?.getAttribute("data-window-idle-managed") !== "on") {
+        setIsWindowIdle(false);
+      }
+    };
+    const onPointerEnter = () => {
+      pointerInside = true;
+      onFocusOrEnter();
+    };
+    const onPointerLeave = () => {
+      pointerInside = false;
+      if (
+        root?.getAttribute("data-window-idle-managed") !== "on" &&
+        typeof document !== "undefined" &&
+        !document.hasFocus()
+      ) {
+        clearFallbackTimer();
+        fallbackIdleTimer = window.setTimeout(() => {
+          fallbackIdleTimer = null;
+          if (!document.hasFocus() && !pointerInside) {
+            setIsWindowIdle(true);
+          }
+        }, WINDOW_IDLE_FALLBACK_MS);
+      }
+    };
+    const onBlur = () => {
+      if (root?.getAttribute("data-window-idle-managed") === "on") return;
+      clearFallbackTimer();
+      if (pointerInside) return;
+      fallbackIdleTimer = window.setTimeout(() => {
+        fallbackIdleTimer = null;
+        if (!document.hasFocus() && !pointerInside) {
+          setIsWindowIdle(true);
+        }
+      }, WINDOW_IDLE_FALLBACK_MS);
+    };
+
+    window.addEventListener("focus", onFocusOrEnter);
+    window.addEventListener("blur", onBlur);
+    root?.addEventListener("pointerenter", onPointerEnter);
+    root?.addEventListener("pointerleave", onPointerLeave);
 
     let mediaQuery: MediaQueryList | null = null;
     const onMotionChange = (ev: MediaQueryListEvent) => {
@@ -235,7 +317,13 @@ export function MascotSprite({
     }
 
     return () => {
+      clearFallbackTimer();
+      observer?.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocusOrEnter);
+      window.removeEventListener("blur", onBlur);
+      root?.removeEventListener("pointerenter", onPointerEnter);
+      root?.removeEventListener("pointerleave", onPointerLeave);
       mediaQuery?.removeEventListener("change", onMotionChange);
     };
   }, []);
@@ -281,15 +369,18 @@ export function MascotSprite({
     }
 
     let cancelled = false;
+    const isPausedByWindow = () =>
+      document.visibilityState !== "visible" ||
+      document.documentElement.getAttribute("data-window-idle") === "on";
     const scheduleNext = () => {
-      if (cancelled || document.visibilityState !== "visible") {
+      if (cancelled || isPausedByWindow()) {
         clearScheduledTimer();
         return;
       }
       const delay = compiled.stepDurations[stepRef.current] ?? STATE_BASE_DURATION_MS[state];
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
-        if (cancelled || document.visibilityState !== "visible") return;
+        if (cancelled || isPausedByWindow()) return;
         stepRef.current = (stepRef.current + 1) % compiled.stepFrames.length;
         drawStep(stepRef.current);
         scheduleNext();
@@ -309,7 +400,7 @@ export function MascotSprite({
       ref={canvasRef}
       width={width}
       height={height}
-      style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+      style={{ width: `${displayWidth}px`, height: `${displayHeight}px`, contain: "strict" }}
       className={`cc-pixelated block shrink-0 ${className}`}
       role="img"
       aria-label={title ?? MASCOT_STATE_LABELS[state]}

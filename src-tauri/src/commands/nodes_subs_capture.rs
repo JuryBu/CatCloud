@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::models::ChainDialerTarget;
 use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_ID;
@@ -90,7 +90,7 @@ pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_URL_ERROR: &str =
 pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_MERGE_ERROR: &str =
     "「链式节点副本」为本地托管订阅，不允许参与订阅合并";
 
-pub(in crate::commands) fn is_local_chain_clones_sub(sub_id: &str) -> bool {
+pub(crate) fn is_local_chain_clones_sub(sub_id: &str) -> bool {
     sub_id.trim() == LOCAL_CHAIN_CLONES_SUB_ID
 }
 
@@ -271,6 +271,7 @@ pub(in crate::commands) fn clone_node_with_chain_in_storage(
             };
             let target_group = &candidate_groups[pos];
             if target_group.member_node_ids.is_empty()
+                && target_group.mode != MultiGroupMode::Manual
                 && (target_group.mode == MultiGroupMode::ConditionalPool
                     || target_group.dynamic_filter.is_some())
             {
@@ -2159,48 +2160,56 @@ fn apply_subscription_traffic_fetch_outcome(
             match db_res {
                 Ok((true, persisted)) => {
                     state.clear_sub_traffic_backoff_for_sub(&sub.id);
-                    let now_utc = Utc::now();
-                    let prev_unavail = sub.unavailable_reason_at(now_utc);
-                    let next_unavail = persisted
-                        .as_ref()
-                        .and_then(|s| s.unavailable_reason_at(now_utc));
-                    if prev_unavail != next_unavail {
-                        match next_unavail {
-                            Some(SubscriptionUnavailableReason::Exhausted) => {
-                                state.log_app_event(
-                                    "warn",
-                                    "订阅守护",
-                                    &format!(
-                                        "检测到订阅「{}」流量已耗尽，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
-                                        sub.name
-                                    ),
-                                );
-                                state.request_watchdog_subscription_reconcile();
+                    // Only evaluate unavailable -> available or available -> unavailable
+                    // transitions when the persisted row was actually read back; never mistake a
+                    // transient read-back `None` for quota recovery.
+                    if let Some(ref persisted_sub) = persisted {
+                        let now_utc = Utc::now();
+                        let prev_unavail = sub.unavailable_reason_at(now_utc);
+                        let next_unavail = persisted_sub.unavailable_reason_at(now_utc);
+                        if prev_unavail != next_unavail {
+                            match next_unavail {
+                                Some(SubscriptionUnavailableReason::Exhausted) => {
+                                    state.log_app_event(
+                                        "warn",
+                                        "订阅守护",
+                                        &format!(
+                                            "检测到订阅「{}」流量已耗尽，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
+                                            sub.name
+                                        ),
+                                    );
+                                    state.request_watchdog_subscription_reconcile();
+                                }
+                                Some(SubscriptionUnavailableReason::Expired) => {
+                                    state.log_app_event(
+                                        "warn",
+                                        "订阅守护",
+                                        &format!(
+                                            "检测到订阅「{}」已到期，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
+                                            sub.name
+                                        ),
+                                    );
+                                    state.request_watchdog_subscription_reconcile();
+                                }
+                                None if prev_unavail.is_some() => {
+                                    state.log_app_event(
+                                        "info",
+                                        "订阅守护",
+                                        &format!(
+                                            "订阅「{}」流量/有效期已恢复正常，其节点已自动重新纳入健康选池",
+                                            sub.name
+                                        ),
+                                    );
+                                    state.request_watchdog_subscription_reconcile();
+                                }
+                                None => {}
                             }
-                            Some(SubscriptionUnavailableReason::Expired) => {
-                                state.log_app_event(
-                                    "warn",
-                                    "订阅守护",
-                                    &format!(
-                                        "检测到订阅「{}」已到期，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
-                                        sub.name
-                                    ),
-                                );
-                                state.request_watchdog_subscription_reconcile();
-                            }
-                            None if prev_unavail.is_some() => {
-                                state.log_app_event(
-                                    "info",
-                                    "订阅守护",
-                                    &format!(
-                                        "订阅「{}」流量/有效期已恢复正常，其节点已自动重新纳入健康选池",
-                                        sub.name
-                                    ),
-                                );
-                                state.request_watchdog_subscription_reconcile();
-                            }
-                            None => {}
                         }
+                    } else {
+                        tracing::debug!(
+                            sub_id = %sub.id,
+                            "subscription traffic persisted but readback returned None; deferring transition reconcile"
+                        );
                     }
                     let res = RefreshSubTrafficResult {
                         sub_id: sub.id.clone(),
@@ -2409,6 +2418,202 @@ fn apply_subscription_traffic_fetch_outcome(
     }
 }
 
+
+/// Process a single event-driven expedited subscription traffic metadata check on the dedicated
+/// concurrency-1 background worker:
+/// - Enforces 30s cold-start silence, `auto_refresh_traffic`, per-`sub_id` monotonic 90s cooldown
+///   (bounded map without evicting active keys), `refreshing_sub_ids` + `refreshing_traffic_sub_ids`
+///   RAII guards, pending manual refresh check, and existing 5m/12h/Retry-After backoff;
+/// - Releases all mutex locks BEFORE executing a single conservative `HEAD` request over one
+///   authorized route (zero GET fallback, zero multi-route retries);
+/// - Re-verifies enabled & URL identity before applying via `apply_subscription_traffic_fetch_outcome`,
+///   which triggers `request_watchdog_subscription_reconcile()` (Step 0) strictly on a confirmed
+///   available -> exhausted/expired transition.
+pub async fn process_expedited_sub_traffic_hint(
+    app: &AppHandle,
+    state: &AppState,
+    sub_id: &str,
+    last_attempt: &mut HashMap<String, Instant>,
+) {
+    const EXPEDITED_COLD_START_SILENCE: Duration = Duration::from_secs(30);
+    const EXPEDITED_PER_SUB_COOLDOWN: Duration = Duration::from_secs(90);
+    const EXPEDITED_TRACKED_SUBS_CAP: usize = 256;
+
+    let sid = sub_id.trim();
+    if sid.is_empty()
+        || is_local_chain_clones_sub(sid)
+        || state.shutting_down.load(Ordering::SeqCst)
+        || state.app_started_at.elapsed() < EXPEDITED_COLD_START_SILENCE
+    {
+        return;
+    }
+
+    let mut sub_cfg = state.snapshot_config().subscription.clone();
+    sub_cfg.normalize();
+    if !sub_cfg.auto_refresh_traffic {
+        return;
+    }
+
+    let now = Instant::now();
+    last_attempt.retain(|_, ts| now.saturating_duration_since(*ts) < EXPEDITED_PER_SUB_COOLDOWN);
+    if last_attempt.contains_key(sid) {
+        return;
+    }
+    if last_attempt.len() >= EXPEDITED_TRACKED_SUBS_CAP {
+        return;
+    }
+
+    let Some(_refresh_guard) = SubRefreshGuard::try_acquire(&state.refreshing_sub_ids, sid.to_string())
+    else {
+        return;
+    };
+    let Some(_traffic_guard) =
+        SubRefreshGuard::try_acquire(&state.refreshing_traffic_sub_ids, sid.to_string())
+    else {
+        return;
+    };
+
+    let sub = {
+        let Ok(db) = state.storage.lock() else {
+            return;
+        };
+        let Ok(Some(found)) = db.get_subscription(sid) else {
+            return;
+        };
+        found
+    };
+
+    let now_utc = Utc::now();
+    let has_quota_or_expiry = sub.traffic_total_bytes > 0
+        || sub
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if !sub.enabled
+        || sub.kind != SubscriptionKind::Url
+        || !is_valid_http_subscription_url(&sub.url_or_cmd)
+        || !has_quota_or_expiry
+        || sub.unavailable_reason_at(now_utc).is_some()
+    {
+        return;
+    }
+
+    if let Some(ref updated_raw) = sub.traffic_updated_at
+        && let Ok(parsed_dt) = chrono::DateTime::parse_from_rfc3339(updated_raw.trim())
+    {
+        let age_secs = now_utc
+            .signed_duration_since(parsed_dt.with_timezone(&Utc))
+            .num_seconds();
+        if (0..90).contains(&age_secs) {
+            return;
+        }
+    }
+
+    if state.shutting_down.load(Ordering::SeqCst)
+        || state.is_pending_manual_node_refresh(&sub.id, &sub.url_or_cmd)
+        || state.is_sub_traffic_backed_off(&sub.id, &sub.url_or_cmd)
+    {
+        return;
+    }
+
+    let mut sub_cfg_recheck = state.snapshot_config().subscription.clone();
+    sub_cfg_recheck.normalize();
+    if !sub_cfg_recheck.auto_refresh_traffic {
+        return;
+    }
+
+    // Record monotonic dispatch time BEFORE network I/O so failed/rate-limited attempts still
+    // consume the 90s per-subscription cooldown.
+    last_attempt.insert(sid.to_string(), Instant::now());
+
+    // Pick at most ONE authorized route with a tight 4s timeout (never blocking UI node updates):
+    // when the live core's active outbound belongs to THIS same `sub_id`, skip the self-looping
+    // `127.0.0.1:<mixed_port>` proxy so we never hang against the dead subscription or poison it
+    // with a 5-minute non-direct backoff before failover completes.
+    const EXPEDITED_HEAD_TIMEOUT: Duration = Duration::from_secs(4);
+    let active_core_uses_this_sub = {
+        let cfg = state.snapshot_config();
+        state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| {
+                let nodes = db.list_node_summaries().ok()?;
+                if cfg.route_mode == catcloud_core::models::RouteTargetMode::Single {
+                    let active = cfg
+                        .active_single_node_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                        .or_else(|| nodes.iter().find(|n| n.enabled))?;
+                    Some(active.sub_id.as_str() == sid)
+                } else {
+                    let groups = db.list_multi_groups().ok()?;
+                    let primary = cfg
+                        .active_group_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+                        .or_else(|| groups.first())?;
+                    let active = crate::commands::resolve_valid_group_active_node_summary(
+                        primary, &nodes,
+                    )?;
+                    Some(active.sub_id.as_str() == sid)
+                }
+            })
+            .unwrap_or(false)
+    };
+    let live_mixed_port = state.adapter.runtime_status().await.mixed_port;
+    let self_mixed_prefix = format!("http://127.0.0.1:{live_mixed_port}");
+    let candidates = build_live_subscription_proxy_candidates(state).await;
+    let chosen_proxy = candidates
+        .iter()
+        .filter_map(|c| c.as_deref())
+        .find(|p| !(active_core_uses_this_sub && *p == self_mixed_prefix));
+
+    let (outcome, retry_after_secs) =
+        catcloud_core::subscription::fetch_subscription_traffic_single_head_conservative(
+            &sub.url_or_cmd,
+            EXPEDITED_HEAD_TIMEOUT,
+            chosen_proxy,
+            &FetchOptions::default(),
+        )
+        .await;
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+
+    // Re-verify subscription still exists, remains enabled, and kept the same URL before writing.
+    let still_matching = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.get_subscription(&sub.id).ok().flatten())
+        .is_some_and(|latest| {
+            latest.enabled
+                && latest.kind == SubscriptionKind::Url
+                && latest.url_or_cmd == sub.url_or_cmd
+        });
+    if !still_matching {
+        return;
+    }
+
+    if let Some(secs) = retry_after_secs {
+        let dur = Duration::from_secs(secs.max(90));
+        state.record_sub_traffic_backoff(&sub.id, &sub.url_or_cmd, dur, false);
+    }
+
+    let (_res, _kind, db_mutated) =
+        apply_subscription_traffic_fetch_outcome(state, &sub, outcome, false);
+    if db_mutated && !state.shutting_down.load(Ordering::SeqCst) {
+        emit_subscriptions_updated(app);
+        refresh_tray(app, state);
+    }
+}
 
 /// Probe traffic/expiry headers for a single URL subscription while the caller already holds both
 /// `refreshing_sub_ids` and `refreshing_traffic_sub_ids` guards for `sub.id`.

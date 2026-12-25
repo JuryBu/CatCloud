@@ -33,6 +33,7 @@ use catcloud_core::subscription::migrator::generate_migration_subscription_id;
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
+use tauri::Emitter;
 use tauri::State;
 use crate::lan_sync::SyncReceiveSessionDto;
 use crate::lan_sync::SyncSendSessionDto;
@@ -48,9 +49,94 @@ use crate::commands::state::sanitize_dialog_filename_stem;
 use crate::commands::system_proxy::sync_running_global_preaccel_if_active;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_groups_updated;
+use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
+
+/// Ensure at least one non-independent, non-chain-only primary business group exists after import
+/// so importing an `independent_routing == true` split-routing group onto a fresh device never
+/// lets that independent group hijack the global fallback route.
+fn ensure_primary_default_group_after_import(
+    db: &catcloud_core::storage::Storage,
+    route_cfg: Option<&catcloud_core::models::AppConfig>,
+    compiled_chain_only_ids: &HashSet<String>,
+    backfill_scope: Option<&HashSet<String>>,
+) -> catcloud_core::error::CatResult<Option<String>> {
+    if let Some(created_id) = db.ensure_default_group_with_route_context_and_backfill_scope(
+        route_cfg,
+        compiled_chain_only_ids,
+        backfill_scope,
+    )? {
+        return Ok(Some(created_id));
+    }
+
+    let all_nodes = db.list_nodes()?;
+    let enabled_nodes: Vec<ProxyNode> = all_nodes.iter().filter(|n| n.enabled).cloned().collect();
+    if enabled_nodes.is_empty() {
+        return Ok(None);
+    }
+
+    let groups = db.list_multi_groups()?;
+    let chain_only_ids =
+        catcloud_core::storage::Storage::chain_only_group_ids(&groups, &enabled_nodes, route_cfg);
+    let has_primary_business_candidate = groups.iter().any(|g| {
+        let id = g.id.trim();
+        !g.independent_routing
+            && !chain_only_ids.contains(id)
+            && !compiled_chain_only_ids.contains(id)
+    });
+    if has_primary_business_candidate {
+        return Ok(None);
+    }
+
+    let new_group_id = format!("grp-{}", uuid::Uuid::new_v4().simple());
+    let mut safe_nodes: Vec<ProxyNode> = Vec::with_capacity(enabled_nodes.len());
+    for node in &enabled_nodes {
+        let probe_group = catcloud_core::models::MultiGroup {
+            id: new_group_id.clone(),
+            name: "默认路线".to_string(),
+            mode: catcloud_core::models::MultiGroupMode::StickyBest,
+            member_node_ids: vec![node.id.clone()],
+            active_node_id: Some(node.id.clone()),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let mut projected_groups = groups.clone();
+        projected_groups.push(probe_group.clone());
+        if catcloud_core::models::validate_group_chain_safety(
+            &all_nodes,
+            &projected_groups,
+            &probe_group,
+        )
+        .is_ok()
+        {
+            safe_nodes.push(node.clone());
+        }
+    }
+    if safe_nodes.is_empty() {
+        return Ok(None);
+    }
+
+    let member_node_ids: Vec<String> = safe_nodes.iter().map(|n| n.id.clone()).collect();
+    let snaps = db
+        .get_probe_snapshots_batch(&member_node_ids, None)
+        .unwrap_or_default();
+    let active_node_id =
+        catcloud_core::models::pick_smart_default_node_id(&safe_nodes, Some(&snaps))
+            .or_else(|| member_node_ids.first().cloned());
+    let default_group = catcloud_core::models::MultiGroup {
+        id: new_group_id.clone(),
+        name: "默认路线".to_string(),
+        mode: catcloud_core::models::MultiGroupMode::StickyBest,
+        member_node_ids,
+        active_node_id,
+        independent_routing: false,
+        ..Default::default()
+    };
+    db.upsert_multi_group_checked_with_backfill_scope(&default_group, backfill_scope)?;
+    Ok(Some(new_group_id))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareBundleExportOutcome {
@@ -372,6 +458,7 @@ pub async fn import_share_bundle(
         None
     };
 
+    let _cfg_guard = state.config_transition_lock.lock().await;
     let mut warnings = preview.warnings.clone();
     let cfg_snapshot = state.clone_config();
     let (_, topology) = state.routing_snapshot();
@@ -431,17 +518,17 @@ pub async fn import_share_bundle(
             let empty_backfill_scope: HashSet<String> = HashSet::new();
 
             if !preflight.skip_regular_subscription_write && !allowed_regular_nodes.is_empty() {
-                if let Some(tid) = existing_target_id {
+                if let Some(ref tid) = existing_target_id {
                     let mode = parsed_update_mode.unwrap_or(SubscriptionUpdateMode::MergeDedup);
                     let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
-                        &tid,
+                        tid,
                         &allowed_regular_nodes,
                         mode,
                         &preflight.preserved_target_sub_node_ids,
                         &preflight.protected_readonly_target_sub_node_ids,
                     )?;
-                    let sub_name = db.get_subscription(&tid).ok().flatten().map(|s| s.name);
-                    imported_nodes = allowed_regular_nodes.len();
+                    let sub_name = db.get_subscription(tid).ok().flatten().map(|s| s.name);
+                    imported_nodes = res.written_local_ids.len();
                     id_remap = res.id_remap;
                     written_node_ids = res.written_node_ids_by_incoming_id;
                     for lid in &res.written_local_ids {
@@ -451,7 +538,7 @@ pub async fn import_share_bundle(
                         }
                     }
                     backfill_warnings = res.backfill_warnings;
-                    resolved_sub_id = Some(tid);
+                    resolved_sub_id = Some(tid.clone());
                     resolved_sub_name = sub_name;
                 } else {
                     let sub_name = new_sub_name
@@ -528,7 +615,8 @@ pub async fn import_share_bundle(
             }
 
             let mut imported_groups_from_share: usize = 0;
-            if imported_nodes > 0 && (preview.groups_bundle.is_some() || preview.node_meta.is_some())
+            if (imported_nodes > 0 || resolved_sub_id.is_some())
+                && (preview.groups_bundle.is_some() || preview.node_meta.is_some())
             {
                 let (sync_key_map, resolve_warns) = resolve_imported_sync_key_map_with_ambiguity(
                     &db,
@@ -555,16 +643,18 @@ pub async fn import_share_bundle(
                         push_warn(w);
                     }
                 }
-                if let Some(ref nm) = preview.node_meta {
-                    let (_, meta_warnings) = apply_imported_node_meta_into_storage_with_guards(
-                        &db,
-                        nm,
-                        &sync_key_map,
-                        &ambiguous_sync_keys,
-                        &preflight.protected_readonly_target_sub_node_ids,
-                    )?;
-                    for w in meta_warnings {
-                        push_warn(w);
+                if imported_nodes > 0 {
+                    if let Some(ref nm) = preview.node_meta {
+                        let (_, meta_warnings) = apply_imported_node_meta_into_storage_with_guards(
+                            &db,
+                            nm,
+                            &sync_key_map,
+                            &ambiguous_sync_keys,
+                            &preflight.protected_readonly_target_sub_node_ids,
+                        )?;
+                        for w in meta_warnings {
+                            push_warn(w);
+                        }
                     }
                 }
             }
@@ -584,28 +674,30 @@ pub async fn import_share_bundle(
                 }
             }
 
-            let created_default_group_id = if imported_nodes > 0 {
-                let created_id = db.ensure_default_group_with_route_context_and_backfill_scope(
-                    Some(&cfg_snapshot),
-                    &topology.chain_only_group_ids,
-                    Some(&empty_backfill_scope),
-                )?;
-                if created_id.is_some() && !authoritative_written_ids.is_empty() {
-                    let post_def_warns = backfill_and_audit_imported_chain_cycles_with_baseline(
+            let created_default_group_id =
+                if imported_nodes > 0 || imported_groups_from_share > 0 {
+                    let created_id = ensure_primary_default_group_after_import(
                         &db,
-                        &authoritative_written_ids,
-                        &initial_cycle_edges,
+                        Some(&cfg_snapshot),
+                        &topology.chain_only_group_ids,
+                        Some(&empty_backfill_scope),
                     )?;
-                    for w in post_def_warns {
-                        if !backfill_warnings.contains(&w) {
-                            backfill_warnings.push(w);
+                    if created_id.is_some() && !authoritative_written_ids.is_empty() {
+                        let post_def_warns = backfill_and_audit_imported_chain_cycles_with_baseline(
+                            &db,
+                            &authoritative_written_ids,
+                            &initial_cycle_edges,
+                        )?;
+                        for w in post_def_warns {
+                            if !backfill_warnings.contains(&w) {
+                                backfill_warnings.push(w);
+                            }
                         }
                     }
-                }
-                created_id
-            } else {
-                None
-            };
+                    created_id
+                } else {
+                    None
+                };
 
             let final_cycle_edges = snapshot_effective_cycle_edges(&db)?;
             if final_cycle_edges
@@ -703,6 +795,12 @@ pub async fn import_share_bundle(
         ),
     );
     emit_config_updated(&app, &latest_cfg);
+    if imported_nodes > 0 {
+        emit_nodes_updated(&app);
+    }
+    if resolved_sub_id.is_some() {
+        let _ = app.emit(crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED, ());
+    }
     if imported_groups_from_share > 0 || created_default_group {
         emit_groups_updated(&app);
     }
@@ -1542,6 +1640,7 @@ pub async fn apply_sync_import(
         .cloned()
         .collect();
 
+    let _cfg_guard = state.config_transition_lock.lock().await;
     let mut warnings = preview.warnings.clone();
     let cfg_snapshot = state.clone_config();
     let (_, topology) = state.routing_snapshot();
@@ -1604,17 +1703,17 @@ pub async fn apply_sync_import(
             let empty_backfill_scope: HashSet<String> = HashSet::new();
 
             if !preflight.skip_regular_subscription_write && !allowed_regular_nodes.is_empty() {
-                if let Some(tid) = existing_target_id {
+                if let Some(ref tid) = existing_target_id {
                     let mode = parsed_update_mode.unwrap_or(SubscriptionUpdateMode::MergeDedup);
                     let res = db.update_subscription_nodes_with_mode_preserving_and_readonly(
-                        &tid,
+                        tid,
                         &allowed_regular_nodes,
                         mode,
                         &preflight.preserved_target_sub_node_ids,
                         &preflight.protected_readonly_target_sub_node_ids,
                     )?;
-                    let sub_name = db.get_subscription(&tid).ok().flatten().map(|s| s.name);
-                    imported_nodes = allowed_regular_nodes.len();
+                    let sub_name = db.get_subscription(tid).ok().flatten().map(|s| s.name);
+                    imported_nodes = res.written_local_ids.len();
                     id_remap = res.id_remap;
                     written_node_ids = res.written_node_ids_by_incoming_id;
                     for lid in &res.written_local_ids {
@@ -1624,7 +1723,7 @@ pub async fn apply_sync_import(
                         }
                     }
                     backfill_warnings = res.backfill_warnings;
-                    resolved_sub_id = Some(tid);
+                    resolved_sub_id = Some(tid.clone());
                     resolved_sub_name = sub_name;
                 } else {
                     let sub_name = new_sub_name
@@ -1700,12 +1799,27 @@ pub async fn apply_sync_import(
                 }
             }
 
-            let sync_key_map = if imported_nodes > 0 {
+            let (fallback_all_regular_pairs, _) = if allowed_regular_pairs.is_empty()
+                && want_import_groups
+                && preview.groups_bundle.is_some()
+            {
+                partition_imported_nodes_with_meta(&preview, None)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let regular_pairs_for_sync_map = if !allowed_regular_pairs.is_empty() {
+                allowed_regular_pairs.as_slice()
+            } else {
+                fallback_all_regular_pairs.as_slice()
+            };
+            let sync_key_map = if imported_nodes > 0
+                || (want_import_groups && preview.groups_bundle.is_some())
+            {
                 let (sk_map, resolve_warns) = resolve_imported_sync_key_map_with_ambiguity(
                     &db,
-                    &allowed_regular_pairs,
+                    regular_pairs_for_sync_map,
                     &written_node_ids,
-                    resolved_sub_id.as_deref(),
+                    resolved_sub_id.as_deref().or(existing_target_id.as_deref()),
                     &clone_sync_key_map,
                     &mut ambiguous_sync_keys,
                 )?;
@@ -1720,7 +1834,9 @@ pub async fn apply_sync_import(
             let skip_groups_on_rejected_nodes = (preflight.skip_regular_subscription_write
                 && imported_nodes == 0
                 && !preview.nodes.is_empty())
-                || (imported_nodes == 0 && (!regular_pairs.is_empty() || !clone_pairs.is_empty()));
+                || (imported_nodes == 0
+                    && resolved_sub_id.is_none()
+                    && (!regular_pairs.is_empty() || !clone_pairs.is_empty()));
             let mut imported_groups: usize = 0;
             if want_import_groups && !skip_groups_on_rejected_nodes {
                 if let Some(ref groups_bundle) = preview.groups_bundle {
@@ -1769,7 +1885,7 @@ pub async fn apply_sync_import(
             }
 
             let all_relays_for_prefs = if want_sync_prefs
-                && (imported_nodes > 0 || imported_relays > 0)
+                && (imported_nodes > 0 || imported_relays > 0 || imported_groups > 0)
                 && preview.sync_prefs.is_some()
             {
                 Some(db.list_preaccel_relays(false)?)
@@ -1785,7 +1901,8 @@ pub async fn apply_sync_import(
             }
 
             let created_default_group_id = if imported_nodes > 0 || imported_groups > 0 {
-                let created_id = db.ensure_default_group_with_route_context_and_backfill_scope(
+                let created_id = ensure_primary_default_group_after_import(
+                    &db,
                     Some(&route_cfg),
                     &topology.chain_only_group_ids,
                     Some(&empty_backfill_scope),
@@ -1854,7 +1971,6 @@ pub async fn apply_sync_import(
     if let (Some(sync_prefs), Some(all_relays)) =
         (preview.sync_prefs.as_ref(), all_relays_for_prefs.as_ref())
     {
-        let _cfg_guard = state.config_transition_lock.lock().await;
         let mut next_cfg = catcloud_core::config::load_or_default(&state.paths)
             .unwrap_or_else(|_| (*state.snapshot_config()).clone());
         let prefs_summary =
@@ -1936,6 +2052,12 @@ pub async fn apply_sync_import(
         ),
     );
     emit_config_updated(&app, &latest_cfg);
+    if imported_nodes > 0 {
+        emit_nodes_updated(&app);
+    }
+    if resolved_sub_id.is_some() {
+        let _ = app.emit(crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED, ());
+    }
     if imported_groups > 0 || created_default_group {
         emit_groups_updated(&app);
     }
@@ -2383,6 +2505,75 @@ pub async fn allow_lan_sync_firewall(
             exe_path: None,
             detail: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{AppConfig, MultiGroup, MultiGroupMode};
+    use catcloud_core::storage::Storage;
+
+    #[test]
+    fn ensure_primary_default_group_creates_fallback_when_only_independent_group_exists() {
+        let db = Storage::open_in_memory().expect("open in-memory db");
+        db.upsert_subscription(&catcloud_core::models::SubscriptionRecord {
+            id: "sub-1".into(),
+            name: "Test Sub".into(),
+            ..Default::default()
+        })
+        .expect("upsert subscription");
+        db.upsert_node(&ProxyNode {
+            id: "n-bo".into(),
+            sub_id: "sub-1".into(),
+            name: "玻利维亚 01".into(),
+            region_code: "BO".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .expect("upsert node");
+        db.upsert_multi_group(&MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "玻利维亚独立组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-bo".into()],
+            active_node_id: Some("n-bo".into()),
+            independent_routing: true,
+            ..Default::default()
+        })
+        .expect("upsert independent group");
+
+        let cfg = AppConfig::default();
+        let empty_set = HashSet::new();
+        let created = ensure_primary_default_group_after_import(
+            &db,
+            Some(&cfg),
+            &empty_set,
+            Some(&empty_set),
+        )
+        .expect("ensure default group");
+        let created_id = created.expect("must create primary default group");
+        assert_ne!(created_id, "grp-bolivia");
+
+        let groups = db.list_multi_groups().expect("list groups");
+        assert_eq!(groups.len(), 2);
+        let default_grp = groups
+            .iter()
+            .find(|g| g.id == created_id)
+            .expect("default group present");
+        assert!(!default_grp.independent_routing);
+        assert_eq!(default_grp.name, "默认路线");
+        assert_eq!(default_grp.member_node_ids, vec!["n-bo".to_string()]);
+
+        // Running again when a non-independent primary group already exists is a no-op.
+        let second = ensure_primary_default_group_after_import(
+            &db,
+            Some(&cfg),
+            &empty_set,
+            Some(&empty_set),
+        )
+        .expect("second call");
+        assert!(second.is_none());
     }
 }
 

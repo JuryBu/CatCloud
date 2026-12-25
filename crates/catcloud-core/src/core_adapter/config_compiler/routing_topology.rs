@@ -3,7 +3,7 @@ use super::types::{
     CompiledDialerBinding, CompiledRoutingTopology, PREACCEL_FALLBACK_GROUP_NAME,
     PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
 };
-use crate::models::{MultiGroup, MultiGroupState, PreAccelRelay, ProxyNode};
+use crate::models::{MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProxyNode};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -169,7 +169,9 @@ pub(super) fn build_routing_topology(input: RoutingTopologyInput<'_>) -> Compile
             topology.select_group_ids.insert(group.id.clone());
         }
         let mut seen = HashSet::new();
-        let members = if group.state == MultiGroupState::CircuitOpen {
+        let members = if group.mode != MultiGroupMode::Manual
+            && group.state == MultiGroupState::CircuitOpen
+        {
             Vec::new()
         } else {
             member_names(final_group)

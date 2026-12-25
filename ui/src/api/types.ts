@@ -51,6 +51,7 @@ export interface DnsTlsDiagnostics {
 
 export type MultiGroupMode =
   | "sticky_best"
+  | "manual"
   | "conditional_pool"
   | "load_balance_consistent_hash"
   | "load_balance_round_robin";
@@ -318,6 +319,7 @@ export interface AccountGuardStatusDto {
   last_switched_from: string | null;
   last_switched_to: string | null;
   closed_connections: number;
+  l1_stale_hours?: number;
   targets: AccountGuardTargetStatusDto[];
   recent_events: AccountGuardEventDto[];
 }
@@ -1474,6 +1476,8 @@ export interface ChainAttributionSummaryDto {
   outcome: ChainAttributionOutcome;
   blame_allowed: boolean;
   node_id: string;
+  origin_group_id?: string | null;
+  origin_kind?: string | null;
   relay_group_id: string | null;
   from_relay_id: string | null;
   to_relay_id: string | null;
@@ -1496,6 +1500,7 @@ export interface ChainAttributionSummaryDto {
 }
 
 export interface ChainAttributionRecordDto {
+  attribution_id?: string | null;
   sampled_at: string;
   version: TopologyVersionDto | null;
   summary: ChainAttributionSummaryDto;
@@ -1507,7 +1512,9 @@ export interface PreAccelLiveRelaySampleDto {
   name: string;
   delay_ms: number | null;
   throughput_degraded: boolean;
+  throughput_collapsed?: boolean;
   e2e_blackhole: boolean;
+  probe_unknown?: boolean;
 }
 
 export interface PreAccelLiveHealthSnapshotDto {
@@ -1576,6 +1583,7 @@ export interface WatchdogStateSnapshotDto {
   updated_at: string;
   active_backoffs?: Array<Record<string, unknown>>;
   cooldown_nodes?: Array<Record<string, unknown>>;
+  group_selection_origins?: Record<string, unknown>;
   recent_events: WatchdogDecisionEventDto[];
 }
 
@@ -1583,4 +1591,8 @@ export interface WatchdogDiagnosticsSnapshotDto {
   watchdog_state: WatchdogStateSnapshotDto | null;
   chain_attributions: ChainAttributionRecordDto[];
   preaccel_live_health: PreAccelLiveHealthSnapshotDto | null;
+  primary_group_id?: string | null;
+  primary_latest_attribution?: ChainAttributionRecordDto | null;
+  primary_latest_decision?: WatchdogDecisionEventDto | null;
+  latest_attribution_by_group?: Record<string, ChainAttributionRecordDto>;
 }

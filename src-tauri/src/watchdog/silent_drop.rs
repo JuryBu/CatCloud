@@ -93,6 +93,14 @@ pub(super) const SILENT_DROP_STRIKE_WINDOW: Duration = Duration::from_secs(900);
 /// persistent mid-stream reset behavior and trigger active failover.
 pub(super) const SILENT_DROP_STRIKE_THRESHOLD: u32 = 2;
 
+/// Extended sliding window (75 minutes) for catching chronic periodic mid-stream resets spaced
+/// slightly beyond the 15-minute short window (e.g. every ~19m).
+pub(super) const SILENT_DROP_LONG_STRIKE_WINDOW: Duration = Duration::from_secs(75 * 60);
+
+/// Number of independent silent-drop waves within `SILENT_DROP_LONG_STRIKE_WINDOW` required to
+/// confirm chronic instability and trigger active failover.
+pub(super) const SILENT_DROP_LONG_STRIKE_THRESHOLD: u32 = 3;
+
 /// Descriptor of one failover-capable business multi-group monitored for silent drops.
 #[derive(Debug, Clone)]
 pub(super) struct MonitoredGroupTarget {
@@ -206,6 +214,9 @@ pub(super) struct SilentDropHit {
     pub new_conn_count: usize,
     pub correlated_new_conn_count: usize,
     pub strikes_in_window: u32,
+    /// Number of independent waves accumulated within the 75-minute long window
+    /// (`SILENT_DROP_LONG_STRIKE_WINDOW`) for this exact `(group_id, node_id, route_fingerprint)`.
+    pub long_window_strikes: u32,
     pub confirmed_for_failover: bool,
     /// Non-zero when the active chained node's bound chain-front `Inner` tunnels dropped
     /// concurrently with application flows (diagnostic metadata for logs).
@@ -269,6 +280,18 @@ impl SilentDropDetector {
             .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
     }
 
+    /// Clear baseline AND accumulated strikes strictly for `group_id` (e.g. after an external live
+    /// kernel selector reconciliation) without touching sibling groups.
+    pub(super) fn clear_group_state(&mut self, group_id: &str) {
+        self.group_baselines.remove(group_id);
+        self.strikes.retain(|(gid, _, _), _| gid != group_id);
+        self.last_wave_at.retain(|(gid, _, _), _| gid != group_id);
+        self.chain_front_strikes
+            .retain(|(gid, _, _), _| gid != group_id);
+        self.last_chain_front_wave_at
+            .retain(|(gid, _, _), _| gid != group_id);
+    }
+
     /// Clear accumulated strikes belonging to paths that traverse `GlobalPreAccel` (leaving bare
     /// direct groups AND independent `AffinityPreAccel` `pool:[...]` carriers intact) when
     /// `preaccel_guard` mitigates or observes a global domestic relay fault.
@@ -320,7 +343,7 @@ impl SilentDropDetector {
         };
         if let Some(deque) = map.get_mut(&key) {
             while let Some(&front) = deque.front() {
-                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                if now.saturating_duration_since(front) > SILENT_DROP_LONG_STRIKE_WINDOW {
                     deque.pop_front();
                 } else {
                     break;
@@ -532,14 +555,15 @@ impl SilentDropDetector {
         map
     }
 
-    fn count_established_dropped(
+    fn count_established_dropped_excluding(
         prev: &HashMap<String, TrackedTunnel>,
         curr: &HashMap<String, TrackedTunnel>,
+        excluded_ids: &HashSet<String>,
     ) -> (usize, usize) {
         let mut prev_est = 0usize;
         let mut dropped = 0usize;
         for (id, tunnel) in prev {
-            if tunnel.established {
+            if tunnel.established && !excluded_ids.contains(id.as_str()) {
                 prev_est += 1;
                 if !curr.contains_key(id) {
                     dropped += 1;
@@ -554,6 +578,7 @@ impl SilentDropDetector {
     /// Never mutates external state; caller decides whether to wake `preaccel_guard` or trigger
     /// active-node probing and failover through `route_guard`.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe_snapshot(
         &mut self,
         version: TopologyVersion,
@@ -562,6 +587,36 @@ impl SilentDropDetector {
         suppress_planned_close: bool,
         in_relay_failover_grace: bool,
         has_recent_direct_outage: bool,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> Vec<SilentDropVerdict> {
+        let no_targeted = crate::commands::ActiveTargetedManualCloses::default();
+        self.observe_snapshot_with_targeted_closes(
+            version,
+            targets,
+            conns,
+            suppress_planned_close,
+            in_relay_failover_grace,
+            has_recent_direct_outage,
+            &no_targeted,
+            now,
+            now_utc,
+        )
+    }
+
+    /// Targeted-close-aware variant of [`Self::observe_snapshot`]: discounts explicitly closed
+    /// connection IDs and resets ONLY explicitly targeted group baselines without globally blinding
+    /// sibling groups (especially the primary group).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_snapshot_with_targeted_closes(
+        &mut self,
+        version: TopologyVersion,
+        targets: &[MonitoredGroupTarget],
+        conns: &[ActiveConnection],
+        suppress_planned_close: bool,
+        in_relay_failover_grace: bool,
+        has_recent_direct_outage: bool,
+        targeted_closes: &crate::commands::ActiveTargetedManualCloses,
         now: Instant,
         now_utc: DateTime<Utc>,
     ) -> Vec<SilentDropVerdict> {
@@ -579,7 +634,7 @@ impl SilentDropDetector {
             .collect();
         self.strikes.retain(|(gid, nid, fp), deque| {
             while let Some(&front) = deque.front() {
-                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                if now.saturating_duration_since(front) > SILENT_DROP_LONG_STRIKE_WINDOW {
                     deque.pop_front();
                 } else {
                     break;
@@ -588,12 +643,12 @@ impl SilentDropDetector {
             !deque.is_empty() && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
         });
         self.last_wave_at.retain(|(gid, nid, fp), ts| {
-            now.saturating_duration_since(*ts) <= SILENT_DROP_STRIKE_WINDOW
+            now.saturating_duration_since(*ts) <= SILENT_DROP_LONG_STRIKE_WINDOW
                 && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
         });
         self.chain_front_strikes.retain(|(gid, nid, fp), deque| {
             while let Some(&front) = deque.front() {
-                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                if now.saturating_duration_since(front) > SILENT_DROP_LONG_STRIKE_WINDOW {
                     deque.pop_front();
                 } else {
                     break;
@@ -602,7 +657,7 @@ impl SilentDropDetector {
             !deque.is_empty() && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
         });
         self.last_chain_front_wave_at.retain(|(gid, nid, fp), ts| {
-            now.saturating_duration_since(*ts) <= SILENT_DROP_STRIKE_WINDOW
+            now.saturating_duration_since(*ts) <= SILENT_DROP_LONG_STRIKE_WINDOW
                 && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
         });
 
@@ -655,8 +710,11 @@ impl SilentDropDetector {
         // Compute current DIRECT snapshot before overwriting baselines.
         let curr_direct =
             Self::extract_direct_tunnels(conns, &self.direct_tunnels, now, now_utc);
-        let (prev_direct_est_len, dropped_direct_est) =
-            Self::count_established_dropped(&self.direct_tunnels, &curr_direct);
+        let (prev_direct_est_len, dropped_direct_est) = Self::count_established_dropped_excluding(
+            &self.direct_tunnels,
+            &curr_direct,
+            &targeted_closes.connection_ids,
+        );
         let direct_mass_dropped = prev_direct_est_len >= SILENT_DROP_DIRECT_GUARD_MIN_BASELINE
             && dropped_direct_est * 100 >= prev_direct_est_len * SILENT_DROP_MIN_DROP_RATIO_PCT;
 
@@ -665,10 +723,16 @@ impl SilentDropDetector {
             HashMap::with_capacity(targets.len());
 
         for target in targets {
-            let prev_entry = self.group_baselines.get(&target.group_id).filter(|b| {
-                b.active_node_id == target.active_node_id
-                    && b.route_fingerprint == target.route_fingerprint
-            });
+            let group_targeted_close =
+                targeted_closes.matches_group(&target.group_id, &target.group_proxy_name);
+            let prev_entry = (!group_targeted_close)
+                .then(|| {
+                    self.group_baselines.get(&target.group_id).filter(|b| {
+                        b.active_node_id == target.active_node_id
+                            && b.route_fingerprint == target.route_fingerprint
+                    })
+                })
+                .flatten();
             let current_map = Self::extract_group_conns(
                 conns,
                 target,
@@ -691,12 +755,14 @@ impl SilentDropDetector {
                 now_utc,
             );
 
-            if !first_sample && !direct_mass_dropped {
+            if !first_sample && !direct_mass_dropped && !group_targeted_close {
                 if let Some(prev) = prev_entry {
                     let prev_established: Vec<(&String, &TrackedConn)> = prev
                         .conns
                         .iter()
-                        .filter(|(_, c)| c.established)
+                        .filter(|(id, c)| {
+                            c.established && !targeted_closes.connection_ids.contains(id.as_str())
+                        })
                         .collect();
                     let prev_est_len = prev_established.len();
                     if prev_est_len >= SILENT_DROP_MIN_ESTABLISHED_BASELINE {
@@ -719,12 +785,24 @@ impl SilentDropDetector {
                             && new_conn_count >= SILENT_DROP_MIN_RECONNECT_NEW_CONNS
                         {
                             let mut procs: HashSet<&str> = HashSet::new();
+                            let mut dropped_proc_counts: HashMap<&str, usize> = HashMap::new();
+                            let mut prev_proc_counts: HashMap<&str, usize> = HashMap::new();
                             let mut hosts: HashSet<&str> = HashSet::new();
                             let mut no_proc_count = 0usize;
                             let mut no_proc_hosts: HashSet<&str> = HashSet::new();
+                            for (_, c) in &prev_established {
+                                if !c.process_key.is_empty() {
+                                    *prev_proc_counts
+                                        .entry(c.process_key.as_str())
+                                        .or_insert(0) += 1;
+                                }
+                            }
                             for c in &dropped {
                                 if !c.process_key.is_empty() {
                                     procs.insert(c.process_key.as_str());
+                                    *dropped_proc_counts
+                                        .entry(c.process_key.as_str())
+                                        .or_insert(0) += 1;
                                 } else {
                                     no_proc_count += 1;
                                     if !c.host_key.is_empty() {
@@ -735,12 +813,38 @@ impl SilentDropDetector {
                                     hosts.insert(c.host_key.as_str());
                                 }
                             }
+                            let (top_proc_key, dropped_top_proc) = dropped_proc_counts
+                                .iter()
+                                .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+                                .map(|(k, v)| (Some(*k), *v))
+                                .unwrap_or((None, 0));
+                            let prev_top_proc = top_proc_key
+                                .and_then(|k| prev_proc_counts.get(k).copied())
+                                .unwrap_or(0);
+                            let named_peer_drops: Vec<usize> = dropped_proc_counts
+                                .iter()
+                                .filter(|(k, _)| Some(**k) != top_proc_key)
+                                .map(|(_, v)| *v)
+                                .collect();
                             // Cross-app check: either >= 2 distinct named processes dropped, OR
-                            // >= 3 unnamed-process connections spanning >= 3 distinct remote hosts.
-                            let cross_app_confirmed = procs.len() >= SILENT_DROP_MIN_DISTINCT_PROCS
+                            // >= 3 unnamed-process connections spanning >= 3 distinct remote hosts,
+                            // PLUS dominance protection so a single process's keep-alive pool
+                            // churn (e.g. Chrome recycling 40 short-lived flows + 1 stray close in
+                            // another app) cannot forge a cross-app silent drop without robust
+                            // corroborating peer losses or near-total (>=95%) outage.
+                            let raw_cross_app = procs.len() >= SILENT_DROP_MIN_DISTINCT_PROCS
                                 || (no_proc_count >= SILENT_DROP_MIN_DISTINCT_HOSTS_NO_PROC
                                     && no_proc_hosts.len()
                                         >= SILENT_DROP_MIN_DISTINCT_HOSTS_NO_PROC);
+                            let cross_app_confirmed = raw_cross_app
+                                && passes_cross_app_dominance_guard(
+                                    prev_est_len,
+                                    dropped_count,
+                                    prev_top_proc,
+                                    dropped_top_proc,
+                                    &named_peer_drops,
+                                    procs.len(),
+                                );
 
                             // Strict reconnect correlation: match BEFORE counting so unrelated
                             // background bursts or a different known process touching the same
@@ -766,9 +870,10 @@ impl SilentDropDetector {
 
                             if cross_app_confirmed && has_reconnect_overlap {
                                 let (prev_preaccel_est, dropped_preaccel_est) =
-                                    Self::count_established_dropped(
+                                    Self::count_established_dropped_excluding(
                                         &prev.preaccel_inners,
                                         &curr_preaccel_inners,
+                                        &targeted_closes.connection_ids,
                                     );
                                 let relay_inner_mass_dropped = target.uses_domestic_preaccel
                                     && prev_preaccel_est >= SILENT_DROP_RELAY_INNER_MIN_BASELINE
@@ -787,9 +892,10 @@ impl SilentDropDetector {
                                                 || dropped_preaccel_est >= 1)));
 
                                 let (prev_front_est, dropped_front_est) =
-                                    Self::count_established_dropped(
+                                    Self::count_established_dropped_excluding(
                                         &prev.chain_front_inners,
                                         &curr_chain_front_inners,
+                                        &targeted_closes.connection_ids,
                                     );
                                 let chain_front_mass_dropped = !target
                                     .chain_front_inner_tokens
@@ -867,7 +973,7 @@ impl SilentDropDetector {
                                             self.chain_front_strikes.entry(key).or_default();
                                         while let Some(&front) = entry.front() {
                                             if now.saturating_duration_since(front)
-                                                > SILENT_DROP_STRIKE_WINDOW
+                                                > SILENT_DROP_LONG_STRIKE_WINDOW
                                             {
                                                 entry.pop_front();
                                             } else {
@@ -878,8 +984,18 @@ impl SilentDropDetector {
                                             entry.pop_front();
                                         }
                                         entry.push_back(now);
-                                        let cf_strikes = entry.len() as u32;
-                                        if cf_strikes >= SILENT_DROP_STRIKE_THRESHOLD {
+                                        let cf_strikes_15m = entry
+                                            .iter()
+                                            .filter(|&&ts| {
+                                                now.saturating_duration_since(ts)
+                                                    <= SILENT_DROP_STRIKE_WINDOW
+                                            })
+                                            .count()
+                                            as u32;
+                                        let cf_strikes_75m = entry.len() as u32;
+                                        if cf_strikes_15m >= SILENT_DROP_STRIKE_THRESHOLD
+                                            || cf_strikes_75m >= SILENT_DROP_LONG_STRIKE_THRESHOLD
+                                        {
                                             verdicts.push(
                                                 SilentDropVerdict::ActiveNodeSilentDrop(
                                                     SilentDropHit {
@@ -898,7 +1014,8 @@ impl SilentDropDetector {
                                                         distinct_hosts: hosts.len(),
                                                         new_conn_count,
                                                         correlated_new_conn_count,
-                                                        strikes_in_window: cf_strikes,
+                                                        strikes_in_window: cf_strikes_15m,
+                                                        long_window_strikes: cf_strikes_75m,
                                                         confirmed_for_failover: true,
                                                         chain_front_dropped_count: dropped_front_est,
                                                         chain_front_prev_established: prev_front_est,
@@ -934,7 +1051,7 @@ impl SilentDropDetector {
                                         let entry = self.strikes.entry(key).or_default();
                                         while let Some(&front) = entry.front() {
                                             if now.saturating_duration_since(front)
-                                                > SILENT_DROP_STRIKE_WINDOW
+                                                > SILENT_DROP_LONG_STRIKE_WINDOW
                                             {
                                                 entry.pop_front();
                                             } else {
@@ -945,9 +1062,19 @@ impl SilentDropDetector {
                                             entry.pop_front();
                                         }
                                         entry.push_back(now);
-                                        let strikes_in_window = entry.len() as u32;
+                                        let strikes_in_window = entry
+                                            .iter()
+                                            .filter(|&&ts| {
+                                                now.saturating_duration_since(ts)
+                                                    <= SILENT_DROP_STRIKE_WINDOW
+                                            })
+                                            .count()
+                                            as u32;
+                                        let long_window_strikes = entry.len() as u32;
                                         let confirmed_for_failover =
-                                            strikes_in_window >= SILENT_DROP_STRIKE_THRESHOLD;
+                                            strikes_in_window >= SILENT_DROP_STRIKE_THRESHOLD
+                                                || long_window_strikes
+                                                    >= SILENT_DROP_LONG_STRIKE_THRESHOLD;
                                         verdicts.push(SilentDropVerdict::ActiveNodeSilentDrop(
                                             SilentDropHit {
                                                 group_id: target.group_id.clone(),
@@ -963,6 +1090,7 @@ impl SilentDropDetector {
                                                 new_conn_count,
                                                 correlated_new_conn_count,
                                                 strikes_in_window,
+                                                long_window_strikes,
                                                 confirmed_for_failover,
                                                 chain_front_dropped_count: if chain_front_mass_dropped {
                                                     dropped_front_est
@@ -1005,6 +1133,48 @@ impl SilentDropDetector {
 
         verdicts
     }
+}
+
+/// Guard against single-process keep-alive tidal churn (such as a browser closing 40 idle pools
+/// while 1-2 unrelated apps close a single socket) impersonating a genuine cross-app silent drop:
+/// - When no single named process dominates (`<70%` of drops, `<70%` of baseline, and peers lost
+///   more than trivial 1-2 stray sockets), returns `true` immediately.
+/// - When one named process dominates, requires EITHER robust independent peer losses
+///   (`>=2` named peer processes losing `>=3` sockets each, OR `>=1` named peer losing `>=3`
+///   sockets with total named peer drops `>=20%` of total drops), OR a near-total multi-process
+///   collapse (`>=95%` of established sockets vanished across `>=2` named processes).
+pub(super) fn passes_cross_app_dominance_guard(
+    prev_est_len: usize,
+    dropped_count: usize,
+    prev_top_proc: usize,
+    dropped_top_proc: usize,
+    named_peer_drops: &[usize],
+    distinct_named_procs: usize,
+) -> bool {
+    if dropped_top_proc == 0 || dropped_count == 0 || prev_est_len == 0 {
+        return true;
+    }
+    let at_least_pct = |num: usize, den: usize, pct: u128| -> bool {
+        den != 0 && (num as u128) * 100 >= (den as u128) * pct
+    };
+    let rest_all = dropped_count.saturating_sub(dropped_top_proc);
+    let rest_named: usize = named_peer_drops.iter().sum();
+    let strong_peer_witnesses = named_peer_drops.iter().filter(|&&n| n >= 3).count();
+
+    let single_proc_concentrated = at_least_pct(dropped_top_proc, dropped_count, 70)
+        || (at_least_pct(prev_top_proc, prev_est_len, 70)
+            && at_least_pct(dropped_top_proc, dropped_count, 50))
+        || (rest_all <= 2 && (rest_all as u128) * 100 <= (dropped_count as u128) * 10);
+
+    if !single_proc_concentrated {
+        return true;
+    }
+    let robust_peers = strong_peer_witnesses >= 2
+        || (strong_peer_witnesses >= 1 && at_least_pct(rest_named, dropped_count, 20));
+    let near_total_multi_proc = distinct_named_procs >= SILENT_DROP_MIN_DISTINCT_PROCS
+        && at_least_pct(dropped_count, prev_est_len, 95);
+
+    robust_peers || near_total_multi_proc
 }
 
 #[cfg(test)]
@@ -2100,6 +2270,465 @@ mod tests {
             ));
             det_pre.clear_preaccel_strikes();
             assert!(det_pre.strikes.is_empty());
+        }
+    }
+
+    #[test]
+    fn browser_keepalive_tidal_churn_is_filtered_while_true_cross_app_and_total_outage_trigger() {
+        let ver = mk_version(1);
+        let target = MonitoredGroupTarget {
+            group_id: "grp-tw".into(),
+            group_proxy_name: "台湾多选组".into(),
+            active_node_id: "tw-07".into(),
+            active_node_proxy_name: "台湾 07".into(),
+            route_fingerprint: "sess:1:pa:global:ri:live:r1@sh:palb:0:cflb:0:cf:".into(),
+            uses_domestic_preaccel: true,
+            preaccel_is_multi_member: false,
+            chain_front_is_multi_member: false,
+            chain_front_has_switchable_group: false,
+            preaccel_identity_uncertain: false,
+            preaccel_inner_tokens: vec!["Ali-SH-443".into()],
+            chain_front_inner_tokens: vec![],
+        };
+        let utc0 = Utc::now();
+        let old0 = utc0 - chrono::Duration::seconds(45);
+        let t0 = Instant::now();
+
+        // 1. Reproduce 12-22 04:17 training machine tidal churn: 81 established sockets (60 chrome
+        //    + 21 other apps). Chrome recycles 40 keep-alive pools, 1 stray app closes 1 socket
+        //    (41/81 = 50.6%), plus paired preaccel inner drops and Chrome reconnects.
+        //    MUST be filtered (0 verdicts, 0 SuspectDomesticRelay, 0 strikes) across repeated waves!
+        let mut det = SilentDropDetector::new();
+        let mut snap0: Vec<ActiveConnection> = Vec::new();
+        for i in 0..60 {
+            snap0.push(mk_app_conn(
+                &format!("chr-{i}"),
+                "chrome.exe",
+                "www.google.com",
+                old0,
+                &["Ali-SH-443", "台湾 07", "台湾多选组"],
+            ));
+        }
+        for i in 0..10 {
+            snap0.push(mk_app_conn(
+                &format!("agy-{i}"),
+                "agy.exe",
+                "daily-cloudcode-pa.googleapis.com",
+                old0,
+                &["Ali-SH-443", "台湾 07", "台湾多选组"],
+            ));
+        }
+        for i in 0..11 {
+            snap0.push(mk_app_conn(
+                &format!("cdx-{i}"),
+                "codex.exe",
+                "api.openai.com",
+                old0,
+                &["Ali-SH-443", "台湾 07", "台湾多选组"],
+            ));
+        }
+        for i in 0..20 {
+            snap0.push(mk_inner_conn(
+                &format!("rel-{i}"),
+                &["Ali-SH-443", "🔄 预加速自动双活", "⚡ 国内预加速入口"],
+                old0,
+            ));
+        }
+        assert!(det
+            .observe_snapshot(ver, &[target.clone()], &snap0, false, false, false, t0, utc0)
+            .is_empty());
+
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        // Drop chrome 0..40 + codex 0 (1 stray socket) + 12 inner tunnels, keep agy/other codex alive.
+        let mut snap1: Vec<ActiveConnection> = snap0
+            .iter()
+            .filter(|c| {
+                !c.id.starts_with("chr-")
+                    || c.id[4..].parse::<usize>().unwrap_or(99) >= 40
+            })
+            .filter(|c| c.id != "cdx-0")
+            .filter(|c| {
+                !c.id.starts_with("rel-")
+                    || c.id[4..].parse::<usize>().unwrap_or(99) >= 12
+            })
+            .cloned()
+            .collect();
+        for i in 0..8 {
+            snap1.push(mk_app_conn(
+                &format!("chr-new-{i}"),
+                "chrome.exe",
+                "www.google.com",
+                utc1,
+                &["Ali-SH-443", "台湾 07", "台湾多选组"],
+            ));
+        }
+        let v1 = det.observe_snapshot(ver, &[target.clone()], &snap1, false, false, false, t1, utc1);
+        assert!(
+            v1.is_empty(),
+            "Chrome 40 + 1 stray app drop MUST be filtered as tidal churn, got {v1:?}"
+        );
+
+        // 2. True cross-app mass drop (Chrome 30 + agy 8 + codex 6 = 44/50) MUST still trigger!
+        assert!(passes_cross_app_dominance_guard(50, 44, 34, 30, &[8, 6], 3));
+        assert!(passes_cross_app_dominance_guard(100, 84, 72, 70, &[8, 6], 3));
+        // Upgrade anti-case: Chrome 38 + B 1 + C 1 = 40/70 MUST still be blocked!
+        assert!(!passes_cross_app_dominance_guard(70, 40, 50, 38, &[1, 1], 3));
+        // Near-total (>=95%) multi-process outage (59 + 1 / 60) MUST still trigger!
+        assert!(passes_cross_app_dominance_guard(60, 60, 59, 59, &[1], 2));
+
+        // 3. Per-group external reconciliation reset clears ONLY target group baseline/strikes
+        //    so same-second old-node closes never emit a spurious silent drop while sibling groups
+        //    stay untouched.
+        det.clear_group_state("grp-tw");
+        assert!(!det.group_baselines.contains_key("grp-tw"));
+    }
+
+    #[test]
+    fn targeted_manual_close_discounts_only_target_group_or_conn_without_blinding_primary() {
+        let mut det = SilentDropDetector::default();
+        let ver = TopologyVersion {
+            core_session_id: 2,
+            topology_gen: 1,
+            route_selection_gen: 1,
+        };
+        let primary = MonitoredGroupTarget {
+            group_id: "grp-main".into(),
+            group_proxy_name: "主力台湾".into(),
+            active_node_id: "n-tw".into(),
+            active_node_proxy_name: "TW-01".into(),
+            route_fingerprint: "direct".into(),
+            uses_domestic_preaccel: false,
+            preaccel_is_multi_member: false,
+            chain_front_is_multi_member: false,
+            chain_front_has_switchable_group: false,
+            preaccel_identity_uncertain: false,
+            preaccel_inner_tokens: Vec::new(),
+            chain_front_inner_tokens: Vec::new(),
+        };
+        let indep = MonitoredGroupTarget {
+            group_id: "grp-indep".into(),
+            group_proxy_name: "独立组A".into(),
+            active_node_id: "n-indep".into(),
+            active_node_proxy_name: "Indep-01".into(),
+            route_fingerprint: "direct".into(),
+            uses_domestic_preaccel: false,
+            preaccel_is_multi_member: false,
+            chain_front_is_multi_member: false,
+            chain_front_has_switchable_group: false,
+            preaccel_identity_uncertain: false,
+            preaccel_inner_tokens: Vec::new(),
+            chain_front_inner_tokens: Vec::new(),
+        };
+        let targets = vec![primary.clone(), indep.clone()];
+
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old0 = utc0 - chrono::Duration::seconds(30);
+
+        let mut snap0: Vec<ActiveConnection> = Vec::new();
+        for i in 0..4 {
+            snap0.push(mk_app_conn(
+                &format!("main-chr-{i}"),
+                "chrome.exe",
+                "www.example.invalid",
+                old0,
+                &["TW-01", "主力台湾"],
+            ));
+            snap0.push(mk_app_conn(
+                &format!("main-ide-{i}"),
+                "code.exe",
+                "api.example.invalid",
+                old0,
+                &["TW-01", "主力台湾"],
+            ));
+            snap0.push(mk_app_conn(
+                &format!("indep-chr-{i}"),
+                "chrome.exe",
+                "indep.example.invalid",
+                old0,
+                &["Indep-01", "独立组A"],
+            ));
+            snap0.push(mk_app_conn(
+                &format!("indep-ide-{i}"),
+                "code.exe",
+                "indep2.example.invalid",
+                old0,
+                &["Indep-01", "独立组A"],
+            ));
+        }
+        assert!(det
+            .observe_snapshot(ver, &targets, &snap0, false, false, false, t0, utc0)
+            .is_empty());
+
+        // Scenario 1: Independent group `独立组A` is manually closed (targeted group ticket),
+        // while the primary group suffers a real unplanned mass silent drop at the exact same time.
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let mut snap1: Vec<ActiveConnection> = Vec::new();
+        // Both groups drop all established flows and show reconnects, but ONLY `独立组A` is targeted.
+        for i in 0..3 {
+            snap1.push(mk_app_conn(
+                &format!("main-new-{i}"),
+                if i % 2 == 0 { "chrome.exe" } else { "code.exe" },
+                "www.example.invalid",
+                utc1,
+                &["TW-01", "主力台湾"],
+            ));
+            snap1.push(mk_app_conn(
+                &format!("indep-new-{i}"),
+                if i % 2 == 0 { "chrome.exe" } else { "code.exe" },
+                "indep.example.invalid",
+                utc1,
+                &["Indep-01", "独立组A"],
+            ));
+        }
+        let mut targeted_indep = crate::commands::ActiveTargetedManualCloses::default();
+        targeted_indep.group_proxy_names.insert("独立组A".into());
+
+        let v1 = det.observe_snapshot_with_targeted_closes(
+            ver,
+            &targets,
+            &snap1,
+            false,
+            false,
+            false,
+            &targeted_indep,
+            t1,
+            utc1,
+        );
+        assert!(
+            v1.iter().any(|v| matches!(
+                v,
+                SilentDropVerdict::ActiveNodeSilentDrop(hit) if hit.group_id == "grp-main"
+            )),
+            "targeted manual close of independent group MUST NOT blind primary group silent-drop detection, got {v1:?}"
+        );
+        assert!(
+            !v1.iter().any(|v| matches!(
+                v,
+                SilentDropVerdict::ActiveNodeSilentDrop(hit)
+                if hit.group_id == "grp-indep"
+            )),
+            "targeted independent group itself must be discounted without spurious drop verdict, got {v1:?}"
+        );
+
+        // Scenario 2: Single connection ID targeted close discounts ONLY that connection ID:
+        // closing 1 connection on primary does not trigger a false drop AND closing an unrelated
+        // single connection ID does not hide a real 6-connection drop on primary.
+        let mut det2 = SilentDropDetector::default();
+        let mut base2: Vec<ActiveConnection> = Vec::new();
+        for i in 0..3 {
+            base2.push(mk_app_conn(
+                &format!("p-a-{i}"),
+                "chrome.exe",
+                "a.example.invalid",
+                old0,
+                &["TW-01", "主力台湾"],
+            ));
+            base2.push(mk_app_conn(
+                &format!("p-b-{i}"),
+                "code.exe",
+                "b.example.invalid",
+                old0,
+                &["TW-01", "主力台湾"],
+            ));
+        }
+        base2.push(mk_app_conn(
+            "manual-single-1",
+            "curl.exe",
+            "c.example.invalid",
+            old0,
+            &["TW-01", "主力台湾"],
+        ));
+        assert!(det2
+            .observe_snapshot(ver, &[primary.clone()], &base2, false, false, false, t0, utc0)
+            .is_empty());
+
+        let mut drop_all_plus_manual = Vec::new();
+        for i in 0..3 {
+            drop_all_plus_manual.push(mk_app_conn(
+                &format!("p-reconn-{i}"),
+                if i % 2 == 0 { "chrome.exe" } else { "code.exe" },
+                "a.example.invalid",
+                utc1,
+                &["TW-01", "主力台湾"],
+            ));
+        }
+        let mut targeted_conn = crate::commands::ActiveTargetedManualCloses::default();
+        targeted_conn.connection_ids.insert("manual-single-1".into());
+        let v2 = det2.observe_snapshot_with_targeted_closes(
+            ver,
+            &[primary],
+            &drop_all_plus_manual,
+            false,
+            false,
+            false,
+            &targeted_conn,
+            t1,
+            utc1,
+        );
+        assert!(
+            v2.iter().any(|v| matches!(
+                v,
+                SilentDropVerdict::ActiveNodeSilentDrop(hit) if hit.group_id == "grp-main" && hit.prev_established == 6 && hit.dropped_count == 6
+            )),
+            "discounting 1 manually closed connection must still detect the remaining 6/6 real drops, got {v2:?}"
+        );
+    }
+
+    #[test]
+    fn long_window_75m_chronic_silent_drops_confirm_on_third_19m_spaced_wave_and_reset_cleanly() {
+        let ver = mk_version(1);
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+
+        let fire_wave = |det: &mut SilentDropDetector,
+                         targets: &[MonitoredGroupTarget],
+                         base_t: Instant,
+                         base_utc: DateTime<Utc>,
+                         tag: &str| {
+            let old_start = base_utc - chrono::Duration::seconds(30);
+            let s0 = mk_baseline_batch(&format!("{tag}-b"), old_start, 8, false);
+            assert!(det
+                .observe_snapshot(ver, targets, &s0, false, false, false, base_t, base_utc)
+                .is_empty());
+            let t_drop = base_t + Duration::from_secs(12);
+            let utc_drop = base_utc + chrono::Duration::seconds(12);
+            let s1 = mk_baseline_batch(&format!("{tag}-r"), utc_drop, 4, false);
+            det.observe_snapshot(ver, targets, &s1, false, false, false, t_drop, utc_drop)
+        };
+
+        // 1. Reproduce 19-minute periodic full-drop waves (0m -> 19m -> 38m):
+        //    - Wave 1 (0m): 15m=1, 75m=1 -> observe only.
+        //    - Wave 2 (+19m > 15m): 15m=1, 75m=2 -> still observe only (15m guard intact!).
+        //    - Wave 3 (+38m <= 75m): 15m=1, 75m=3 -> CONFIRMED via 75m long window!
+        {
+            let mut det = SilentDropDetector::new();
+            let targets = vec![mk_target(false)];
+
+            let v1 = fire_wave(&mut det, &targets, t0, utc0, "w1");
+            assert!(matches!(
+                v1.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 1,
+                    long_window_strikes: 1,
+                    confirmed_for_failover: false,
+                    ..
+                }))
+            ));
+
+            let t_w2 = t0 + Duration::from_secs(19 * 60);
+            let utc_w2 = utc0 + chrono::Duration::minutes(19);
+            let v2 = fire_wave(&mut det, &targets, t_w2, utc_w2, "w2");
+            assert!(
+                matches!(
+                    v2.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        long_window_strikes: 2,
+                        confirmed_for_failover: false,
+                        ..
+                    }))
+                ),
+                "2nd wave after 19m (>15m) must still hold at 2/3 long-window strikes, got {v2:?}"
+            );
+
+            let t_w3 = t0 + Duration::from_secs(38 * 60);
+            let utc_w3 = utc0 + chrono::Duration::minutes(38);
+            let v3 = fire_wave(&mut det, &targets, t_w3, utc_w3, "w3");
+            assert!(
+                matches!(
+                    v3.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        long_window_strikes: 3,
+                        confirmed_for_failover: true,
+                        ..
+                    }))
+                ),
+                "3rd wave within 75m must confirm failover via long window, got {v3:?}"
+            );
+
+            // `retain_latest_strike_for` retains only the single most recent strike so keeping the
+            // active node when no backup exists does NOT immediately confirm on the next wave 19m later.
+            det.retain_latest_strike_for(
+                &targets[0].group_id,
+                &targets[0].active_node_id,
+                &targets[0].route_fingerprint,
+                false,
+                t_w3 + Duration::from_secs(15),
+            );
+            let t_w4 = t_w3 + Duration::from_secs(19 * 60);
+            let utc_w4 = utc_w3 + chrono::Duration::minutes(19);
+            let v4 = fire_wave(&mut det, &targets, t_w4, utc_w4, "w4");
+            assert!(
+                matches!(
+                    v4.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        long_window_strikes: 2,
+                        confirmed_for_failover: false,
+                        ..
+                    }))
+                ),
+                "after retain_latest_strike_for, next 19m wave must count as 2/3 (not tight-loop confirm), got {v4:?}"
+            );
+        }
+
+        // 2. When wave 1 expires past 75 minutes before wave 3 arrives (0m -> 40m -> 78m),
+        //    wave 1 is pruned and wave 3 sees only 2 strikes in 75m -> still holds!
+        {
+            let mut det = SilentDropDetector::new();
+            let targets = vec![mk_target(false)];
+            let _ = fire_wave(&mut det, &targets, t0, utc0, "exp1");
+            let t_w2 = t0 + Duration::from_secs(40 * 60);
+            let utc_w2 = utc0 + chrono::Duration::minutes(40);
+            let _ = fire_wave(&mut det, &targets, t_w2, utc_w2, "exp2");
+            let t_w3 = t0 + Duration::from_secs(78 * 60);
+            let utc_w3 = utc0 + chrono::Duration::minutes(78);
+            let v3 = fire_wave(&mut det, &targets, t_w3, utc_w3, "exp3");
+            assert!(
+                matches!(
+                    v3.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        long_window_strikes: 2,
+                        confirmed_for_failover: false,
+                        ..
+                    }))
+                ),
+                "expired >75m wave 1 must be pruned so wave 3 only has 2/3 long-window strikes, got {v3:?}"
+            );
+        }
+
+        // 3. Route fingerprint change / explicit clear helpers wipe 75m history cleanly.
+        {
+            let mut det = SilentDropDetector::new();
+            let mut target_a = mk_target(false);
+            target_a.route_fingerprint = "fp-A".into();
+            let _ = fire_wave(&mut det, &[target_a.clone()], t0, utc0, "fp1");
+            let t_w2 = t0 + Duration::from_secs(19 * 60);
+            let utc_w2 = utc0 + chrono::Duration::minutes(19);
+            let _ = fire_wave(&mut det, &[target_a], t_w2, utc_w2, "fp2");
+
+            let mut target_b = mk_target(false);
+            target_b.route_fingerprint = "fp-B".into();
+            let t_w3 = t0 + Duration::from_secs(38 * 60);
+            let utc_w3 = utc0 + chrono::Duration::minutes(38);
+            let v3 = fire_wave(&mut det, &[target_b], t_w3, utc_w3, "fp3");
+            assert!(
+                matches!(
+                    v3.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        long_window_strikes: 1,
+                        confirmed_for_failover: false,
+                        ..
+                    }))
+                ),
+                "route fingerprint change must reset 75m strike history, got {v3:?}"
+            );
         }
     }
 }

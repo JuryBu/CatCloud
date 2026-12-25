@@ -152,6 +152,7 @@ const SIDEBAR_STATUS_COPY: Record<
   {
     error: string;
     warn: string;
+    directMode: string;
     proxyActive: string;
     standby: string;
     noRelayBadge: string;
@@ -162,6 +163,7 @@ const SIDEBAR_STATUS_COPY: Record<
   "zh-CN": {
     error: "核心异常",
     warn: "路线存在波动",
+    directMode: "直连模式",
     proxyActive: "代理运行中",
     standby: "待命状态",
     noRelayBadge: "待加线",
@@ -171,6 +173,7 @@ const SIDEBAR_STATUS_COPY: Record<
   en: {
     error: "Core Error",
     warn: "Route Fluctuating",
+    directMode: "Direct Mode",
     proxyActive: "Proxy Active",
     standby: "Standby",
     noRelayBadge: "No Relay",
@@ -180,6 +183,7 @@ const SIDEBAR_STATUS_COPY: Record<
   ja: {
     error: "コア異常",
     warn: "回線が不安定",
+    directMode: "直接接続モード",
     proxyActive: "プロキシ稼働中",
     standby: "待機中",
     noRelayBadge: "回線なし",
@@ -189,6 +193,7 @@ const SIDEBAR_STATUS_COPY: Record<
   ru: {
     error: "Ошибка ядра",
     warn: "Нестабильный маршрут",
+    directMode: "Режим напрямую",
     proxyActive: "Прокси активен",
     standby: "Ожидание",
     noRelayBadge: "Нет реле",
@@ -201,12 +206,23 @@ function resolveStatusLabel(
   status: string,
   preaccel: PreAccelSummary,
   hasEnabledRelay: boolean,
+  isDirectMode: boolean,
   uiLang: UiLanguage
 ): string {
   const copy = SIDEBAR_STATUS_COPY[uiLang];
   if (status === "error") return copy.error;
   if (status === "warn") return copy.warn;
+  if (isDirectMode) return copy.directMode;
   if (preaccel.proxyActive) {
+    if (
+      preaccel.enabled &&
+      hasEnabledRelay &&
+      (preaccel.verifyState === "probing" ||
+        preaccel.verifyState === "degraded" ||
+        preaccel.verifyState === "failed")
+    ) {
+      return preaccel.badgeText;
+    }
     if (preaccel.enabled && hasEnabledRelay && preaccel.tone === "green") {
       return preaccel.subBadgeText
         ? `${preaccel.badgeText} · ${preaccel.subBadgeText}`
@@ -316,6 +332,7 @@ export function Sidebar() {
     false,
     isBoolPref
   );
+  const isOverviewRoute = activeNav === "overview";
   const isMoreToolsRoute = activeNav === "rules" || activeNav === "logs";
   const [moreToolsTempReveal, setMoreToolsTempReveal] = useState<boolean>(
     () => isMoreToolsRoute
@@ -469,17 +486,23 @@ export function Sidebar() {
               ? "complete"
               : "thinking"
             : mascotState;
+  const isDirectProxyMode = runtimeRunning && runtimeProxyMode === "direct";
+  const preaccelVerifyDegradedOrFailed =
+    preaccelSummary.verifyState === "degraded" || preaccelSummary.verifyState === "failed";
+
   const brandMascotScale = effectiveBrandMascotState === "idle" ? 2 : 1;
   const brandMascotStatusText =
     effectiveBrandMascotState !== "idle"
       ? dict.mascot[effectiveBrandMascotState]
-      : preaccelSummary.proxyActive
-        ? preaccelWithRelay && preaccelSummary.tone === "green"
-          ? dict.mascot.preaccel
-          : dict.mascot.ok
-        : preaccelWithRelay && preaccelSummary.realWinDivertActive
-          ? dict.mascot.preaccel
-          : dict.mascot.idle;
+      : isDirectProxyMode
+        ? statusCopy.directMode
+        : preaccelSummary.proxyActive
+          ? preaccelWithRelay && preaccelSummary.tone === "green"
+            ? dict.mascot.preaccel
+            : dict.mascot.ok
+          : preaccelWithRelay && preaccelSummary.realWinDivertActive
+            ? dict.mascot.preaccel
+            : dict.mascot.idle;
   const brandMascotTitle = `${dict.common.appName} · ${brandMascotStatusText}`;
 
   const preaccelNavBadge = (() => {
@@ -489,6 +512,20 @@ export function Sidebar() {
     if (!hasEnabledRelay) {
       return {
         label: statusCopy.noRelayBadge,
+        cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
+      };
+    }
+    // Check explicit probing/degraded/failed verification states BEFORE falling back
+    // to normal active badges so proxyActive never shadows degraded/probing states (#17).
+    if (preaccelSummary.verifyState === "probing") {
+      return {
+        label: dict.nav.preaccelProbingBadge,
+        cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
+      };
+    }
+    if (preaccelVerifyDegradedOrFailed) {
+      return {
+        label: dict.nav.preaccelDegradedBadge,
         cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
       };
     }
@@ -505,12 +542,6 @@ export function Sidebar() {
       };
     }
     if (preaccelSummary.realWinDivertActive) {
-      if (preaccelSummary.verifyState === "probing") {
-        return {
-          label: dict.nav.preaccelProbingBadge,
-          cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
-        };
-      }
       if (preaccelSummary.verifyState === "verified") {
         return {
           label: dict.nav.preaccelVerifiedBadge,
@@ -534,18 +565,6 @@ export function Sidebar() {
     if (preaccelSummary.installState === "need_elevation") {
       return {
         label: statusCopy.needAdminBadge,
-        cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
-      };
-    }
-    if (preaccelSummary.verifyState === "probing") {
-      return {
-        label: dict.nav.preaccelProbingBadge,
-        cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
-      };
-    }
-    if (preaccelSummary.verifyState === "degraded") {
-      return {
-        label: dict.nav.preaccelDegradedBadge,
         cls: "bg-[var(--amber-soft)] text-[var(--amber)]",
       };
     }
@@ -580,24 +599,31 @@ export function Sidebar() {
       ? "var(--red)"
       : runtimeStatus === "warn"
         ? "var(--amber)"
-        : preaccelSummary.proxyActive && preaccelWithRelay && preaccelSummary.tone === "green"
-          ? "var(--accent)"
-          : preaccelWithRelay && preaccelSummary.realWinDivertActive
-            ? preaccelSummary.verifyState === "probing"
-              ? "var(--amber)"
-              : preaccelSummary.verifyState === "verified"
-                ? "var(--green)"
-                : "var(--accent)"
-            : preaccelSummary.proxyActive
-              ? "var(--green)"
-              : preaccelWithRelay
-                ? "var(--amber)"
-                : "var(--muted)";
+        : isDirectProxyMode
+          ? "var(--sky)"
+          : preaccelSummary.proxyActive &&
+              preaccelWithRelay &&
+              (preaccelSummary.verifyState === "probing" || preaccelVerifyDegradedOrFailed)
+            ? "var(--amber)"
+            : preaccelSummary.proxyActive && preaccelWithRelay && preaccelSummary.tone === "green"
+              ? "var(--accent)"
+              : preaccelWithRelay && preaccelSummary.realWinDivertActive
+                ? preaccelSummary.verifyState === "probing" || preaccelVerifyDegradedOrFailed
+                  ? "var(--amber)"
+                  : preaccelSummary.verifyState === "verified"
+                    ? "var(--green)"
+                    : "var(--accent)"
+                : preaccelSummary.proxyActive
+                  ? "var(--green)"
+                  : preaccelWithRelay
+                    ? "var(--amber)"
+                    : "var(--muted)";
 
   const statusLabel = resolveStatusLabel(
     runtimeStatus,
     preaccelSummary,
     hasEnabledRelay,
+    isDirectProxyMode,
     uiLang
   );
 
@@ -1156,7 +1182,7 @@ export function Sidebar() {
       </nav>
 
       {/* Bottom compact control console: hidden on overview page to avoid duplicating Hero controls & sparkline */}
-      {activeNav === "overview" ? (
+      {isOverviewRoute ? (
         <div className="mt-1.5 shrink-0 border-t border-[var(--line)] pt-1.5">
           <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)]/80 bg-[var(--card)]/75 px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
             <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -1182,7 +1208,7 @@ export function Sidebar() {
         </div>
       ) : (
         <div className="mt-1.5 shrink-0 space-y-1.5 border-t border-[var(--line)] pt-1.5">
-          <TrafficSparkline variant="mini" />
+          <TrafficSparkline variant="mini" paused={isOverviewRoute} />
 
           {/* System Proxy / Virtual Network Card Quick Capsules */}
           <div className="grid grid-cols-2 gap-1 min-[1160px]:gap-1.5">

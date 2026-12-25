@@ -4894,19 +4894,25 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                     let groups = db.list_multi_groups().ok()?;
                     Some((nodes, groups))
                 });
-                let entry_keys = if let Some((nodes, groups)) = db_snap {
+                let inhibited_dks = if let Some((nodes, groups)) = db_snap {
                     let (_, topology) = state.routing_snapshot();
-                    crate::commands::resolve_active_preaccel_entry_host_keys(
-                        &prev_cfg,
-                        &nodes,
-                        &groups,
-                        &topology,
-                    )
+                    let partitioned_entries =
+                        crate::commands::resolve_partitioned_preaccel_entry_host_keys(
+                            &prev_cfg, &nodes, &groups, &topology,
+                        );
+                    state
+                        .snapshot_partitioned_inhibited_relay_dial_keys(
+                            &partitioned_entries,
+                            now_failover,
+                        )
+                        .effective_for_primary_return()
                 } else {
-                    HashSet::new()
+                    let empty_entries = HashSet::new();
+                    state.snapshot_inhibited_relay_dial_keys_for_entries(
+                        &empty_entries,
+                        now_failover,
+                    )
                 };
-                let inhibited_dks = state
-                    .snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_failover);
                 enabled_relays
                     .iter()
                     .filter(|r| {
@@ -6384,53 +6390,21 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     let healthy_streaks =
         state.snapshot_preaccel_high_priority_healthy_streaks_for_relays(&enabled_relays, now_smooth);
     let pre_await_routing_version = state.routing_snapshot().0;
-    // Honor per-exit cross-cloud E2E and global (`"*"`) high-latency return inhibitions: never
-    // smooth-return onto a relay currently under exponential backoff for the active entry host
-    // or global relay-wide high-latency inhibition.
-    if state.has_any_active_preaccel_exit_relay_inhibit(now_smooth) {
-        let id_to_name_inhibit = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
-        let entry_keys = if let (Some(nodes), Some(groups)) =
-            (active_nodes_opt.as_ref(), active_groups_opt.as_ref())
-        {
-            let (snap_ver, topology) = state.routing_snapshot();
-            if snap_ver != pre_await_routing_version {
-                return None;
-            }
-            if !topology.bindings.is_empty() {
-                crate::commands::resolve_active_preaccel_entry_host_keys(
-                    &prev_cfg,
-                    nodes,
-                    groups,
-                    &topology,
-                )
-            } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
-                return None;
-            } else {
-                HashSet::new()
-            }
-        } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
-            // Fail closed if DB failed to list nodes/groups while active per-exit inhibitions exist.
-            return None;
-        } else {
-            HashSet::new()
-        };
-        let inhibited_dks =
-            state.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_smooth);
-        for r in &enabled_relays {
-            let dk = format!(
-                "{}@{}",
-                r.id,
-                crate::commands::preaccel_relay_endpoint_fingerprint(r)
-            );
-            if inhibited_dks.contains(&dk) {
-                let pname = id_to_name_inhibit
-                    .get(&r.id)
-                    .cloned()
-                    .unwrap_or_else(|| r.name.trim().to_string());
-                blackholed_relay_names.insert(pname);
-            }
-        }
-    }
+    // Honor primary-route per-exit cross-cloud E2E and confirmed relay-wide (`"*"`) return
+    // inhibitions without letting non-primary independent-group-only `(I, R)` inhibitions block
+    // the primary route from returning to a healthy higher-priority relay.
+    let Some(inhibited_for_primary) = collect_primary_inhibited_relay_names_for_smooth_return(
+        state,
+        &prev_cfg,
+        &enabled_relays,
+        active_nodes_opt.as_deref(),
+        active_groups_opt.as_deref(),
+        pre_await_routing_version,
+        now_smooth,
+    ) else {
+        return None;
+    };
+    blackholed_relay_names.extend(inhibited_for_primary);
 
     let explicit_active_id = prev_cfg
         .preaccel
@@ -7406,6 +7380,68 @@ pub async fn import_mmrelay_input(
     emit_config_updated(&app, &latest_cfg);
     emit_relays_updated(&app);
     Ok(persisted)
+}
+
+/// Resolve compiled relay names under active return inhibition for primary-route smooth return:
+/// applies ONLY confirmed relay-wide (`"*"`) inhibitions and per-exit inhibitions hitting the
+/// verified primary route's physical entries, keeping non-primary independent-group `(I, R)`
+/// inhibitions strictly isolated. Returns `None` to fail closed if topology shifted or DB/topology
+/// is transiently unreadable while active per-exit inhibitions exist.
+fn collect_primary_inhibited_relay_names_for_smooth_return(
+    state: &AppState,
+    prev_cfg: &AppConfig,
+    enabled_relays: &[PreAccelRelay],
+    active_nodes_opt: Option<&[catcloud_core::models::ProxyNode]>,
+    active_groups_opt: Option<&[catcloud_core::models::MultiGroup]>,
+    pre_await_routing_version: crate::commands::TopologyVersion,
+    now_smooth: std::time::Instant,
+) -> Option<HashSet<String>> {
+    if !state.has_any_active_preaccel_exit_relay_inhibit(now_smooth) {
+        return Some(HashSet::new());
+    }
+    let id_to_name_inhibit = build_compiled_preaccel_relay_id_to_name(enabled_relays);
+    let inhibited_dks = if let (Some(nodes), Some(groups)) = (active_nodes_opt, active_groups_opt) {
+        let (snap_ver, topology) = state.routing_snapshot();
+        if snap_ver != pre_await_routing_version {
+            return None;
+        }
+        if !topology.bindings.is_empty() {
+            let partitioned_entries =
+                crate::commands::resolve_partitioned_preaccel_entry_host_keys(
+                    prev_cfg, nodes, groups, &topology,
+                );
+            state
+                .snapshot_partitioned_inhibited_relay_dial_keys(&partitioned_entries, now_smooth)
+                .effective_for_primary_return()
+        } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
+            return None;
+        } else {
+            let empty = HashSet::new();
+            state.snapshot_inhibited_relay_dial_keys_for_entries(&empty, now_smooth)
+        }
+    } else if state.has_any_active_per_exit_preaccel_relay_inhibit(now_smooth) {
+        // Fail closed if DB failed to list nodes/groups while active per-exit inhibitions exist.
+        return None;
+    } else {
+        let empty = HashSet::new();
+        state.snapshot_inhibited_relay_dial_keys_for_entries(&empty, now_smooth)
+    };
+    let mut blocked = HashSet::new();
+    for r in enabled_relays {
+        let dk = format!(
+            "{}@{}",
+            r.id,
+            crate::commands::preaccel_relay_endpoint_fingerprint(r)
+        );
+        if inhibited_dks.contains(&dk) {
+            let pname = id_to_name_inhibit
+                .get(&r.id)
+                .cloned()
+                .unwrap_or_else(|| r.name.trim().to_string());
+            blocked.insert(pname);
+        }
+    }
+    Some(blocked)
 }
 
 #[cfg(test)]
@@ -9313,6 +9349,158 @@ mod zombie_drain_tests {
             Some("r-b"),
             "rolling back drifted B->A->B smooth-return write restores retryable config"
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn smooth_return_inhibit_blacklist_isolates_independent_per_exit_from_primary_route() {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::{MultiGroup, ProxyNode, RouteTargetMode};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-p104-smooth-inhibit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), true).unwrap();
+        let storage = catcloud_core::storage::Storage::open_in_memory().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-main".into());
+        let state = crate::commands::AppState::new(
+            paths,
+            cfg.clone(),
+            storage,
+            Arc::new(catcloud_core::process_guard::JobGuard::new().unwrap()),
+        );
+
+        let n_main = ProxyNode {
+            id: "n-main".into(),
+            sub_id: "sub-1".into(),
+            name: "Main-TW".into(),
+            server: "198.51.100.11".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_indep = ProxyNode {
+            id: "n-indep".into(),
+            sub_id: "sub-1".into(),
+            name: "Indep-JP".into(),
+            server: "198.51.100.22".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut g_main = MultiGroup::default();
+        g_main.id = "grp-main".into();
+        g_main.name = "主力组".into();
+        g_main.member_node_ids = vec!["n-main".into()];
+        g_main.active_node_id = Some("n-main".into());
+
+        let mut g_indep = MultiGroup::default();
+        g_indep.id = "grp-indep".into();
+        g_indep.name = "规则独立组".into();
+        g_indep.independent_routing = true;
+        g_indep.match_rules = vec!["DOMAIN-SUFFIX,app.example.invalid".into()];
+        g_indep.member_node_ids = vec!["n-indep".into()];
+        g_indep.active_node_id = Some("n-indep".into());
+
+        let nodes = vec![n_main, n_indep];
+        let groups = vec![g_main, g_indep];
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.group_names.insert("grp-main".into(), "主力组".into());
+        topo.group_names
+            .insert("grp-indep".into(), "规则独立组".into());
+        topo.select_group_ids.insert("grp-main".into());
+        topo.select_group_ids.insert("grp-indep".into());
+        topo.group_members
+            .insert("grp-main".into(), vec!["n-main".into()]);
+        topo.group_members
+            .insert("grp-indep".into(), vec!["n-indep".into()]);
+        topo.bindings
+            .insert("n-main".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-indep".into(), CompiledDialerBinding::GlobalPreAccel);
+        state.publish_test_topology(topo);
+        let ver = state.routing_snapshot().0;
+
+        let relay_a = PreAccelRelay {
+            id: "r-a".into(),
+            name: "Relay-A".into(),
+            server: "192.0.2.1".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let relay_b = PreAccelRelay {
+            id: "r-b".into(),
+            name: "Relay-B".into(),
+            server: "192.0.2.2".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let relays = vec![relay_a.clone(), relay_b.clone()];
+        let id_to_name = build_compiled_preaccel_relay_id_to_name(&relays);
+        let name_a = id_to_name.get("r-a").unwrap().clone();
+        let name_b = id_to_name.get("r-b").unwrap().clone();
+        let dk_a = format!(
+            "r-a@{}",
+            crate::commands::preaccel_relay_endpoint_fingerprint(&relay_a)
+        );
+        let dk_b = format!(
+            "r-b@{}",
+            crate::commands::preaccel_relay_endpoint_fingerprint(&relay_b)
+        );
+        let t0 = std::time::Instant::now();
+
+        // Independent-only per-exit inhibition on Relay-A + relay-wide inhibition on Relay-B.
+        let _ = state.record_preaccel_exit_relay_inhibit("198.51.100.22:443", &dk_a, t0);
+        let _ = state.record_preaccel_exit_relay_inhibit(
+            crate::commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            &dk_b,
+            t0,
+        );
+        let blocked = collect_primary_inhibited_relay_names_for_smooth_return(
+            &state,
+            &cfg,
+            &relays,
+            Some(&nodes),
+            Some(&groups),
+            ver,
+            t0 + Duration::from_secs(5),
+        )
+        .expect("resolved");
+        assert!(
+            !blocked.contains(&name_a),
+            "independent-group-only (I, R) inhibit must NOT blacklist Relay-A for primary smooth return: {blocked:?}"
+        );
+        assert!(
+            blocked.contains(&name_b),
+            "relay-wide (*) inhibit must blacklist Relay-B for primary smooth return"
+        );
+
+        // Primary-entry inhibition on Relay-A MUST blacklist Relay-A.
+        let _ = state.record_preaccel_exit_relay_inhibit("198.51.100.11:443", &dk_a, t0);
+        let blocked_primary = collect_primary_inhibited_relay_names_for_smooth_return(
+            &state,
+            &cfg,
+            &relays,
+            Some(&nodes),
+            Some(&groups),
+            ver,
+            t0 + Duration::from_secs(5),
+        )
+        .expect("resolved");
+        assert!(blocked_primary.contains(&name_a));
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

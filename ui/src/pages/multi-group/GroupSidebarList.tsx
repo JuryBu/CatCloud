@@ -14,9 +14,10 @@ import {
   FORMULA_MAX_PERF,
   FORMULA_WSF_CLEAN,
 } from "../../utils/formulaEvaluator";
+import { buildFrontGroupReferenceIndex, isPureChainRelayGroup } from "../../utils/groupRole";
+import { formatNodeDisplayName } from "../../utils/regions";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
-import { getEffectiveChainDialerTarget } from "../../utils/subscriptionAvailability";
-import { GROUP_MODES } from "./GroupConfigDrawer";
+import { getGroupModeMeta } from "./GroupConfigDrawer";
 import { handleCardKeyDown } from "./GroupNodeCard";
 
 type UiDict = ReturnType<typeof useUiDict>;
@@ -92,6 +93,7 @@ export const CREATE_TEMPLATES: readonly CreateTemplateMeta[] = [
     desc: "稳选最优防频繁换地区，切线断旧连接",
     mode: "sticky_best",
     switchMode: "force_close_old",
+    independentRouting: true,
     formula: FORMULA_COST_EFFECTIVE,
     matchRules: [
       "DOMAIN-SUFFIX,chatgpt.com",
@@ -180,28 +182,12 @@ export function GroupSidebarList({
   const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
   const deleteConfirmTimerRef = useRef<number | null>(null);
 
-  const groupById = useMemo(() => {
-    const map = new Map<string, MultiGroup>();
-    for (const g of groups) map.set(g.id, g);
-    return map;
-  }, [groups]);
+  const allNodes = useMemo(() => Array.from(nodeById.values()), [nodeById]);
 
-  const dependentLandingsByGroupId = useMemo(() => {
-    const map = new Map<string, ProxyNode[]>();
-    for (const n of nodeById.values()) {
-      if (!n.enabled) continue;
-      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
-      if (target?.kind !== "group") continue;
-      const gid = target.group_id;
-      const list = map.get(gid);
-      if (list) {
-        list.push(n);
-      } else {
-        map.set(gid, [n]);
-      }
-    }
-    return map;
-  }, [nodeById, groupById]);
+  const frontRefIndex = useMemo(
+    () => buildFrontGroupReferenceIndex(allNodes, groups),
+    [allNodes, groups]
+  );
 
   useEffect(() => {
     if (!multiGroupCreateHint) return;
@@ -262,7 +248,10 @@ export function GroupSidebarList({
       onGroupCreated(saved);
       setNewGroupName("");
       setShowCreateForm(false);
-      appActions.showToast(`已新建「${saved.name}」，点击中间节点卡片即可加入`, "ok");
+      appActions.showToast(
+        `已新建「${formatGroupDisplayName(saved.name)}」，点击中间节点卡片即可加入`,
+        "ok"
+      );
     } catch (err) {
       appActions.showToast(`新建失败：${formatErrorMessage(err)}`, "warn");
     } finally {
@@ -279,7 +268,7 @@ export function GroupSidebarList({
     deleteConfirmTimerRef.current = window.setTimeout(() => {
       setConfirmDeleteId(null);
       deleteConfirmTimerRef.current = null;
-    }, 4000);
+    }, 6000);
   };
 
   const handleConfirmDeleteGroup = async (group: MultiGroup) => {
@@ -408,10 +397,13 @@ export function GroupSidebarList({
               <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--green)]" />
               <span>
                 当前首页正在使用单节点（
-                <span className="font-semibold text-[var(--text)]">
-                  {runtimeActiveNodeName || "单节点"}
+                <span
+                  title={runtimeActiveNodeName ?? undefined}
+                  className="font-semibold text-[var(--text)]"
+                >
+                  {formatNodeDisplayName(runtimeActiveNodeName) || "单节点"}
                 </span>
-                ），点下方组的「使用此组」可切回智能多选组
+                ），已开启独立分流的分组仍照常生效；点下方组的「使用此组」可切回智能多选组
               </span>
             </div>
             <button
@@ -431,19 +423,44 @@ export function GroupSidebarList({
             const isSystemActive = isGroupMode && runtimeActiveGroupId === g.id;
             const isIndependentEnabled = Boolean(g.independent_routing);
             const activeNode = g.active_node_id ? nodeById.get(g.active_node_id) : null;
-            const modeMeta = GROUP_MODES.find((m) => m.id === g.mode) ?? GROUP_MODES[0];
+            const modeMeta = getGroupModeMeta(g.mode, dict);
             const isDirty = Boolean(dirtyGroupIds[g.id]);
             const isConfirmingDel = confirmDeleteId === g.id;
             const displayName = formatGroupDisplayName(g.name);
-            const dependentLandings = dependentLandingsByGroupId.get(g.id) ?? [];
-            const isFallbackPoolTarget = groups.some((other) => other.fallback_pool_id === g.id);
+            const configuredLandings = frontRefIndex.configuredLandingsByGroupId.get(g.id) ?? [];
+            const enabledLandings = frontRefIndex.enabledLandingsByGroupId.get(g.id) ?? [];
+            const fallbackReferrers = groups.filter(
+              (other) => other.id !== g.id && other.fallback_pool_id === g.id
+            );
             const hasBusinessMatchRules = g.match_rules.some((r) => r.trim().length > 0);
-            const isChainOnlyRelayGroup =
-              dependentLandings.length > 0 &&
-              !isSystemActive &&
-              !g.independent_routing &&
-              !isFallbackPoolTarget &&
-              !hasBusinessMatchRules;
+            const isChainOnlyRelayGroup = isPureChainRelayGroup(
+              g,
+              groups,
+              allNodes,
+              isGroupMode ? runtimeActiveGroupId : null,
+              frontRefIndex.configuredIds
+            );
+            const deleteImpactParts: string[] = [];
+            if (isSystemActive) {
+              deleteImpactParts.push("当前主路由组（删后将自动回退）");
+            }
+            if (isIndependentEnabled && hasBusinessMatchRules) {
+              deleteImpactParts.push(`含 ${g.match_rules.length} 条独立分流规则`);
+            }
+            if (fallbackReferrers.length > 0) {
+              deleteImpactParts.push(`被 ${fallbackReferrers.length} 组引用为备用`);
+            }
+            if (configuredLandings.length > 0) {
+              deleteImpactParts.push(
+                enabledLandings.length === configuredLandings.length
+                  ? `将清除 ${configuredLandings.length} 个落地前置`
+                  : `将清除 ${configuredLandings.length} 个已配置落地前置（其中 ${enabledLandings.length} 个启用）`
+              );
+            }
+            const deleteImpactText =
+              deleteImpactParts.length > 0
+                ? `${deleteImpactParts.join("；")}，确认删除？`
+                : "确认删除？";
 
             return (
               <div
@@ -499,15 +516,16 @@ export function GroupSidebarList({
 
                 {isConfirmingDel ? (
                   <div
-                    className="mt-2 flex items-center justify-between gap-1.5 rounded-lg border border-[var(--red)]/40 bg-[var(--red-soft)] px-2 py-1"
+                    className="mt-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--red)]/40 bg-[var(--red-soft)] px-2 py-1.5"
                     onClick={(ev) => ev.stopPropagation()}
                   >
-                    <span className="text-[10px] font-medium text-[var(--red)]">
-                      {dependentLandings.length > 0
-                        ? `删并清 ${dependentLandings.length} 落地？`
-                        : "确认删除？"}
+                    <span
+                      title={deleteImpactText}
+                      className="min-w-0 flex-1 break-words text-[10px] font-medium leading-snug text-[var(--red)]"
+                    >
+                      {deleteImpactText}
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
                         disabled={deletingGroupId === g.id}
@@ -532,22 +550,35 @@ export function GroupSidebarList({
                         {g.member_node_ids.filter((id) => nodeById.has(id)).length} 个节点
                       </span>
                       <div className="flex flex-wrap items-center gap-1">
-                        {dependentLandings.length > 0 && (
+                        {configuredLandings.length > 0 && (
                           <span
                             data-testid="group-chain-relay-badge"
-                            title={`链式前置池，被以下 ${dependentLandings.length} 个落地节点引用：${dependentLandings.map((n) => n.name).join("、")}`}
+                            title={
+                              enabledLandings.length > 0
+                                ? `链式前置池，已配置 ${configuredLandings.length} 个落地（当前启用 ${enabledLandings.length} 个）：${configuredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}`
+                                : `链式前置池，已配置 ${configuredLandings.length} 个停用落地：${configuredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}`
+                            }
                             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]"
                           >
                             <Link2 className="h-2.5 w-2.5 shrink-0" />
-                            <span>前置池 · {dependentLandings.length} 落地</span>
+                            <span>
+                              {enabledLandings.length > 0
+                                ? `前置池 · ${enabledLandings.length} 落地`
+                                : `前置池 · ${configuredLandings.length} 停用落地`}
+                            </span>
                           </span>
                         )}
                         {isIndependentEnabled && (
                           <span
+                            data-testid="group-indep-status-badge"
                             title={
-                              g.match_rules.length > 0
-                                ? `已开启独立分流：即使首页在用其它组，命中本组 ${g.match_rules.length} 条分流规则的流量也会单独走此组`
-                                : "已开启独立分流开关（在右侧第 5 节添加至少一条规则后将单独接管对应流量）"
+                              !isGroupMode
+                                ? g.match_rules.length > 0
+                                  ? `独立分流生效中：命中本组 ${g.match_rules.length} 条规则走本组，其余默认流量走当前单节点`
+                                  : "独立分流已开启（单节点模式下照常生效；自定义独立入口/专属监听端口可保持为空，也可在右侧第 5 节按需添加规则）"
+                                : g.match_rules.length > 0
+                                  ? `已开启独立分流：即使首页在用其它组，命中本组 ${g.match_rules.length} 条分流规则的流量也会单独走此组`
+                                  : "已开启独立分流（当前无内置匹配规则；自定义独立入口/专属监听端口可保持为空，也可在右侧第 5 节按需添加规则）"
                             }
                             className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
                               g.match_rules.length > 0
@@ -571,9 +602,12 @@ export function GroupSidebarList({
                       </div>
                     </div>
                     <div className="mt-1.5 flex items-center justify-between gap-1.5">
-                      <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--muted)]">
+                      <span
+                        title={activeNode?.name}
+                        className="min-w-0 flex-1 truncate text-[11px] text-[var(--muted)]"
+                      >
                         {activeNode
-                          ? `${isSystemActive ? "正在用" : "组内选定"}：${activeNode.name}`
+                          ? `${isSystemActive ? "正在用" : "组内选定"}：${formatNodeDisplayName(activeNode.name)}`
                           : "尚未选定节点"}
                       </span>
                       {isSystemActive ? (
@@ -583,10 +617,30 @@ export function GroupSidebarList({
                       ) : isChainOnlyRelayGroup ? (
                         <span
                           data-testid="group-chain-only-tag"
-                          title={`此组专供 ${dependentLandings.length} 个链式落地节点作为前置接力，不可设为主路由；点击本组可原地切换前置节点`}
+                          title={`此组已配置为 ${configuredLandings.length} 个链式落地节点的前置接力（当前启用 ${enabledLandings.length} 个），不可设为主路由；点击本组可原地切换前置节点`}
                           className="shrink-0 whitespace-nowrap rounded-md border border-[var(--line-strong)] bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
                         >
                           仅作链式前置
+                        </span>
+                      ) : isIndependentEnabled ? (
+                        <span
+                          data-testid="group-indep-action-tag"
+                          title={
+                            !isGroupMode
+                              ? hasBusinessMatchRules
+                                ? "独立分流生效中：命中本组规则走本组，其余默认流量走当前单节点；如需将全机默认兜底也切到此组，可点顶部次级入口确认切换"
+                                : "独立分流已开启（单节点模式下照常生效；自定义独立入口组无需内置规则，也可在右侧按需添加规则或点顶部入口设为全局主兜底）"
+                              : hasBusinessMatchRules
+                                ? "已开启独立分流，命中本组规则的流量会自动走此组，无需切为全局主兜底"
+                                : "已开启独立分流（当前无内置匹配规则；自定义独立入口组无需内置规则，也可在右侧按需添加规则或点顶部入口设为全局主兜底）"
+                          }
+                          className={`shrink-0 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                            hasBusinessMatchRules
+                              ? "border-[var(--amber)]/45 bg-[var(--amber-soft)]/70 text-[var(--amber)]"
+                              : "border-dashed border-[var(--amber)]/45 bg-[var(--amber-soft)]/35 text-[var(--amber)]"
+                          }`}
+                        >
+                          {hasBusinessMatchRules ? "独立分流中" : "独立 · 无内置规则"}
                         </span>
                       ) : (
                         <button

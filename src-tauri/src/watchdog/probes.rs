@@ -46,14 +46,24 @@ async fn probe_compiled_proxy_delay_url(
     }
 }
 
-pub(super) async fn probe_compiled_proxy_dual_health(
+/// Detailed dual-origin 204 probe receipt retaining per-origin raw delays so chronic-degradation
+/// logic can verify that BOTH independent origins are slow (or both fast on a standby) instead of
+/// being fooled by single-origin skew in the integer average.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DualProbeReceipt {
+    pub health: DualProbeHealth,
+    pub primary_ms: Option<u64>,
+    pub secondary_ms: Option<u64>,
+}
+
+pub(super) async fn probe_compiled_proxy_dual_health_detailed(
     http_client: &reqwest::Client,
     ctrl_host: &str,
     port: u16,
     secret: &str,
     compiled_proxy: &str,
     timeout_ms: u64,
-) -> DualProbeHealth {
+) -> DualProbeReceipt {
     let (primary_ms, secondary_ms) = tokio::join!(
         probe_compiled_proxy_delay_url(
             http_client,
@@ -74,7 +84,71 @@ pub(super) async fn probe_compiled_proxy_dual_health(
             timeout_ms,
         ),
     );
-    classify_dual_probe_health(primary_ms, secondary_ms)
+    DualProbeReceipt {
+        health: classify_dual_probe_health(primary_ms, secondary_ms),
+        primary_ms,
+        secondary_ms,
+    }
+}
+
+pub(super) async fn probe_compiled_proxy_dual_health(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    compiled_proxy: &str,
+    timeout_ms: u64,
+) -> DualProbeHealth {
+    probe_compiled_proxy_dual_health_detailed(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        compiled_proxy,
+        timeout_ms,
+    )
+    .await
+    .health
+}
+
+/// Retry-before-penalize dual 204 health check returning both the aggregate `DualProbeHealth` and
+/// per-origin raw timings from the decisive pass.
+pub(super) async fn probe_compiled_proxy_dual_health_with_retry_detailed(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    compiled_proxy: &str,
+    timeout_ms: u64,
+    shutting_down: &std::sync::atomic::AtomicBool,
+) -> DualProbeReceipt {
+    let first = probe_compiled_proxy_dual_health_detailed(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        compiled_proxy,
+        timeout_ms,
+    )
+    .await;
+    if matches!(first.health, DualProbeHealth::FullHealthy(_))
+        || shutting_down.load(Ordering::SeqCst)
+    {
+        return first;
+    }
+    tokio::time::sleep(Duration::from_millis(WATCHDOG_RETRY_DELAY_MS)).await;
+    if shutting_down.load(Ordering::SeqCst) {
+        return first;
+    }
+    probe_compiled_proxy_dual_health_detailed(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        compiled_proxy,
+        timeout_ms,
+    )
+    .await
 }
 
 /// Retry-before-penalize dual 204 health check:
@@ -90,31 +164,17 @@ pub(super) async fn probe_compiled_proxy_dual_health_with_retry(
     timeout_ms: u64,
     shutting_down: &std::sync::atomic::AtomicBool,
 ) -> DualProbeHealth {
-    let first = probe_compiled_proxy_dual_health(
+    probe_compiled_proxy_dual_health_with_retry_detailed(
         http_client,
         ctrl_host,
         port,
         secret,
         compiled_proxy,
         timeout_ms,
-    )
-    .await;
-    if matches!(first, DualProbeHealth::FullHealthy(_)) || shutting_down.load(Ordering::SeqCst) {
-        return first;
-    }
-    tokio::time::sleep(Duration::from_millis(WATCHDOG_RETRY_DELAY_MS)).await;
-    if shutting_down.load(Ordering::SeqCst) {
-        return first;
-    }
-    probe_compiled_proxy_dual_health(
-        http_client,
-        ctrl_host,
-        port,
-        secret,
-        compiled_proxy,
-        timeout_ms,
+        shutting_down,
     )
     .await
+    .health
 }
 
 /// Probe a small batch of member nodes with bounded concurrency (<= 2) and retry-before-penalize,
@@ -225,35 +285,33 @@ pub(super) async fn maybe_refresh_stale_unhealthy_active_nodes_during_high_throu
                     .or_else(|| nodes.iter().find(|n| n.enabled));
                 if let Some(node) = active {
                     let compiled = st.resolve_compiled_proxy_name(&node.id, &node.name);
+                    index_by_node.insert(node.id.clone(), out.len());
                     out.push((node.id.clone(), compiled, Vec::new()));
                 }
+            }
+            let groups = db.list_multi_groups().unwrap_or_default();
+            let primary_gid = if cfg.route_mode == RouteTargetMode::Group {
+                commands::resolve_verified_primary_group_id(cfg, &groups, &[], Some(&topology))
             } else {
-                let groups = db.list_multi_groups().unwrap_or_default();
-                let primary_gid = cfg
-                    .active_group_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
-                    .or_else(|| groups.first().map(|g| g.id.clone()));
-                for g in &groups {
-                    let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
-                    if !(is_primary || g.independent_routing || super::route_guard::pure_front(&topology, g)) {
-                        continue;
-                    }
-                    if let Some(active_node) =
-                        commands::resolve_valid_group_active_node_summary(g, &nodes)
-                    {
-                        if let Some(&idx) = index_by_node.get(&active_node.id) {
-                            if !out[idx].2.contains(&g.id) {
-                                out[idx].2.push(g.id.clone());
-                            }
-                        } else {
-                            let compiled = st
-                                .resolve_compiled_proxy_name(&active_node.id, &active_node.name);
-                            index_by_node.insert(active_node.id.clone(), out.len());
-                            out.push((active_node.id.clone(), compiled, vec![g.id.clone()]));
+                None
+            };
+            for g in &groups {
+                let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+                if !(is_primary || g.independent_routing || super::route_guard::pure_front(&topology, g)) {
+                    continue;
+                }
+                if let Some(active_node) =
+                    commands::resolve_valid_group_active_node_summary(g, &nodes)
+                {
+                    if let Some(&idx) = index_by_node.get(&active_node.id) {
+                        if !out[idx].2.contains(&g.id) {
+                            out[idx].2.push(g.id.clone());
                         }
+                    } else {
+                        let compiled = st
+                            .resolve_compiled_proxy_name(&active_node.id, &active_node.name);
+                        index_by_node.insert(active_node.id.clone(), out.len());
+                        out.push((active_node.id.clone(), compiled, vec![g.id.clone()]));
                     }
                 }
             }

@@ -7,9 +7,20 @@ import {
   isTauriEnv,
 } from "../../api/tauri";
 import { formatI18nTemplate, getUiDictSync, normalizeUiLanguage } from "../../i18n";
+import { resolveAuthoritativeActiveGroup } from "../../utils/groupRole";
 import { resolvePlatformOs } from "../../utils/platform";
 import { isRealWinDivertActive } from "../../utils/preaccelStatus";
-import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "../core";
+import { formatNodeDisplayName } from "../../utils/regions";
+import { formatGroupDisplayName } from "../../utils/releaseUrl";
+import {
+  type StoreCore,
+  alignConfigWithRuntimeTun,
+  hasPrimaryRouteIdentityChanged,
+  isRuntimeVersionRegressed,
+  mergeGroupsPreservingLocalEdits,
+  mergeIncomingAppConfig,
+  sanitizeRuntimeTopology,
+} from "../core";
 import { buildPendingExitIp } from "../types";
 
 function mergeServiceStatusIntoRuntime(
@@ -48,7 +59,18 @@ function mergeServiceStatusIntoRuntime(
   };
 }
 
+export interface RefreshRuntimeOptions {
+  /** Re-read once on version/identity staleness instead of backfilling an older snapshot. */
+  retryOnStale?: boolean;
+  /** Refuse to overwrite primary route identity when the refresh originated from a non-primary edit. */
+  preservePrimaryIdentity?: boolean;
+  /** Optional primary route operation epoch that must still be current when readback lands. */
+  expectedRouteOpSeq?: number;
+}
+
 export function createProxyCoreActions(core: StoreCore) {
+  let runtimeReadSeq = 0;
+
   function getDict() {
     return getUiDictSync(
       normalizeUiLanguage(core.getState().config.personalization.ui_language)
@@ -68,39 +90,87 @@ export function createProxyCoreActions(core: StoreCore) {
     }));
   }
 
-  return {
-    async refreshRuntime(): Promise<CoreRuntimeInfo | null> {
+  async function refreshRuntime(
+    options?: RefreshRuntimeOptions
+  ): Promise<CoreRuntimeInfo | null> {
+    const fetchOnce = async (attempt: number): Promise<CoreRuntimeInfo | null> => {
+      const myReadSeq = ++runtimeReadSeq;
+      const startRuntimeVer = core.getDomainVersion("runtime");
+      const startRouteOpSeq = core.getPrimaryRouteOpSeq();
+      if (
+        options?.expectedRouteOpSeq !== undefined &&
+        startRouteOpSeq !== options.expectedRouteOpSeq
+      ) {
+        return core.getState().runtime;
+      }
       try {
-        const wasRunning = core.getState().runtime.running;
         const nextRuntime = await catcloudApi.getRuntimeInfo();
-        if (wasRunning && !nextRuntime.running) {
+        const sanitizedRuntime = sanitizeRuntimeTopology(nextRuntime);
+        const latestRuntime = core.getState().runtime;
+        const supersededByNewerRead = myReadSeq !== runtimeReadSeq;
+        const verAdvanced = core.getDomainVersion("runtime") !== startRuntimeVer;
+        const opSeqAdvanced =
+          core.getPrimaryRouteOpSeq() !== startRouteOpSeq ||
+          (options?.expectedRouteOpSeq !== undefined &&
+            core.getPrimaryRouteOpSeq() !== options.expectedRouteOpSeq);
+        const versionRegressed = isRuntimeVersionRegressed(latestRuntime, sanitizedRuntime);
+        const unexpectedPrimaryShift =
+          Boolean(options?.preservePrimaryIdentity) &&
+          hasPrimaryRouteIdentityChanged(latestRuntime, sanitizedRuntime);
+
+        if (supersededByNewerRead) {
+          return core.getState().runtime;
+        }
+        if (verAdvanced || opSeqAdvanced || versionRegressed || unexpectedPrimaryShift) {
+          if (
+            options?.retryOnStale &&
+            attempt < 1 &&
+            !opSeqAdvanced &&
+            options.expectedRouteOpSeq === undefined
+          ) {
+            return fetchOnce(attempt + 1);
+          }
+          // Stale readback: never backfill older runtime over a newer authoritative state.
+          return core.getState().runtime;
+        }
+
+        const wasRunning = latestRuntime.running;
+        if (wasRunning && !sanitizedRuntime.running) {
           core.recordTrafficStopSample(true);
+        } else if (!wasRunning && sanitizedRuntime.running) {
+          core.resetTrafficSession(true);
         }
         core.setState((prev) => ({
           ...prev,
-          config: alignConfigWithRuntimeTun(prev.config, nextRuntime),
-          runtime: nextRuntime,
+          config: alignConfigWithRuntimeTun(prev.config, sanitizedRuntime),
+          runtime: sanitizedRuntime,
           globalPreAccel: {
             ...prev.globalPreAccel,
-            running: nextRuntime.global_preaccel_active ?? prev.globalPreAccel.running,
-            mode: nextRuntime.global_preaccel_mode ?? prev.globalPreAccel.mode,
+            running: sanitizedRuntime.global_preaccel_active ?? prev.globalPreAccel.running,
+            mode: sanitizedRuntime.global_preaccel_mode ?? prev.globalPreAccel.mode,
             is_windivert_active:
-              nextRuntime.global_windivert_active ?? prev.globalPreAccel.is_windivert_active,
+              sanitizedRuntime.global_windivert_active ?? prev.globalPreAccel.is_windivert_active,
             socks_port:
-              nextRuntime.global_preaccel_socks_port !== undefined
-                ? nextRuntime.global_preaccel_socks_port
+              sanitizedRuntime.global_preaccel_socks_port !== undefined
+                ? sanitizedRuntime.global_preaccel_socks_port
                 : prev.globalPreAccel.socks_port,
             service_supports_global_preaccel:
-              nextRuntime.service_supports_global_preaccel !== undefined
-                ? nextRuntime.service_supports_global_preaccel
+              sanitizedRuntime.service_supports_global_preaccel !== undefined
+                ? sanitizedRuntime.service_supports_global_preaccel
                 : prev.globalPreAccel.service_supports_global_preaccel,
           },
         }));
-        return nextRuntime;
+        return sanitizedRuntime;
       } catch {
         return null;
       }
-    },
+    };
+
+    return fetchOnce(0);
+  }
+
+  return {
+    refreshRuntime,
 
     async dismissAppError(): Promise<void> {
       core.setState((prev) => ({
@@ -122,40 +192,61 @@ export function createProxyCoreActions(core: StoreCore) {
     },
 
     async selectSingleNode(nodeId: string): Promise<void> {
+      const opSeq = core.nextPrimaryRouteOpSeq();
       try {
         const rt = await catcloudApi.selectSingleNode(nodeId);
+        if (opSeq !== core.getPrimaryRouteOpSeq()) {
+          // Superseded by a newer primary route selection/switch; never roll back store.
+          return;
+        }
         const matchedNode = core.getState().nodes.find((n) => n.id === nodeId);
-        const nextRuntime: CoreRuntimeInfo = {
+        const nextNodeId = rt.active_node_id || nodeId;
+        const nextRuntime = sanitizeRuntimeTopology({
           ...rt,
           route_mode: "single",
-          active_node_id: rt.active_node_id || nodeId,
+          active_node_id: nextNodeId,
           active_node_name: rt.active_node_name || matchedNode?.name || nodeId,
-        };
+        });
+        core.invalidateExitIpRequests();
         core.setState((prev) => ({
           ...prev,
           runtime: nextRuntime,
           exitIp: buildPendingExitIp(nextRuntime.running),
         }));
-        core.pushToast(`已切换为单节点模式：${nextRuntime.active_node_name}`, "ok");
+        core.pushToast(
+          `已切换为单节点模式：${formatNodeDisplayName(nextRuntime.active_node_name)}`,
+          "ok"
+        );
       } catch (err) {
+        if (opSeq !== core.getPrimaryRouteOpSeq()) return;
         core.pushToast(`切换单节点失败：${formatErrorMessage(err)}`, "warn");
       }
     },
 
     async setActiveGroup(groupId: string): Promise<void> {
+      const opSeq = core.nextPrimaryRouteOpSeq();
       try {
         const rt = await catcloudApi.setActiveGroup(groupId);
-        const nextRuntime: CoreRuntimeInfo = {
+        if (opSeq !== core.getPrimaryRouteOpSeq()) {
+          // Superseded by a newer primary route selection/switch; never roll back store.
+          return;
+        }
+        const nextRuntime = sanitizeRuntimeTopology({
           ...rt,
           route_mode: "group",
-        };
+        });
+        core.invalidateExitIpRequests();
         core.setState((prev) => ({
           ...prev,
           runtime: nextRuntime,
           exitIp: buildPendingExitIp(nextRuntime.running),
         }));
-        core.pushToast(`已切换当前分组：${nextRuntime.active_group_name}`, "ok");
+        core.pushToast(
+          `已切换当前分组：${formatGroupDisplayName(nextRuntime.active_group_name)}`,
+          "ok"
+        );
       } catch (err) {
+        if (opSeq !== core.getPrimaryRouteOpSeq()) return;
         core.pushToast(`切换分组失败：${formatErrorMessage(err)}`, "warn");
       }
     },
@@ -166,68 +257,171 @@ export function createProxyCoreActions(core: StoreCore) {
       closeOld = true,
       activateGroup?: boolean
     ): Promise<boolean> {
+      const state = core.getState();
+      const targetGroup = state.groups.find((g) => g.id === groupId);
+      const isTargetCurrentPrimaryGroup =
+        state.runtime.route_mode === "group" &&
+        Boolean(state.runtime.active_group_id) &&
+        state.runtime.active_group_id === groupId;
+      const keepPrimaryUnchanged =
+        activateGroup === false ||
+        (activateGroup === undefined &&
+          Boolean(targetGroup?.independent_routing) &&
+          !isTargetCurrentPrimaryGroup);
+      const groupOpSeq = core.nextGroupRouteOpSeq(groupId);
+      const primaryOpSeq = keepPrimaryUnchanged ? null : core.nextPrimaryRouteOpSeq();
+
       try {
-        const state = core.getState();
-        const targetGroup = state.groups.find((g) => g.id === groupId);
-        const keepPrimaryUnchanged =
-          activateGroup === false ||
-          (activateGroup === undefined &&
-            Boolean(targetGroup?.independent_routing) &&
-            state.runtime.route_mode === "group" &&
-            Boolean(state.runtime.active_group_id) &&
-            state.runtime.active_group_id !== groupId);
         const res = await catcloudApi.selectGroupNode(
           groupId,
           nodeId,
           closeOld,
           keepPrimaryUnchanged ? false : activateGroup
         );
-        const rt = await catcloudApi.getRuntimeInfo();
-        const primaryUnchangedInRuntime =
-          keepPrimaryUnchanged &&
-          !(rt.route_mode === "group" && rt.active_group_id === res.group_id);
-        const nextRuntime: CoreRuntimeInfo = { ...rt };
-        core.setState((prev) => ({
-          ...prev,
-          runtime: nextRuntime,
-          exitIp: primaryUnchangedInRuntime
-            ? prev.exitIp
-            : buildPendingExitIp(nextRuntime.running),
-          groups: prev.groups.map((g) =>
-            g.id === res.group_id ? { ...g, active_node_id: res.active_node_id } : g
-          ),
-        }));
-        if (primaryUnchangedInRuntime && targetGroup) {
-          const toastMsg = targetGroup.independent_routing
-            ? `已将独立分流组「${targetGroup.name}」出口切至：${res.active_node_name}（主兜底组保持不变）`
-            : `已将前置池「${targetGroup.name}」切至：${res.active_node_name}（主路由保持不变）`;
-          core.pushToast(toastMsg, "ok");
-        } else {
-          core.pushToast(`已切换至：${res.active_node_name}`, "ok");
+        const resolvedGroupId = res.group_id || groupId;
+        const isLatestGroupOp = groupOpSeq === core.getGroupRouteOpSeq(resolvedGroupId);
+
+        if (keepPrimaryUnchanged) {
+          // Non-primary independent group / front relay pool edit: update only this group by ID
+          // and NEVER overwrite primary runtime with an ungated full `getRuntimeInfo()` readback.
+          if (isLatestGroupOp) {
+            core.setState((prev) => ({
+              ...prev,
+              groups: prev.groups.map((g) =>
+                g.id === resolvedGroupId ? { ...g, active_node_id: res.active_node_id } : g
+              ),
+            }));
+          }
+
+          const latestState = core.getState();
+          const latestRt = latestState.runtime;
+          const isNowPrimaryGroup =
+            latestRt.route_mode === "group" &&
+            Boolean(latestRt.active_group_id) &&
+            latestRt.active_group_id === resolvedGroupId;
+          const activeNode = latestRt.active_node_id
+            ? latestState.nodes.find((n) => n.id === latestRt.active_node_id)
+            : undefined;
+          const isCurrentPrimaryFrontRelay =
+            latestRt.active_chain_topology?.relay_group_id === resolvedGroupId ||
+            (activeNode?.chain_dialer?.kind === "group" &&
+              activeNode.chain_dialer.group_id === resolvedGroupId);
+
+          if (isNowPrimaryGroup || isCurrentPrimaryFrontRelay) {
+            await refreshRuntime({
+              retryOnStale: true,
+              preservePrimaryIdentity: !isNowPrimaryGroup,
+            });
+          }
+
+          const formattedNodeName = formatNodeDisplayName(res.active_node_name);
+          const currentGroup =
+            core.getState().groups.find((g) => g.id === resolvedGroupId) ?? targetGroup;
+          const currentRt = core.getState().runtime;
+          if (!isNowPrimaryGroup && currentGroup) {
+            const formattedGroupName = formatGroupDisplayName(currentGroup.name);
+            const primaryLabel =
+              currentRt.route_mode === "single" ? "单节点主路由保持不变" : "主兜底组保持不变";
+            const toastMsg = currentGroup.independent_routing
+              ? `已将独立分流组「${formattedGroupName}」出口切至：${formattedNodeName}（${primaryLabel}）`
+              : `已将前置池「${formattedGroupName}」切至：${formattedNodeName}（主路由保持不变）`;
+            core.pushToast(toastMsg, "ok");
+          } else {
+            core.pushToast(`已切换至：${formattedNodeName}`, "ok");
+          }
+          return true;
         }
+
+        const isLatestPrimaryOp =
+          primaryOpSeq !== null && primaryOpSeq === core.getPrimaryRouteOpSeq();
+        if (!isLatestPrimaryOp) {
+          // Superseded by a newer primary route selection/switch; never touch primary runtime or exitIp.
+          if (isLatestGroupOp) {
+            core.setState((prev) => ({
+              ...prev,
+              groups: prev.groups.map((g) =>
+                g.id === resolvedGroupId ? { ...g, active_node_id: res.active_node_id } : g
+              ),
+            }));
+          }
+          return true;
+        }
+
+        core.invalidateExitIpRequests();
+        core.setState((prev) => {
+          const prevTopo = prev.runtime.active_chain_topology;
+          const nextTopo =
+            prevTopo && prevTopo.node_id === res.active_node_id ? prevTopo : null;
+          const matchedGroup =
+            prev.groups.find((g) => g.id === resolvedGroupId) ?? targetGroup;
+          return {
+            ...prev,
+            runtime: sanitizeRuntimeTopology({
+              ...prev.runtime,
+              route_mode: "group",
+              active_group_id: resolvedGroupId,
+              active_group_name: matchedGroup?.name ?? prev.runtime.active_group_name,
+              active_node_id: res.active_node_id,
+              active_node_name: res.active_node_name,
+              active_node_region: res.active_node_region,
+              active_node_latency_ms: res.latency_ms,
+              active_node_up_mbps: res.up_mbps,
+              active_chain_topology: nextTopo,
+            }),
+            exitIp: buildPendingExitIp(prev.runtime.running),
+            groups: isLatestGroupOp
+              ? prev.groups.map((g) =>
+                  g.id === resolvedGroupId ? { ...g, active_node_id: res.active_node_id } : g
+                )
+              : prev.groups,
+          };
+        });
+
+        await refreshRuntime({ expectedRouteOpSeq: primaryOpSeq });
+        core.pushToast(`已切换至：${formatNodeDisplayName(res.active_node_name)}`, "ok");
         return true;
       } catch (err) {
-        core.pushToast(`切换节点失败：${formatErrorMessage(err)}`, "warn");
+        if (primaryOpSeq === null || primaryOpSeq === core.getPrimaryRouteOpSeq()) {
+          core.pushToast(`切换节点失败：${formatErrorMessage(err)}`, "warn");
+        }
         return false;
       }
     },
 
     async setProxyMode(mode: ProxyMode): Promise<void> {
+      const opSeq = core.nextPrimaryRouteOpSeq();
       try {
         const applied = await catcloudApi.setProxyMode(mode);
+        if (opSeq !== core.getPrimaryRouteOpSeq()) {
+          return;
+        }
         const labelMap: Record<ProxyMode, string> = {
           rule: "规则模式",
           global: "全局模式",
           direct: "直连模式",
         };
+        core.invalidateExitIpRequests();
         core.setState((prev) => ({
           ...prev,
           config: { ...prev.config, proxy_mode: applied },
-          runtime: { ...prev.runtime, proxy_mode: applied },
+          runtime: sanitizeRuntimeTopology({
+            ...prev.runtime,
+            proxy_mode: applied,
+            ...(applied === "direct"
+              ? {
+                  active_chain_topology: null,
+                  preaccel_active: false,
+                }
+              : {}),
+          }),
           exitIp: buildPendingExitIp(prev.runtime.running),
         }));
         core.pushToast(`已切换至${labelMap[applied]}`, "ok");
+        if (applied !== "direct") {
+          void refreshRuntime({ expectedRouteOpSeq: opSeq });
+        }
       } catch (err) {
+        if (opSeq !== core.getPrimaryRouteOpSeq()) return;
         core.pushToast(`切换代理模式失败：${formatErrorMessage(err)}`, "warn");
       }
     },
@@ -661,6 +855,7 @@ export function createProxyCoreActions(core: StoreCore) {
     },
 
     async disableAllProxyAndStopCore(): Promise<boolean> {
+      core.nextPrimaryRouteOpSeq();
       try {
         const nextRt = await catcloudApi.disableAllProxyAndStopCore();
         core.recordTrafficStopSample(true);
@@ -699,6 +894,7 @@ export function createProxyCoreActions(core: StoreCore) {
     },
 
     async enableProxyPower(): Promise<CoreRuntimeInfo> {
+      core.nextPrimaryRouteOpSeq();
       try {
         const nextRt = await catcloudApi.enableProxyPower();
         const [cfgRes, globalRes] = await Promise.allSettled([
@@ -743,44 +939,104 @@ export function createProxyCoreActions(core: StoreCore) {
     async switchNextBestNode(): Promise<void> {
       const state = core.getState();
       const isSingleMode = state.runtime.route_mode === "single";
-      const targetId = isSingleMode
-        ? "single"
-        : state.runtime.active_group_id || state.groups[0]?.id || "";
-      if (!isSingleMode && !targetId) {
-        core.pushToast("当前暂无可用多选组，请先在「智能多选组」中创建", "warn");
+      const authoritativeGroup = isSingleMode
+        ? null
+        : resolveAuthoritativeActiveGroup(state.groups, state.runtime);
+      if (!isSingleMode && !authoritativeGroup) {
+        core.pushToast(
+          state.groups.length === 0
+            ? "当前暂无可用多选组，请先在「智能多选组」中创建"
+            : "当前主路由分组待同步，请稍候或重新选择主分组",
+          "warn"
+        );
+        void refreshRuntime({ retryOnStale: true });
         return;
       }
+
+      const startGroupId = authoritativeGroup?.id ?? "";
+      const targetId = isSingleMode ? "single" : startGroupId;
+      const opSeq = core.nextPrimaryRouteOpSeq();
+      const groupOpSeq = !isSingleMode && startGroupId ? core.nextGroupRouteOpSeq(startGroupId) : 0;
+      const startGroupsVer = core.getDomainVersion("groups");
+
       core.setState((prev) => ({ ...prev, mascotState: "thinking" }));
       try {
         const res = await catcloudApi.switchNextBestNode(targetId);
-        core.setState((prev) => ({
-          ...prev,
-          mascotState: "complete",
-          exitIp: buildPendingExitIp(prev.runtime.running),
-          runtime: {
-            ...prev.runtime,
-            ...(isSingleMode
-              ? { route_mode: "single" as const }
-              : { active_group_id: res.group_id || prev.runtime.active_group_id }),
-            active_node_id: res.active_node_id,
-            active_node_name: res.active_node_name,
-            active_node_region: res.active_node_region,
-            active_node_latency_ms: res.latency_ms,
-            active_node_up_mbps: res.up_mbps,
-          },
-          groups: isSingleMode
-            ? prev.groups
-            : prev.groups.map((g) =>
-                g.id === res.group_id ? { ...g, active_node_id: res.active_node_id } : g
-              ),
-        }));
+        const latestState = core.getState();
+        const latestMode = latestState.runtime.route_mode ?? "group";
+        const stillSamePrimary = isSingleMode
+          ? latestMode === "single"
+          : latestMode !== "single" &&
+            latestState.runtime.active_group_id === startGroupId;
+        const isLatestOp = opSeq === core.getPrimaryRouteOpSeq();
+
+        if (!stillSamePrimary || !isLatestOp) {
+          // Cross-group / superseded slow reply: NEVER pull primary runtime or exitIp back to old route.
+          core.setState((prev) => {
+            const shouldPatchOldGroup =
+              !isSingleMode &&
+              Boolean(startGroupId) &&
+              (res.group_id === startGroupId || !res.group_id) &&
+              groupOpSeq === core.getGroupRouteOpSeq(startGroupId) &&
+              core.getDomainVersion("groups") === startGroupsVer;
+            return {
+              ...prev,
+              mascotState: prev.mascotState === "thinking" ? "idle" : prev.mascotState,
+              groups: shouldPatchOldGroup
+                ? prev.groups.map((g) =>
+                    g.id === startGroupId
+                      ? { ...g, active_node_id: res.active_node_id }
+                      : g
+                  )
+                : prev.groups,
+            };
+          });
+          return;
+        }
+
+        core.invalidateExitIpRequests();
+        core.setState((prev) => {
+          const prevTopo = prev.runtime.active_chain_topology;
+          const nextTopo =
+            prevTopo && prevTopo.node_id === res.active_node_id ? prevTopo : null;
+          const resolvedGroupId = res.group_id || startGroupId;
+          return {
+            ...prev,
+            mascotState: "complete",
+            exitIp: buildPendingExitIp(prev.runtime.running),
+            runtime: {
+              ...prev.runtime,
+              ...(isSingleMode
+                ? { route_mode: "single" as const }
+                : { active_group_id: resolvedGroupId }),
+              active_node_id: res.active_node_id,
+              active_node_name: res.active_node_name,
+              active_node_region: res.active_node_region,
+              active_node_latency_ms: res.latency_ms,
+              active_node_up_mbps: res.up_mbps,
+              active_chain_topology: nextTopo,
+            },
+            groups: isSingleMode
+              ? prev.groups
+              : prev.groups.map((g) =>
+                  g.id === resolvedGroupId
+                    ? { ...g, active_node_id: res.active_node_id }
+                    : g
+                ),
+          };
+        });
+
+        void refreshRuntime({ expectedRouteOpSeq: opSeq });
+
         core.pushToast(
-          `已秒切至 ${res.active_node_name}（清理 ${res.closed_connections} 条旧连接）`,
+          `已秒切至 ${formatNodeDisplayName(res.active_node_name)}（清理 ${res.closed_connections} 条旧连接）`,
           "ok"
         );
         core.celebrateMascotComplete(4000);
       } catch (err) {
-        core.setState((prev) => ({ ...prev, mascotState: "idle" }));
+        if (opSeq === core.getPrimaryRouteOpSeq()) {
+          core.setState((prev) => ({ ...prev, mascotState: "idle" }));
+        }
         core.pushToast(`切换次优节点失败：${formatErrorMessage(err)}`, "warn");
       }
     },
@@ -858,6 +1114,7 @@ export function createProxyCoreActions(core: StoreCore) {
                 : op === "stop"
                   ? await catcloudApi.stopCore()
                   : await catcloudApi.restartCore();
+            core.nextPrimaryRouteOpSeq();
             core.setState((prev) => ({ ...prev, runtime: rt }));
             const labels = {
               start: "内核已启动",
@@ -942,6 +1199,9 @@ export function createProxyCoreActions(core: StoreCore) {
 
     async switchToCleanNode(): Promise<void> {
       if (core.getState().bgTasks.home.switchingCleanNode) return;
+      const opSeq = core.nextPrimaryRouteOpSeq();
+      const baselineGroups = core.getState().groups;
+      const startGroupsVer = core.getDomainVersion("groups");
       core.setState((prev) => ({
         ...prev,
         bgTasks: {
@@ -951,21 +1211,37 @@ export function createProxyCoreActions(core: StoreCore) {
       }));
       try {
         const res = await catcloudApi.switchToCleanNode();
+        const isLatestPrimaryOp = opSeq === core.getPrimaryRouteOpSeq();
         const [rt, guardStatus, groups] = await Promise.all([
-          catcloudApi.getRuntimeInfo().catch(() => null),
+          isLatestPrimaryOp ? catcloudApi.getRuntimeInfo().catch(() => null) : Promise.resolve(null),
           catcloudApi.getAccountGuardStatus().catch(() => null),
           catcloudApi.listGroups().catch(() => null),
         ]);
-        core.setState((prev) => ({
-          ...prev,
-          runtime: rt ?? prev.runtime,
-          accountGuard: guardStatus ?? prev.accountGuard,
-          groups: groups ?? prev.groups,
-          exitIp: buildPendingExitIp((rt ?? prev.runtime).running),
-        }));
+        const stillLatestPrimaryOp = opSeq === core.getPrimaryRouteOpSeq();
+        if (stillLatestPrimaryOp) {
+          core.invalidateExitIpRequests();
+        }
+        core.setState((prev) => {
+          const nextRuntime =
+            stillLatestPrimaryOp && rt && !isRuntimeVersionRegressed(prev.runtime, rt)
+              ? sanitizeRuntimeTopology(rt)
+              : prev.runtime;
+          const nextGroups = groups
+            ? core.getDomainVersion("groups") === startGroupsVer
+              ? groups
+              : mergeGroupsPreservingLocalEdits(baselineGroups, prev.groups, groups).merged
+            : prev.groups;
+          return {
+            ...prev,
+            runtime: nextRuntime,
+            accountGuard: guardStatus ?? prev.accountGuard,
+            groups: nextGroups,
+            exitIp: stillLatestPrimaryOp ? buildPendingExitIp(nextRuntime.running) : prev.exitIp,
+          };
+        });
         core.pushToast(
           formatI18nTemplate(getDict().home.accountGuardSwitchedCleanToast, {
-            node: res.active_node_name,
+            node: formatNodeDisplayName(res.active_node_name),
             closed: res.closed_connections,
           }),
           "ok",

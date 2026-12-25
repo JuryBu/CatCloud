@@ -490,7 +490,8 @@ pub fn compile_mihomo_config_with_tun_excludes(
                 }
             }
         } else if (!is_chain_only || allowed_group_ids.is_none())
-            && (group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some())
+            && (group.mode == MultiGroupMode::ConditionalPool
+                || (group.mode != MultiGroupMode::Manual && group.dynamic_filter.is_some()))
         {
             for (&node, proxy_name) in compiled_nodes.iter().zip(all_enabled_node_names.iter()) {
                 if !is_excluded_for_cycle(node.id.as_str()) {
@@ -504,14 +505,19 @@ pub fn compile_mihomo_config_with_tun_excludes(
         // For load-balance groups, NEVER mix REJECT alongside healthy nodes (Mihomo would
         // route a fraction of healthy traffic to REJECT); only emit ["REJECT"] when CircuitOpen
         // or when zero healthy members remain.
+        // Manual groups strictly ignore legacy StrictCircuitBreak / CircuitOpen states so an
+        // enabled active member always stays pinned at index 0 and is never overridden by REJECT.
+        let is_manual = group.mode == MultiGroupMode::Manual;
         let is_load_balance = matches!(
             group.mode,
             MultiGroupMode::LoadBalanceConsistentHash | MultiGroupMode::LoadBalanceRoundRobin
         );
-        let has_reject_slot = group.fallback_policy == FallbackPolicy::StrictCircuitBreak;
+        let circuit_open = !is_manual && group.state == MultiGroupState::CircuitOpen;
+        let has_reject_slot =
+            !is_manual && group.fallback_policy == FallbackPolicy::StrictCircuitBreak;
         if has_reject_slot {
             if is_load_balance {
-                if group.state == MultiGroupState::CircuitOpen || members.is_empty() {
+                if circuit_open || members.is_empty() {
                     members.clear();
                     members.push("REJECT".to_string());
                 }
@@ -529,9 +535,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
         // Only accept a candidate that actually belongs to `members` (except explicit
         // `CircuitOpen` -> `REJECT`, which is already guaranteed present when `has_reject_slot`).
         // Never re-inject a removed/ghost `active_node_id` back into `members`.
-        let resolved_active: Option<String> = if group.state == MultiGroupState::CircuitOpen
-            && has_reject_slot
-        {
+        let resolved_active: Option<String> = if circuit_open && has_reject_slot {
             Some("REJECT".to_string())
         } else if let Some(ref active_id) = group.active_node_id {
             let candidate = if active_id == "REJECT" && has_reject_slot {
@@ -550,7 +554,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
         insert_str(&mut group_map, "name", &group_name);
 
         let (mihomo_type, final_active) = match group.mode {
-            MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool => {
+            MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool | MultiGroupMode::Manual => {
                 // Move valid active_node_id to index 0 so `store-selected: false` never resets it
                 // on reload. Ghost nodes absent from `members` are discarded above so `members[0]`
                 // becomes the active selection cleanly.
@@ -558,9 +562,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
                     if let Some(pos) = members.iter().position(|m| m == active_name) {
                         let chosen = members.remove(pos);
                         members.insert(0, chosen);
-                    } else if group.state == MultiGroupState::CircuitOpen
-                        && active_name == "REJECT"
-                    {
+                    } else if circuit_open && active_name == "REJECT" {
                         members.insert(0, active_name.clone());
                     }
                 }
@@ -607,7 +609,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
         let active_is_builtin = final_active
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case("DIRECT") || a.eq_ignore_ascii_case("REJECT"));
-        if group.state != MultiGroupState::CircuitOpen
+        if !circuit_open
             && final_has_real_proxy
             && !active_is_builtin
         {
@@ -861,6 +863,12 @@ pub fn compile_mihomo_config_with_tun_excludes(
 
     // Compile direct single-node selector when active, otherwise fall back to multi-group / default.
     let single_mode_active = resolved_single_proxy_name.is_some();
+    if single_mode_active {
+        // Keep primary-group isolation intact in single-node mode so orthogonal
+        // `independent_routing` groups (or unrelated groups) are never misclassified as the active
+        // home group in rules or routing topology.
+        effective_active_group_id = None;
+    }
     let match_target = if let Some(single_proxy_name) = resolved_single_proxy_name {
         let mut single_members: Vec<String> =
             Vec::with_capacity(all_enabled_node_names.len().max(1));
@@ -944,7 +952,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
     //    (1) anti-loop -> (2) isolated probe core PROCESS-NAME bypass ->
     //    (3) private LAN/loopback direct -> (4) domestic public DNS IP direct ->
     //    (5) extra_prepend_rules + global_prepend_rules -> (6) QUIC UDP/443 reject ->
-    //    (7) group match_rules (skipped in single mode) ->
+    //    (7) group match_rules (active group in group mode + independent_routing groups in both modes) ->
     //    (8) global_append_rules -> (9) domestic direct rules -> (10) MATCH
     let mut rules: Vec<String> = Vec::new();
     let mut mandatory_safety_rules: Vec<String> = Vec::new();
@@ -1116,7 +1124,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
             "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".to_string(),
         );
     }
-    if !custom_rules_only && !single_mode_active {
+    if !custom_rules_only {
         let mut known_targets = collect_valid_rule_target_names(input.groups, input.nodes);
         for gm in &group_mappings {
             if !gm.group_name.trim().is_empty() {
@@ -1129,15 +1137,19 @@ pub fn compile_mihomo_config_with_tun_excludes(
             }
         }
         let active_group_id_ref = effective_active_group_id.as_deref();
-        // Emit the active home group's match_rules FIRST for highest priority, followed ONLY by
-        // other groups with `independent_routing == true`. Unselected groups with
-        // `independent_routing == false` and chain-only relay groups never inject match_rules.
+        // In group mode, emit the active home group's match_rules FIRST for highest priority,
+        // followed ONLY by other groups with `independent_routing == true`.
+        // In single-node mode, main MATCH stays on the selected single node while orthogonal
+        // `independent_routing == true` groups still emit their split-routing match_rules.
+        // Unselected groups with `independent_routing == false` and chain-only relay groups never
+        // inject match_rules.
         let active_first = compiled_groups.iter().copied().filter(|g| {
-            active_group_id_ref == Some(g.id.trim())
+            !single_mode_active
+                && active_group_id_ref == Some(g.id.trim())
                 && !chain_only_group_ids.contains(g.id.trim())
         });
         let independent_others = compiled_groups.iter().copied().filter(|g| {
-            active_group_id_ref != Some(g.id.trim())
+            (single_mode_active || active_group_id_ref != Some(g.id.trim()))
                 && g.independent_routing
                 && !chain_only_group_ids.contains(g.id.trim())
         });

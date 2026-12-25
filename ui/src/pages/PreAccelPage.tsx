@@ -35,7 +35,9 @@ import {
   selectIsProbeEngineBusy,
   useAppSelector,
 } from "../store/appStore";
+import { selectPrimaryPreAccelRelay } from "../store/actions/preaccelActions";
 import { copyText } from "../utils/clipboard";
+import { resolveSelectedPrimaryNodeId } from "../utils/groupRole";
 import { DEFAULT_GLOBAL_TARGET_PROCESSES, resolvePlatformOs } from "../utils/platform";
 import { resolvePreAccelSummary } from "../utils/preaccelStatus";
 import { resolveNodeRegionCode } from "../utils/regions";
@@ -403,47 +405,18 @@ export function PreAccelPage() {
     };
   }, [sortedRelays]);
 
-  const primaryRelayId = useMemo(() => {
-    if (runtime.preaccel_relay_name) {
-      const matched = sortedRelays.find(
-        (r) =>
-          r.enabled &&
-          (r.name === runtime.preaccel_relay_name || r.id === runtime.preaccel_relay_name)
-      );
-      if (matched) return matched.id;
-    }
-    if (!isMultiCloudLbStrategy && hasValidActiveRelay && activeRelayId) {
-      return activeRelayId;
-    }
-    return sortedRelays.find((r) => r.enabled)?.id ?? null;
-  }, [
-    sortedRelays,
-    runtime.preaccel_relay_name,
-    isMultiCloudLbStrategy,
-    hasValidActiveRelay,
-    activeRelayId,
-  ]);
+  const primaryRelaySelection = useMemo(
+    () => selectPrimaryPreAccelRelay(sortedRelays, runtime, config.preaccel),
+    [sortedRelays, runtime, config.preaccel]
+  );
+  const primaryRelayId = primaryRelaySelection.relayId;
 
   const homeCurrentNode = useMemo(() => {
     if (nodes.length === 0) return null;
-    if (runtime.active_node_id) {
-      const byRuntime = nodes.find((n) => n.id === runtime.active_node_id);
-      if (byRuntime) return byRuntime;
-    }
-    if (runtime.route_mode !== "single") {
-      const activeGroup =
-        groups.find((g) => g.id === runtime.active_group_id) ?? groups[0] ?? null;
-      if (activeGroup?.active_node_id) {
-        const byGroupActive = nodes.find((n) => n.id === activeGroup.active_node_id);
-        if (byGroupActive) return byGroupActive;
-      }
-      if (activeGroup && activeGroup.member_node_ids.length > 0) {
-        const firstMember = nodes.find((n) => activeGroup.member_node_ids.includes(n.id));
-        if (firstMember) return firstMember;
-      }
-    }
-    return null;
-  }, [nodes, groups, runtime.active_node_id, runtime.active_group_id, runtime.route_mode]);
+    const selectedId = resolveSelectedPrimaryNodeId(runtime, groups);
+    if (!selectedId) return null;
+    return nodes.find((n) => n.id === selectedId) ?? null;
+  }, [nodes, groups, runtime]);
 
   const isHomeCurrentNodeUdpOnly = homeCurrentNode
     ? isUdpOnlyProto(homeCurrentNode.protocol)
@@ -1119,7 +1092,7 @@ export function PreAccelPage() {
       );
       return;
     }
-    await appActions.runPreAccelBenchmark(resolvedCompareNodeId || null);
+    await appActions.runPreAccelBenchmark(resolvedCompareNodeId || null, primaryRelayId);
   };
 
   const handleCheckCampusAuth = async () => {
@@ -1890,6 +1863,8 @@ export function PreAccelPage() {
                 isOtherProbeRunning={isOtherProbeRunning}
                 isProbeEngineBusy={isProbeEngineBusy}
                 relayLatencyStats={relayLatencyStats}
+                primaryRelay={primaryRelaySelection.relay}
+                primaryRelaySource={primaryRelaySelection.source}
                 benchmarkableNodes={benchmarkableNodes}
                 otherBenchmarkableNodes={otherBenchmarkableNodes}
                 homeCurrentNode={homeCurrentNode}

@@ -102,6 +102,31 @@ fn group_is_chain_only(
 }
 
 
+/// Decide whether "switch to next best node" on `group` should activate it as the global primary
+/// route (`cfg.route_mode = Group`, `cfg.active_group_id = Some(group.id)`).
+/// Non-primary `independent_routing` groups and `chain_only` groups MUST switch strictly in place
+/// so clicking "next fastest" inside an auxiliary independent group never hijacks the main route.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::commands) fn resolve_switch_next_best_activate_group(
+    group: &MultiGroup,
+    chain_only: bool,
+    current_route_mode: RouteTargetMode,
+    current_primary_group_id: Option<&str>,
+) -> bool {
+    if chain_only {
+        return false;
+    }
+    let is_current_primary = current_route_mode == RouteTargetMode::Group
+        && current_primary_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            == Some(group.id.as_str());
+    if group.independent_routing && !is_current_primary {
+        return false;
+    }
+    true
+}
+
 /// Switch a multi-group (or active single node) to the next best healthy node without polluting SQLite.
 pub async fn switch_next_best_internal(
     app: &AppHandle,
@@ -181,7 +206,7 @@ pub async fn switch_next_best_internal(
         });
     }
 
-    let (group, nodes, snaps, chain_only) = {
+    let (group, nodes, snaps, chain_only, primary_group_id) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
         if nodes.is_empty() {
@@ -194,18 +219,22 @@ pub async fn switch_next_best_internal(
         let business_group = |group: &&MultiGroup| {
             !group_is_chain_only(group, &topology, &stored_chain_only)
         };
-        let active_gid = cfg
-            .active_group_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let primary_group_id = crate::commands::resolve_verified_primary_group_id(
+            &cfg,
+            &groups,
+            &nodes,
+            Some(&topology),
+        );
         let requested_group = (!requested_id.is_empty() && requested_id != "default")
             .then(|| groups.iter().find(|group| group.id == requested_id))
             .flatten();
         let group = requested_group
-            .or_else(|| active_gid.and_then(|id| groups.iter().find(|group| group.id == id).filter(business_group)))
-            .or_else(|| groups.iter().filter(business_group).find(|group| group.id == "default"))
-            .or_else(|| groups.iter().find(business_group));
+            .or_else(|| {
+                primary_group_id
+                    .as_deref()
+                    .and_then(|id| groups.iter().find(|group| group.id == id).filter(business_group))
+            })
+            .or_else(|| groups.iter().filter(business_group).find(|group| group.id == "default"));
         let Some(group) = group else {
             return Err("暂无可切换的路线分组，请先创建分组".to_string());
         };
@@ -230,7 +259,7 @@ pub async fn switch_next_best_internal(
         let snaps = db
             .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
-        (group.clone(), effective_nodes, snaps, chain_only)
+        (group.clone(), effective_nodes, snaps, chain_only, primary_group_id)
     };
 
     if group.member_node_ids.is_empty()
@@ -274,6 +303,7 @@ pub async fn switch_next_best_internal(
         None => ordered_candidates[0],
     };
 
+    let _ = primary_group_id;
     select_group_node_core(
         app,
         state,
@@ -281,7 +311,7 @@ pub async fn switch_next_best_internal(
         next.id.clone(),
         Some(matches!(group.switch_mode, SwitchMode::ForceCloseOld)),
         prev_node_name,
-        Some(true),
+        None,
         None,
         false,
         SwitchOriginIntent::Manual,
@@ -609,19 +639,15 @@ pub(in crate::commands) fn snapshot_prev_main_route(
             active_proxy_name: prev_proxy_name,
         })
     } else {
-        let active_gid = prev_cfg
-            .active_group_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let groups = db.list_multi_groups().ok()?;
         let nodes = db.list_nodes().ok()?;
-        let stored_chain_only =
-            catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(prev_cfg));
-        let prev_group = active_gid
-            .and_then(|id| groups.iter().find(|group| group.id == id))
-            .filter(|group| !group_is_chain_only(group, topology, &stored_chain_only))
-            .or_else(|| groups.iter().find(|group| !group_is_chain_only(group, topology, &stored_chain_only)))?;
+        let primary_gid = crate::commands::resolve_verified_primary_group_id(
+            prev_cfg,
+            &groups,
+            &nodes,
+            Some(topology),
+        )?;
+        let prev_group = groups.iter().find(|group| group.id == primary_gid)?;
         let gname = topology
             .group_names
             .get(prev_group.id.trim())
@@ -862,6 +888,23 @@ async fn select_group_node_core(
     .await
 }
 
+/// Reject any non-manual automatic switch targeting a `MultiGroupMode::Manual` group inside
+/// `config_transition_lock` using the freshest SQLite group state, while always permitting
+/// explicit user-initiated `SwitchOriginIntent::Manual` selections.
+pub(crate) fn validate_group_switch_origin_mode(
+    group_mode: &MultiGroupMode,
+    origin_intent: SwitchOriginIntent,
+) -> Result<(), String> {
+    if !matches!(origin_intent, SwitchOriginIntent::Manual)
+        && *group_mode == MultiGroupMode::Manual
+    {
+        return Err(
+            "MANUAL_GROUP_NO_AUTO_SWITCH: 手动固定模式分组禁止自动切换节点".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate a candidate multi-group mutation (updated `active_node_id` and any auto-appended
 /// static member) against the full live chain/fallback graph inside the same SQLite savepoint
 /// before persisting it.
@@ -916,6 +959,7 @@ async fn select_group_node_locked(
             .get_multi_group(&group_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
+        validate_group_switch_origin_mode(&group.mode, origin_intent)?;
         if let Some(expected_active) = expected_active_node_id {
             let current_active = group
                 .active_node_id
@@ -1397,7 +1441,7 @@ pub async fn select_group_node_internal(
         node_id,
         close_old,
         prev_node_name_hint,
-        Some(true),
+        None,
         None,
         true,
         SwitchOriginIntent::Manual,
@@ -1510,6 +1554,9 @@ pub(crate) async fn switch_chain_front_verified(
             .get_multi_group(group_id)
             .map_err(|e| e.to_string())?
         {
+            if candidate_group.mode == MultiGroupMode::Manual {
+                return Err("前置分组为手动固定模式，禁止自动切换前置".to_string());
+            }
             let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
             let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
             candidate_group.active_node_id = Some(new_id.to_string());
@@ -1538,6 +1585,7 @@ pub async fn circuit_break_group_to_reject_internal(
     expected_active_node_id: Option<Option<&str>>,
 ) -> Result<(String, usize), String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
+    let (_, prev_topology) = state.routing_snapshot();
     let (prev_group, compiled_group_name, is_load_balance) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let mut group = db
@@ -1545,6 +1593,9 @@ pub async fn circuit_break_group_to_reject_internal(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
         let prev_group = group.clone();
+        if group.mode == MultiGroupMode::Manual {
+            return Err("MANUAL_GROUP_NO_AUTO_CIRCUIT_BREAK: 手动固定模式分组禁止自动熔断至 REJECT".to_string());
+        }
         if let Some(expected_active) = expected_active_node_id {
             let current_active = group
                 .active_node_id
@@ -1565,7 +1616,11 @@ pub async fn circuit_break_group_to_reject_internal(
         group.active_node_id = None;
         db.upsert_multi_group_with_backfill_scope(&group, Some(&HashSet::new()))
             .map_err(|e| e.to_string())?;
-        let cname = resolve_compiled_group_name(&group);
+        let cname = prev_topology
+            .group_names
+            .get(group.id.trim())
+            .cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&group));
         (prev_group, cname, is_lb)
     };
 
@@ -1637,13 +1692,160 @@ pub async fn circuit_break_group_to_reject_internal(
 }
 
 
+/// Pure state transition helper for [`mark_account_guard_status_switched_clean`]:
+/// updates the switched target entry and appends a group-labeled event, while strictly preserving
+/// the top-level primary-route fields (`active_node_id`, `active_node_name`, `last_switched_*`,
+/// `closed_connections`) whenever the switched group is a non-primary `independent_routing` group.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::commands) fn apply_account_guard_status_switched_clean(
+    guard_status: &mut crate::commands::AccountGuardStatusDto,
+    switched_group_id: Option<&str>,
+    switched_group_name: Option<&str>,
+    is_primary_route: bool,
+    from_node_name: Option<String>,
+    to_node_id: &str,
+    to_node_name: &str,
+    closed_connections: usize,
+    now_iso: &str,
+) {
+    let mut matched = false;
+    let mut resolved_group_name = switched_group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    for t in &mut guard_status.targets {
+        if t.target_kind == "single_node" {
+            t.target_kind = "single".to_string();
+        }
+        let is_match = match switched_group_id {
+            Some(gid) => t.group_id.as_deref() == Some(gid),
+            None => t.target_kind == "single",
+        };
+        if is_match {
+            matched = true;
+            if resolved_group_name.is_none() {
+                resolved_group_name = t
+                    .group_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            t.node_id = Some(to_node_id.to_string());
+            t.node_name = Some(to_node_name.to_string());
+            t.state = "switched".to_string();
+            t.failed_services.clear();
+            t.reasons.clear();
+            t.checked_at = Some(now_iso.to_string());
+            t.last_switched_from = from_node_name.clone();
+            t.last_switched_to = Some(to_node_name.to_string());
+            t.closed_connections = closed_connections;
+        }
+    }
+
+    let target_label = match (switched_group_id, resolved_group_name.as_deref()) {
+        (Some(_), Some(gname)) => gname.to_string(),
+        (Some(gid), None) => gid.to_string(),
+        (None, _) => "单节点主路由".to_string(),
+    };
+    let summary = if !is_primary_route && switched_group_id.is_some() {
+        format!(
+            "独立分流组「{target_label}」已一键切至干净节点「{to_node_name}」（断开旧连接 {closed_connections} 条），后台守卫即将复核"
+        )
+    } else if let Some(gname) = resolved_group_name.as_deref() {
+        format!(
+            "主路由组「{gname}」已一键切至干净节点「{to_node_name}」（断开旧连接 {closed_connections} 条），后台守卫即将复核"
+        )
+    } else {
+        format!(
+            "已一键切至干净节点「{to_node_name}」（断开旧连接 {closed_connections} 条），后台守卫即将复核"
+        )
+    };
+
+    let primary_target_snapshot = guard_status
+        .targets
+        .iter()
+        .find(|t| matches!(t.target_kind.as_str(), "primary_group" | "single"))
+        .cloned();
+
+    if is_primary_route {
+        if matched || guard_status.state == "risk_alert" || guard_status.enabled {
+            guard_status.state = "switched".to_string();
+        }
+        guard_status.active_node_id = Some(to_node_id.to_string());
+        guard_status.active_node_name = Some(to_node_name.to_string());
+        guard_status.failed_services.clear();
+        guard_status.reasons.clear();
+        guard_status.last_switched_from = from_node_name.clone();
+        guard_status.last_switched_to = Some(to_node_name.to_string());
+        guard_status.closed_connections = closed_connections;
+    } else if let Some(primary_target) = primary_target_snapshot {
+        guard_status.state = if guard_status.enabled {
+            primary_target.state.clone()
+        } else {
+            "disabled".to_string()
+        };
+        if primary_target.node_id.is_some()
+            && guard_status.active_node_id != primary_target.node_id
+        {
+            guard_status.active_node_id = primary_target.node_id;
+            guard_status.active_node_name = primary_target.node_name;
+        }
+        guard_status.exit_country = primary_target.exit_country;
+        guard_status.ip_risk_level = primary_target.ip_risk_level;
+        if !primary_target.checked_services.is_empty() {
+            guard_status.checked_services = primary_target.checked_services;
+        }
+        guard_status.failed_services = primary_target.failed_services;
+        guard_status.reasons = primary_target.reasons;
+    } else {
+        // No primary-route target exists: keep top-level in primary-absent state while leaving
+        // every independent group's real status & alerts intact inside `targets`.
+        guard_status.state = if guard_status.enabled {
+            "idle".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        guard_status.active_node_id = None;
+        guard_status.active_node_name = None;
+        guard_status.exit_country = None;
+        guard_status.ip_risk_level = None;
+        guard_status.checked_services.clear();
+        guard_status.failed_services.clear();
+        guard_status.reasons.clear();
+        guard_status.last_switched_from = None;
+        guard_status.last_switched_to = None;
+        guard_status.closed_connections = 0;
+    }
+    guard_status.last_checked_at = Some(now_iso.to_string());
+    guard_status.last_action_summary = Some(summary.clone());
+    guard_status.l1_stale_hours = crate::commands::ACCOUNT_GUARD_L1_STALE_HOURS;
+    guard_status.recent_events.insert(
+        0,
+        crate::commands::AccountGuardEventDto {
+            timestamp: now_iso.to_string(),
+            kind: "switched".to_string(),
+            target_label,
+            from_node_name,
+            to_node_name: Some(to_node_name.to_string()),
+            reasons: Vec::new(),
+            closed_connections,
+            summary,
+        },
+    );
+    guard_status.recent_events.truncate(20);
+}
+
 /// Update the in-memory `account_guard_status` immediately after a manual one-click clean-node
 /// failover so the Home shield bar clears `risk_alert` right away instead of staying red until
 /// the next background cycle.
+#[allow(clippy::too_many_arguments)]
 fn mark_account_guard_status_switched_clean(
     app: &AppHandle,
     state: &AppState,
     switched_group_id: Option<&str>,
+    switched_group_name: Option<&str>,
+    is_primary_route: bool,
     from_node_name: Option<String>,
     to_node_id: &str,
     to_node_name: &str,
@@ -1651,49 +1853,17 @@ fn mark_account_guard_status_switched_clean(
 ) {
     let mut guard_status = state.snapshot_account_guard_status();
     let now_iso = chrono::Utc::now().to_rfc3339();
-    let summary = format!(
-        "已一键切至干净节点「{to_node_name}」（断开旧连接 {closed_connections} 条），后台守卫即将复核"
+    apply_account_guard_status_switched_clean(
+        &mut guard_status,
+        switched_group_id,
+        switched_group_name,
+        is_primary_route,
+        from_node_name,
+        to_node_id,
+        to_node_name,
+        closed_connections,
+        &now_iso,
     );
-
-    let mut matched = false;
-    for t in &mut guard_status.targets {
-        let is_match = match switched_group_id {
-            Some(gid) => t.group_id.as_deref() == Some(gid),
-            None => t.target_kind == "single" || t.target_kind == "single_node",
-        };
-        if is_match {
-            matched = true;
-            t.node_id = Some(to_node_id.to_string());
-            t.node_name = Some(to_node_name.to_string());
-            t.state = "switched".to_string();
-            t.failed_services.clear();
-            t.reasons.clear();
-            t.checked_at = Some(now_iso.clone());
-            t.last_switched_from = from_node_name.clone();
-            t.last_switched_to = Some(to_node_name.to_string());
-            t.closed_connections = closed_connections;
-        }
-    }
-
-    let any_still_risk = guard_status
-        .targets
-        .iter()
-        .any(|t| t.state == "risk_alert");
-    if any_still_risk {
-        guard_status.state = "risk_alert".to_string();
-    } else if matched || guard_status.state == "risk_alert" {
-        guard_status.state = "switched".to_string();
-        guard_status.failed_services.clear();
-        guard_status.reasons.clear();
-    }
-    guard_status.active_node_id = Some(to_node_id.to_string());
-    guard_status.active_node_name = Some(to_node_name.to_string());
-    guard_status.last_checked_at = Some(now_iso);
-    guard_status.last_action_summary = Some(summary);
-    guard_status.last_switched_from = from_node_name;
-    guard_status.last_switched_to = Some(to_node_name.to_string());
-    guard_status.closed_connections = closed_connections;
-
     state.set_account_guard_status(guard_status.clone());
     let _ = app.emit(crate::commands::EVENT_ACCOUNT_GUARD, &guard_status);
 }
@@ -1758,6 +1928,8 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
                     && s.unlocked_sites.get("windsurf") != Some(&false)
                     && s.ip_risk_level.as_deref() != Some("proxy_risk")
             });
+            // Freshness threshold aligns with `ACCOUNT_GUARD_L1_STALE_HOURS` (24h) exposed via
+            // `AccountGuardStatusDto.l1_stale_hours` so backend selection and UI badges agree.
             let verified_l1_stale = super::strategy_rank::is_l1_green_stale_24h(real_snap);
             let is_l0_ok = real_snap.is_some_and(|s| s.ok);
             let tier = if verified_clean && !verified_l1_stale && is_l0_ok {
@@ -1812,29 +1984,39 @@ pub async fn switch_to_clean_node(
     state: State<'_, AppState>,
 ) -> Result<SwitchResultDto, String> {
     let cfg = state.snapshot_config();
-    if cfg.route_mode == RouteTargetMode::Group {
+    // Always inspect `guard_snap.targets` BEFORE checking `cfg.route_mode`: even when the global
+    // primary route is `RouteTargetMode::Single`, an auxiliary `independent_routing` group can
+    // hold a `risk_alert` and MUST be switched strictly in-place without touching the healthy
+    // primary single node or tearing down its connections (BUG-03).
+    let guard_snap = state.snapshot_account_guard_status();
+    let risk_group_id = guard_snap
+        .targets
+        .iter()
+        .find(|t| t.state == "risk_alert" && t.group_id.is_some())
+        .and_then(|t| t.group_id.clone());
+    if cfg.route_mode == RouteTargetMode::Group || risk_group_id.is_some() {
         let (_, topology) = state.routing_snapshot();
-        // Prefer the exact group currently flagged `risk_alert` by `account_guard` (supports
-        // independent_routing groups without disturbing a healthy primary fallback group).
-        let guard_snap = state.snapshot_account_guard_status();
-        let risk_group_id = guard_snap
-            .targets
-            .iter()
-            .find(|t| t.state == "risk_alert" && t.group_id.is_some())
-            .and_then(|t| t.group_id.clone());
-        let target_gid = risk_group_id
-            .or_else(|| cfg.active_group_id.clone())
-            .unwrap_or_else(|| "default".to_string());
-        let (group, all_nodes, effective_nodes, snaps) = {
+        let (group, all_nodes, effective_nodes, snaps, primary_group_id) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
             let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
             let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
             let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
             let stored_chain_only =
                 catcloud_core::storage::Storage::chain_only_group_ids(&groups, &all_nodes, Some(&cfg));
-            let group = groups.iter()
-                .find(|group| group.id == target_gid && !group_is_chain_only(group, &topology, &stored_chain_only))
-                .or_else(|| groups.iter().find(|group| !group_is_chain_only(group, &topology, &stored_chain_only)))
+            let primary_group_id = crate::commands::resolve_verified_primary_group_id(
+                &cfg,
+                &groups,
+                &all_nodes,
+                Some(&topology),
+            );
+            let target_gid = risk_group_id.or_else(|| primary_group_id.clone());
+            let group = target_gid
+                .as_deref()
+                .and_then(|gid| {
+                    groups.iter().find(|group| {
+                        group.id == gid && !group_is_chain_only(group, &topology, &stored_chain_only)
+                    })
+                })
                 .cloned()
                 .ok_or_else(|| "暂无可切换的路线分组".to_string())?;
             let (effective_nodes, _) = effective_nodes_for_group_selection(
@@ -1848,7 +2030,7 @@ pub async fn switch_to_clean_node(
             let snaps = db
                 .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
                 .map_err(|e| e.to_string())?;
-            (group, all_nodes, effective_nodes, snaps)
+            (group, all_nodes, effective_nodes, snaps, primary_group_id)
         };
         if matches!(
             group.mode,
@@ -1880,7 +2062,11 @@ pub async fn switch_to_clean_node(
         .into_iter()
         .next()
         .ok_or_else(|| "当前分组暂无其他符合纯净度要求的干净备用节点，请先批量测速或切换其他分组".to_string())?;
-        let res = if group.independent_routing && cfg.active_group_id.as_deref() != Some(group.id.as_str()) {
+        let is_primary_route = cfg.route_mode == RouteTargetMode::Group
+            && primary_group_id.as_deref() == Some(group.id.as_str());
+        let res = if !is_primary_route
+            && (group.independent_routing || cfg.route_mode != RouteTargetMode::Group)
+        {
             select_group_node_in_place_internal(
                 &app,
                 &state,
@@ -1898,7 +2084,7 @@ pub async fn switch_to_clean_node(
                 next_id,
                 Some(true),
                 prev_name.clone(),
-                Some(true),
+                None,
                 None,
                 false,
                 SwitchOriginIntent::Manual,
@@ -1909,6 +2095,8 @@ pub async fn switch_to_clean_node(
             &app,
             &state,
             Some(&group.id),
+            Some(&group.name),
+            is_primary_route,
             prev_name,
             &res.active_node_id,
             &res.active_node_name,
@@ -1969,6 +2157,8 @@ pub async fn switch_to_clean_node(
         &app,
         &state,
         None,
+        None,
+        true,
         prev_name,
         &next_id,
         &next_name,
@@ -2033,7 +2223,6 @@ pub(in crate::commands) fn select_reconcilable_active_group_ids_with_topology(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|aid| groups.iter().find(|g| g.id == aid && !is_chain_only(g)))
-        .or_else(|| groups.iter().find(|group| !is_chain_only(group)))
         .map(|group| group.id.as_str());
 
     for g in groups {
@@ -2144,6 +2333,9 @@ async fn reconcile_group_best_node_locked(
         else {
             return Ok(None);
         };
+        if validate_group_switch_origin_mode(&group.mode, origin_intent).is_err() {
+            return Ok(None);
+        }
         let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
         let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let subs = db.list_subscriptions().unwrap_or_default();
@@ -2319,11 +2511,11 @@ pub(in crate::commands) fn should_activate_group_on_node_select(
     if let Some(flag) = explicit {
         return flag;
     }
-    if group_independent_routing
-        && current_route_mode == RouteTargetMode::Group
-        && current_active_group_id.is_some_and(|active| !active.is_empty() && active != group_id)
-    {
-        return false;
+    if group_independent_routing {
+        return current_route_mode == RouteTargetMode::Group
+            && current_active_group_id
+                .map(str::trim)
+                .is_some_and(|active| !active.is_empty() && active == group_id);
     }
     true
 }
@@ -2703,12 +2895,22 @@ pub async fn upsert_multi_group(
         && !topology.chain_only_group_ids.contains(group.id.trim())
         && state.adapter.has_live_controller().await
     {
+        let compiled_group_name = topology
+            .group_names
+            .get(group.id.trim())
+            .cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&group));
+        let prev_compiled_group_name = prev_topology
+            .group_names
+            .get(group.id.trim())
+            .cloned()
+            .or_else(|| prev_group.as_ref().map(resolve_compiled_group_name));
         if let Some(ref next_id) = group.active_node_id {
             let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
             let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
             if state
                 .adapter
-                .select_group_proxy(&group.name, &target_proxy)
+                .select_group_proxy(&compiled_group_name, &target_proxy)
                 .await
                 .is_ok()
             {
@@ -2731,8 +2933,16 @@ pub async fn upsert_multi_group(
                 .or(prev_active_name.as_deref());
             let _ = state
                 .adapter
-                .close_connections_for_group_or_node(Some(&group.name), prev_target)
+                .close_connections_for_group_or_node(Some(&compiled_group_name), prev_target)
                 .await;
+            if let Some(ref old_compiled_name) = prev_compiled_group_name
+                && old_compiled_name != &compiled_group_name
+            {
+                let _ = state
+                    .adapter
+                    .close_connections_for_group_or_node(Some(old_compiled_name), prev_target)
+                    .await;
+            }
         }
     }
     let cfg = state.snapshot_config();
@@ -3124,12 +3334,21 @@ pub async fn update_multi_group_members(
             && !topology.chain_only_group_ids.contains(updated.id.trim())
             && state.adapter.has_live_controller().await
         {
+            let compiled_group_name = topology
+                .group_names
+                .get(updated.id.trim())
+                .cloned()
+                .unwrap_or_else(|| resolve_compiled_group_name(&updated));
+            let prev_compiled_group_name = prev_topology
+                .group_names
+                .get(updated.id.trim())
+                .cloned();
             if let Some(ref next_id) = updated.active_node_id {
                 let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
                 let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
                 if state
                     .adapter
-                    .select_group_proxy(&updated.name, &target_proxy)
+                    .select_group_proxy(&compiled_group_name, &target_proxy)
                     .await
                     .is_ok()
                 {
@@ -3147,8 +3366,16 @@ pub async fn update_multi_group_members(
                 .or(prev_active_name.as_deref());
             let _ = state
                 .adapter
-                .close_connections_for_group_or_node(Some(&updated.name), prev_target)
+                .close_connections_for_group_or_node(Some(&compiled_group_name), prev_target)
                 .await;
+            if let Some(ref old_compiled_name) = prev_compiled_group_name
+                && old_compiled_name != &compiled_group_name
+            {
+                let _ = state
+                    .adapter
+                    .close_connections_for_group_or_node(Some(old_compiled_name), prev_target)
+                    .await;
+            }
         }
     }
     if active_changed {
@@ -4006,6 +4233,506 @@ mod tests {
                 .as_deref(),
             Some("safe-1")
         );
+    }
+
+    #[test]
+    fn m1_switch_next_best_keeps_independent_group_in_place_without_hijacking_global_route() {
+        let g_bolivia = MultiGroup {
+            id: "grp-bolivia".to_string(),
+            name: "玻利维亚独立入口".to_string(),
+            independent_routing: true,
+            ..Default::default()
+        };
+        let g_main = MultiGroup {
+            id: "grp-main".to_string(),
+            name: "主力组".to_string(),
+            independent_routing: false,
+            ..Default::default()
+        };
+        // Non-primary independent routing group MUST NOT hijack global route in Group or Single mode.
+        assert!(
+            !resolve_switch_next_best_activate_group(
+                &g_bolivia,
+                false,
+                RouteTargetMode::Group,
+                Some("grp-main"),
+            ),
+            "independent routing group must stay in-place when another primary group is active"
+        );
+        assert!(
+            !resolve_switch_next_best_activate_group(
+                &g_bolivia,
+                false,
+                RouteTargetMode::Single,
+                None,
+            ),
+            "independent routing group must stay in-place when global route is Single"
+        );
+        // When the independent group IS the current primary group, keeping it primary is allowed.
+        assert!(resolve_switch_next_best_activate_group(
+            &g_bolivia,
+            false,
+            RouteTargetMode::Group,
+            Some("grp-bolivia"),
+        ));
+        // Chain-only groups never hijack global route.
+        assert!(!resolve_switch_next_best_activate_group(
+            &g_main,
+            true,
+            RouteTargetMode::Group,
+            Some("grp-main"),
+        ));
+        // Regular business group retains normal activation behavior.
+        assert!(resolve_switch_next_best_activate_group(
+            &g_main,
+            false,
+            RouteTargetMode::Group,
+            Some("grp-main"),
+        ));
+    }
+
+    #[test]
+    fn bug04_mark_switched_clean_isolates_independent_group_from_top_level_global_shield() {
+        let mut status = crate::commands::AccountGuardStatusDto::initial_for_config(
+            &catcloud_core::models::AccountGuardConfig::default(),
+        );
+        status.enabled = true;
+        status.state = "risk_alert".to_string();
+        status.active_node_id = Some("node-main".to_string());
+        status.active_node_name = Some("主力日本".to_string());
+        status.last_switched_from = Some("旧主力".to_string());
+        status.last_switched_to = Some("主力日本".to_string());
+        status.closed_connections = 3;
+        status.targets = vec![
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "primary_group".to_string(),
+                group_id: Some("grp-main".to_string()),
+                group_name: Some("主力组".to_string()),
+                node_id: Some("node-main".to_string()),
+                node_name: Some("主力日本".to_string()),
+                state: "clean".to_string(),
+                exit_country: Some("JP".to_string()),
+                ip_risk_level: Some("clean".to_string()),
+                checked_services: vec!["google".to_string()],
+                failed_services: vec![],
+                reasons: vec![],
+                checked_at: Some("2026-04-12T00:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "independent_group".to_string(),
+                group_id: Some("grp-ai".to_string()),
+                group_name: Some("AI 独立组".to_string()),
+                node_id: Some("node-dirty".to_string()),
+                node_name: Some("脏节点".to_string()),
+                state: "risk_alert".to_string(),
+                exit_country: Some("CN".to_string()),
+                ip_risk_level: Some("proxy_risk".to_string()),
+                checked_services: vec!["claude".to_string()],
+                failed_services: vec!["claude".to_string()],
+                reasons: vec!["Claude 区域受限".to_string()],
+                checked_at: Some("2026-04-12T00:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+        ];
+
+        // Switching the independent group MUST update only targets[1] + recent_events and
+        // MUST NOT overwrite top-level primary-route active_node_* / last_switched_* / closed_connections.
+        apply_account_guard_status_switched_clean(
+            &mut status,
+            Some("grp-ai"),
+            Some("AI 独立组"),
+            false,
+            Some("脏节点".to_string()),
+            "node-clean-ai",
+            "纯净美国",
+            7,
+            "2026-04-12T00:05:00Z",
+        );
+        assert_eq!(status.active_node_id.as_deref(), Some("node-main"));
+        assert_eq!(status.active_node_name.as_deref(), Some("主力日本"));
+        assert_eq!(status.last_switched_from.as_deref(), Some("旧主力"));
+        assert_eq!(status.last_switched_to.as_deref(), Some("主力日本"));
+        assert_eq!(status.closed_connections, 3);
+        assert_eq!(status.state, "clean");
+        assert_eq!(status.l1_stale_hours, crate::commands::ACCOUNT_GUARD_L1_STALE_HOURS);
+        assert_eq!(status.targets[1].state, "switched");
+        assert_eq!(status.targets[1].node_id.as_deref(), Some("node-clean-ai"));
+        assert_eq!(status.targets[1].closed_connections, 7);
+        assert_eq!(status.recent_events.len(), 1);
+        assert_eq!(status.recent_events[0].target_label, "AI 独立组");
+        assert!(status.recent_events[0].summary.contains("AI 独立组"));
+
+        // Single-node legacy `single_node` target_kind is normalized to `single` and updates top-level.
+        status.targets.push(crate::commands::AccountGuardTargetStatusDto {
+            target_kind: "single_node".to_string(),
+            group_id: None,
+            group_name: None,
+            node_id: Some("s-old".to_string()),
+            node_name: Some("旧单节点".to_string()),
+            state: "risk_alert".to_string(),
+            exit_country: None,
+            ip_risk_level: None,
+            checked_services: vec![],
+            failed_services: vec!["google".to_string()],
+            reasons: vec!["送中".to_string()],
+            checked_at: None,
+            last_switched_from: None,
+            last_switched_to: None,
+            closed_connections: 0,
+        });
+        apply_account_guard_status_switched_clean(
+            &mut status,
+            None,
+            None,
+            true,
+            Some("旧单节点".to_string()),
+            "s-new",
+            "新单节点",
+            5,
+            "2026-04-12T00:06:00Z",
+        );
+        assert_eq!(status.targets[2].target_kind, "single");
+        assert_eq!(status.active_node_id.as_deref(), Some("s-new"));
+        assert_eq!(status.active_node_name.as_deref(), Some("新单节点"));
+        assert_eq!(status.last_switched_from.as_deref(), Some("旧单节点"));
+        assert_eq!(status.last_switched_to.as_deref(), Some("新单节点"));
+        assert_eq!(status.closed_connections, 5);
+    }
+
+    #[test]
+    fn bug01_bug02_should_activate_group_on_node_select_protects_single_and_implicit_primary() {
+        // Single mode: selecting a node in an independent_routing group MUST stay in-place (`false`)
+        // even if `active_group_id` is None, empty, or stale-equal to this group ID.
+        assert!(!should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Single,
+            None,
+        ));
+        assert!(!should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Single,
+            Some("grp-bolivia"),
+        ));
+        // Group mode with `active_group_id == None` or blank: independent_routing group MUST NOT
+        // hijack implicit primary route.
+        assert!(!should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Group,
+            None,
+        ));
+        assert!(!should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Group,
+            Some("   "),
+        ));
+        // Group mode where another primary group is active -> `false`.
+        assert!(!should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Group,
+            Some("grp-main"),
+        ));
+        // Group mode where this exact independent group IS the pinned primary -> `true` (trimmed match).
+        assert!(should_activate_group_on_node_select(
+            None,
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Group,
+            Some(" grp-bolivia "),
+        ));
+        // Regular non-independent business group keeps normal activation behavior.
+        assert!(should_activate_group_on_node_select(
+            None,
+            false,
+            "grp-main",
+            RouteTargetMode::Single,
+            None,
+        ));
+        // Explicit override continues to be honored when callers intentionally pass Some(true/false).
+        assert!(should_activate_group_on_node_select(
+            Some(true),
+            true,
+            "grp-bolivia",
+            RouteTargetMode::Single,
+            None,
+        ));
+        assert!(!should_activate_group_on_node_select(
+            Some(false),
+            false,
+            "grp-main",
+            RouteTargetMode::Group,
+            Some("grp-main"),
+        ));
+    }
+
+    #[test]
+    fn bug11a_independent_group_clean_switch_under_single_mode_preserves_top_level_single_node() {
+        let mut status = crate::commands::AccountGuardStatusDto::initial_for_config(
+            &catcloud_core::models::AccountGuardConfig::default(),
+        );
+        status.enabled = true;
+        status.state = "risk_alert".to_string();
+        status.active_node_id = Some("single-tw".to_string());
+        status.active_node_name = Some("台湾家宽单节点".to_string());
+        status.last_switched_from = Some("旧台湾".to_string());
+        status.last_switched_to = Some("台湾家宽单节点".to_string());
+        status.closed_connections = 2;
+        status.targets = vec![
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "single".to_string(),
+                group_id: None,
+                group_name: None,
+                node_id: Some("single-tw".to_string()),
+                node_name: Some("台湾家宽单节点".to_string()),
+                state: "protected".to_string(),
+                exit_country: Some("TW".to_string()),
+                ip_risk_level: Some("clean".to_string()),
+                checked_services: vec!["google".to_string()],
+                failed_services: vec![],
+                reasons: vec![],
+                checked_at: Some("2026-04-12T00:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "independent_group".to_string(),
+                group_id: Some("grp-bolivia".to_string()),
+                group_name: Some("玻利维亚独立组".to_string()),
+                node_id: Some("bo-dirty".to_string()),
+                node_name: Some("玻利维亚脏节点".to_string()),
+                state: "risk_alert".to_string(),
+                exit_country: Some("CN".to_string()),
+                ip_risk_level: Some("proxy_risk".to_string()),
+                checked_services: vec!["claude".to_string()],
+                failed_services: vec!["claude".to_string()],
+                reasons: vec!["高危代理 IP".to_string()],
+                checked_at: Some("2026-04-12T00:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+        ];
+
+        apply_account_guard_status_switched_clean(
+            &mut status,
+            Some("grp-bolivia"),
+            Some("玻利维亚独立组"),
+            false,
+            Some("玻利维亚脏节点".to_string()),
+            "bo-clean",
+            "玻利维亚纯净节点",
+            4,
+            "2026-04-12T00:10:00Z",
+        );
+
+        assert_eq!(status.state, "protected");
+        assert_eq!(status.active_node_id.as_deref(), Some("single-tw"));
+        assert_eq!(status.active_node_name.as_deref(), Some("台湾家宽单节点"));
+        assert_eq!(status.last_switched_from.as_deref(), Some("旧台湾"));
+        assert_eq!(status.last_switched_to.as_deref(), Some("台湾家宽单节点"));
+        assert_eq!(status.closed_connections, 2);
+        assert_eq!(status.targets[1].state, "switched");
+        assert_eq!(status.targets[1].node_id.as_deref(), Some("bo-clean"));
+        assert_eq!(status.targets[1].closed_connections, 4);
+    }
+
+    #[test]
+    fn p1_08_manual_independent_switch_keeps_primary_top_level_even_with_sibling_independent_alert() {
+        let mut status = crate::commands::AccountGuardStatusDto::initial_for_config(
+            &catcloud_core::models::AccountGuardConfig::default(),
+        );
+        status.enabled = true;
+        status.state = "protected".to_string();
+        status.active_node_id = Some("main-jp-1".to_string());
+        status.active_node_name = Some("主力日本".to_string());
+        status.exit_country = Some("JP".to_string());
+        status.ip_risk_level = Some("clean".to_string());
+        status.last_switched_from = Some("旧日本".to_string());
+        status.last_switched_to = Some("主力日本".to_string());
+        status.closed_connections = 1;
+        status.targets = vec![
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "primary_group".to_string(),
+                group_id: Some("grp-main".to_string()),
+                group_name: Some("主力组".to_string()),
+                node_id: Some("main-jp-1".to_string()),
+                node_name: Some("主力日本".to_string()),
+                state: "protected".to_string(),
+                exit_country: Some("JP".to_string()),
+                ip_risk_level: Some("clean".to_string()),
+                checked_services: vec!["google_clean".to_string()],
+                failed_services: vec![],
+                reasons: vec![],
+                checked_at: Some("2026-12-24T12:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "independent_group".to_string(),
+                group_id: Some("grp-indep-1".to_string()),
+                group_name: Some("独立组A".to_string()),
+                node_id: Some("indep-1-dirty".to_string()),
+                node_name: Some("异常节点A".to_string()),
+                state: "risk_alert".to_string(),
+                exit_country: Some("HK".to_string()),
+                ip_risk_level: Some("proxy_risk".to_string()),
+                checked_services: vec!["claude".to_string()],
+                failed_services: vec!["claude".to_string()],
+                reasons: vec!["Claude 区域受限".to_string()],
+                checked_at: Some("2026-12-24T12:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+            crate::commands::AccountGuardTargetStatusDto {
+                target_kind: "independent_group".to_string(),
+                group_id: Some("grp-indep-2".to_string()),
+                group_name: Some("独立组B".to_string()),
+                node_id: Some("indep-2-dirty".to_string()),
+                node_name: Some("异常节点B".to_string()),
+                state: "risk_alert".to_string(),
+                exit_country: Some("CN".to_string()),
+                ip_risk_level: Some("proxy_risk".to_string()),
+                checked_services: vec!["gemini".to_string()],
+                failed_services: vec!["gemini".to_string()],
+                reasons: vec!["Google 疑似送中".to_string()],
+                checked_at: Some("2026-12-24T12:00:00Z".to_string()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            },
+        ];
+
+        // 1. Manually switching independent group A while independent group B is STILL alerting
+        //    must keep top-level fields pinned to the healthy primary route and leave B's alert intact.
+        apply_account_guard_status_switched_clean(
+            &mut status,
+            Some("grp-indep-1"),
+            Some("独立组A"),
+            false,
+            Some("异常节点A".to_string()),
+            "indep-1-clean",
+            "纯净节点A",
+            6,
+            "2026-12-24T12:05:00Z",
+        );
+        assert_eq!(status.state, "protected");
+        assert_eq!(status.active_node_id.as_deref(), Some("main-jp-1"));
+        assert_eq!(status.active_node_name.as_deref(), Some("主力日本"));
+        assert_eq!(status.exit_country.as_deref(), Some("JP"));
+        assert!(status.failed_services.is_empty());
+        assert!(status.reasons.is_empty());
+        assert_eq!(status.last_switched_from.as_deref(), Some("旧日本"));
+        assert_eq!(status.last_switched_to.as_deref(), Some("主力日本"));
+        assert_eq!(status.closed_connections, 1);
+        assert_eq!(status.targets[1].state, "switched");
+        assert_eq!(status.targets[1].node_id.as_deref(), Some("indep-1-clean"));
+        assert_eq!(status.targets[1].closed_connections, 6);
+        assert_eq!(status.targets[2].state, "risk_alert");
+        assert_eq!(status.targets[2].reasons, vec!["Google 疑似送中".to_string()]);
+
+        // 2. Switching the primary route itself transitions top-level to `switched` even while
+        //    independent group B remains `risk_alert` inside `targets`.
+        apply_account_guard_status_switched_clean(
+            &mut status,
+            Some("grp-main"),
+            Some("主力组"),
+            true,
+            Some("主力日本".to_string()),
+            "main-jp-2",
+            "主力日本2",
+            2,
+            "2026-12-24T12:06:00Z",
+        );
+        assert_eq!(status.state, "switched");
+        assert_eq!(status.active_node_id.as_deref(), Some("main-jp-2"));
+        assert_eq!(status.active_node_name.as_deref(), Some("主力日本2"));
+        assert!(status.failed_services.is_empty());
+        assert!(status.reasons.is_empty());
+        assert_eq!(status.closed_connections, 2);
+        assert_eq!(status.targets[2].state, "risk_alert");
+
+        // 3. No primary target at all (independent-only): top-level stays primary-absent `"idle"`
+        //    with empty primary fields, while the switched independent target updates in `targets`.
+        let mut indep_only = crate::commands::AccountGuardStatusDto::initial_for_config(
+            &catcloud_core::models::AccountGuardConfig::default(),
+        );
+        indep_only.enabled = true;
+        indep_only.targets = vec![status.targets[2].clone()];
+        apply_account_guard_status_switched_clean(
+            &mut indep_only,
+            Some("grp-indep-2"),
+            Some("独立组B"),
+            false,
+            Some("异常节点B".to_string()),
+            "indep-2-clean",
+            "纯净节点B",
+            3,
+            "2026-12-24T12:07:00Z",
+        );
+        assert_eq!(indep_only.state, "idle");
+        assert!(indep_only.active_node_id.is_none());
+        assert!(indep_only.active_node_name.is_none());
+        assert!(indep_only.reasons.is_empty());
+        assert_eq!(indep_only.closed_connections, 0);
+        assert_eq!(indep_only.targets[0].state, "switched");
+        assert_eq!(indep_only.targets[0].node_id.as_deref(), Some("indep-2-clean"));
+        assert_eq!(indep_only.targets[0].closed_connections, 3);
+    }
+
+    #[test]
+    fn v0328_p1_1_locked_switch_blocks_auto_origins_on_manual_group_but_allows_explicit_manual() {
+        // Concurrent automatic switch origins (watchdog failover, account_guard, pool_maintenance
+        // slow/cheap/preaccel-return) MUST be rejected once the latest group mode in SQLite is Manual.
+        let err_failover = validate_group_switch_origin_mode(
+            &MultiGroupMode::Manual,
+            SwitchOriginIntent::AutoFailover,
+        )
+        .expect_err("AutoFailover must be rejected on Manual group");
+        assert!(err_failover.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH"));
+
+        let err_return = validate_group_switch_origin_mode(
+            &MultiGroupMode::Manual,
+            SwitchOriginIntent::AutoReturnManual,
+        )
+        .expect_err("AutoReturnManual must be rejected on Manual group");
+        assert!(err_return.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH"));
+
+        // Explicit user selection (`SwitchOriginIntent::Manual`) MUST always be allowed on Manual.
+        assert!(
+            validate_group_switch_origin_mode(&MultiGroupMode::Manual, SwitchOriginIntent::Manual)
+                .is_ok()
+        );
+
+        // Automatic modes continue to allow both manual and automatic origins.
+        for mode in [MultiGroupMode::StickyBest, MultiGroupMode::ConditionalPool] {
+            for origin in [
+                SwitchOriginIntent::Manual,
+                SwitchOriginIntent::AutoFailover,
+                SwitchOriginIntent::AutoReturnManual,
+            ] {
+                assert!(
+                    validate_group_switch_origin_mode(&mode, origin).is_ok(),
+                    "expected mode {mode:?} + origin {origin:?} to be allowed"
+                );
+            }
+        }
     }
 }
 

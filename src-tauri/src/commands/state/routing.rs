@@ -454,6 +454,7 @@ pub(in crate::commands) fn matches_applied_routing(
         "rules",
         "rule-providers",
         "sub-rules",
+        "listeners",
     ]
     .iter()
     .all(|key| applied.get(*key) == compiled.value.get(*key))
@@ -783,6 +784,55 @@ mod tests {
             &compiled,
             bom_tun_drift.as_bytes(),
             &bom_receipt,
+        ));
+    }
+
+    #[test]
+    fn routing_receipt_detects_top_level_listeners_drift() {
+        let yaml = concat!(
+            "proxies: [{name: bo-exit, type: trojan}]\n",
+            "proxy-groups: [{name: grp-bolivia, type: select, proxies: [bo-exit]}]\n",
+            "listeners:\n",
+            "  - name: bolivia-in\n",
+            "    type: mixed\n",
+            "    listen: 127.0.0.1\n",
+            "    port: 27999\n",
+            "    proxy: grp-bolivia\n",
+            "tun: {enable: false}\n",
+        );
+        let compiled = CompiledCoreConfig {
+            yaml: yaml.to_owned(),
+            value: apply_yaml_merge_patch(&Default::default(), yaml).unwrap(),
+            group_mappings: Vec::new(),
+            active_selections: Default::default(),
+            node_id_to_proxy_name: Default::default(),
+            stats: Default::default(),
+            validation: Default::default(),
+            sha256: runtime_yaml_hash(yaml.as_bytes()),
+            topology: CompiledRoutingTopology::default(),
+        };
+
+        // Identical listeners with only TUN toggle drift still matches.
+        let tun_only = yaml.replace("enable: false", "enable: true");
+        assert!(matches_applied_routing(
+            &compiled,
+            tun_only.as_bytes(),
+            &runtime_yaml_hash(tun_only.as_bytes()),
+        ));
+
+        // Changing listener port or target proxy MUST be detected as routing drift.
+        let port_changed = yaml.replace("port: 27999", "port: 28000");
+        assert!(!matches_applied_routing(
+            &compiled,
+            port_changed.as_bytes(),
+            &runtime_yaml_hash(port_changed.as_bytes()),
+        ));
+
+        let proxy_changed = yaml.replace("proxy: grp-bolivia", "proxy: grp-other");
+        assert!(!matches_applied_routing(
+            &compiled,
+            proxy_changed.as_bytes(),
+            &runtime_yaml_hash(proxy_changed.as_bytes()),
         ));
     }
 }

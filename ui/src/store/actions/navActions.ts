@@ -15,7 +15,14 @@ import {
   isTauriEnv,
 } from "../../api/tauri";
 import { ensureUiLocaleLoaded, normalizeUiLanguage, type UiLanguage } from "../../i18n";
-import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "../core";
+import {
+  type StoreCore,
+  alignConfigWithRuntimeTun,
+  hasPrimaryRouteIdentityChanged,
+  isRuntimeVersionRegressed,
+  mergeIncomingAppConfig,
+  sanitizeRuntimeTopology,
+} from "../core";
 import {
   SAFE_BITMAP_DATA_URL_RE,
   applyPersonalizationToDom,
@@ -28,15 +35,54 @@ import {
   revokeObjectUrlSafe,
   saveCachedUiPrefs,
 } from "../themeWallpaper";
-import type {
-  AppState,
-  MascotState,
-  NavRouteId,
-  SessionDraftsState,
-  WindowMode,
+import {
+  type AppState,
+  type MascotState,
+  type NavRouteId,
+  type SessionDraftsState,
+  type WindowMode,
+  buildPendingExitIp,
 } from "../types";
 
+export interface SyncRuntimeOptions {
+  forceInvalidateExitIp?: boolean;
+  expectedRuntimeVersion?: number;
+  expectedRouteOpSeq?: number;
+  preservePrimaryRoute?: boolean;
+  refreshOnStale?: boolean;
+}
+
 export function createNavActions(core: StoreCore) {
+  let staleRuntimeResyncSeq = 0;
+
+  function scheduleGuardedRuntimeResync(): void {
+    const myResyncSeq = ++staleRuntimeResyncSeq;
+    const startVer = core.getDomainVersion("runtime");
+    const startOpSeq = core.getPrimaryRouteOpSeq();
+    void catcloudApi
+      .getRuntimeInfo()
+      .then((freshRt) => {
+        if (
+          myResyncSeq !== staleRuntimeResyncSeq ||
+          core.getDomainVersion("runtime") !== startVer ||
+          core.getPrimaryRouteOpSeq() !== startOpSeq
+        ) {
+          return;
+        }
+        const sanitized = sanitizeRuntimeTopology(freshRt);
+        if (isRuntimeVersionRegressed(core.getState().runtime, sanitized)) {
+          return;
+        }
+        core.setState((prev) => ({
+          ...prev,
+          config: alignConfigWithRuntimeTun(prev.config, sanitized),
+          runtime: sanitized,
+        }));
+      })
+      .catch(() => {
+        /* ignore non-fatal resync error */
+      });
+  }
   function setNav(nav: NavRouteId): void {
     const normalized: NavRouteId = nav === "speedtest" ? "nodes" : nav;
     core.setUserNavigatedManually(true);
@@ -306,16 +352,80 @@ export function createNavActions(core: StoreCore) {
       }
     },
 
-    syncRuntime(nextRuntime: CoreRuntimeInfo): void {
+    syncRuntime(
+      nextRuntime: CoreRuntimeInfo,
+      options?: SyncRuntimeOptions
+    ): void {
+      const sanitized = sanitizeRuntimeTopology(nextRuntime);
+      const prevRuntime = core.getState().runtime;
+      const versionStale =
+        options?.expectedRuntimeVersion !== undefined &&
+        core.getDomainVersion("runtime") !== options.expectedRuntimeVersion;
+      const routeOpStale =
+        options?.expectedRouteOpSeq !== undefined &&
+        core.getPrimaryRouteOpSeq() !== options.expectedRouteOpSeq;
+      const primaryShiftedUnexpectedly =
+        Boolean(options?.preservePrimaryRoute) &&
+        hasPrimaryRouteIdentityChanged(prevRuntime, sanitized);
+      const versionRegressed = isRuntimeVersionRegressed(prevRuntime, sanitized);
+
+      if (versionStale || routeOpStale || primaryShiftedUnexpectedly || versionRegressed) {
+        if (options?.refreshOnStale || versionRegressed) {
+          scheduleGuardedRuntimeResync();
+        }
+        return;
+      }
+
+      if (options?.forceInvalidateExitIp) {
+        if (options.expectedRouteOpSeq === undefined) {
+          core.nextPrimaryRouteOpSeq();
+        }
+        core.invalidateExitIpRequests();
+      }
       core.setState((prev) => ({
         ...prev,
-        config: alignConfigWithRuntimeTun(prev.config, nextRuntime),
-        runtime: nextRuntime,
+        config: alignConfigWithRuntimeTun(prev.config, sanitized),
+        runtime: sanitized,
+        ...(options?.forceInvalidateExitIp
+          ? { exitIp: buildPendingExitIp(sanitized.running) }
+          : {}),
       }));
     },
 
     syncGroups(groups: MultiGroup[]): void {
       core.setState((prev) => ({ ...prev, groups }));
+    },
+
+    upsertAuthoritativeGroup(saved: MultiGroup): void {
+      core.setState((prev) => {
+        const exists = prev.groups.some((g) => g.id === saved.id);
+        const nextGroups = exists
+          ? prev.groups.map((g) => (g.id === saved.id ? saved : g))
+          : [...prev.groups, saved];
+        return { ...prev, groups: nextGroups };
+      });
+    },
+
+    deleteAuthoritativeGroup(groupId: string): void {
+      core.setState((prev) => {
+        const nextGroups = prev.groups.filter((g) => g.id !== groupId);
+        return nextGroups.length === prev.groups.length
+          ? prev
+          : { ...prev, groups: nextGroups };
+      });
+    },
+
+    patchGroupActiveNode(groupId: string, activeNodeId: string | null): void {
+      core.setState((prev) => {
+        let changed = false;
+        const nextGroups = prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          if (g.active_node_id === activeNodeId) return g;
+          changed = true;
+          return { ...g, active_node_id: activeNodeId };
+        });
+        return changed ? { ...prev, groups: nextGroups } : prev;
+      });
     },
 
     syncNodes(nodes: ProxyNode[]): void {

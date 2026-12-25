@@ -790,6 +790,189 @@ pub async fn fetch_subscription_traffic_only_with_fallback(
     })
 }
 
+fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.clamp(1, 86_400));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.signed_duration_since(chrono::Utc::now()).num_seconds();
+        if delta > 0 {
+            return Some((delta as u64).min(86_400));
+        }
+    }
+    None
+}
+
+/// Conservative single-shot `HEAD`-only subscription metadata check for event-driven quota
+/// refreshes:
+/// - Sends at most ONE `HEAD` request over ONE authorized route (`proxy` or direct) with zero
+///   response-body reading, zero `GET` fallback, and zero multi-route retries;
+/// - Immediately stops on `401 / 403 / 407 / 429` (returning any server-supplied `Retry-After`
+///   seconds and marking `direct_only = false` so direct-clear events cannot shorten rate limits);
+/// - Returns `NoUserInfo` when a 2xx response lacks `Subscription-Userinfo` (never fabricating
+///   exhaustion).
+pub async fn fetch_subscription_traffic_single_head_conservative(
+    url: &str,
+    timeout: Duration,
+    proxy: Option<&str>,
+    base_opts: &FetchOptions,
+) -> (Result<FetchedSubscriptionTraffic, TrafficFetchError>, Option<u64>) {
+    let normalized_url = normalize_subscription_input_url(url);
+    let parsed_url = match validate_subscription_http_url(&normalized_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                Err(TrafficFetchError::InvalidInput {
+                    message: e.to_string(),
+                }),
+                None,
+            );
+        }
+    };
+
+    let ua_trimmed = base_opts.user_agent.trim();
+    let ua = if ua_trimmed.is_empty() {
+        super::DEFAULT_SUBSCRIPTION_USER_AGENT
+    } else {
+        ua_trimmed
+    };
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .user_agent(ua)
+        .redirect(reqwest::redirect::Policy::limited(5));
+
+    let mut used_proxy: Option<String> = None;
+    match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            builder = builder.no_proxy();
+        }
+        Some(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+            Ok(p) => {
+                builder = builder.proxy(p);
+                used_proxy = Some(proxy_url.to_string());
+            }
+            Err(e) => {
+                return (
+                    Err(TrafficFetchError::Transient {
+                        message: format!("代理配置无效：{e}"),
+                        direct_only: false,
+                    }),
+                    None,
+                );
+            }
+        },
+    }
+
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                Err(TrafficFetchError::Transient {
+                    message: format!("初始化网络客户端失败：{}", format_reqwest_error_zh(&e)),
+                    direct_only: used_proxy.is_none(),
+                }),
+                None,
+            );
+        }
+    };
+
+    let response = match client.head(parsed_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                Err(TrafficFetchError::Transient {
+                    message: format!("按需流量核验请求失败：{}", format_reqwest_error_zh(&e)),
+                    direct_only: used_proxy.is_none(),
+                }),
+                None,
+            );
+        }
+    };
+
+    let status = response.status();
+    let retry_after_secs = parse_retry_after_seconds(response.headers());
+    let header_val = response
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let content_type_is_html = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    drop(response);
+
+    if status.is_success() {
+        if let Some(ref raw) = header_val
+            && let Some(userinfo) = parse_userinfo_header(raw)
+        {
+            return (
+                Ok(FetchedSubscriptionTraffic {
+                    userinfo: Some(userinfo),
+                    userinfo_header: header_val,
+                    used_proxy,
+                    used_get_fallback: false,
+                }),
+                None,
+            );
+        }
+        if content_type_is_html {
+            return (
+                Err(TrafficFetchError::Transient {
+                    message: "按需流量核验收到网页响应（未含流量头）".to_string(),
+                    direct_only: used_proxy.is_none(),
+                }),
+                retry_after_secs,
+            );
+        }
+        return (
+            Err(TrafficFetchError::NoUserInfo {
+                message: "按需 HEAD 未返回流量统计头，交由常规周期刷新处理".to_string(),
+                used_proxy,
+            }),
+            None,
+        );
+    }
+
+    let code = status.as_u16();
+    let msg = format_http_status_zh(status);
+    match code {
+        401 | 410 => (
+            Err(if used_proxy.is_some() {
+                TrafficFetchError::PermanentAuthOrGone {
+                    status: code,
+                    message: msg,
+                }
+            } else {
+                TrafficFetchError::Transient {
+                    message: msg,
+                    direct_only: false,
+                }
+            }),
+            retry_after_secs,
+        ),
+        403 | 407 | 429 => (
+            Err(TrafficFetchError::Transient {
+                message: msg,
+                direct_only: false,
+            }),
+            retry_after_secs,
+        ),
+        _ => (
+            Err(TrafficFetchError::Transient {
+                message: msg,
+                direct_only: used_proxy.is_none(),
+            }),
+            retry_after_secs,
+        ),
+    }
+}
+
 /// Fetch and parse a subscription using default options (`no_proxy = true`).
 pub async fn fetch_and_parse_subscription(
     sub: &SubscriptionRecord,

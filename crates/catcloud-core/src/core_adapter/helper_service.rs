@@ -827,7 +827,7 @@ pub fn resolve_helper_service_binary(paths: &AppPaths, exe_dir: Option<&Path>) -
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use crate::core_adapter::binary_resolver::compute_file_sha256;
+    use crate::core_adapter::binary_resolver::compute_file_sha256_cached;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -1511,7 +1511,7 @@ mod win_impl {
                     status = TunServiceStatus::Error(msg.clone());
                     detail = Some(msg);
                 } else {
-                    match compute_file_sha256(expected_mihomo) {
+                    match compute_file_sha256_cached(expected_mihomo) {
                         Ok(expected_sha) => {
                             let matches_core = service_mihomo_sha
                                 .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected_sha));
@@ -1543,7 +1543,7 @@ mod win_impl {
             if let (Some(bundled), Some(running_svc_sha)) =
                 (bundled_bin.as_deref(), ping.service_sha256.as_deref())
             {
-                if let Ok(expected_svc_sha) = compute_file_sha256(bundled) {
+                if let Ok(expected_svc_sha) = compute_file_sha256_cached(bundled) {
                     if !expected_svc_sha.eq_ignore_ascii_case(running_svc_sha.trim()) {
                         status = TunServiceStatus::ServiceOutdated;
                         detail = Some(
@@ -1653,7 +1653,7 @@ mod win_impl {
             if !expected_mihomo.is_file() {
                 return false;
             }
-            let Ok(expected_sha) = compute_file_sha256(expected_mihomo) else {
+            let Ok(expected_sha) = compute_file_sha256_cached(expected_mihomo) else {
                 return false;
             };
             if !service_mihomo_sha.eq_ignore_ascii_case(&expected_sha) {

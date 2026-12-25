@@ -22,7 +22,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   catcloudApi,
   formatErrorMessage,
+  normalizeAccountGuardStatus,
+  type AccountGuardStatusDto,
   type CoreRuntimeInfo,
+  type MultiGroup,
   type ThemeMode,
 } from "../api/tauri";
 import { type MascotState, MascotSprite } from "../components/MascotSprite";
@@ -35,6 +38,10 @@ import {
   type ResolvedTheme,
 } from "../store/appStore";
 import {
+  pickSuggestedBusinessGroup,
+  resolveAuthoritativeActiveGroup,
+} from "../utils/groupRole";
+import {
   type ResolvedNodeLatency,
   getLatencyTooltipKey,
   resolveNodeDisplayLatency,
@@ -44,6 +51,8 @@ import {
   type PreAccelSummary,
   resolvePreAccelSummary,
 } from "../utils/preaccelStatus";
+import { formatNodeDisplayName } from "../utils/regions";
+import { formatGroupDisplayName } from "../utils/releaseUrl";
 import {
   isWinServiceModeSupported,
   resolveTunNeedsAuthHover,
@@ -408,6 +417,93 @@ function isActiveGroupCircuitOpen(runtime: CoreRuntimeInfo): boolean {
   return st.includes("circuit");
 }
 
+interface PrimaryAccountGuardRisk {
+  isRisk: boolean;
+  reason: string | null;
+}
+
+/**
+ * Evaluate whether the currently active PRIMARY route (single node or primary group)
+ * has an active account-guard `risk_alert`. Independent-group alerts are strictly isolated
+ * so they never falsely override the primary route status in the floating capsule.
+ */
+function resolvePrimaryAccountGuardRisk(
+  runtime: CoreRuntimeInfo,
+  authoritativeGroup: MultiGroup | null,
+  accountGuard: AccountGuardStatusDto | null | undefined
+): PrimaryAccountGuardRisk {
+  if (!accountGuard || !accountGuard.enabled) {
+    return { isRisk: false, reason: null };
+  }
+  if (!runtime.running || runtime.proxy_mode === "direct") {
+    return { isRisk: false, reason: null };
+  }
+
+  const targets = Array.isArray(accountGuard.targets) ? accountGuard.targets : [];
+  const activeNodeId = runtime.active_node_id?.trim() ?? "";
+
+  if (runtime.route_mode === "single") {
+    const matchedSingle = targets.find(
+      (t) =>
+        (t.target_kind === "single" || t.target_kind === "single_node") &&
+        (!activeNodeId || !t.node_id || t.node_id === activeNodeId)
+    );
+    if (matchedSingle) {
+      return {
+        isRisk: matchedSingle.state === "risk_alert",
+        reason: matchedSingle.reasons?.[0]?.trim() || null,
+      };
+    }
+    if (
+      targets.length === 0 &&
+      accountGuard.state === "risk_alert" &&
+      (!activeNodeId || !accountGuard.active_node_id || accountGuard.active_node_id === activeNodeId)
+    ) {
+      return {
+        isRisk: true,
+        reason:
+          accountGuard.reasons?.[0]?.trim() ||
+          accountGuard.last_action_summary?.trim() ||
+          null,
+      };
+    }
+    return { isRisk: false, reason: null };
+  }
+
+  const activeGroupId =
+    authoritativeGroup?.id ?? runtime.active_group_id?.trim() ?? "";
+  if (activeGroupId) {
+    const matchedPrimaryGroup = targets.find(
+      (t) =>
+        t.target_kind !== "independent_group" &&
+        t.group_id === activeGroupId &&
+        (!activeNodeId || !t.node_id || t.node_id === activeNodeId)
+    );
+    if (matchedPrimaryGroup) {
+      return {
+        isRisk: matchedPrimaryGroup.state === "risk_alert",
+        reason: matchedPrimaryGroup.reasons?.[0]?.trim() || null,
+      };
+    }
+  }
+
+  if (
+    targets.length === 0 &&
+    accountGuard.state === "risk_alert" &&
+    (!activeNodeId || !accountGuard.active_node_id || accountGuard.active_node_id === activeNodeId)
+  ) {
+    return {
+      isRisk: true,
+      reason:
+        accountGuard.reasons?.[0]?.trim() ||
+        accountGuard.last_action_summary?.trim() ||
+        null,
+    };
+  }
+
+  return { isRisk: false, reason: null };
+}
+
 /**
  * Align strictly with `src-tauri/src/tray.rs::TrayIconMode::AutoAc` and `commands.rs::build_tray_visual_state`:
  * - Idle | Ok => Pack A (cream cloud cat)
@@ -416,7 +512,8 @@ function isActiveGroupCircuitOpen(runtime: CoreRuntimeInfo): boolean {
 function resolveCapsuleHealthState(
   runtime: CoreRuntimeInfo,
   preaccel: PreAccelSummary,
-  hasEnabledRelay: boolean
+  hasEnabledRelay: boolean,
+  hasPrimaryAccountGuardRisk = false
 ): CapsuleHealthState {
   if (runtime.status === "error") {
     return "error";
@@ -430,6 +527,7 @@ function resolveCapsuleHealthState(
     runtime.status === "warn" ||
     runtime.captive_portal_required ||
     isActiveGroupCircuitOpen(runtime) ||
+    hasPrimaryAccountGuardRisk ||
     verifyDegraded
   ) {
     return "warn";
@@ -463,7 +561,8 @@ function resolveStatusAccent(
   mascotState: MascotState,
   isLocalBusy: boolean,
   dict: CapsuleDictSlice,
-  uiLang: UiLanguage
+  uiLang: UiLanguage,
+  hasPrimaryAccountGuardRisk = false
 ): CapsuleStatusMeta {
   const isZh = uiLang === "zh-CN";
   const circuitOpen = isActiveGroupCircuitOpen(runtime);
@@ -498,6 +597,14 @@ function resolveStatusAccent(
       label: dict.capsule.circuitOpen,
       pulse: "alert",
       badge: { label: isZh ? "熔断" : "Open", tone: "red" },
+    };
+  }
+  if (hasPrimaryAccountGuardRisk) {
+    return {
+      color: "var(--red)",
+      label: isZh ? "保号告警 · 出口有风险" : "Guard Risk Alert",
+      pulse: "alert",
+      badge: { label: isZh ? "风控" : "Risk", tone: "red" },
     };
   }
   if (runtime.status === "warn" || runtime.captive_portal_required) {
@@ -686,7 +793,9 @@ export function CapsuleWindow() {
     s.preAccelRelays.some((r) => r.enabled)
   );
   const groups = useAppSelector((s) => s.groups);
+  const nodes = useAppSelector((s) => s.nodes);
   const probes = useAppSelector((s) => s.probes);
+  const storeAccountGuard = useAppSelector((s) => s.accountGuard);
   const resolvedTheme = useAppSelector((s) => s.resolvedTheme);
   const themeMode = useAppSelector((s) => s.config.personalization.theme_mode);
   const trayIconMode = useAppSelector((s) => s.config.personalization.tray_icon_mode);
@@ -697,6 +806,40 @@ export function CapsuleWindow() {
   const mascotState = useAppSelector((s) => s.mascotState);
   const traffic = useLatestTraffic();
   const isZh = uiLang === "zh-CN";
+
+  const [liveAccountGuard, setLiveAccountGuard] =
+    useState<AccountGuardStatusDto | null>(null);
+  const accountGuard = liveAccountGuard ?? storeAccountGuard;
+  const switchOpSeqRef = useRef<number>(0);
+  const guardEventSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    // Register event listener BEFORE issuing the initial snapshot query, and track a local
+    // monotonic event sequence so a late-arriving initial snapshot can never overwrite newer
+    // live account-guard events (preventing both lost red alerts and false red alerts).
+    const unsub = catcloudApi.subscribeAccountGuard((status) => {
+      if (!active) return;
+      guardEventSeqRef.current += 1;
+      setLiveAccountGuard(normalizeAccountGuardStatus(status));
+    });
+    const snapshotEventSeq = guardEventSeqRef.current;
+    void catcloudApi
+      .getAccountGuardStatus()
+      .then((status) => {
+        if (!active || guardEventSeqRef.current !== snapshotEventSeq) {
+          return;
+        }
+        setLiveAccountGuard(normalizeAccountGuardStatus(status));
+      })
+      .catch(() => {
+        /* fall back to store accountGuard snapshot */
+      });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   const isWindows = resolvePlatformOs(runtime.os_label) === "windows";
   const isWindowsRef = useRef<boolean>(isWindows);
@@ -1732,6 +1875,13 @@ export function CapsuleWindow() {
     uiLang,
     standaloneWinDivertEnabled
   );
+  const isSingleMode = runtime.route_mode === "single";
+  const authoritativeActiveGroup = resolveAuthoritativeActiveGroup(groups, runtime);
+  const primaryGuardRisk = resolvePrimaryAccountGuardRisk(
+    runtime,
+    authoritativeActiveGroup,
+    accountGuard
+  );
   const isLocalBusy = switching || togglingPreAccel;
   const statusMeta = resolveStatusAccent(
     runtime,
@@ -1740,24 +1890,37 @@ export function CapsuleWindow() {
     mascotState,
     isLocalBusy,
     dict,
-    uiLang
+    uiLang,
+    primaryGuardRisk.isRisk
   );
   const capsuleHealthState = resolveCapsuleHealthState(
     runtime,
     preaccelSummary,
-    hasEnabledRelay
+    hasEnabledRelay,
+    primaryGuardRisk.isRisk
   );
   const themeMeta = resolveThemeDisplay(resolvedTheme, themeMode, uiLang);
-  const isSingleMode = runtime.route_mode === "single";
-  const displayNodeName =
-    runtime.active_node_name?.trim() ||
-    runtime.active_group_name?.trim() ||
-    (isZh ? "待选节点" : "No Node");
-  const displayGroupName =
-    runtime.active_group_name?.trim() || (isZh ? "默认分组" : "Default Group");
+  const rawNodeName = runtime.active_node_name?.trim() || "";
+  const rawGroupName =
+    (authoritativeActiveGroup?.name ?? runtime.active_group_name)?.trim() || "";
+  const displayGroupName = rawGroupName
+    ? formatGroupDisplayName(rawGroupName)
+    : isZh
+      ? "默认分组"
+      : "Default Group";
+  const displayNodeName = rawNodeName
+    ? formatNodeDisplayName(rawNodeName)
+    : rawGroupName
+      ? formatGroupDisplayName(rawGroupName)
+      : isZh
+        ? "待选节点"
+        : "No Node";
+  const nodeTitleText = rawNodeName || displayNodeName;
 
-  const activeGroupForLatency =
-    groups.find((g) => g.id === runtime.active_group_id) ?? null;
+  const activeGroupForLatency = isSingleMode
+    ? null
+    : (authoritativeActiveGroup ??
+        pickSuggestedBusinessGroup(groups, nodes, runtime.active_group_id));
   const activeNodeIdForLatency = isSingleMode
     ? runtime.active_node_id || ""
     : runtime.active_node_id || activeGroupForLatency?.active_node_id || "";
@@ -1892,55 +2055,105 @@ export function CapsuleWindow() {
 
   const handleSwitchNextBest = async () => {
     if (switching) return;
-    setSwitching(true);
-    try {
-      if (isSingleMode) {
-        const res = await catcloudApi.switchNextBestNode("single");
-        const latestRt = await catcloudApi.getRuntimeInfo().catch(() => null);
-        if (latestRt) {
-          appActions.syncRuntime(latestRt);
-        } else {
-          const curRt = appStore.getState().runtime;
-          appActions.syncRuntime({
-            ...curRt,
-            route_mode: "single",
+    const startState = appStore.getState();
+    const startRt = startState.runtime;
+    const startIsSingle = startRt.route_mode === "single";
+
+    if (!startIsSingle) {
+      const authGroup = resolveAuthoritativeActiveGroup(startState.groups, startRt);
+      if (!authGroup) {
+        appActions.showToast(
+          startState.groups.length === 0
+            ? "暂无可用分组，请先在主窗口创建"
+            : "当前主分组待同步，请稍候或到主窗口确认",
+          "warn"
+        );
+        void appActions.refreshRuntime();
+        return;
+      }
+      const startGroupId = authGroup.id;
+      const opSeq = ++switchOpSeqRef.current;
+      setSwitching(true);
+      try {
+        const res = await catcloudApi.switchNextBestNode(startGroupId);
+        const curState = appStore.getState();
+        const stillSameGroup =
+          curState.runtime.route_mode !== "single" &&
+          curState.runtime.active_group_id === startGroupId;
+        const resolvedGroupId = res.group_id || startGroupId;
+
+        if (!stillSameGroup || opSeq !== switchOpSeqRef.current) {
+          // Cross-group slow reply: never pull primary runtime back to old group A.
+          if (resolvedGroupId === startGroupId) {
+            appActions.patchGroupActiveNode(startGroupId, res.active_node_id);
+          }
+          return;
+        }
+
+        const prevTopo = curState.runtime.active_chain_topology;
+        const nextTopo =
+          prevTopo && prevTopo.node_id === res.active_node_id ? prevTopo : null;
+        appActions.syncRuntime(
+          {
+            ...curState.runtime,
+            active_group_id: resolvedGroupId,
             active_node_id: res.active_node_id,
             active_node_name: res.active_node_name,
             active_node_region: res.active_node_region,
             active_node_latency_ms: res.latency_ms,
             active_node_up_mbps: res.up_mbps,
-          });
-        }
-        appActions.showToast(`已切至 ${res.active_node_name}`, "ok");
-        triggerSwitchedFeedback();
-        return;
-      }
+            active_chain_topology: nextTopo,
+          },
+          { forceInvalidateExitIp: true }
+        );
+        appActions.patchGroupActiveNode(resolvedGroupId, res.active_node_id);
 
-      const groupId = runtime.active_group_id || groups[0]?.id || "";
-      if (!groupId) {
-        appActions.showToast("暂无可用分组，请先在主窗口创建", "warn");
+        if (opSeq === switchOpSeqRef.current) {
+          await appActions.refreshRuntime();
+        }
+        appActions.showToast(
+          `已切至 ${formatNodeDisplayName(res.active_node_name)}${res.closed_connections > 0 ? `（断 ${res.closed_connections} 旧连）` : ""}`,
+          "ok"
+        );
+        triggerSwitchedFeedback();
+      } catch (err) {
+        appActions.showToast(`切下一优失败：${formatErrorMessage(err)}`, "warn");
+      } finally {
+        if (mountedRef.current) {
+          setSwitching(false);
+        }
+      }
+      return;
+    }
+
+    const opSeq = ++switchOpSeqRef.current;
+    setSwitching(true);
+    try {
+      const res = await catcloudApi.switchNextBestNode("single");
+      const curRt = appStore.getState().runtime;
+      if (curRt.route_mode !== "single" || opSeq !== switchOpSeqRef.current) {
         return;
       }
-      const res = await catcloudApi.switchNextBestNode(groupId);
-      const curState = appStore.getState();
-      appActions.syncRuntime({
-        ...curState.runtime,
-        active_group_id: res.group_id,
-        active_node_id: res.active_node_id,
-        active_node_name: res.active_node_name,
-        active_node_region: res.active_node_region,
-        active_node_latency_ms: res.latency_ms,
-        active_node_up_mbps: res.up_mbps,
-      });
-      appActions.syncGroups(
-        curState.groups.map((g) =>
-          g.id === res.group_id ? { ...g, active_node_id: res.active_node_id } : g
-        )
+      const prevTopo = curRt.active_chain_topology;
+      const nextTopo =
+        prevTopo && prevTopo.node_id === res.active_node_id ? prevTopo : null;
+      appActions.syncRuntime(
+        {
+          ...curRt,
+          route_mode: "single",
+          active_node_id: res.active_node_id,
+          active_node_name: res.active_node_name,
+          active_node_region: res.active_node_region,
+          active_node_latency_ms: res.latency_ms,
+          active_node_up_mbps: res.up_mbps,
+          active_chain_topology: nextTopo,
+        },
+        { forceInvalidateExitIp: true }
       );
-      appActions.showToast(
-        `已切至 ${res.active_node_name}${res.closed_connections > 0 ? `（断 ${res.closed_connections} 旧连）` : ""}`,
-        "ok"
-      );
+      if (opSeq === switchOpSeqRef.current) {
+        await appActions.refreshRuntime();
+      }
+      appActions.showToast(`已切至 ${formatNodeDisplayName(res.active_node_name)}`, "ok");
       triggerSwitchedFeedback();
     } catch (err) {
       appActions.showToast(`切下一优失败：${formatErrorMessage(err)}`, "warn");
@@ -1983,15 +2196,17 @@ export function CapsuleWindow() {
   // Source-aware hover hints (never overlap the hovered element itself)
   const avatarHint: CapsuleHoverHint = {
     title: `${dict.common.appName} · ${statusMeta.label}`,
-    desc: dockEdge
-      ? isZh
-        ? `${DOCK_EDGE_LABELS[dockEdge]}中 · 拖离边缘或点解除钮取消贴边`
-        : `Docked (${dockEdge}) · Drag away or click undock`
-      : preaccelSummary.enabled
-        ? `${preaccelSummary.detailText}${themeMeta.autoSuffix}`
-        : isZh
-          ? `拖动可移动，拖出屏幕边缘松手自动收起 · ${themeMeta.label}${themeMeta.autoSuffix}`
-          : `Drag to move; drop past edge to dock · ${themeMeta.label}${themeMeta.autoSuffix}`,
+    desc: primaryGuardRisk.isRisk && primaryGuardRisk.reason
+      ? primaryGuardRisk.reason
+      : dockEdge
+        ? isZh
+          ? `${DOCK_EDGE_LABELS[dockEdge]}中 · 拖离边缘或点解除钮取消贴边`
+          : `Docked (${dockEdge}) · Drag away or click undock`
+        : preaccelSummary.enabled
+          ? `${preaccelSummary.detailText}${themeMeta.autoSuffix}`
+          : isZh
+            ? `拖动可移动，拖出屏幕边缘松手自动收起 · ${themeMeta.label}${themeMeta.autoSuffix}`
+            : `Drag to move; drop past edge to dock · ${themeMeta.label}${themeMeta.autoSuffix}`,
     placement: "full",
   };
 
@@ -2251,6 +2466,8 @@ export function CapsuleWindow() {
               {isSingleMode ? (isZh ? "单节点" : "1x") : isZh ? "组" : "Grp"}
             </span>
             <span
+              title={nodeTitleText}
+              aria-label={isSingleMode ? nodeTitleText : `${displayGroupName} · ${nodeTitleText}`}
               className={`min-w-0 flex-1 truncate font-semibold leading-tight text-[var(--text)] ${
                 isTallLayout ? "text-[12px]" : "text-[11px]"
               }`}

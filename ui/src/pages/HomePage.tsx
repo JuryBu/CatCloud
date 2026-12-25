@@ -48,7 +48,6 @@ import {
 import { createPortal } from "react-dom";
 import {
   type ExitIpInfo,
-  type MultiGroupMode,
   type NodeHealthHint,
   type ProbeSnapshot,
   type ProxyMode,
@@ -57,6 +56,7 @@ import {
   catcloudApi,
   formatErrorMessage,
 } from "../api/tauri";
+import { getGroupModeMeta } from "./multi-group/groupConfigHelpers";
 import { ChainTopologyBar } from "../components/ChainTopologyBar";
 import { type MascotState, MascotSprite } from "../components/MascotSprite";
 import { TrafficSparkline, formatBytes, formatRate } from "../components/TrafficSparkline";
@@ -115,8 +115,19 @@ import {
   resolveTunToggleTooltip,
   resolveWinServiceShortStatePhrase,
 } from "../utils/tunServiceDisplay";
-import { getRegionLabel, resolveNodeRegionCode } from "../utils/regions";
-import { getLatencyColor } from "../utils/releaseUrl";
+import {
+  collectReferencedFrontGroupIds,
+  isPureChainRelayGroup,
+  pickSuggestedBusinessGroup,
+  resolveAuthoritativeActiveGroup,
+  resolveSelectedPrimaryNodeId,
+} from "../utils/groupRole";
+import {
+  formatNodeDisplayName,
+  getRegionLabel,
+  resolveNodeRegionCode,
+} from "../utils/regions";
+import { formatGroupDisplayName, getLatencyColor } from "../utils/releaseUrl";
 import { isBoolPref, oneOfPref, usePersistedState } from "../utils/uiPrefs";
 import {
   TITLE_BAR_SAFE_TOP_PX,
@@ -168,13 +179,6 @@ const DEFAULT_QUICK_SITES: ReadonlyArray<SiteCheckItem> = [
     ok: null,
   },
 ];
-
-const GROUP_MODE_SHORT_LABELS: Record<MultiGroupMode, string> = {
-  sticky_best: "自动优选",
-  conditional_pool: "条件优选",
-  load_balance_consistent_hash: "均衡分流",
-  load_balance_round_robin: "轮询分流",
-};
 
 function formatQuickSiteName(name: string): string {
   const trimmed = name.trim();
@@ -913,42 +917,75 @@ export function HomePage() {
     return () => window.clearTimeout(tid);
   }, [nodeMenuOpen]);
 
-  // Active group & candidate nodes for the interactive route selector
-  const activeGroup = useMemo(() => {
-    if (groups.length === 0) return null;
-    return groups.find((g) => g.id === runtime.active_group_id) ?? groups[0];
-  }, [groups, runtime.active_group_id]);
+  // Active group & candidate nodes for the interactive route selector (BUG-03 / BUG-09 / #06)
+  // Authoritative active group strictly matches runtime.route_mode & runtime.active_group_id;
+  // never fabricates groups[0] when in single-node mode or while active_group_id is unsynced.
+  const activeGroup = useMemo(
+    () => resolveAuthoritativeActiveGroup(groups, runtime),
+    [groups, runtime]
+  );
 
-  const activeGroupId = activeGroup?.id ?? runtime.active_group_id ?? "";
+  const suggestedBusinessGroup = useMemo(
+    () => pickSuggestedBusinessGroup(groups, nodes, runtime.active_group_id),
+    [groups, nodes, runtime.active_group_id]
+  );
 
+  const activeGroupId = activeGroup?.id ?? "";
+  const isGroupPendingSync = !isSingleMode && !activeGroup;
+
+  useEffect(() => {
+    if (isGroupPendingSync) {
+      setNodeMenuOpen(false);
+    }
+  }, [isGroupPendingSync]);
+
+  // Guard #07: reuse unified pure-chain-relay detection from groupRole.ts (including disabled landings & legacy dialer-proxy)
+  // and prefer regular primary business groups (never default-fall back to an independent routing group).
   const safeBackToGroup = useMemo(() => {
     if (groups.length === 0) return null;
-    const chainOnlyGroupIds = new Set<string>();
-    for (const n of nodes) {
-      if (n.chain_dialer?.kind === "group" && n.chain_dialer.group_id?.trim()) {
-        chainOnlyGroupIds.add(n.chain_dialer.group_id.trim());
-      }
-    }
+    const referencedFrontIds = collectReferencedFrontGroupIds(nodes, groups);
     const enabledIdSet = new Set<string>();
     for (const n of nodes) {
       if (n.enabled) enabledIdSet.add(n.id);
     }
-    const isUsableBusinessGroup = (g: (typeof groups)[number] | undefined): boolean => {
-      if (!g || chainOnlyGroupIds.has(g.id)) return false;
+    const effectiveActiveGroupId = isSingleMode ? null : runtime.active_group_id;
+    const isUsableBusinessGroup = (
+      g: (typeof groups)[number] | undefined,
+      allowIndependent: boolean
+    ): boolean => {
+      if (!g) return false;
+      if (
+        isPureChainRelayGroup(
+          g,
+          groups,
+          nodes,
+          effectiveActiveGroupId,
+          referencedFrontIds
+        )
+      ) {
+        return false;
+      }
+      if (!allowIndependent && g.independent_routing) {
+        return false;
+      }
       if (g.member_node_ids.length > 0) {
         return g.member_node_ids.some((id) => enabledIdSet.has(id));
       }
-      return Boolean(g.dynamic_filter || g.mode === "conditional_pool") && enabledIdSet.size > 0;
+      return (
+        g.mode !== "manual" &&
+        Boolean(g.dynamic_filter || g.mode === "conditional_pool") &&
+        enabledIdSet.size > 0
+      );
     };
     const configuredId = (runtime.active_group_id ?? "").trim();
     if (configuredId) {
       const configured = groups.find((g) => g.id === configuredId);
-      if (isUsableBusinessGroup(configured)) {
+      if (isUsableBusinessGroup(configured, true)) {
         return configured!;
       }
     }
-    return groups.find((g) => isUsableBusinessGroup(g)) ?? null;
-  }, [groups, nodes, runtime.active_group_id]);
+    return groups.find((g) => isUsableBusinessGroup(g, false)) ?? null;
+  }, [groups, nodes, isSingleMode, runtime.active_group_id]);
 
   const redAlertActionBusy = switchingCleanNode || returningToGroup;
   const handleBackToSafeGroup = useCallback(async () => {
@@ -961,11 +998,9 @@ export function HomePage() {
     }
   }, [redAlertActionBusy, safeBackToGroup]);
 
+  // BUG-10: include all independent_routing groups (including custom inbound-port groups with 0 match_rules).
   const allIndependentGroups = useMemo(
-    () =>
-      groups.filter(
-        (g) => Boolean(g.independent_routing) && g.match_rules.length > 0
-      ),
+    () => groups.filter((g) => Boolean(g.independent_routing)),
     [groups]
   );
 
@@ -980,31 +1015,41 @@ export function HomePage() {
     return map;
   }, [nodes]);
 
-  const groupCandidateNodes = useMemo<ProxyNode[]>(() => {
-    if (nodes.length === 0) return [];
-    const enabledNodes = nodes.filter((n) => n.enabled);
-    const pool = enabledNodes.length > 0 ? enabledNodes : nodes;
-    if (activeGroup && activeGroup.member_node_ids.length > 0) {
-      const memberSet = new Set(activeGroup.member_node_ids);
-      const matched = pool.filter((n) => memberSet.has(n.id));
-      if (matched.length > 0) return matched;
-    }
-    return pool;
-  }, [activeGroup, nodes]);
+  const isDynamicActiveGroup = Boolean(
+    activeGroup &&
+      activeGroup.mode !== "manual" &&
+      (activeGroup.mode === "conditional_pool" || Boolean(activeGroup.dynamic_filter))
+  );
 
-  const activeGroupCount = activeGroup
-    ? activeGroup.member_node_ids.length > 0
-      ? activeGroup.member_node_ids.length
-      : groupCandidateNodes.length
-    : groupCandidateNodes.length;
+  // Guard #08: static manual groups strictly intersect their configured members with enabled nodes
+  // (never silently fall back to the full global node pool when empty/all disabled).
+  const groupCandidateNodes = useMemo<ProxyNode[]>(() => {
+    if (!activeGroup || nodes.length === 0) return [];
+    const enabledNodes = nodes.filter((n) => n.enabled);
+    if (!isDynamicActiveGroup) {
+      if (activeGroup.member_node_ids.length === 0) return [];
+      const memberSet = new Set(activeGroup.member_node_ids);
+      return enabledNodes.filter((n) => memberSet.has(n.id));
+    }
+    if (activeGroup.member_node_ids.length > 0) {
+      const memberSet = new Set(activeGroup.member_node_ids);
+      return enabledNodes.filter((n) => memberSet.has(n.id));
+    }
+    if (activeGroup.active_node_id) {
+      const activeMember = enabledNodes.find((n) => n.id === activeGroup.active_node_id);
+      if (activeMember) return [activeMember];
+    }
+    return [];
+  }, [activeGroup, isDynamicActiveGroup, nodes]);
+
+  const configuredGroupMemberCount = activeGroup ? activeGroup.member_node_ids.length : 0;
+  const activeGroupCount = groupCandidateNodes.length;
 
   const groupModeShortLabel = activeGroup
-    ? GROUP_MODE_SHORT_LABELS[activeGroup.mode]
-    : "自动优选";
+    ? getGroupModeMeta(activeGroup.mode, dict).shortLabel
+    : dict.groups.modeStickyBestShort;
 
-  const currentNodeId = isSingleMode
-    ? runtime.active_node_id || ""
-    : runtime.active_node_id || activeGroup?.active_node_id || "";
+  const currentNodeId = resolveSelectedPrimaryNodeId(runtime, groups) ?? "";
 
   const sortedFilteredNodes = useMemo<ProxyNode[]>(() => {
     if (!nodeMenuOpen) return [];
@@ -1013,8 +1058,10 @@ export function HomePage() {
       ? groupCandidateNodes.filter((n) => {
           const code = resolveNodeRegionCode(n);
           const label = getRegionLabel(code);
+          const formatted = formatNodeDisplayName(n.name, { hideLeadingFlagCode: false });
           return (
             n.name.toLowerCase().includes(q) ||
+            formatted.toLowerCase().includes(q) ||
             code.toLowerCase().includes(q) ||
             label.toLowerCase().includes(q)
           );
@@ -1063,8 +1110,10 @@ export function HomePage() {
     activeGroup?.name ||
     (runtime.active_group_name && runtime.active_group_name !== "等待连接"
       ? runtime.active_group_name
-      : groups.length > 0
-        ? groups[0].name
+      : isGroupPendingSync
+        ? suggestedBusinessGroup
+          ? `${dict.home.groupPendingSyncBadge}`
+          : "默认路线组"
         : "默认路线组");
 
   const displayNodeName =
@@ -1142,21 +1191,105 @@ export function HomePage() {
     uiLang,
     relativeNowMs
   );
-  const activeGuardTarget =
-    accountGuard.targets.find((t) =>
-      activeGroup ? t.group_id === activeGroup.id : t.target_kind === "single_node"
-    ) ?? null;
+
+  // BUG-03 / BUG-04 / #05: strictly match accountGuard target by route mode, active group, and active node ID.
+  // Normalize optional/legacy arrays defensively so older or partial payloads never crash rendering.
+  const guardTargets = useMemo(
+    () => (Array.isArray(accountGuard.targets) ? accountGuard.targets : []),
+    [accountGuard.targets]
+  );
+  const topLevelGuardCheckedServices = useMemo(
+    () => (Array.isArray(accountGuard.checked_services) ? accountGuard.checked_services : []),
+    [accountGuard.checked_services]
+  );
+  const topLevelGuardReasons = useMemo(
+    () => (Array.isArray(accountGuard.reasons) ? accountGuard.reasons : []),
+    [accountGuard.reasons]
+  );
+
+  const rawScopedGuardTarget = useMemo(() => {
+    if (guardTargets.length === 0) return null;
+    if (isSingleMode) {
+      return (
+        guardTargets.find(
+          (t) => t && (t.target_kind === "single" || t.target_kind === "single_node")
+        ) ?? null
+      );
+    }
+    if (!activeGroup) return null;
+    return guardTargets.find((t) => t && t.group_id === activeGroup.id) ?? null;
+  }, [guardTargets, isSingleMode, activeGroup]);
+
+  const activeGuardTarget = useMemo(() => {
+    if (!rawScopedGuardTarget) return null;
+    if (
+      currentNodeId &&
+      rawScopedGuardTarget.node_id &&
+      rawScopedGuardTarget.node_id !== currentNodeId
+    ) {
+      return null;
+    }
+    return rawScopedGuardTarget;
+  }, [rawScopedGuardTarget, currentNodeId]);
+
+  const canUseTopLevelGuardFallback = useMemo(() => {
+    if (isGroupPendingSync) return false;
+    if (rawScopedGuardTarget) return false;
+    const hasOtherGroupTargets = guardTargets.some(
+      (t) => Boolean(t?.group_id) && t.group_id !== activeGroupId
+    );
+    if (hasOtherGroupTargets) return false;
+    if (
+      currentNodeId &&
+      accountGuard.active_node_id &&
+      accountGuard.active_node_id !== currentNodeId
+    ) {
+      return false;
+    }
+    return true;
+  }, [
+    isGroupPendingSync,
+    rawScopedGuardTarget,
+    guardTargets,
+    accountGuard.active_node_id,
+    activeGroupId,
+    currentNodeId,
+  ]);
+
+  const alertedIndependentTargets = useMemo(
+    () =>
+      guardTargets.filter(
+        (t) =>
+          Boolean(t) &&
+          t.state === "risk_alert" &&
+          Boolean(t.group_id) &&
+          t.group_id !== activeGroupId &&
+          (!isSingleMode || t.target_kind === "independent_group")
+      ),
+    [guardTargets, activeGroupId, isSingleMode]
+  );
+
+  const activeGuardTargetCheckedServices =
+    activeGuardTarget && Array.isArray(activeGuardTarget.checked_services)
+      ? activeGuardTarget.checked_services
+      : [];
+
+  const activeGuardCheckedServices =
+    activeGuardTargetCheckedServices.length > 0
+      ? activeGuardTargetCheckedServices
+      : canUseTopLevelGuardFallback && topLevelGuardCheckedServices.length > 0
+        ? topLevelGuardCheckedServices
+        : undefined;
+
   const activeL1TestedAtMs = resolveDisplayedL1OldestTestedAtMs(
     activeNodeProbe,
-    activeGuardTarget && activeGuardTarget.checked_services.length > 0
-      ? activeGuardTarget.checked_services
-      : accountGuard.checked_services.length > 0
-        ? accountGuard.checked_services
-        : undefined
+    activeGuardCheckedServices
   );
-  const isActiveL1Stale = isProbeSnapshotStale(activeL1TestedAtMs, relativeNowMs, 6);
+  // BUG-08: align L1 freshness window with backend clean-node selection (24h).
+  const isActiveL1Stale = isProbeSnapshotStale(activeL1TestedAtMs, relativeNowMs, 24);
   const guardCheckedRelative = formatRelativeTestedAt(
-    accountGuard.last_checked_at,
+    activeGuardTarget?.checked_at ??
+      (canUseTopLevelGuardFallback ? accountGuard.last_checked_at : null),
     uiLang,
     relativeNowMs
   );
@@ -1462,6 +1595,15 @@ export function HomePage() {
     }
   };
 
+  const isGuardActiveProxy = Boolean(runtime.running && runtime.proxy_mode !== "direct");
+  const primaryGuardHasRisk =
+    isGuardActiveProxy &&
+    (activeGuardTarget
+      ? activeGuardTarget.state === "risk_alert"
+      : canUseTopLevelGuardFallback && accountGuard.state === "risk_alert");
+  const anyGuardRiskActive =
+    primaryGuardHasRisk || (isGuardActiveProxy && alertedIndependentTargets.length > 0);
+
   // Real-time live state signals driving HomeMascotPanel (zero fake binary toggle)
   const needsMascotApproval = Boolean(
     tunAdminPromptOpen ||
@@ -1470,7 +1612,7 @@ export function HomePage() {
       runtime.status === "error" ||
       runtime.status === "warn" ||
       runtime.active_group_circuit_open ||
-      accountGuard.state === "risk_alert" ||
+      anyGuardRiskActive ||
       globalPreAccel.verify_state === "degraded" ||
       globalPreAccel.verify_state === "failed" ||
       preaccelSummary.verifyState === "degraded" ||
@@ -1545,8 +1687,12 @@ export function HomePage() {
   const handleSelectNode = async (nodeId: string) => {
     setNodeMenuOpen(false);
     if (switchingNode) return;
-    if (!activeGroupId) {
-      appActions.showToast("当前还没有路线分组，请先在「智能多选组」里创建一个", "warn");
+    if (isGroupPendingSync || !activeGroupId) {
+      appActions.showToast("当前主分组待同步或未选择，请先前往「智能多选组」确认", "warn");
+      return;
+    }
+    if (!groupCandidateNodes.some((n) => n.id === nodeId)) {
+      appActions.showToast("所选节点不属于当前分组，请前往「节点与测速」或「智能多选组」操作", "warn");
       return;
     }
     setSwitchingNode(true);
@@ -1559,6 +1705,10 @@ export function HomePage() {
 
   const handleSwitchNextBest = async () => {
     if (switchingNode) return;
+    if (!isSingleMode && (isGroupPendingSync || !activeGroupId)) {
+      appActions.showToast("当前主分组待同步或未选择，请先前往「智能多选组」确认", "warn");
+      return;
+    }
     setSwitchingNode(true);
     try {
       await appActions.switchNextBestNode();
@@ -2481,9 +2631,14 @@ export function HomePage() {
                     <span className="whitespace-nowrap text-[11px] text-[var(--muted)]">
                       {isSingleMode
                         ? "固定只走这 1 个节点"
-                        : activeGroupCount > 0
-                          ? `${activeGroupCount} 个节点 · ${groupModeShortLabel}`
-                          : "自动优选"}
+                        : isGroupPendingSync
+                          ? dict.home.groupPendingSyncBadge
+                          : isDynamicActiveGroup && activeGroupCount === 0
+                            ? `动态条件 · ${groupModeShortLabel}`
+                            : !isDynamicActiveGroup &&
+                                configuredGroupMemberCount !== activeGroupCount
+                              ? `${activeGroupCount}/${configuredGroupMemberCount} 个可用 · ${groupModeShortLabel}`
+                              : `${activeGroupCount} 个节点 · ${groupModeShortLabel}`}
                     </span>
 
                     {/* Domestic Pre-Acceleration Status Tag (node-aware when proxy is active) */}
@@ -2554,7 +2709,9 @@ export function HomePage() {
                             className="break-words text-base font-semibold leading-snug tracking-tight text-[var(--text)]"
                             title={displayNodeName}
                           >
-                            {displayNodeName}
+                            {formatNodeDisplayName(displayNodeName, {
+                              hideLeadingFlagCode: Boolean(displayRegionLabel),
+                            })}
                           </span>
                           {displayRegionLabel && (
                             <span
@@ -2788,15 +2945,19 @@ export function HomePage() {
                     {allIndependentGroups.length > 0 && (
                       <button
                         type="button"
+                        data-testid="home-single-indep-active-notice"
                         onClick={() => appActions.setNav("groups")}
-                        className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)]/70 px-3 py-1.5 text-left text-[11px] text-[var(--muted)] transition-colors hover:border-[var(--accent)]/45 hover:text-[var(--text-secondary)]"
+                        className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)]/35 px-3 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--amber)]/65 hover:text-[var(--text)]"
                       >
-                        <span className="truncate">
-                          {formatI18nTemplate(dict.home.singleModeIndepPaused, {
-                            count: allIndependentGroups.length,
-                          })}
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--amber)]" />
+                          <span className="truncate">
+                            {formatI18nTemplate(dict.home.singleModeIndepActive, {
+                              count: allIndependentGroups.length,
+                            })}
+                          </span>
                         </span>
-                        <ArrowRight className="h-3 w-3 shrink-0" />
+                        <ArrowRight className="h-3 w-3 shrink-0 text-[var(--amber)]" />
                       </button>
                     )}
 
@@ -2833,9 +2994,15 @@ export function HomePage() {
                           <div className="truncate text-base font-semibold tracking-tight text-[var(--text)]">
                             {displayGroupName}
                           </div>
-                          <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--green)]/40 bg-[var(--green-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--green)]">
-                            {dict.home.mainFallbackBadge}
-                          </span>
+                          {isGroupPendingSync ? (
+                            <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--amber)]/45 bg-[var(--amber-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--amber)]">
+                              {dict.home.groupPendingSyncBadge}
+                            </span>
+                          ) : (
+                            <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--green)]/40 bg-[var(--green-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--green)]">
+                              {dict.home.mainFallbackBadge}
+                            </span>
+                          )}
                         </div>
 
                         <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] transition-opacity group-hover:opacity-90">
@@ -2856,7 +3023,11 @@ export function HomePage() {
                               className="min-w-0 break-words font-medium leading-snug text-[var(--text)]"
                               title={displayNodeName}
                             >
-                              {displayNodeName}
+                              {formatNodeDisplayName(displayNodeName, {
+                                hideLeadingFlagCode: Boolean(
+                                  displayRegionCode && displayRegionCode !== "UNK"
+                                ),
+                              })}
                             </span>
                             {displayRegionCode && displayRegionCode !== "UNK" && (
                               <span
@@ -3008,7 +3179,9 @@ export function HomePage() {
                           <button
                             ref={nodeMenuTriggerRef}
                             type="button"
+                            disabled={isGroupPendingSync}
                             onClick={() => {
+                              if (isGroupPendingSync) return;
                               if (nodes.length === 0) {
                                 appActions.setNav("nodes");
                                 return;
@@ -3024,12 +3197,16 @@ export function HomePage() {
                               }
                             }}
                             aria-expanded={nodeMenuOpen}
-                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
                               nodeMenuOpen
                                 ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                                 : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text)]"
                             }`}
-                            title="快速切换本组内的其他出口节点"
+                            title={
+                              isGroupPendingSync
+                                ? dict.home.groupPendingSyncBadge
+                                : "快速切换本组内的其他出口节点"
+                            }
                           >
                             <span>组内快选</span>
                             <ChevronDown
@@ -3057,7 +3234,7 @@ export function HomePage() {
                           <button
                             type="button"
                             data-testid="home-probe-fail-switch-best-btn"
-                            disabled={switchingNode || nodes.length === 0}
+                            disabled={switchingNode || nodes.length === 0 || isGroupPendingSync}
                             onClick={() => void handleSwitchNextBest()}
                             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--accent)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
                           >
@@ -3133,9 +3310,11 @@ export function HomePage() {
                                       {indepGroup.name}
                                     </span>
                                     <span className="shrink-0 whitespace-nowrap text-[10px] text-[var(--muted)]">
-                                      {formatI18nTemplate(dict.home.indepRulesCount, {
-                                        count: indepGroup.match_rules.length,
-                                      })}
+                                      {indepGroup.match_rules.length > 0
+                                        ? formatI18nTemplate(dict.home.indepRulesCount, {
+                                            count: indepGroup.match_rules.length,
+                                          })
+                                        : dict.home.indepNoRulesLabel}
                                     </span>
                                   </span>
                                   <span className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
@@ -3143,7 +3322,11 @@ export function HomePage() {
                                       className="max-w-[220px] break-words text-[var(--text-secondary)]"
                                       title={exitNode?.name ?? "待选节点"}
                                     >
-                                      {exitNode?.name ?? "待选节点"}
+                                      {exitNode
+                                        ? formatNodeDisplayName(exitNode.name, {
+                                            hideLeadingFlagCode: false,
+                                          })
+                                        : "待选节点"}
                                     </span>
                                     {exitLatMs !== null && (
                                       <span
@@ -3362,7 +3545,9 @@ export function HomePage() {
                                       className="min-w-0 flex-1 break-words font-medium leading-snug text-[var(--text)]"
                                       title={node.name}
                                     >
-                                      {node.name}
+                                      {formatNodeDisplayName(node.name, {
+                                        hideLeadingFlagCode: hasRegionTag,
+                                      })}
                                     </span>
                                     {isCurrent && (
                                       <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
@@ -3535,15 +3720,25 @@ export function HomePage() {
                             )}
 
                             {sortedFilteredNodes.length === 0 && (
-                              <div className="py-5 text-center text-[11px] text-[var(--muted)]">
-                                没有找到匹配的节点
+                              <div className="px-2 py-5 text-center text-[11px] leading-relaxed text-[var(--muted)]">
+                                {nodeSearch.trim()
+                                  ? "没有找到匹配的节点"
+                                  : isDynamicActiveGroup
+                                    ? dict.home.groupDynamicPendingHint
+                                    : dict.home.groupEmptyStaticHint}
                               </div>
                             )}
                           </div>
 
                           <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--muted)]">
                             <span className="whitespace-nowrap">
-                              本组共 {groupCandidateNodes.length} 个节点
+                              {!isDynamicActiveGroup &&
+                              configuredGroupMemberCount !== groupCandidateNodes.length
+                                ? formatI18nTemplate(dict.home.groupMemberCountSummary, {
+                                    available: groupCandidateNodes.length,
+                                    configured: configuredGroupMemberCount,
+                                  })
+                                : `本组共 ${groupCandidateNodes.length} 个可选节点`}
                             </span>
                             <div className="flex flex-wrap items-center gap-3">
                               <button
@@ -3584,28 +3779,54 @@ export function HomePage() {
 
                 {/* Row 2.5: Compact Runtime AI Account Guard Shield Bar (0-overflow in 1200x780 & 920x620) */}
                 {(() => {
-                  const guardState = checkingAccountGuard || accountGuard.running
-                    ? "checking"
-                    : accountGuard.state;
-                  const isRisk = guardState === "risk_alert";
-                  const isSwitched = guardState === "switched";
-                  const isProtected = guardState === "protected";
-                  const isChecking = guardState === "checking";
-                  const isInconclusive = guardState === "inconclusive";
-                  const isDisabled = !accountGuard.enabled || guardState === "disabled";
-                  const stateLabel = isChecking
-                    ? dict.home.accountGuardStateChecking
-                    : isRisk
-                      ? dict.home.accountGuardStateRisk
-                      : isSwitched
-                        ? dict.home.accountGuardStateSwitched
-                        : isProtected
-                          ? dict.home.accountGuardStateProtected
-                          : isInconclusive
-                            ? dict.home.accountGuardStateInconclusive
-                            : isDisabled
-                              ? dict.home.accountGuardStateDisabled
-                              : dict.home.accountGuardStateIdle;
+                  const isRoutingInactive = !runtime.running || runtime.proxy_mode === "direct";
+                  const isChecking =
+                    !isRoutingInactive && (checkingAccountGuard || accountGuard.running);
+                  const isDisabled = !accountGuard.enabled || accountGuard.state === "disabled";
+
+                  // Resolve identity-verified state for the currently active primary route (#04 / #05 / BUG-03 / BUG-04).
+                  let guardState: string;
+                  let waitingVerify = false;
+                  if (isDisabled) {
+                    guardState = "disabled";
+                  } else if (isRoutingInactive) {
+                    guardState = "idle";
+                  } else if (isChecking) {
+                    guardState = "checking";
+                  } else if (activeGuardTarget) {
+                    guardState = activeGuardTarget.state;
+                  } else if (canUseTopLevelGuardFallback) {
+                    guardState = accountGuard.state;
+                  } else {
+                    guardState = "idle";
+                    waitingVerify = true;
+                  }
+
+                  const isRisk = !isRoutingInactive && guardState === "risk_alert";
+                  const isSwitched = !isRoutingInactive && guardState === "switched";
+                  const isProtected = !isRoutingInactive && guardState === "protected";
+                  const isInconclusive = !isRoutingInactive && guardState === "inconclusive";
+
+                  const stateLabel = isDisabled
+                    ? dict.home.accountGuardStateDisabled
+                    : isRoutingInactive
+                      ? runtime.proxy_mode === "direct"
+                        ? dict.home.directMode
+                        : dict.home.accountGuardStateIdle
+                      : isChecking
+                        ? dict.home.accountGuardStateChecking
+                        : waitingVerify
+                          ? dict.home.accountGuardWaitingVerify
+                          : isRisk
+                            ? dict.home.accountGuardStateRisk
+                            : isSwitched
+                              ? dict.home.accountGuardStateSwitched
+                              : isProtected
+                                ? dict.home.accountGuardStateProtected
+                                : isInconclusive
+                                  ? dict.home.accountGuardStateInconclusive
+                                  : dict.home.accountGuardStateIdle;
+
                   const containerCls = isRisk
                     ? "border-[var(--red)]/55 bg-[var(--red-soft)]/50"
                     : isSwitched
@@ -3622,18 +3843,71 @@ export function HomePage() {
                         : isChecking
                           ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40"
                           : "bg-[var(--card)] text-[var(--muted)] border border-[var(--line)]";
+
+                  const scopedCountry = activeGuardTarget
+                    ? activeGuardTarget.exit_country
+                    : canUseTopLevelGuardFallback
+                      ? accountGuard.exit_country
+                      : null;
+                  const scopedSwitchedFromRaw = activeGuardTarget
+                    ? activeGuardTarget.last_switched_from
+                    : canUseTopLevelGuardFallback
+                      ? accountGuard.last_switched_from
+                      : null;
+                  const scopedSwitchedToRaw = activeGuardTarget
+                    ? activeGuardTarget.last_switched_to
+                    : canUseTopLevelGuardFallback
+                      ? accountGuard.last_switched_to
+                      : null;
+                  const scopedReasons = activeGuardTarget
+                    ? Array.isArray(activeGuardTarget.reasons)
+                      ? activeGuardTarget.reasons
+                      : []
+                    : canUseTopLevelGuardFallback
+                      ? topLevelGuardReasons
+                      : [];
+
                   const subParts: string[] = [];
-                  if (accountGuard.exit_country) subParts.push(accountGuard.exit_country);
-                  if (guardCheckedRelative) subParts.push(guardCheckedRelative);
-                  const subMeta = isSwitched && accountGuard.last_switched_to
-                    ? `${accountGuard.last_switched_from ?? ""} → ${accountGuard.last_switched_to}`
-                    : subParts.join(" · ");
+                  if (isRoutingInactive && !isDisabled) {
+                    subParts.push(
+                      runtime.proxy_mode === "direct"
+                        ? dict.home.accountGuardDirectNotice
+                        : dict.home.accountGuardStoppedNotice
+                    );
+                  } else if (!waitingVerify && !isDisabled) {
+                    if (scopedCountry) subParts.push(scopedCountry);
+                    if (guardCheckedRelative) subParts.push(guardCheckedRelative);
+                  }
+
+                  const subMetaDisplay =
+                    isSwitched && scopedSwitchedToRaw
+                      ? `${
+                          scopedSwitchedFromRaw
+                            ? formatNodeDisplayName(scopedSwitchedFromRaw, {
+                                hideLeadingFlagCode: false,
+                              })
+                            : ""
+                        } → ${formatNodeDisplayName(scopedSwitchedToRaw, {
+                          hideLeadingFlagCode: false,
+                        })}`
+                      : subParts.join(" · ");
+                  const subMetaTitle =
+                    isSwitched && scopedSwitchedToRaw
+                      ? `${scopedSwitchedFromRaw ?? ""} → ${scopedSwitchedToRaw}`
+                      : subMetaDisplay;
+
                   const riskReasonsText =
-                    isRisk && accountGuard.reasons.length > 0
-                      ? accountGuard.reasons.join("；")
-                      : isRisk && accountGuard.last_action_summary
+                    isRisk && scopedReasons.length > 0
+                      ? scopedReasons.join("；")
+                      : isRisk && canUseTopLevelGuardFallback && accountGuard.last_action_summary
                         ? accountGuard.last_action_summary
                         : null;
+
+                  // Preserve verified `independent_group` risk alerts even in single-node mode
+                  // (e.g. a 0-rule custom-listener independent group like `grp-bolivia`).
+                  const showIndepAlertRow =
+                    !isRoutingInactive && alertedIndependentTargets.length > 0;
+
                   return (
                     <div
                       data-testid="home-account-guard-bar"
@@ -3670,12 +3944,12 @@ export function HomePage() {
                           >
                             {stateLabel}
                           </span>
-                          {subMeta && (
+                          {subMetaDisplay && (
                             <span
-                              title={subMeta}
+                              title={subMetaTitle}
                               className="min-w-0 truncate text-[10.5px] text-[var(--text-secondary)]"
                             >
-                              {subMeta}
+                              {subMetaDisplay}
                             </span>
                           )}
                         </div>
@@ -3702,7 +3976,11 @@ export function HomePage() {
                             <button
                               type="button"
                               data-testid="home-account-guard-switch-clean-btn"
-                              disabled={redAlertActionBusy || nodes.length === 0}
+                              disabled={
+                                redAlertActionBusy ||
+                                nodes.length === 0 ||
+                                (!isSingleMode && isGroupPendingSync)
+                              }
                               onClick={() => void appActions.switchToCleanNode()}
                               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--red)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
                             >
@@ -3721,8 +3999,7 @@ export function HomePage() {
                               checkingAccountGuard ||
                               accountGuard.running ||
                               isProbeEngineBusy ||
-                              !runtime.running ||
-                              runtime.proxy_mode === "direct"
+                              isRoutingInactive
                             }
                             onClick={() => void appActions.runAccountGuardNow()}
                             title={dict.home.accountGuardVerifyTitle}
@@ -3746,6 +4023,43 @@ export function HomePage() {
                           {riskReasonsText}
                         </div>
                       )}
+                      {showIndepAlertRow &&
+                        alertedIndependentTargets.map((indepTarget) => {
+                          const gid = indepTarget.group_id;
+                          if (!gid) return null;
+                          const matchedGroup = groups.find((item) => item.id === gid);
+                          const rawName = matchedGroup?.name || indepTarget.group_name || gid;
+                          const displayName = formatGroupDisplayName(rawName);
+                          const targetReasons = Array.isArray(indepTarget.reasons)
+                            ? indepTarget.reasons
+                            : [];
+                          return (
+                            <div
+                              key={gid}
+                              data-testid="home-account-guard-indep-alert"
+                              data-group-id={gid}
+                              className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--red)]/25 pt-1.5 text-[10.5px]"
+                            >
+                              <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-[var(--red)]">
+                                <ShieldAlert className="h-3 w-3 shrink-0" />
+                                <span title={rawName} className="truncate">
+                                  {formatI18nTemplate(dict.home.accountGuardOtherIndepAlert, {
+                                    groups: displayName,
+                                  })}
+                                  {targetReasons.length > 0 ? ` · ${targetReasons[0]}` : ""}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => appActions.openMultiGroup(gid)}
+                                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--red)]/45 bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red-soft)]"
+                              >
+                                <span>{dict.home.accountGuardOpenIndepGroupBtn}</span>
+                                <ArrowRight className="h-2.5 w-2.5 shrink-0" />
+                              </button>
+                            </div>
+                          );
+                        })}
                     </div>
                   );
                 })()}
@@ -3800,7 +4114,7 @@ export function HomePage() {
                 <>
                   <button
                     type="button"
-                    disabled={switchingNode || nodes.length === 0}
+                    disabled={switchingNode || nodes.length === 0 || isGroupPendingSync}
                     onClick={() => void handleSwitchNextBest()}
                     className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50"
                   >

@@ -10,6 +10,7 @@ import {
   isRuleFlagToken,
   parseLogicalRuleParts,
 } from "../../utils/mihomoRuleParser.ts";
+import { formatGroupDisplayName } from "../../utils/releaseUrl.ts";
 import { oneOfPref } from "../../utils/uiPrefs.ts";
 
 export type ActiveTab = "rules" | "connections";
@@ -41,6 +42,13 @@ export interface ManagedRuleItem {
   groupId?: string;
   rawLine?: string;
   isRawFallback?: boolean;
+  inactiveReason?: string | null;
+  independentRouting?: boolean;
+}
+
+export interface BuildGroupBoundRulesContext {
+  routeMode?: "group" | "single" | string | null;
+  activeGroupId?: string | null;
 }
 
 export interface AiPresetBundle {
@@ -440,14 +448,29 @@ export function buildRulesOverridePayload(
   return { global_prepend_rules, global_append_rules };
 }
 
-export function buildGroupBoundRules(groups: MultiGroup[]): ManagedRuleItem[] {
+export function buildGroupBoundRules(
+  groups: MultiGroup[],
+  context?: BuildGroupBoundRulesContext
+): ManagedRuleItem[] {
   const builtinTargets = new Set(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
   const groupNames = new Set(groups.map((g) => g.name.trim()).filter(Boolean));
   const isKnownExplicitTarget = (candidate: string) =>
     builtinTargets.has(candidate.toUpperCase()) || groupNames.has(candidate);
+  const hasRuntimeContext = Boolean(context);
+  const isSingleMode = context?.routeMode === "single";
+  const activeGroupId = context?.activeGroupId?.trim() ?? "";
 
   const list: ManagedRuleItem[] = [];
   for (const grp of groups) {
+    let inactiveReason: string | null = null;
+    if (hasRuntimeContext) {
+      const isPrimaryActive =
+        !isSingleMode && Boolean(activeGroupId) && grp.id === activeGroupId;
+      if (!grp.independent_routing && !isPrimaryActive) {
+        inactiveReason = "未开启独立分流";
+      }
+    }
+
     grp.match_rules.forEach((raw, idx) => {
       const trimmed = raw.trim();
       if (!trimmed) return;
@@ -514,6 +537,8 @@ export function buildGroupBoundRules(groups: MultiGroup[]): ManagedRuleItem[] {
         noResolve,
         rawLine: trimmed,
         groupId: grp.id,
+        inactiveReason,
+        independentRouting: Boolean(grp.independent_routing),
       });
     });
   }
@@ -523,7 +548,7 @@ export function buildGroupBoundRules(groups: MultiGroup[]): ManagedRuleItem[] {
 export function formatRuleTargetLabel(target: string): string {
   if (target === "DIRECT") return "直接连接";
   if (target === "REJECT") return "拦截阻止";
-  return target;
+  return formatGroupDisplayName(target);
 }
 
 export function formatConnectionRuleLabel(
@@ -637,10 +662,27 @@ export function mapDtoConnection(
   preaccelEnabled = false
 ): LiveConnection {
   const chains = Array.isArray(dto.chains) ? dto.chains : [];
-  const matchedGroup = groups.find((g) => chains.includes(g.name) || chains.includes(g.id));
+  let matchedGroup: MultiGroup | undefined;
+  let matchedChainIdx = -1;
+  for (let i = chains.length - 1; i >= 0; i -= 1) {
+    const hop = chains[i];
+    const found = groups.find((g) => g.name === hop || g.id === hop);
+    if (found) {
+      matchedGroup = found;
+      matchedChainIdx = i;
+      break;
+    }
+  }
   const groupName = matchedGroup?.name ?? chains[chains.length - 1] ?? "DIRECT";
   const groupId = matchedGroup?.id ?? groupName;
-  const nodeName = chains[0] ?? groupName;
+  let nodeName = chains[0] ?? groupName;
+  if (matchedChainIdx > 0) {
+    const innerHop = chains[matchedChainIdx - 1];
+    const isInnerAlsoGroup = groups.some((g) => g.name === innerHop || g.id === innerHop);
+    if (innerHop && !isInnerAlsoGroup) {
+      nodeName = innerHop;
+    }
+  }
   const viaPreAccel = matchesPreAccelChain(chains, relays);
   const parsedStart = Date.parse(dto.start);
   const connTypeLower = (dto.conn_type || "").trim().toLowerCase();

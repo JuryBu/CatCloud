@@ -154,6 +154,9 @@ fn is_valid_domestic_probe_url(raw: &str) -> bool {
 ///   `default_nameserver`, `direct_nameserver`, `nameserver`, and `proxy_server_nameserver`
 ///   to the 4-endpoint heterogeneous pure-IP encrypted pool (DoH 443 + DoT 853, TLS verified)
 ///   without ever overwriting user-customized DNS entries.
+/// - `schema_version < 6`: relaxes the legacy aggressive default `core_runtime.gogc == 25`
+///   to `100` (letting `GOMEMLIMIT` + `madvdontneed=1` govern RSS without Go GC thrashing)
+///   while preserving any user-customized `gogc` value (and leaving explicit v6+ `gogc == 25` untouched).
 /// - All versions: heals invalid or forbidden overseas `preaccel.probe_url` /
 ///   `preaccel.fallback_probe_url` back to domestic 204 defaults, reconciles unified
 ///   `preaccel.enabled` / `preaccel.global_bypass_enabled` flags, and strips blank
@@ -214,6 +217,11 @@ pub fn migrate_config_in_memory(cfg: &mut AppConfig) -> bool {
             .eq_ignore_ascii_case(crate::models::LEGACY_V4_FAKE_IP_RANGE)
         {
             cfg.dns.fake_ip_range = crate::models::DEFAULT_FAKE_IP_RANGE.to_string();
+        }
+    }
+    if cfg.schema_version < 6 {
+        if cfg.core_runtime.gogc == 25 {
+            cfg.core_runtime.gogc = 100;
         }
     }
 
@@ -1210,11 +1218,11 @@ mod tests {
         assert!(!cfg.dns.ipv6);
         assert!(!cfg.geodata.geodata_mode);
         assert_eq!(cfg.core_runtime.memory_tier, MemoryLimitTier::Auto);
-        assert_eq!(cfg.core_runtime.gogc, 25);
+        assert_eq!(cfg.core_runtime.gogc, 100);
         assert!(!cfg.core_runtime.compile_all_nodes);
-        assert_eq!(cfg.resolve_gomemlimit(50, 200), "40MiB");
-        assert_eq!(cfg.resolve_gomemlimit(250, 200), "56MiB");
-        assert_eq!(cfg.resolve_gomemlimit(700, 200), "88MiB");
+        assert_eq!(cfg.resolve_gomemlimit(50, 200), "160MiB");
+        assert_eq!(cfg.resolve_gomemlimit(250, 200), "192MiB");
+        assert_eq!(cfg.resolve_gomemlimit(700, 200), "256MiB");
         assert_eq!(MemoryLimitTier::Mb48.resolve_env_value(10, 10), "48MiB");
         assert_eq!(MemoryLimitTier::Mb64.resolve_env_value(10, 10), "64MiB");
         assert_eq!(MemoryLimitTier::Mb96.resolve_env_value(10, 10), "96MiB");
@@ -1374,7 +1382,7 @@ mod tests {
 
         let loaded_ro = mgr.load_or_default().expect("load_or_default legacy v1");
         assert_eq!(loaded_ro.schema_version, CONFIG_SCHEMA_VERSION);
-        assert_eq!(loaded_ro.core_runtime.gogc, 25);
+        assert_eq!(loaded_ro.core_runtime.gogc, 100);
         assert_eq!(loaded_ro.mixed_port, 17890);
         assert_eq!(
             std::fs::read_to_string(&paths.config_path).unwrap(),
@@ -1382,17 +1390,17 @@ mod tests {
             "load_or_default must remain strictly read-only"
         );
 
-        // `load_or_init` atomically persists the migrated v3 config to disk.
+        // `load_or_init` atomically persists the migrated v6 config to disk.
         let loaded_init = mgr.load_or_init().expect("load_or_init legacy v1");
         assert_eq!(loaded_init.schema_version, CONFIG_SCHEMA_VERSION);
-        assert_eq!(loaded_init.core_runtime.gogc, 25);
+        assert_eq!(loaded_init.core_runtime.gogc, 100);
         let disk_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
         assert_eq!(
             disk_json["schema_version"].as_u64(),
             Some(u64::from(CONFIG_SCHEMA_VERSION))
         );
-        assert_eq!(disk_json["core_runtime"]["gogc"].as_u64(), Some(25));
+        assert_eq!(disk_json["core_runtime"]["gogc"].as_u64(), Some(100));
 
         // 2. Legacy v1 config with user-customized gogc == 60 must NOT be overwritten.
         std::fs::write(
@@ -1404,7 +1412,7 @@ mod tests {
         assert_eq!(custom_v1.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(custom_v1.core_runtime.gogc, 60);
 
-        // 3. Explicit v2 config where user manually chose gogc == 35 must stay 35 after v3 migration.
+        // 3. Explicit v2 config where user manually chose gogc == 35 must stay 35 after v6 migration.
         std::fs::write(
             &paths.config_path,
             r#"{"schema_version":2,"core_runtime":{"gogc":35}}"#,
@@ -1413,6 +1421,26 @@ mod tests {
         let explicit_v2 = mgr.load_or_default().expect("load v2 gogc=35");
         assert_eq!(explicit_v2.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(explicit_v2.core_runtime.gogc, 35);
+
+        // 3b. Legacy v5 config carrying the old default gogc == 25 upgrades smoothly to 100,
+        //     whereas an explicit v6 config opting back into gogc == 25 is respected untouched.
+        std::fs::write(
+            &paths.config_path,
+            r#"{"schema_version":5,"core_runtime":{"gogc":25}}"#,
+        )
+        .unwrap();
+        let migrated_v5_gogc = mgr.load_or_default().expect("load v5 default gogc=25");
+        assert_eq!(migrated_v5_gogc.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(migrated_v5_gogc.core_runtime.gogc, 100);
+
+        std::fs::write(
+            &paths.config_path,
+            r#"{"schema_version":6,"core_runtime":{"gogc":25}}"#,
+        )
+        .unwrap();
+        let explicit_v6_gogc = mgr.load_or_default().expect("load explicit v6 gogc=25");
+        assert_eq!(explicit_v6_gogc.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(explicit_v6_gogc.core_runtime.gogc, 25);
 
         // 4. `save()` unconditionally persists schema_version == CONFIG_SCHEMA_VERSION.
         let mut stale = AppConfig::default();
@@ -1475,8 +1503,8 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v2_legacy_dns_raw).unwrap();
 
-        let migrated = mgr.load_or_init().expect("migrate v2 legacy dns to v5");
-        assert_eq!(migrated.schema_version, 5);
+        let migrated = mgr.load_or_init().expect("migrate v2 legacy dns to v6");
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(migrated.core_runtime.gogc, 35);
         assert_eq!(migrated.dns.default_nameserver, expected_v4);
         assert_eq!(migrated.dns.direct_nameserver, expected_v4);
@@ -1496,8 +1524,8 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v3_default_doh_raw).unwrap();
 
-        let migrated_v3 = mgr.load_or_init().expect("migrate v3 default doh to v5");
-        assert_eq!(migrated_v3.schema_version, 5);
+        let migrated_v3 = mgr.load_or_init().expect("migrate v3 default doh to v6");
+        assert_eq!(migrated_v3.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(migrated_v3.dns.default_nameserver, expected_v4);
         assert_eq!(migrated_v3.dns.direct_nameserver, expected_v4);
         assert_eq!(migrated_v3.dns.nameserver, expected_v4);
@@ -1517,8 +1545,8 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v2_custom_dns_raw).unwrap();
 
-        let preserved = mgr.load_or_init().expect("preserve custom dns on v2->v5");
-        assert_eq!(preserved.schema_version, 5);
+        let preserved = mgr.load_or_init().expect("preserve custom dns on v2->v6");
+        assert_eq!(preserved.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(preserved.core_runtime.gogc, 35);
         assert_eq!(
             preserved.dns.default_nameserver,
@@ -1546,7 +1574,7 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v3_manual_raw).unwrap();
         let v3_loaded = mgr.load_or_default().expect("load explicit v3");
-        assert_eq!(v3_loaded.schema_version, 5);
+        assert_eq!(v3_loaded.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(v3_loaded.dns.direct_nameserver, vec!["223.5.5.5".to_string()]);
 
         // 5. Explicit v4 config manually choosing 2-endpoint DoH is NOT re-migrated, while legacy
@@ -1560,7 +1588,7 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v4_manual_raw).unwrap();
         let v4_loaded = mgr.load_or_default().expect("load explicit v4");
-        assert_eq!(v4_loaded.schema_version, 5);
+        assert_eq!(v4_loaded.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(v4_loaded.dns.fake_ip_range, "198.19.0.1/16");
         assert_eq!(
             v4_loaded.dns.nameserver,
@@ -1570,14 +1598,14 @@ mod tests {
             ]
         );
 
-        // 6. Explicit v4 config with custom fake_ip_range is preserved untouched on v4->v5 migration.
+        // 6. Explicit v4 config with custom fake_ip_range is preserved untouched on v4->v6 migration.
         let v4_custom_fakeip = r#"{
             "schema_version": 4,
             "dns": { "fake_ip_range": "10.66.0.1/16" }
         }"#;
         std::fs::write(&paths.config_path, v4_custom_fakeip).unwrap();
         let v4_custom_loaded = mgr.load_or_default().expect("preserve custom fake_ip_range");
-        assert_eq!(v4_custom_loaded.schema_version, 5);
+        assert_eq!(v4_custom_loaded.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(v4_custom_loaded.dns.fake_ip_range, "10.66.0.1/16");
 
         // 7. Explicit v5 config intentionally reverting to `198.18.0.1/16` is NOT overwritten.
@@ -1587,7 +1615,7 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v5_explicit_18).unwrap();
         let v5_loaded = mgr.load_or_default().expect("preserve explicit v5 fake_ip_range");
-        assert_eq!(v5_loaded.schema_version, 5);
+        assert_eq!(v5_loaded.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(v5_loaded.dns.fake_ip_range, "198.18.0.1/16");
 
         cleanup_dir(&paths);
@@ -1627,7 +1655,7 @@ mod tests {
             .expect("legacy raw-JSON digest backup must import cleanly");
         assert_eq!(restored.mixed_port, 17911);
         assert_eq!(restored.schema_version, CONFIG_SCHEMA_VERSION);
-        assert_eq!(restored.core_runtime.gogc, 25);
+        assert_eq!(restored.core_runtime.gogc, 100);
         assert_eq!(restored.personalization.normalized_ui_language(), "ja");
 
         // Saved config preserves `"language"` JSON key name.

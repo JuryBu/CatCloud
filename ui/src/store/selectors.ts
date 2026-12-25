@@ -47,7 +47,11 @@ export function selectHasBackgroundActivity(s: AppState): BackgroundActivitySumm
   const home = Boolean(
     s.bgTasks.home.checkingQuickSites ||
       s.bgTasks.home.refreshingExitIp ||
-      s.bgTasks.home.probingActiveNode
+      s.bgTasks.home.probingActiveNode ||
+      s.bgTasks.home.checkingAccountGuard ||
+      s.bgTasks.home.switchingCleanNode ||
+      s.accountGuard.running ||
+      s.accountGuard.state === "checking"
   );
   const settings = Boolean(
     s.bgTasks.settings.geoBusy !== null ||

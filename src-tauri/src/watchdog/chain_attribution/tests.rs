@@ -466,7 +466,10 @@ fn shared_landing_unprobed_or_unbound_blocks_switch_even_when_target_is_rescued(
         references: Vec::new(),
         business_group: None,
         business_group_name: None,
+        origin_route_unconfirmed: false,
+        has_business_backup_candidates: false,
         shared_landings: Some(vec![node("landing-two"), node("landing-three")]),
+        unavailable_subs: HashMap::new(),
     };
     let fast = HashMap::new();
     let matrix = Matrix::new(&mut routes, &fast);
@@ -554,7 +557,10 @@ fn forced_preaccel_does_not_admit_ipv4_only_cloud_for_ipv6_only_entry() {
         references: Vec::new(),
         business_group: None,
         business_group_name: None,
+        origin_route_unconfirmed: false,
+        has_business_backup_candidates: false,
         shared_landings: None,
+        unavailable_subs: HashMap::new(),
     };
     let fast = HashMap::new();
     let matrix = Matrix::new(&mut routes, &fast);
@@ -672,4 +678,487 @@ fn v0326_detect_internal_fallback_drift_only_scopes_strictly_to_global_fallback(
         !super::detect_internal_fallback_drift_only(&before, &after_biz_drift, &watched, true),
         "simultaneous business group drift must NOT report pure internal fallback drift"
     );
+}
+
+#[test]
+fn multi_witness_same_cloud_disjunction_and_witness_eligibility_guards() {
+    let relay = |id: &str, host: &str| NamedCloud {
+        relay: PreAccelRelay {
+            id: id.into(),
+            name: id.into(),
+            server: host.into(),
+            port: 443,
+            supports_ipv6: true,
+            ..PreAccelRelay::default()
+        },
+        name: id.into(),
+    };
+    let mk_node = |id: &str, sub: &str, host: &str, proto: &str| ProxyNode {
+        id: id.into(),
+        sub_id: sub.into(),
+        name: id.into(),
+        protocol: proto.into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+    use catcloud_core::preaccel::PREACCEL_SELECT_GROUP;
+    let entry_sh_hz = || {
+        Some(CloudEntry {
+            affinity: false,
+            group_name: PREACCEL_SELECT_GROUP.into(),
+            current: Some(relay("cloud-sh", "198.51.100.1")),
+            alternatives: vec![relay("cloud-hz", "198.51.100.2")],
+        })
+    };
+    let mk_current = || Route {
+        landing: mk_node("tw-06-a", "sub-a", "203.0.113.10", "vless"),
+        front: None,
+        front_group: None,
+        entry: entry_sh_hz(),
+        observed_groups: HashSet::new(),
+    };
+    // 1. Direct CN IEPL (entry=None), IPv6-only, and UDP-only hysteria2 must ALL be rejected as
+    //    backup-cloud witnesses against an IPv4 TCP GlobalPreAccel active exit.
+    let direct_cn = Route {
+        landing: mk_node("ref-cn-iepl", "sub-b", "203.0.113.20", "vless"),
+        front: None,
+        front_group: None,
+        entry: None,
+        observed_groups: HashSet::new(),
+    };
+    let ipv6_only = Route {
+        landing: mk_node("ref-v6", "sub-b", "2001:db8::9", "vless"),
+        front: None,
+        front_group: None,
+        entry: entry_sh_hz(),
+        observed_groups: HashSet::new(),
+    };
+    let udp_only = Route {
+        landing: mk_node("ref-hy2", "sub-b", "203.0.113.30", "hysteria2"),
+        front: None,
+        front_group: None,
+        entry: entry_sh_hz(),
+        observed_groups: HashSet::new(),
+    };
+    let mut bad_witness_routes = Routes {
+        current: mk_current(),
+        fronts: Vec::new(),
+        references: vec![direct_cn, ipv6_only, udp_only],
+        business_group: None,
+        business_group_name: None,
+        origin_route_unconfirmed: false,
+        has_business_backup_candidates: false,
+        shared_landings: None,
+        unavailable_subs: HashMap::new(),
+    };
+    let fast = HashMap::from([
+        ("local".into(), super::ProbeSample::healthy(Some(10))),
+        ("cloud".into(), super::ProbeSample::healthy(Some(30))),
+        ("relay_cloud-hz".into(), super::ProbeSample::healthy(Some(40))),
+    ]);
+    let bad_matrix = Matrix::new(&mut bad_witness_routes, &fast);
+    assert!(
+        !bad_matrix
+            .paths
+            .iter()
+            .any(|p| p.key.starts_with("cloud_witness_")),
+        "Direct CN IEPL, IPv6-only, and UDP-only nodes must NEVER become backup-cloud witnesses"
+    );
+
+    // 2. Two eligible witnesses [w_dead_sub_a, w_healthy_sub_b]:
+    //    - When cloud-hz reaches w_healthy_sub_b while w_dead_sub_a fails -> Landing proven!
+    //    - When cloud-hz fails BOTH witnesses (even if cloud-sh reached w_healthy_sub_b) -> Inconclusive!
+    let w_dead = Route {
+        landing: mk_node("tw-07-a", "sub-a", "203.0.113.40", "vless"),
+        front: None,
+        front_group: None,
+        entry: entry_sh_hz(),
+        observed_groups: HashSet::new(),
+    };
+    let w_healthy = Route {
+        landing: mk_node("tw-05-b", "sub-b", "203.0.113.50", "vless"),
+        front: None,
+        front_group: None,
+        entry: entry_sh_hz(),
+        observed_groups: HashSet::new(),
+    };
+    let mut good_routes = Routes {
+        current: mk_current(),
+        fronts: Vec::new(),
+        references: vec![w_dead, w_healthy],
+        business_group: None,
+        business_group_name: None,
+        origin_route_unconfirmed: false,
+        has_business_backup_candidates: false,
+        shared_landings: None,
+        unavailable_subs: HashMap::new(),
+    };
+    let matrix = Matrix::new(&mut good_routes, &fast);
+    assert!(
+        matrix.paths.len() <= 6,
+        "physical dedup must keep 2-cloud dual-witness matrix within legacy 6-path budget (got {})",
+        matrix.paths.len()
+    );
+    let probes_landing_dead = vec![
+        obs("control", true, Some(false)),
+        obs("reference_0", true, Some(false)),
+        obs("reference_1", true, Some(true)),
+        obs("cloud_path_0", true, Some(false)),
+        obs("cloud_witness_0", true, Some(false)),
+        obs("cloud_witness_0_alt", true, Some(true)),
+    ];
+    let (ev_landing, _) = matrix.evidence(probes_landing_dead, &fast, &good_routes.current);
+    assert_eq!(
+        classify(&ev_landing, false, true, false).outcome,
+        super::ChainAttributionOutcome::Landing
+    );
+
+    let probes_backup_cloud_dead = vec![
+        obs("control", true, Some(false)),
+        obs("reference_0", true, Some(false)),
+        obs("reference_1", true, Some(true)),
+        obs("cloud_path_0", true, Some(false)),
+        obs("cloud_witness_0", true, Some(false)),
+        obs("cloud_witness_0_alt", true, Some(false)),
+    ];
+    let (ev_broken_backup, _) =
+        matrix.evidence(probes_backup_cloud_dead, &fast, &good_routes.current);
+    assert_eq!(
+        classify(&ev_broken_backup, false, true, false).outcome,
+        super::ChainAttributionOutcome::Inconclusive,
+        "broken backup cloud failing all witnesses must NEVER misblame healthy landing"
+    );
+}
+
+#[test]
+fn f2_origin_group_prevents_shared_node_cross_binding_and_tracks_backup_candidates() {
+    use crate::commands::AppState;
+    use catcloud_core::AppPaths;
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use catcloud_core::models::{
+        AppConfig, MultiGroup, ProxyMode, RouteTargetMode, SubscriptionRecord,
+    };
+    use catcloud_core::process_guard::JobGuard;
+    use catcloud_core::storage::Storage;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!(
+        "catcloud-f2-origin-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut cfg = AppConfig::default();
+    cfg.route_mode = RouteTargetMode::Group;
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.active_group_id = Some("grp-main".into());
+
+    let state = AppState::new(
+        AppPaths::from_data_dir(root.clone(), true).unwrap(),
+        cfg.clone(),
+        Storage::open_in_memory().unwrap(),
+        Arc::new(JobGuard::new().unwrap()),
+    );
+    let sub = SubscriptionRecord {
+        id: "sub-1".into(),
+        name: "Sub 1".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mk_node = |id: &str, host: &str| ProxyNode {
+        id: id.into(),
+        sub_id: "sub-1".into(),
+        name: id.into(),
+        protocol: "ss".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        raw_config: serde_json::json!({
+            "type": "ss",
+            "server": host,
+            "port": 443,
+            "cipher": "aes-128-gcm",
+            "password": "test-password",
+        }),
+        ..Default::default()
+    };
+    let node_fp = |n: &ProxyNode, compiled_name: &str| -> String {
+        let mut mapping =
+            catcloud_core::core_adapter::config_compiler::build_node_proxy_mapping(
+                n,
+                compiled_name,
+            )
+            .expect("build mapping");
+        mapping.shift_remove("dialer-proxy");
+        mapping.shift_remove("name");
+        let bytes = serde_json::to_vec(&mapping).expect("serialize mapping");
+        format!("{:x}", Sha256::digest(&bytes))
+    };
+    let shared_x = mk_node("node-shared-x", "198.51.100.1");
+    let main_bk = mk_node("node-main-bk", "198.51.100.2");
+    let indep2_bk = mk_node("node-indep2-bk", "198.51.100.3");
+
+    let mut grp_main = MultiGroup::default();
+    grp_main.id = "grp-main".into();
+    grp_main.name = "主力组".into();
+    grp_main.member_node_ids = vec!["node-shared-x".into(), "node-main-bk".into()];
+    grp_main.active_node_id = Some("node-shared-x".into());
+
+    let mut grp_bolivia = MultiGroup::default();
+    grp_bolivia.id = "grp-bolivia".into();
+    grp_bolivia.name = "玻利维亚".into();
+    grp_bolivia.independent_routing = true;
+    grp_bolivia.member_node_ids = vec!["node-shared-x".into()];
+    grp_bolivia.active_node_id = Some("node-shared-x".into());
+
+    let mut grp_indep2 = MultiGroup::default();
+    grp_indep2.id = "grp-indep2".into();
+    grp_indep2.name = "独立双节点".into();
+    grp_indep2.independent_routing = true;
+    grp_indep2.member_node_ids = vec!["node-shared-x".into(), "node-indep2-bk".into()];
+    grp_indep2.active_node_id = Some("node-shared-x".into());
+
+    {
+        let db = state.storage.lock().unwrap();
+        db.upsert_subscription(&sub).unwrap();
+        db.upsert_node(&shared_x).unwrap();
+        db.upsert_node(&main_bk).unwrap();
+        db.upsert_node(&indep2_bk).unwrap();
+        db.upsert_multi_group(&grp_main).unwrap();
+        db.upsert_multi_group(&grp_bolivia).unwrap();
+        db.upsert_multi_group(&grp_indep2).unwrap();
+    }
+
+    let mut topo = CompiledRoutingTopology::default();
+    for n in [&shared_x, &main_bk, &indep2_bk] {
+        topo.node_names.insert(n.id.clone(), n.name.clone());
+        topo.bindings
+            .insert(n.id.clone(), CompiledDialerBinding::Direct);
+        topo.proxy_fingerprints
+            .insert(n.name.clone(), node_fp(n, &n.name));
+    }
+    for (gid, gname, members) in [
+        (
+            "grp-main",
+            "主力组",
+            vec!["node-shared-x".into(), "node-main-bk".into()],
+        ),
+        ("grp-bolivia", "玻利维亚", vec!["node-shared-x".into()]),
+        (
+            "grp-indep2",
+            "独立双节点",
+            vec!["node-shared-x".into(), "node-indep2-bk".into()],
+        ),
+    ] {
+        topo.group_names.insert(gid.into(), gname.into());
+        topo.select_group_ids.insert(gid.into());
+        topo.group_members.insert(gid.into(), members);
+    }
+
+    let make_live = |indep2_now: &str| ControllerSnapshot {
+        proxies: HashMap::from([
+            (
+                "node-shared-x".into(),
+                ProxyView {
+                    kind: "Shadowsocks".into(),
+                    now: None,
+                    all: Vec::new(),
+                },
+            ),
+            (
+                "node-main-bk".into(),
+                ProxyView {
+                    kind: "Shadowsocks".into(),
+                    now: None,
+                    all: Vec::new(),
+                },
+            ),
+            (
+                "node-indep2-bk".into(),
+                ProxyView {
+                    kind: "Shadowsocks".into(),
+                    now: None,
+                    all: Vec::new(),
+                },
+            ),
+            (
+                "主力组".into(),
+                ProxyView {
+                    kind: "Selector".into(),
+                    now: Some("node-shared-x".into()),
+                    all: vec!["node-shared-x".into(), "node-main-bk".into()],
+                },
+            ),
+            (
+                "玻利维亚".into(),
+                ProxyView {
+                    kind: "Selector".into(),
+                    now: Some("node-shared-x".into()),
+                    all: vec!["node-shared-x".into()],
+                },
+            ),
+            (
+                "独立双节点".into(),
+                ProxyView {
+                    kind: "Selector".into(),
+                    now: Some(indep2_now.into()),
+                    all: vec!["node-shared-x".into(), "node-indep2-bk".into()],
+                },
+            ),
+        ]),
+    };
+    let live = make_live("node-shared-x");
+
+    // 1. Explicit origin_group_id = grp-indep2 binds strictly to grp-indep2 and its own backup,
+    //    never silently matching grp-main despite sharing node-shared-x.
+    let routes_indep2 = super::routes::build(
+        &state,
+        &cfg,
+        &topo,
+        &live,
+        "node-shared-x",
+        super::routes::OriginGroupSpec::BusinessGroup("grp-indep2"),
+    )
+    .expect("indep2 routes");
+    assert_eq!(
+        routes_indep2.business_group.as_deref(),
+        Some("grp-indep2")
+    );
+    assert!(!routes_indep2.origin_route_unconfirmed);
+    assert!(routes_indep2.has_business_backup_candidates);
+    assert_eq!(routes_indep2.references.len(), 1);
+    assert_eq!(routes_indep2.references[0].landing.id, "node-indep2-bk");
+
+    // 2. Single-node grp-bolivia binds strictly to grp-bolivia with has_business_backup_candidates=false.
+    let routes_bo = super::routes::build(
+        &state,
+        &cfg,
+        &topo,
+        &live,
+        "node-shared-x",
+        super::routes::OriginGroupSpec::BusinessGroup("grp-bolivia"),
+    )
+    .expect("bolivia routes");
+    assert_eq!(routes_bo.business_group.as_deref(), Some("grp-bolivia"));
+    assert!(!routes_bo.origin_route_unconfirmed);
+    assert!(!routes_bo.has_business_backup_candidates);
+    assert!(routes_bo.references.is_empty());
+
+    // 3. When live selector for grp-indep2 drifted to another node, origin_route_unconfirmed=true
+    //    and MUST NOT silently fall back to grp-main!
+    let drifted_live = make_live("node-indep2-bk");
+    let routes_drifted = super::routes::build(
+        &state,
+        &cfg,
+        &topo,
+        &drifted_live,
+        "node-shared-x",
+        super::routes::OriginGroupSpec::BusinessGroup("grp-indep2"),
+    )
+    .expect("drifted routes");
+    assert!(routes_drifted.origin_route_unconfirmed);
+    assert_eq!(routes_drifted.business_group, None);
+    assert!(!routes_drifted.has_business_backup_candidates);
+    assert!(routes_drifted.references.is_empty());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn f9_finalize_recheck_clears_exhausted_or_unreadable_next_front_and_cancels_switch_front() {
+    use catcloud_core::models::SubscriptionUnavailableReason;
+
+    let mut cur_landing = node("landing-1");
+    cur_landing.sub_id = "sub-landing".into();
+    let mut cur_front = node("front-current");
+    cur_front.sub_id = "sub-front-old".into();
+    let mut alt_front = node("front-alt");
+    alt_front.sub_id = "sub-front-alt".into();
+
+    let routes = Routes {
+        current: Route {
+            landing: cur_landing.clone(),
+            front: Some(cur_front),
+            front_group: Some("grp-front".into()),
+            entry: None,
+            observed_groups: HashSet::new(),
+        },
+        fronts: vec![Route {
+            landing: cur_landing,
+            front: Some(alt_front),
+            front_group: Some("grp-front".into()),
+            entry: None,
+            observed_groups: HashSet::new(),
+        }],
+        references: Vec::new(),
+        business_group: Some("grp-main".into()),
+        business_group_name: Some("主力组".into()),
+        origin_route_unconfirmed: false,
+        has_business_backup_candidates: true,
+        shared_landings: None,
+        unavailable_subs: HashMap::new(),
+    };
+
+    // 1. Next front's subscription exhausted mid-probe -> clear next_front & cancel SwitchFront,
+    //    while preserving established FrontHop diagnostic outcome.
+    let ev = Evidence {
+        control: ProbeSample::failed(),
+        front: ProbeSample::failed(),
+        front_trials: vec![front(true)],
+        ..Evidence::default()
+    };
+    let mut dec_exhausted = classify(&ev, true, false, false);
+    assert_eq!(dec_exhausted.outcome, Outcome::FrontHop);
+    assert_eq!(dec_exhausted.action, Action::SwitchFront);
+    assert_eq!(dec_exhausted.next_front, Some("front-alt"));
+
+    let mut backup = None;
+    let unavail_alt = HashMap::from([(
+        "sub-front-alt".to_string(),
+        SubscriptionUnavailableReason::Exhausted,
+    )]);
+    let cur_unavail = super::reconcile_subscription_availability_at_finalize(
+        &routes,
+        &mut dec_exhausted,
+        &mut backup,
+        Some(&unavail_alt),
+    );
+    assert!(!cur_unavail);
+    assert_eq!(dec_exhausted.outcome, Outcome::FrontHop);
+    assert_eq!(dec_exhausted.next_front, None);
+    assert_eq!(dec_exhausted.action, Action::KeepCurrent);
+
+    // 2. Finalize DB try_lock failure (`fresh_unavail = None`) -> clear next_front & cancel SwitchFront.
+    let mut dec_locked = classify(&ev, true, false, false);
+    let mut backup_locked = Some("bk-1".to_string());
+    super::reconcile_subscription_availability_at_finalize(
+        &routes,
+        &mut dec_locked,
+        &mut backup_locked,
+        None,
+    );
+    assert_eq!(backup_locked, None);
+    assert_eq!(dec_locked.next_front, None);
+    assert_eq!(dec_locked.action, Action::KeepCurrent);
+    assert_eq!(dec_locked.outcome, Outcome::FrontHop);
+
+    // 3. Unrelated subscription exhausted -> healthy next_front remains untouched!
+    let mut dec_unrelated = classify(&ev, true, false, false);
+    let mut backup_unrelated = None;
+    let unavail_other = HashMap::from([(
+        "sub-unrelated".to_string(),
+        SubscriptionUnavailableReason::Expired,
+    )]);
+    super::reconcile_subscription_availability_at_finalize(
+        &routes,
+        &mut dec_unrelated,
+        &mut backup_unrelated,
+        Some(&unavail_other),
+    );
+    assert_eq!(dec_unrelated.next_front, Some("front-alt"));
+    assert_eq!(dec_unrelated.action, Action::SwitchFront);
 }

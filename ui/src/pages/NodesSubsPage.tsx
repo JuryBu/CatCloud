@@ -169,16 +169,21 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
   }, []);
 
   const mergeableSubscriptions = useMemo(
-    () => subscriptions.filter((s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID),
+    () =>
+      subscriptions.filter(
+        (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID && !s.nodes_locked
+      ),
     [subscriptions]
   );
 
   const openMergeModal = useCallback(() => {
     const subs = appStore
       .getState()
-      .subscriptions.filter((s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID);
+      .subscriptions.filter(
+        (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID && !s.nodes_locked
+      );
     if (subs.length < 2) {
-      appActions.showToast("至少需要 2 个可合并订阅分组才能执行合并", "info");
+      appActions.showToast("至少需要 2 个未锁定的可合并订阅分组才能执行合并", "info");
       return;
     }
     const target = subs[0];
@@ -761,6 +766,15 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
     }
     const sourceSub = subscriptions.find((s) => s.id === mergeSourceSubId);
     const targetSub = subscriptions.find((s) => s.id === mergeTargetSubId);
+    if (
+      mergeSourceSubId === LOCAL_CHAIN_CLONES_SUB_ID ||
+      mergeTargetSubId === LOCAL_CHAIN_CLONES_SUB_ID ||
+      sourceSub?.nodes_locked ||
+      targetSub?.nodes_locked
+    ) {
+      setMergeError("已锁定订阅或链式副本虚拟分组不可参与合并");
+      return;
+    }
     setMergingSubs(true);
     setMergeError(null);
     try {

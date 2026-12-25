@@ -1,14 +1,143 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use catcloud_core::core_adapter::config_compiler::{
     CompiledDialerBinding, CompiledRoutingTopology,
 };
 use catcloud_core::models::{
     AppConfig, MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup, ProxyNode, RouteTargetMode,
-    is_ipv6_only_node,
+    collect_unavailable_subscription_ids, is_ipv6_only_node, node_instability_tier,
 };
+use catcloud_core::preaccel::normalize_relay_host_key;
+use catcloud_core::strategy::health_pool::{NodeHealthPool, RuntimeDualHealth};
+use chrono::{DateTime, Utc};
 
-use crate::commands::AppState;
+use crate::commands::{AppState, resolve_verified_primary_group_id};
+
+const REFERENCE_HIGH_LATENCY_MS: f64 = 350.0;
+const REFERENCE_MODERATE_LATENCY_MS: f64 = 250.0;
+const REFERENCE_HIGH_JITTER_MS: f64 = 80.0;
+const REFERENCE_HIGH_LOSS_PCT: f64 = 5.0;
+const REFERENCE_FRESH_WINDOW_SECS: i64 = 24 * 3600;
+const REFERENCE_FUTURE_CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+fn is_preferred_low_latency_region(region_code: &str) -> bool {
+    matches!(
+        region_code.trim().to_ascii_uppercase().as_str(),
+        "TW" | "HK" | "SG" | "JP" | "US" | "KR"
+    )
+}
+
+fn region_preference_tier(region_code: &str) -> u8 {
+    let trimmed = region_code.trim();
+    if trimmed.is_empty() {
+        1
+    } else if is_preferred_low_latency_region(trimmed) {
+        0
+    } else {
+        2
+    }
+}
+
+fn is_runtime_cooling_or_failed(
+    health_pool: Option<&NodeHealthPool>,
+    node_id: &str,
+    now_inst: Instant,
+) -> bool {
+    health_pool.and_then(|pool| pool.get(node_id)).is_some_and(|h| {
+        h.is_in_cooldown(now_inst)
+            || h.is_in_l1_stall_cooldown(now_inst)
+            || h.last_health == Some(RuntimeDualHealth::Failed)
+    })
+}
+
+fn candidate_latency_and_stability_tiers(
+    node: &ProxyNode,
+    snap: Option<&catcloud_core::models::ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now_inst: Instant,
+    now_utc: Option<DateTime<Utc>>,
+) -> (u8, u8, u8, u8, u64) {
+    let rt_entry = health_pool.and_then(|pool| pool.get(&node.id));
+    let rt_instability = health_pool
+        .map(|pool| pool.runtime_instability_tier(&node.id, now_inst))
+        .unwrap_or(0);
+    let live_ms = health_pool
+        .and_then(|pool| pool.live_latency_ms_at(&node.id, now_inst))
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let ewma_ms = rt_entry
+        .and_then(|h| h.ewma_latency_ms)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let snap_ms = snap
+        .and_then(|s| s.latency_ms)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let eff_latency_ms = live_ms.or(ewma_ms).or(snap_ms);
+
+    let high_jitter_or_loss = snap.is_some_and(|s| {
+        s.jitter_ms
+            .is_some_and(|j| j.is_finite() && j >= REFERENCE_HIGH_JITTER_MS)
+            || s.loss_pct
+                .is_some_and(|l| l.is_finite() && l >= REFERENCE_HIGH_LOSS_PCT)
+    });
+    let rt_degraded = rt_entry.is_some_and(|h| {
+        h.needs_recovery_attention()
+            || matches!(
+                h.last_health,
+                Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+            )
+    });
+
+    let stability_tier = if node_instability_tier(snap) > 0
+        || rt_instability > 0
+        || rt_degraded
+        || high_jitter_or_loss
+    {
+        1u8
+    } else {
+        0u8
+    };
+    let latency_tier = match eff_latency_ms {
+        Some(ms) if ms >= REFERENCE_HIGH_LATENCY_MS => 2u8,
+        Some(ms) if ms >= REFERENCE_MODERATE_LATENCY_MS => 1u8,
+        Some(_) => 0u8,
+        None => 1u8,
+    };
+    let freshness_tier = match (now_utc, snap) {
+        (Some(now), Some(s)) => {
+            let raw_ts = s
+                .per_probe_tested_at
+                .get("builtin_latency")
+                .map(String::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(s.tested_at.trim());
+            match DateTime::parse_from_rfc3339(raw_ts) {
+                Ok(parsed) => {
+                    let utc = parsed.with_timezone(&Utc);
+                    let skew = utc.signed_duration_since(now).num_seconds();
+                    let age = now.signed_duration_since(utc).num_seconds();
+                    if skew > REFERENCE_FUTURE_CLOCK_SKEW_SECS || age > REFERENCE_FRESH_WINDOW_SECS {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                }
+                Err(_) => 1u8,
+            }
+        }
+        _ => 0u8,
+    };
+    let region_tier = region_preference_tier(&node.region_code);
+    let latency_bucket = eff_latency_ms
+        .map(|ms| (ms / 30.0).floor().max(0.0) as u64)
+        .unwrap_or(u64::MAX / 2);
+    (
+        stability_tier,
+        latency_tier,
+        freshness_tier,
+        region_tier,
+        latency_bucket,
+    )
+}
 
 pub(super) struct Reference {
     pub node: ProxyNode,
@@ -67,7 +196,7 @@ pub(super) fn select_for_wave(
     let Some(members) = topology.group_members.get(group_id) else {
         return Ok(None);
     };
-    let (nodes, groups) = {
+    let (nodes, groups, unavailable_subs) = {
         let db = st
             .storage
             .try_lock()
@@ -78,27 +207,18 @@ pub(super) fn select_for_wave(
         let groups = db
             .list_multi_groups()
             .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
-        (nodes, groups)
+        let subs = db
+            .list_subscriptions()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let unavailable_subs = collect_unavailable_subscription_ids(&subs, chrono::Utc::now());
+        (nodes, groups, unavailable_subs)
     };
-    let active_primary_gid = cfg
-        .active_group_id
-        .as_deref()
-        .and_then(|gid| groups.iter().find(|g| g.id == gid))
-        .filter(|g| {
-            !topology.chain_only_group_ids.contains(&g.id)
-                && topology.group_names.contains_key(&g.id)
-        })
-        .or_else(|| {
-            groups.iter().find(|g| {
-                !topology.chain_only_group_ids.contains(&g.id)
-                    && topology.group_names.contains_key(&g.id)
-            })
-        })
-        .map(|g| g.id.as_str());
+    let active_primary_gid =
+        resolve_verified_primary_group_id(cfg, &groups, &nodes, Some(&topology));
     let Some(group) = groups.iter().find(|g| g.id == group_id) else {
         return Ok(None);
     };
-    let is_active_scope = active_primary_gid == Some(group_id) || group.independent_routing;
+    let is_active_scope = active_primary_gid.as_deref() == Some(group_id) || group.independent_routing;
     if !is_active_scope {
         return Ok(None);
     }
@@ -117,7 +237,8 @@ pub(super) fn select_for_wave(
     let Some(node) = nodes.iter().find(|n| n.enabled && n.id == node_id) else {
         return Ok(None);
     };
-    if node.has_effective_chain_dialer()
+    if unavailable_subs.contains_key(&node.sub_id)
+        || node.has_effective_chain_dialer()
         || node.is_udp_only_transport()
         || (!supports_ipv6 && is_ipv6_only_node(node))
         || !topology.matches_probe_node(node)
@@ -163,7 +284,10 @@ pub(super) fn select_with_error(
     requested: Option<&str>,
 ) -> Result<Option<Reference>, WaveReferenceError> {
     let (_, topology) = st.routing_snapshot();
-    let (nodes, groups, snapshots) = {
+    let health_pool = st.snapshot_node_health_pool();
+    let now_inst = Instant::now();
+    let now_utc = Utc::now();
+    let (nodes, groups, unavailable_subs, snapshots) = {
         let db = st
             .storage
             .try_lock()
@@ -174,16 +298,26 @@ pub(super) fn select_with_error(
         let groups = db
             .list_multi_groups()
             .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let subs = db
+            .list_subscriptions()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let unavailable_subs = collect_unavailable_subscription_ids(&subs, now_utc);
         let snapshots = if active_scope_only {
             HashMap::new()
         } else {
-            let ids: Vec<_> = nodes.iter().map(|node| node.id.clone()).collect();
-            db.get_probe_snapshots_batch(&ids, None).unwrap_or_default()
+            let ids: Vec<_> = nodes
+                .iter()
+                .filter(|node| !unavailable_subs.contains_key(&node.sub_id))
+                .map(|node| node.id.clone())
+                .collect();
+            db.get_probe_snapshots_batch(&ids, None)
+                .map_err(|_| WaveReferenceError::SnapshotUnavailable)?
         };
-        (nodes, groups, snapshots)
+        (nodes, groups, unavailable_subs, snapshots)
     };
     let eligible = |node: &ProxyNode| {
         node.enabled
+            && !unavailable_subs.contains_key(&node.sub_id)
             && !node.has_effective_chain_dialer()
             && !node.is_udp_only_transport()
             && (supports_ipv6 || !is_ipv6_only_node(node))
@@ -194,20 +328,11 @@ pub(super) fn select_with_error(
                 Some(CompiledDialerBinding::GlobalPreAccel)
             )
     };
-    let active_group = cfg
-        .active_group_id
+    let verified_primary_gid =
+        resolve_verified_primary_group_id(cfg, &groups, &nodes, Some(&topology));
+    let active_group = verified_primary_gid
         .as_deref()
-        .and_then(|group_id| groups.iter().find(|group| group.id == group_id))
-        .filter(|g| {
-            !topology.chain_only_group_ids.contains(&g.id)
-                && topology.group_names.contains_key(&g.id)
-        })
-        .or_else(|| {
-            groups.iter().find(|g| {
-                !topology.chain_only_group_ids.contains(&g.id)
-                    && topology.group_names.contains_key(&g.id)
-            })
-        });
+        .and_then(|group_id| groups.iter().find(|group| group.id == group_id));
 
     // Resolve an active business group's proven single-select member and attach its top-level
     // `(group_name, compiled_member_name)` selection anchor so `confirms_reference` verifies both
@@ -231,7 +356,10 @@ pub(super) fn select_with_error(
         Some((member_id, Some((group_name.clone(), compiled_member.clone()))))
     };
 
-    let mut active_entries: Vec<(&ProxyNode, Vec<(String, String)>)> = Vec::new();
+    // Keep primary route entries strictly separate from auxiliary `independent_routing` entries so
+    // an auxiliary direct exit (e.g. a Bolivia listener group) can NEVER outrank the primary
+    // route's real chained `GlobalPreAccel` front or falsely claim `is_active_route_entry = true`.
+    let mut primary_entries: Vec<(&ProxyNode, Vec<(String, String)>)> = Vec::new();
     match cfg.route_mode {
         RouteTargetMode::Single => {
             if let Some(id) = cfg
@@ -240,7 +368,7 @@ pub(super) fn select_with_error(
                 .filter(|id| requested.is_none_or(|expected| expected == *id))
                 && let Some(node) = nodes.iter().find(|node| node.enabled && node.id == id)
             {
-                active_entries.push((node, Vec::new()));
+                primary_entries.push((node, Vec::new()));
             }
         }
         RouteTargetMode::Group => {
@@ -251,11 +379,16 @@ pub(super) fn select_with_error(
                     .iter()
                     .find(|node| node.enabled && node.id == member_id)
             {
-                active_entries.push((node, anchor.into_iter().collect()));
+                primary_entries.push((node, anchor.into_iter().collect()));
             }
         }
     }
+
+    let mut independent_entries: Vec<(&ProxyNode, Vec<(String, String)>)> = Vec::new();
     for group in &groups {
+        if verified_primary_gid.as_deref() == Some(group.id.as_str()) {
+            continue;
+        }
         if group.independent_routing
             && topology.group_names.contains_key(&group.id)
             && let Some((member_id, anchor)) = resolve_select_group_active(group)
@@ -264,7 +397,7 @@ pub(super) fn select_with_error(
                 .iter()
                 .find(|node| node.enabled && node.id == member_id)
         {
-            active_entries.push((node, anchor.into_iter().collect()));
+            independent_entries.push((node, anchor.into_iter().collect()));
         }
     }
 
@@ -284,56 +417,328 @@ pub(super) fn select_with_error(
             .iter()
             .filter(|node| eligible(node) && members.is_none_or(|ids| ids.contains(&node.id)))
             .min_by(|left, right| {
-                let left = (left, snapshots.get(&left.id));
-                let right = (right, snapshots.get(&right.id));
-                right
-                    .1
-                    .is_some_and(|sample| sample.ok)
-                    .cmp(&left.1.is_some_and(|sample| sample.ok))
-                    .then_with(|| {
-                        right
-                            .1
-                            .and_then(|sample| sample.up_mbps)
-                            .unwrap_or(0.0)
-                            .total_cmp(&left.1.and_then(|sample| sample.up_mbps).unwrap_or(0.0))
-                    })
-                    .then_with(|| left.0.id.cmp(&right.0.id))
+                let rank = |node: &ProxyNode| {
+                    let snap = snapshots.get(&node.id);
+                    let rt_bad = is_runtime_cooling_or_failed(Some(&health_pool), &node.id, now_inst);
+                    let ok_tier: u8 = if rt_bad {
+                        3
+                    } else {
+                        match snap {
+                            Some(s) if s.ok => 0,
+                            None => 1,
+                            Some(_) => 2,
+                        }
+                    };
+                    let (stab, lat, fresh, reg, lat_bucket) = candidate_latency_and_stability_tiers(
+                        node,
+                        snap,
+                        Some(&health_pool),
+                        now_inst,
+                        Some(now_utc),
+                    );
+                    let up = snap
+                        .filter(|s| s.ok)
+                        .and_then(|s| s.up_mbps)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0);
+                    (ok_tier, stab, lat, fresh, reg, lat_bucket, -up)
+                };
+                let lr = rank(left);
+                let rr = rank(right);
+                lr.0.cmp(&rr.0)
+                    .then_with(|| lr.1.cmp(&rr.1))
+                    .then_with(|| lr.2.cmp(&rr.2))
+                    .then_with(|| lr.3.cmp(&rr.3))
+                    .then_with(|| lr.4.cmp(&rr.4))
+                    .then_with(|| lr.5.cmp(&rr.5))
+                    .then_with(|| lr.6.total_cmp(&rr.6))
+                    .then_with(|| left.id.cmp(&right.id))
             })
     };
-    if let Some((node, anchors)) = active_entries.iter().find(|(node, _)| eligible(node)) {
-        return Ok(direct(node, anchors.clone(), true));
-    }
-    // Always resolve active chained routes to their real physical entry BEFORE falling back to an
-    // unrelated non-active peer in the group, so ordinary A/B probes test the live business path
-    // and never misattribute a peer's failure/health to the active exit.
-    for (landing, outer_anchors) in active_entries {
-        if let Some((node, mut chain_selections)) =
-            resolve_entry(landing, &nodes, &groups, &topology)
-            && eligible(node)
-        {
-            let mut selections = outer_anchors;
-            selections.append(&mut chain_selections);
-            let Some(compiled) = topology.node_names.get(&node.id).cloned() else {
-                continue;
-            };
-            return Ok(Some(Reference {
-                node: node.clone(),
-                compiled,
-                group_selections: selections,
-                is_active_route_entry: true,
-            }));
-        }
-    }
-    if !active_scope_only
-        && let Some(node) = active_group.and_then(|group| best_peer(Some(&group.member_node_ids)))
-    {
-        return Ok(direct(node, Vec::new(), false));
-    }
-    if active_scope_only {
-        Ok(None)
+
+    let sub_eligible_nodes: Vec<ProxyNode> = if unavailable_subs.is_empty() {
+        Vec::new()
     } else {
-        Ok(best_peer(None).and_then(|node| direct(node, Vec::new(), false)))
+        nodes
+            .iter()
+            .filter(|n| !unavailable_subs.contains_key(&n.sub_id))
+            .cloned()
+            .collect()
+    };
+    let resolve_pool: &[ProxyNode] = if unavailable_subs.is_empty() {
+        &nodes
+    } else {
+        &sub_eligible_nodes
+    };
+
+    let resolve_entries = |entries: &[(&ProxyNode, Vec<(String, String)>)],
+                           mark_active: bool|
+     -> Option<Reference> {
+        if let Some((node, anchors)) = entries.iter().find(|(node, _)| eligible(node)) {
+            return direct(node, anchors.clone(), mark_active);
+        }
+        for (landing, outer_anchors) in entries {
+            if unavailable_subs.contains_key(&landing.sub_id) {
+                continue;
+            }
+            if let Some((node, mut chain_selections)) =
+                resolve_entry(landing, resolve_pool, &groups, &topology)
+                && eligible(node)
+            {
+                let mut selections = outer_anchors.clone();
+                selections.append(&mut chain_selections);
+                let Some(compiled) = topology.node_names.get(&node.id).cloned() else {
+                    continue;
+                };
+                return Some(Reference {
+                    node: node.clone(),
+                    compiled,
+                    group_selections: selections,
+                    is_active_route_entry: mark_active,
+                });
+            }
+        }
+        None
+    };
+
+    // 1. Always resolve the verified primary route (BOTH direct AND chained front) FIRST so
+    //    ordinary A/B probes test the real main business path with `is_active_route_entry = true`.
+    if let Some(primary_ref) = resolve_entries(&primary_entries, true) {
+        return Ok(Some(primary_ref));
     }
+
+    // 2. When the caller explicitly requested a non-primary independent node (e.g. scoped
+    //    diagnostic), resolve it from `independent_entries` WITHOUT promoting it to primary.
+    if requested.is_some()
+        && let Some(indep_ref) = resolve_entries(&independent_entries, false)
+    {
+        return Ok(Some(indep_ref));
+    }
+
+    // 3. When the primary route does NOT use `GlobalPreAccel` (e.g. Direct/LB/uncompiled),
+    //    diagnostic fallbacks prefer healthy low-latency peers and NEVER mark `is_active_route_entry = true`.
+    if !active_scope_only {
+        if let Some(node) = active_group.and_then(|group| best_peer(Some(&group.member_node_ids))) {
+            return Ok(direct(node, Vec::new(), false));
+        }
+        if let Some(node) = best_peer(None) {
+            return Ok(direct(node, Vec::new(), false));
+        }
+        if let Some(indep_ref) = resolve_entries(&independent_entries, false) {
+            return Ok(Some(indep_ref));
+        }
+        return Ok(None);
+    }
+
+    Ok(resolve_entries(&independent_entries, false))
+}
+
+/// Host-only physical entry key for independent witness selection (excluding port so two nodes on
+/// the same host with different ports can never masquerade as independent physical entries, while
+/// keeping `commands::preaccel_exit_entry_host_key`'s `host:port` inhibition granularity intact).
+fn normalized_exit_entry_key(node: &ProxyNode) -> String {
+    if node.port == 0 {
+        return String::new();
+    }
+    normalize_relay_host_key(&node.server)
+}
+
+/// Pure witness selector over an already-filtered eligible node pool:
+/// - Excludes `primary` itself, every node sharing `primary`'s normalized physical entry host
+///   (e.g. sibling nodes of the same flapping entry cluster or same host on a different port),
+///   known-failed snapshots (`ok == false`), and runtime cooling/failed nodes;
+/// - Within comparable independence levels (`cross_sub` + bidirectional `>= 3.0 Mbps` > healthy),
+///   strictly prefers stable, low-latency (`< 350ms`), fresh, preferred-region (`TW/HK/SG/JP/US/KR`)
+///   witnesses ahead of jittery/high-latency or remote-region nodes, deterministically rotating
+///   across comparable top-tier witnesses via `cursor`.
+#[cfg(test)]
+pub(super) fn pick_independent_witness_from_pool<'a>(
+    primary: &ProxyNode,
+    eligible_nodes: &[&'a ProxyNode],
+    snapshots: &HashMap<String, catcloud_core::models::ProbeSnapshot>,
+    cursor: usize,
+) -> Option<&'a ProxyNode> {
+    pick_independent_witness_from_pool_with_health(
+        primary,
+        eligible_nodes,
+        snapshots,
+        None,
+        Instant::now(),
+        None,
+        cursor,
+    )
+}
+
+pub(super) fn pick_independent_witness_from_pool_with_health<'a>(
+    primary: &ProxyNode,
+    eligible_nodes: &[&'a ProxyNode],
+    snapshots: &HashMap<String, catcloud_core::models::ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now_inst: Instant,
+    now_utc: Option<DateTime<Utc>>,
+    cursor: usize,
+) -> Option<&'a ProxyNode> {
+    let primary_entry = normalized_exit_entry_key(primary);
+    let mut ranked: Vec<((u8, u8, u8, u8, u8), &'a ProxyNode)> = eligible_nodes
+        .iter()
+        .copied()
+        .filter(|node| {
+            if node.id == primary.id || node.port == 0 {
+                return false;
+            }
+            if is_runtime_cooling_or_failed(health_pool, &node.id, now_inst) {
+                return false;
+            }
+            if snapshots.get(&node.id).is_some_and(|s| !s.ok) {
+                return false;
+            }
+            let entry = normalized_exit_entry_key(node);
+            !primary_entry.is_empty() && !entry.is_empty() && entry != primary_entry
+        })
+        .map(|node| {
+            let cross_sub = !primary.sub_id.is_empty()
+                && !node.sub_id.is_empty()
+                && node.sub_id != primary.sub_id;
+            let snap = snapshots.get(&node.id);
+            let ok = snap.is_some_and(|s| s.ok);
+            let fast_bi = ok
+                && snap.is_some_and(|s| {
+                    s.up_mbps.is_some_and(|v| v.is_finite() && v >= 3.0)
+                        && s.down_mbps.is_some_and(|v| v.is_finite() && v >= 3.0)
+                });
+            let independence_tier = match (cross_sub, fast_bi, ok) {
+                (true, true, _) => 0u8,
+                (true, false, true) => 1u8,
+                (false, true, _) => 2u8,
+                (true, false, false) => 3u8,
+                (false, false, true) => 4u8,
+                (false, false, false) => 5u8,
+            };
+            let (stab, lat, fresh, reg, _) = candidate_latency_and_stability_tiers(
+                node,
+                snap,
+                health_pool,
+                now_inst,
+                now_utc,
+            );
+            // Prioritize healthy/stable/low-latency (<350ms) ahead of jittery (>=350ms) peers so
+            // a 461ms flapping node never shares the top rotation tier with an 85ms healthy peer.
+            let health_band = if stab > 0 || lat >= 2 { 1u8 } else { 0u8 };
+            ((health_band, independence_tier, lat, fresh, reg), node)
+        })
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|(lt, ln), (rt, rn)| lt.cmp(rt).then_with(|| ln.id.cmp(&rn.id)));
+    let best_key = ranked[0].0;
+    let top_tier: Vec<&'a ProxyNode> = ranked
+        .into_iter()
+        .take_while(|(k, _)| *k == best_key)
+        .map(|(_, n)| n)
+        .collect();
+    top_tier.get(cursor % top_tier.len()).copied()
+}
+
+/// Structured result for independent witness selection so callers strictly distinguish:
+/// - `Err(SnapshotUnavailable)` (DB lock/read contention -> `Busy`, NEVER fall back to same-exit);
+/// - `PrimaryIneligible` (primary itself became disabled/exhausted/drifted -> `Incomplete`, NEVER fall back);
+/// - `NoIndependentEligible` (verified complete pool with eligible primary and truly 0 distinct-host peers -> allow bounded 500ms same-exit recheck);
+/// - `Picked(Reference)` (independent witness ready for dual-row corroboration).
+pub(super) enum IndependentWitnessChoice {
+    Picked(Reference),
+    NoIndependentEligible,
+    PrimaryIneligible,
+}
+
+pub(super) fn select_independent_witness_checked(
+    st: &AppState,
+    primary: &ProxyNode,
+    supports_ipv6: bool,
+    cursor: usize,
+) -> Result<IndependentWitnessChoice, WaveReferenceError> {
+    let (_, topology) = st.routing_snapshot();
+    let health_pool = st.snapshot_node_health_pool();
+    let now_inst = Instant::now();
+    let now_utc = Utc::now();
+    let (nodes, unavailable_subs, snapshots) = {
+        let db = st
+            .storage
+            .try_lock()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let nodes = db
+            .list_nodes()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let subs = db
+            .list_subscriptions()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let unavailable_subs = collect_unavailable_subscription_ids(&subs, now_utc);
+        let ids: Vec<String> = nodes
+            .iter()
+            .filter(|n| !unavailable_subs.contains_key(&n.sub_id))
+            .map(|n| n.id.clone())
+            .collect();
+        let snapshots = db
+            .get_probe_snapshots_batch(&ids, None)
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        (nodes, unavailable_subs, snapshots)
+    };
+    let primary_live = nodes.iter().find(|n| n.id == primary.id);
+    let primary_ok = primary_live.is_some_and(|live_primary| {
+        live_primary.enabled
+            && !unavailable_subs.contains_key(&live_primary.sub_id)
+            && !live_primary.has_effective_chain_dialer()
+            && !live_primary.is_udp_only_transport()
+            && topology.matches_probe_node(live_primary)
+            && live_primary.server == primary.server
+            && live_primary.port == primary.port
+    });
+    if !primary_ok {
+        return Ok(IndependentWitnessChoice::PrimaryIneligible);
+    }
+    let eligible_with_compiled: HashMap<&str, (&ProxyNode, &str)> = nodes
+        .iter()
+        .filter_map(|node| {
+            let compiled = topology.node_names.get(&node.id)?.as_str();
+            let ok = node.enabled
+                && node.port > 0
+                && !unavailable_subs.contains_key(&node.sub_id)
+                && !node.has_effective_chain_dialer()
+                && !node.is_udp_only_transport()
+                && (supports_ipv6 || !is_ipv6_only_node(node))
+                && topology.matches_probe_node(node)
+                && matches!(
+                    topology.bindings.get(&node.id),
+                    Some(CompiledDialerBinding::GlobalPreAccel)
+                );
+            ok.then_some((node.id.as_str(), (node, compiled)))
+        })
+        .collect();
+    let eligible_nodes: Vec<&ProxyNode> = eligible_with_compiled
+        .values()
+        .map(|(node, _)| *node)
+        .collect();
+    let Some(witness) = pick_independent_witness_from_pool_with_health(
+        primary,
+        &eligible_nodes,
+        &snapshots,
+        Some(&health_pool),
+        now_inst,
+        Some(now_utc),
+        cursor,
+    ) else {
+        return Ok(IndependentWitnessChoice::NoIndependentEligible);
+    };
+    let compiled = eligible_with_compiled
+        .get(witness.id.as_str())
+        .map(|(_, cname)| (*cname).to_string())
+        .unwrap_or_else(|| witness.name.clone());
+    Ok(IndependentWitnessChoice::Picked(Reference {
+        node: witness.clone(),
+        compiled,
+        group_selections: Vec::new(),
+        is_active_route_entry: false,
+    }))
 }
 
 fn resolve_entry<'a>(
@@ -628,5 +1033,330 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn independent_witness_excludes_same_entry_cluster_and_prefers_healthy_cross_sub() {
+        let mk_node = |id: &str, sub: &str, server: &str| -> ProxyNode {
+            let mut n = ProxyNode::default();
+            n.id = id.into();
+            n.sub_id = sub.into();
+            n.name = id.into();
+            n.enabled = true;
+            n.server = server.into();
+            n.port = 443;
+            n
+        };
+        let mk_snap = |id: &str, ok: bool, up: f64, down: f64| -> catcloud_core::models::ProbeSnapshot {
+            catcloud_core::models::ProbeSnapshot {
+                node_id: id.into(),
+                tested_at: "2026-12-23T02:00:00Z".into(),
+                ok,
+                latency_ms: Some(90.0),
+                up_mbps: Some(up),
+                down_mbps: Some(down),
+                google_clean: Some(true),
+                ..Default::default()
+            }
+        };
+
+        let primary_03a = mk_node("tw-03a", "sub-a", "entry-a.example.com");
+        let same_entry_02a = mk_node("tw-02a", "sub-a", "ENTRY-A.EXAMPLE.COM");
+        let same_sub_diff_entry_05 = mk_node("tw-05", "sub-a", "entry-b.example.com");
+        let cross_sub_fast_1 = mk_node("tw-06", "sub-b", "entry-c.example.com");
+        let cross_sub_fast_2 = mk_node("tw-07", "sub-b", "entry-d.example.com");
+
+        let pool = [
+            &primary_03a,
+            &same_entry_02a,
+            &same_sub_diff_entry_05,
+            &cross_sub_fast_1,
+            &cross_sub_fast_2,
+        ];
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-02a".into(), mk_snap("tw-02a", true, 20.0, 20.0));
+        snaps.insert("tw-05".into(), mk_snap("tw-05", true, 20.0, 20.0));
+        snaps.insert("tw-06".into(), mk_snap("tw-06", true, 12.0, 10.0));
+        snaps.insert("tw-07".into(), mk_snap("tw-07", true, 15.0, 11.0));
+
+        // Cursor rotates deterministically across top-tier cross-sub healthy witnesses (`tw-06`, `tw-07`).
+        let w0 = pick_independent_witness_from_pool(&primary_03a, &pool, &snaps, 0)
+            .expect("must pick cross-sub healthy witness");
+        let w1 = pick_independent_witness_from_pool(&primary_03a, &pool, &snaps, 1)
+            .expect("must rotate across top tier");
+        assert_eq!(w0.id, "tw-06");
+        assert_eq!(w1.id, "tw-07");
+
+        // When ONLY same-entry siblings exist, returns `None` (never validates against same flapping entry!).
+        let same_entry_only = [&primary_03a, &same_entry_02a];
+        assert!(
+            pick_independent_witness_from_pool(&primary_03a, &same_entry_only, &snaps, 0).is_none()
+        );
+
+        // When cross-sub is unavailable, distinct-entry same-sub healthy node (`tw-05`) is allowed.
+        let same_sub_distinct = [&primary_03a, &same_entry_02a, &same_sub_diff_entry_05];
+        let w_distinct =
+            pick_independent_witness_from_pool(&primary_03a, &same_sub_distinct, &snaps, 0)
+                .expect("must pick distinct-entry witness");
+        assert_eq!(w_distinct.id, "tw-05");
+
+        // Same host on a DIFFERENT port MUST NOT count as an independent witness (host-only key).
+        let mut same_host_diff_port = mk_node("tw-diff-port", "sub-b", "entry-a.example.com");
+        same_host_diff_port.port = 8443;
+        snaps.insert("tw-diff-port".into(), mk_snap("tw-diff-port", true, 30.0, 30.0));
+        let same_host_pool = [&primary_03a, &same_host_diff_port];
+        assert!(
+            pick_independent_witness_from_pool(&primary_03a, &same_host_pool, &snaps, 0).is_none(),
+            "same physical host with a different port must NOT masquerade as an independent witness"
+        );
+    }
+
+    #[test]
+    fn issue2_select_prefers_primary_chained_front_over_direct_independent_group_in_all_orders() {
+        use sha2::{Digest, Sha256};
+
+        let make_node = |id: &str, name: &str, server: &str, port: u16, region: &str| -> ProxyNode {
+            let mut node = ProxyNode::default();
+            node.id = id.into();
+            node.sub_id = "sub-test".into();
+            node.name = name.into();
+            node.enabled = true;
+            node.region_code = region.into();
+            node.protocol = "ss".into();
+            node.server = server.into();
+            node.port = port;
+            node.raw_config = serde_json::json!({
+                "type": "ss",
+                "server": server,
+                "port": port,
+                "cipher": "aes-128-gcm",
+                "password": "test-password",
+            });
+            node
+        };
+        let node_fp = |node: &ProxyNode, compiled_name: &str| -> String {
+            let mut mapping =
+                catcloud_core::core_adapter::config_compiler::build_node_proxy_mapping(
+                    node,
+                    compiled_name,
+                )
+                .expect("build mapping");
+            mapping.shift_remove("dialer-proxy");
+            mapping.shift_remove("name");
+            let bytes = serde_json::to_vec(&mapping).expect("serialize mapping");
+            format!("{:x}", Sha256::digest(&bytes))
+        };
+
+        for reverse_group_order in [false, true] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "catcloud-ref-issue2-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+                .expect("init paths");
+            let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+
+            let mut landing = make_node("tw-landing", "TW Landing", "tw.example.com", 443, "TW");
+            landing.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Node {
+                node_id: "hk-front".into(),
+            });
+            let hk_front = make_node("hk-front", "HK Front", "hk.example.com", 14000, "HK");
+            let bolivia = make_node("bo-direct", "🇧🇴玻利维亚", "bo.example.com", 22509, "BO");
+
+            let sub = catcloud_core::models::SubscriptionRecord {
+                id: "sub-test".into(),
+                name: "Test Sub".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            storage.upsert_subscription(&sub).unwrap();
+            storage.upsert_node(&landing).unwrap();
+            storage.upsert_node(&hk_front).unwrap();
+            storage.upsert_node(&bolivia).unwrap();
+
+            let mut grp_tw = MultiGroup::default();
+            grp_tw.id = "grp-tw".into();
+            grp_tw.name = "TW Main".into();
+            grp_tw.active_node_id = Some("tw-landing".into());
+            grp_tw.member_node_ids = vec!["tw-landing".into()];
+
+            let mut grp_bo = MultiGroup::default();
+            grp_bo.id = "grp-bolivia".into();
+            grp_bo.name = "Bolivia Indep".into();
+            grp_bo.independent_routing = true;
+            grp_bo.active_node_id = Some("bo-direct".into());
+            grp_bo.member_node_ids = vec!["bo-direct".into()];
+
+            if reverse_group_order {
+                storage.upsert_multi_group(&grp_bo).unwrap();
+                storage.upsert_multi_group(&grp_tw).unwrap();
+            } else {
+                storage.upsert_multi_group(&grp_tw).unwrap();
+                storage.upsert_multi_group(&grp_bo).unwrap();
+            }
+
+            let mut cfg = AppConfig::default();
+            cfg.route_mode = RouteTargetMode::Group;
+            cfg.active_group_id = Some("grp-tw".into());
+            let job_guard = std::sync::Arc::new(
+                catcloud_core::process_guard::JobGuard::new().expect("job guard"),
+            );
+            let state = AppState::new(paths, cfg.clone(), storage, job_guard);
+
+            let mut topology = CompiledRoutingTopology::default();
+            topology.group_names.insert("grp-tw".into(), "TW Main".into());
+            topology.group_names.insert("grp-bolivia".into(), "Bolivia Indep".into());
+            topology.select_group_ids.insert("grp-tw".into());
+            topology.select_group_ids.insert("grp-bolivia".into());
+            topology.group_members.insert("grp-tw".into(), vec!["tw-landing".into()]);
+            topology.group_members.insert("grp-bolivia".into(), vec!["bo-direct".into()]);
+            topology.node_names.insert("tw-landing".into(), "TW Landing".into());
+            topology.node_names.insert("hk-front".into(), "HK Front".into());
+            topology.node_names.insert("bo-direct".into(), "🇧🇴玻利维亚".into());
+            topology.proxy_fingerprints.insert("TW Landing".into(), node_fp(&landing, "TW Landing"));
+            topology.proxy_fingerprints.insert("HK Front".into(), node_fp(&hk_front, "HK Front"));
+            topology.proxy_fingerprints.insert("🇧🇴玻利维亚".into(), node_fp(&bolivia, "🇧🇴玻利维亚"));
+            topology.bindings.insert(
+                "tw-landing".into(),
+                CompiledDialerBinding::ChainNode {
+                    node_id: "hk-front".into(),
+                    proxy_name: "HK Front".into(),
+                },
+            );
+            topology.bindings.insert("hk-front".into(), CompiledDialerBinding::GlobalPreAccel);
+            topology.bindings.insert("bo-direct".into(), CompiledDialerBinding::GlobalPreAccel);
+            state.publish_test_topology(topology.clone());
+
+            // 1. Ordinary A/B (`requested = None`) MUST select `hk-front` (primary chained front)
+            //    with `is_active_route_entry = true`, NOT direct independent `bo-direct`!
+            let picked = select(&state, &cfg, false, false, None).expect("must pick primary front");
+            assert_eq!(picked.node.id, "hk-front", "reverse={reverse_group_order}");
+            assert!(picked.is_active_route_entry);
+            assert_eq!(
+                picked.group_selections,
+                vec![("TW Main".to_string(), "TW Landing".to_string())]
+            );
+
+            // 2. When primary does NOT use GlobalPreAccel (Direct), borrowed/diagnostic fallback
+            //    MUST NOT claim `is_active_route_entry = true`!
+            let mut primary_direct_topo = topology.clone();
+            primary_direct_topo
+                .bindings
+                .insert("hk-front".into(), CompiledDialerBinding::Direct);
+            state.publish_test_topology(primary_direct_topo.clone());
+            let diag = select(&state, &cfg, false, false, None).expect("diagnostic fallback");
+            assert!(!diag.is_active_route_entry);
+
+            // 3. Single mode (Direct active single) + direct independent group -> NEVER `is_active_route_entry = true`!
+            let mut single_cfg = cfg.clone();
+            single_cfg.route_mode = RouteTargetMode::Single;
+            single_cfg.active_single_node_id = Some("hk-front".into());
+            let single_diag = select(&state, &single_cfg, false, false, None).expect("single diag");
+            assert!(!single_diag.is_active_route_entry);
+
+            // 4. Shared node ID belonging to BOTH primary and independent group keeps `is_active_route_entry = true`.
+            let mut shared_grp_tw = grp_tw.clone();
+            shared_grp_tw.active_node_id = Some("bo-direct".into());
+            shared_grp_tw.member_node_ids = vec!["bo-direct".into()];
+            {
+                let db = state.storage.lock().unwrap();
+                db.upsert_multi_group(&shared_grp_tw).unwrap();
+            }
+            let mut shared_topo = topology.clone();
+            shared_topo
+                .group_members
+                .insert("grp-tw".into(), vec!["bo-direct".into()]);
+            state.publish_test_topology(shared_topo);
+            let shared_picked = select(&state, &cfg, false, false, None).expect("shared primary");
+            assert_eq!(shared_picked.node.id, "bo-direct");
+            assert!(shared_picked.is_active_route_entry);
+            assert_eq!(
+                shared_picked.group_selections,
+                vec![("TW Main".to_string(), "🇧🇴玻利维亚".to_string())]
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    #[test]
+    fn issue8_witness_prefers_low_latency_stable_over_461ms_jitter_and_excludes_failed_or_cooling() {
+        let mk_node = |id: &str, sub: &str, server: &str, region: &str| -> ProxyNode {
+            let mut n = ProxyNode::default();
+            n.id = id.into();
+            n.sub_id = sub.into();
+            n.name = id.into();
+            n.enabled = true;
+            n.region_code = region.into();
+            n.server = server.into();
+            n.port = 443;
+            n
+        };
+        let now_utc = Utc::now();
+        let fresh_ts = (now_utc - chrono::Duration::minutes(5)).to_rfc3339();
+        let stale_ts = (now_utc - chrono::Duration::days(3)).to_rfc3339();
+        let mk_snap = |id: &str, ok: bool, lat: f64, ts: &str| -> catcloud_core::models::ProbeSnapshot {
+            catcloud_core::models::ProbeSnapshot {
+                node_id: id.into(),
+                tested_at: ts.into(),
+                ok,
+                latency_ms: Some(lat),
+                up_mbps: Some(20.0),
+                down_mbps: Some(20.0),
+                google_clean: Some(true),
+                ..Default::default()
+            }
+        };
+
+        let primary = mk_node("p-01", "sub-a", "entry-p.example.com", "TW");
+        let jittery_461 = mk_node("w-461", "sub-b", "entry-j.example.com", "BO");
+        let stable_tw = mk_node("w-85", "sub-b", "entry-s.example.com", "TW");
+        let failed_peer = mk_node("w-fail", "sub-b", "entry-f.example.com", "HK");
+        let cooling_peer = mk_node("w-cool", "sub-b", "entry-c.example.com", "SG");
+        let stale_peer = mk_node("w-stale", "sub-b", "entry-old.example.com", "JP");
+
+        let mut snaps = HashMap::new();
+        snaps.insert("w-461".into(), mk_snap("w-461", true, 461.0, &fresh_ts));
+        snaps.insert("w-85".into(), mk_snap("w-85", true, 85.0, &fresh_ts));
+        snaps.insert("w-fail".into(), mk_snap("w-fail", false, 60.0, &fresh_ts));
+        snaps.insert("w-cool".into(), mk_snap("w-cool", true, 50.0, &fresh_ts));
+        snaps.insert("w-stale".into(), mk_snap("w-stale", true, 75.0, &stale_ts));
+
+        let now_inst = Instant::now();
+        let mut pool = NodeHealthPool::new();
+        pool.record_session_storm_failure("w-cool", now_inst);
+
+        let candidates = [&primary, &jittery_461, &stable_tw, &failed_peer, &cooling_peer, &stale_peer];
+        for cursor in 0..4 {
+            let picked = pick_independent_witness_from_pool_with_health(
+                &primary,
+                &candidates,
+                &snaps,
+                Some(&pool),
+                now_inst,
+                Some(now_utc),
+                cursor,
+            )
+            .expect("must pick stable low-latency witness");
+            assert_eq!(
+                picked.id, "w-85",
+                "cursor={cursor}: 85ms fresh TW must beat 461ms BO, stale JP, cooling SG, and failed HK"
+            );
+        }
+
+        // Known-failed peer alone MUST NOT be picked as healthy witness.
+        let failed_only = [&primary, &failed_peer];
+        assert!(
+            pick_independent_witness_from_pool_with_health(
+                &primary,
+                &failed_only,
+                &snaps,
+                Some(&pool),
+                now_inst,
+                Some(now_utc),
+                0,
+            )
+            .is_none()
+        );
     }
 }

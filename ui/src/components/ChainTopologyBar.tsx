@@ -25,8 +25,9 @@ import {
   catcloudApi,
   formatErrorMessage,
 } from "../api/tauri";
-import { normalizeUiLanguage, useUiDict } from "../i18n";
-import { appActions, useAppSelector } from "../store/appStore";
+import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../i18n";
+import { appActions, appStore, useAppSelector } from "../store/appStore";
+import { formatNodeDisplayName } from "../utils/regions";
 import { formatGroupDisplayName } from "../utils/releaseUrl";
 import {
   buildUnavailableSubMap,
@@ -44,72 +45,88 @@ export interface ChainTopologyBarProps {
   relays: PreAccelRelay[];
 }
 
-export function formatChainOutcomeLabel(outcome: ChainAttributionOutcome): {
+type WatchdogDict = ReturnType<typeof useUiDict>["watchdog"];
+
+export function formatChainOutcomeLabel(
+  outcome: ChainAttributionOutcome,
+  wDict?: WatchdogDict
+): {
   label: string;
   tone: "green" | "amber" | "red" | "muted";
 } {
   switch (outcome) {
     case "local_network":
-      return { label: "本机网络异常", tone: "red" };
+      return { label: wDict?.outcomeLocalNetwork ?? "本机网络异常", tone: "red" };
     case "domestic_cloud":
-      return { label: "国内提速中转异常", tone: "amber" };
+      return { label: wDict?.outcomeDomesticCloud ?? "国内提速中转异常", tone: "amber" };
     case "front_hop":
-      return { label: "前置跳节点异常", tone: "amber" };
+      return { label: wDict?.outcomeFrontHop ?? "前置跳节点异常", tone: "amber" };
     case "front_to_landing":
-      return { label: "前置到落地链路异常", tone: "amber" };
+      return { label: wDict?.outcomeFrontToLanding ?? "前置到落地链路异常", tone: "amber" };
     case "landing":
-      return { label: "落地出口节点故障", tone: "red" };
+      return { label: wDict?.outcomeLanding ?? "落地出口节点故障", tone: "red" };
     case "transient_self_healed":
-      return { label: "瞬时抖动已恢复", tone: "green" };
+      return { label: wDict?.outcomeTransientSelfHealed ?? "瞬时抖动已恢复", tone: "green" };
     case "inconclusive":
     default:
-      return { label: "证据不足（不记落地失稳）", tone: "muted" };
+      return { label: wDict?.outcomeInconclusive ?? "证据不足（不记落地失稳）", tone: "muted" };
   }
 }
 
-export function formatChainActionLabel(action: ChainAttributionAction): string {
+export function formatChainActionLabel(
+  action: ChainAttributionAction,
+  wDict?: WatchdogDict
+): string {
   switch (action) {
     case "keep_current":
-      return "建议保持现役线路";
+      return wDict?.suggestKeepCurrent ?? "建议保持现役线路";
     case "wait_for_local_network":
-      return "等待本机网络恢复";
+      return wDict?.suggestWaitLocalNetwork ?? "等待本机网络恢复";
     case "verify_and_switch_global_cloud":
-      return "建议复核并切换国内提速中转";
+      return wDict?.suggestVerifySwitchCloud ?? "建议复核并切换国内提速中转";
     case "refresh_affinity_cloud":
-      return "建议刷新亲和国内中转";
+      return wDict?.suggestRefreshAffinityCloud ?? "建议刷新亲和国内中转";
     case "switch_front":
-      return "建议原地切换前置节点（保留原落地）";
+      return wDict?.suggestSwitchFront ?? "建议原地切换前置节点（保留原落地）";
     case "try_business_backup_without_blame":
-      return "可平滑切业务备选（不记落地失稳）";
+      return wDict?.suggestTryBizBackupNoBlame ?? "可平滑切业务备选（不记落地失稳）";
     case "use_verified_business_backup":
-      return "建议切至已验通业务备选节点";
+      return wDict?.suggestUseVerifiedBizBackup ?? "建议切至已验通业务备选节点";
     default:
       return action;
   }
 }
 
-export function formatSegmentSample(sample: ChainProbeSampleDto): {
+export function formatSegmentSample(
+  sample: ChainProbeSampleDto | null | undefined,
+  wDict?: WatchdogDict
+): {
   text: string;
   tone: "green" | "red" | "amber" | "muted";
 } {
+  if (!sample || typeof sample !== "object") {
+    return { text: wDict?.segNotProbed ?? "未测", tone: "muted" };
+  }
   switch (sample.status) {
     case "healthy":
       return {
         text:
           typeof sample.delay_ms === "number"
-            ? `正常 · ${Math.round(sample.delay_ms)} ms`
-            : "正常",
+            ? wDict
+              ? formatI18nTemplate(wDict.segHealthyMs, { ms: Math.round(sample.delay_ms) })
+              : `正常 · ${Math.round(sample.delay_ms)} ms`
+            : wDict?.segHealthy ?? "正常",
         tone: "green",
       };
     case "failed":
-      return { text: "不可达", tone: "red" };
+      return { text: wDict?.segFailed ?? "不可达", tone: "red" };
     case "unverified_route":
-      return { text: "路径未核实", tone: "amber" };
+      return { text: wDict?.segUnverified ?? "路径未核实", tone: "amber" };
     case "incomplete":
-      return { text: "探测未完", tone: "amber" };
+      return { text: wDict?.segIncomplete ?? "探测未完", tone: "amber" };
     case "not_probed":
     default:
-      return { text: "未测", tone: "muted" };
+      return { text: wDict?.segNotProbed ?? "未测", tone: "muted" };
   }
 }
 
@@ -129,28 +146,35 @@ function tonePillClass(tone: "green" | "amber" | "red" | "muted"): string {
 function resolveEntryLabel(
   entryKind: string,
   runtime: CoreRuntimeInfo,
-  diagCloudName: string | null
+  resolvedCloudName: string | null,
+  isConfigOnlyMode: boolean,
+  wDict: WatchdogDict
 ): string {
-  if (diagCloudName) {
-    return `国内云 · ${diagCloudName}`;
+  if (resolvedCloudName) {
+    return formatI18nTemplate(wDict.chainEntryCloudPrefix, { name: resolvedCloudName });
   }
   switch (entryKind) {
     case "global_preaccel":
       return runtime.preaccel_relay_name
-        ? `国内云 · ${runtime.preaccel_relay_name}`
-        : "全局国内提速";
+        ? formatI18nTemplate(wDict.chainEntryCloudPrefix, { name: runtime.preaccel_relay_name })
+        : wDict.chainEntryGlobalPreaccel;
     case "affinity_preaccel":
-      return "亲和国内专线";
+      return wDict.chainEntryAffinityPreaccel;
     case "direct":
-      return "原生直连入口";
+      return wDict.chainEntryDirect;
     case "multi_level":
-      return "多级接力入口";
+      return wDict.chainEntryMultiLevel;
     default:
+      if (isConfigOnlyMode) {
+        return runtime.preaccel_relay_name
+          ? formatI18nTemplate(wDict.chainEntryConfigCloud, { name: runtime.preaccel_relay_name })
+          : wDict.chainEntryConfigUnproxied;
+      }
       return runtime.preaccel_active && runtime.preaccel_relay_name
-        ? `国内云 · ${runtime.preaccel_relay_name}`
+        ? formatI18nTemplate(wDict.chainEntryCloudPrefix, { name: runtime.preaccel_relay_name })
         : runtime.preaccel_active
-          ? "国内提速（按前置策略）"
-          : "直连入口";
+          ? wDict.chainEntryPolicyPreaccel
+          : wDict.chainEntryDefaultDirect;
   }
 }
 
@@ -166,7 +190,10 @@ export function ChainTopologyBar({
   const subscriptions = useAppSelector((s) => s.subscriptions);
   const dict = useUiDict(uiLang);
   const [availabilityNowMs, setAvailabilityNowMs] = useState(() => Date.now());
-  const [fetchedTopology, setFetchedTopology] = useState<ActiveChainTopologyDto | null>(null);
+  const [fetchedTopology, setFetchedTopology] = useState<{
+    nodeId: string;
+    data: ActiveChainTopologyDto;
+  } | null>(null);
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
   const [diagSummary, setDiagSummary] = useState<ChainAttributionSummaryDto | null>(null);
@@ -194,7 +221,18 @@ export function ChainTopologyBar({
 
   const activeNodeId = runtime.active_node_id || "";
   const activeNode = activeNodeId ? (nodeById.get(activeNodeId) ?? null) : null;
-  const runtimeTopology = runtime.active_chain_topology ?? null;
+  const isDirectMode = runtime.proxy_mode === "direct";
+  const isProxyStopped = !runtime.running;
+  const isConfigOnlyMode = isDirectMode || isProxyStopped;
+
+  // Guard #01: never pair a stale runtime topology with a newly switched active exit node.
+  const runtimeTopology =
+    runtime.active_chain_topology &&
+    activeNodeId &&
+    runtime.active_chain_topology.node_id === activeNodeId
+      ? runtime.active_chain_topology
+      : null;
+
   const legacyResolution = useMemo(
     () => (activeNode ? resolveLegacyDialerTarget(activeNode, nodes, groups) : null),
     [activeNode, nodes, groups]
@@ -203,23 +241,25 @@ export function ChainTopologyBar({
   const hasChainDialer = Boolean(activeNode?.chain_dialer || legacyResolution);
 
   useEffect(() => {
-    setDiagnosing(false);
-    setDiagSummary(null);
-    setDiagError(null);
-    setDiagExpanded(false);
-    diagReqSeqRef.current += 1;
-  }, [activeNodeId]);
-
-  useEffect(() => {
+    // Immediately purge any stale fetched topology belonging to a previous node.
+    setFetchedTopology((prev) =>
+      prev && prev.nodeId === activeNodeId ? prev : null
+    );
     if (runtimeTopology || !hasChainDialer || !activeNodeId) {
       setFetchedTopology(null);
       return;
     }
+    const targetNodeId = activeNodeId;
     let cancelled = false;
     void catcloudApi
-      .getActiveChainTopology(activeNodeId)
+      .getActiveChainTopology(targetNodeId)
       .then((res) => {
-        if (!cancelled) setFetchedTopology(res);
+        if (cancelled) return;
+        if (res && res.node_id === targetNodeId) {
+          setFetchedTopology({ nodeId: targetNodeId, data: res });
+        } else {
+          setFetchedTopology(null);
+        }
       })
       .catch(() => {
         if (!cancelled) setFetchedTopology(null);
@@ -229,7 +269,34 @@ export function ChainTopologyBar({
     };
   }, [runtimeTopology, hasChainDialer, activeNodeId, runtime.running]);
 
-  const topology = runtimeTopology ?? fetchedTopology;
+  const matchedFetchedTopology =
+    fetchedTopology &&
+    fetchedTopology.nodeId === activeNodeId &&
+    fetchedTopology.data.node_id === activeNodeId
+      ? fetchedTopology.data
+      : null;
+
+  const topology = runtimeTopology ?? matchedFetchedTopology;
+
+  // Guard #09 & BUG-06: invalidate cached diagnosis and in-flight requests whenever
+  // node, group, proxy mode, core session, topology gen, route selection gen, or front changes.
+  useEffect(() => {
+    setDiagnosing(false);
+    setDiagSummary(null);
+    setDiagError(null);
+    setDiagExpanded(false);
+    diagReqSeqRef.current += 1;
+  }, [
+    activeNodeId,
+    runtime.active_group_id,
+    runtime.running,
+    runtime.proxy_mode,
+    topology?.version?.core_session_id,
+    topology?.version?.topology_gen,
+    topology?.version?.route_selection_gen,
+    topology?.configured_front_id,
+    topology?.relay_group_id,
+  ]);
 
   const isChained = Boolean(
     topology &&
@@ -344,42 +411,65 @@ export function ChainTopologyBar({
   const displayFrontNode = displayFrontId ? (nodeById.get(displayFrontId) ?? null) : null;
 
   const frontSelectionStatusNote = useMemo(() => {
-    if (isLegacyChain) return "配置级前置（dialer-proxy）";
-    if (fixedFrontId) return "固定前置";
-    if (diagVerifiedFrontId) return "本次诊断已核对";
-    if (topology?.is_select_group === false) return "负载均衡（无唯一前置）";
+    const wDict = dict.watchdog;
+    if (isLegacyChain) return wDict.chainNoteLegacy;
+    if (fixedFrontId) return wDict.chainNoteFixed;
+    if (diagVerifiedFrontId) return wDict.chainNoteDiagVerified;
+    if (topology?.is_select_group === false) return wDict.chainNoteLoadBalance;
     if (configuredFrontId && topology?.selection_verified_live === false) {
-      return "已保存配置（未实时核对）";
+      return wDict.chainNoteSavedUnverified;
     }
-    if (topology?.selection_source === "unknown") return "前置选择待核对";
+    if (topology?.selection_source === "unknown") return wDict.chainNoteSelectionUnknown;
     return null;
-  }, [isLegacyChain, fixedFrontId, diagVerifiedFrontId, topology, configuredFrontId]);
+  }, [dict.watchdog, isLegacyChain, fixedFrontId, diagVerifiedFrontId, topology, configuredFrontId]);
+
+  const safeFrontCandidates = useMemo(
+    () => (Array.isArray(topology?.front_candidates) ? topology.front_candidates : []),
+    [topology]
+  );
+
+  const safeFrontMemberIds = useMemo(
+    () => (Array.isArray(topology?.front_member_ids) ? topology.front_member_ids : []),
+    [topology]
+  );
 
   const effectiveEntryKind = useMemo(() => {
     if (!topology) return "unknown";
     if (topology.entry_kind && topology.entry_kind !== "unknown") {
       return topology.entry_kind;
     }
-    if (displayFrontId && topology.front_candidates.length > 0) {
-      const matched = topology.front_candidates.find((c) => c.node_id === displayFrontId);
+    if (displayFrontId && safeFrontCandidates.length > 0) {
+      const matched = safeFrontCandidates.find((c) => c && c.node_id === displayFrontId);
       if (matched?.entry_kind) return matched.entry_kind;
     }
     return "unknown";
-  }, [topology, displayFrontId]);
+  }, [topology, displayFrontId, safeFrontCandidates]);
 
-  const diagCloudName = useMemo(() => {
-    if (!diagSummary?.cloud_id) return null;
-    const found = relayById.get(diagSummary.cloud_id);
+  const resolvedCloudId = diagSummary?.cloud_id ?? topology?.cloud_id ?? null;
+
+  const resolvedCloudName = useMemo(() => {
+    if (!resolvedCloudId) return null;
+    const found = relayById.get(resolvedCloudId);
     if (found?.name) return found.name;
-    return "国内提速中转";
-  }, [diagSummary, relayById]);
+    return dict.watchdog.domesticRelayFallback;
+  }, [resolvedCloudId, relayById, dict.watchdog.domesticRelayFallback]);
 
   const frontSwitchOptions = useMemo<AppSelectOption[]>(() => {
-    if (!relayGroupId || topology?.is_select_group !== true) return [];
+    if (
+      !relayGroupId ||
+      !topology ||
+      topology.node_id !== activeNodeId ||
+      topology.relay_group_id !== relayGroupId ||
+      topology.is_select_group !== true
+    ) {
+      return [];
+    }
     const candidateIds =
-      topology.front_candidates.length > 0
-        ? topology.front_candidates.map((c) => c.node_id)
-        : topology.front_member_ids;
+      safeFrontCandidates.length > 0
+        ? safeFrontCandidates
+            .map((c) => (c && typeof c.node_id === "string" ? c.node_id : ""))
+            .filter(Boolean)
+        : safeFrontMemberIds.filter((id): id is string => typeof id === "string" && id.length > 0);
     const seen = new Set<string>();
     const opts: AppSelectOption[] = [];
     for (const id of candidateIds) {
@@ -388,21 +478,55 @@ export function ChainTopologyBar({
       const n = nodeById.get(id);
       opts.push({
         value: id,
-        label: n ? n.name : "已移除前置节点",
+        label: n
+          ? formatNodeDisplayName(n.name, { hideLeadingFlagCode: false })
+          : dict.watchdog.chainRemovedFrontNode,
       });
     }
     return opts;
-  }, [relayGroupId, topology, nodeById]);
+  }, [
+    relayGroupId,
+    topology,
+    activeNodeId,
+    safeFrontCandidates,
+    safeFrontMemberIds,
+    nodeById,
+    dict.watchdog.chainRemovedFrontNode,
+  ]);
 
   const handleQuickSwitchFront = useCallback(
     async (nextFrontId: string) => {
-      if (!relayGroupId || !nextFrontId || switchingFront) return;
-      if (nextFrontId === displayFrontId && topology?.selection_verified_live === true) return;
+      if (!relayGroupId || !nextFrontId || switchingFront || isConfigOnlyMode) return;
+      if (!topology || topology.node_id !== activeNodeId || topology.relay_group_id !== relayGroupId) {
+        return;
+      }
+      // Guard #01: double-check live store state right before dispatching so a concurrent
+      // exit switch cannot mutate the previous exit's front relay group.
+      const latestRuntime = appStore.getState().runtime;
+      if (
+        !latestRuntime.running ||
+        latestRuntime.proxy_mode === "direct" ||
+        (latestRuntime.active_node_id || "") !== activeNodeId
+      ) {
+        return;
+      }
+      const latestTopo = latestRuntime.active_chain_topology;
+      if (
+        latestTopo &&
+        (latestTopo.node_id !== activeNodeId || latestTopo.relay_group_id !== relayGroupId)
+      ) {
+        return;
+      }
+      if (nextFrontId === displayFrontId && topology.selection_verified_live === true) return;
+      // Guard #09: immediately invalidate any in-flight or cached diagnosis on local quick switch.
+      diagReqSeqRef.current += 1;
+      setDiagnosing(false);
+      setDiagSummary(null);
+      setDiagError(null);
       setSwitchingFront(true);
       try {
         const closeOld = relayGroup ? relayGroup.switch_mode === "force_close_old" : true;
         await appActions.selectGroupNode(relayGroupId, nextFrontId, closeOld, false);
-        setDiagSummary(null);
       } finally {
         setSwitchingFront(false);
       }
@@ -410,21 +534,25 @@ export function ChainTopologyBar({
     [
       relayGroupId,
       switchingFront,
+      isConfigOnlyMode,
+      topology,
+      activeNodeId,
       displayFrontId,
       relayGroup,
-      topology?.selection_verified_live,
     ]
   );
 
   const handleRunDiagnose = useCallback(async () => {
-    if (!activeNodeId || diagnosing) return;
+    if (!activeNodeId || diagnosing || isConfigOnlyMode) return;
     const reqId = ++diagReqSeqRef.current;
+    const startNodeId = activeNodeId;
     setDiagnosing(true);
     setDiagError(null);
     setDiagExpanded(true);
     try {
-      const summary = await catcloudApi.diagnoseChainThreeTier(activeNodeId);
+      const summary = await catcloudApi.diagnoseChainThreeTier(startNodeId);
       if (diagReqSeqRef.current !== reqId) return;
+      if (summary.node_id && summary.node_id !== startNodeId) return;
       setDiagSummary(summary);
     } catch (err) {
       if (diagReqSeqRef.current !== reqId) return;
@@ -434,7 +562,7 @@ export function ChainTopologyBar({
         setDiagnosing(false);
       }
     }
-  }, [activeNodeId, diagnosing]);
+  }, [activeNodeId, diagnosing, isConfigOnlyMode]);
 
   const handleReselectFront = useCallback(() => {
     appActions.openNodesWorkspace("nodes", activeNode?.sub_id || null);
@@ -462,45 +590,87 @@ export function ChainTopologyBar({
   const isFrontSubExpired = frontSubStatus === "expired";
   const isFrontSubUnavailable = frontSubStatus !== null;
   const sharedOtherCount = topology?.other_landing_count ?? 0;
-  const entryLabel = resolveEntryLabel(effectiveEntryKind, runtime, diagCloudName);
-  const landingLabel = activeNode?.name || runtime.active_node_name || "当前落地节点";
-  const frontTitle = isUnresolved
+  const entryLabel = resolveEntryLabel(
+    effectiveEntryKind,
+    runtime,
+    resolvedCloudName,
+    isConfigOnlyMode,
+    dict.watchdog
+  );
+  const landingRawName =
+    activeNode?.name || runtime.active_node_name || dict.watchdog.chainCurrentLandingFallback;
+  const landingDisplayLabel = formatNodeDisplayName(landingRawName, {
+    hideLeadingFlagCode: false,
+  });
+  const displayFrontRawName = displayFrontNode?.name ?? "";
+  const displayFrontDisplayName = displayFrontRawName
+    ? formatNodeDisplayName(displayFrontRawName, { hideLeadingFlagCode: false })
+    : "";
+  const frontRawTitle = isUnresolved
     ? isLegacyChain && legacyResolution
-      ? `dialer-proxy: ${legacyResolution.rawName}（${legacyDisplay?.statusLabel ?? "未解析"}）`
+      ? `dialer-proxy: ${legacyResolution.rawName}（${legacyDisplay?.statusLabel ?? dict.watchdog.chainUnresolvedFrontFallback}）`
       : dict.speedTest.chainTopologyFrontOfflineBtn
     : relayGroup
       ? formatGroupDisplayName(relayGroup.name)
-      : displayFrontNode?.name ||
-        (legacyResolution ? `dialer-proxy: ${legacyResolution.rawName}` : "未解析前置");
+      : displayFrontRawName ||
+        (legacyResolution
+          ? `dialer-proxy: ${legacyResolution.rawName}`
+          : dict.watchdog.chainUnresolvedFrontFallback);
+  const frontDisplayTitle =
+    !isUnresolved && !relayGroup && displayFrontDisplayName
+      ? displayFrontDisplayName
+      : frontRawTitle;
 
+  const wDict = dict.watchdog;
   const segmentItems: Array<{
     key: string;
     label: string;
-    sample: ChainProbeSampleDto;
+    sample: ChainProbeSampleDto | null | undefined;
     hint?: string;
   }> = diagSummary
     ? [
-        { key: "local", label: "本机直连", sample: diagSummary.local_network },
-        { key: "cloud", label: "国内提速云", sample: diagSummary.domestic_cloud },
-        { key: "front", label: "前置单跳", sample: diagSummary.front_path },
+        {
+          key: "local",
+          label: wDict.segLocalLabel,
+          sample: diagSummary.local_network,
+          hint: wDict.segLocalHint,
+        },
+        {
+          key: "cloud",
+          label: wDict.segCloudLabel,
+          sample: diagSummary.domestic_cloud,
+          hint: wDict.segCloudHint,
+        },
+        {
+          key: "front",
+          label: wDict.segFrontLabel,
+          sample: diagSummary.front_path,
+          hint: wDict.segFrontHint,
+        },
         {
           key: "ctrl",
-          label: "现行整链",
+          label: wDict.segControlLabel,
           sample: diagSummary.control_path,
-          hint: "整链往返耗时（非落地单段）",
+          hint: wDict.segControlHint,
         },
         {
           key: "alt",
-          label: "对照整链",
+          label: wDict.segAltLabel,
           sample: diagSummary.alternate_path,
-          hint: "替换上游后的整链耗时",
+          hint: wDict.segAltHint,
         },
         {
           key: "biz",
-          label: "业务备选整链",
+          label: wDict.segBackupLabel,
           sample: diagSummary.business_backup_path,
+          hint: wDict.segBackupHint,
         },
-        { key: "landing", label: "落地单段", sample: diagSummary.landing_segment },
+        {
+          key: "landing",
+          label: wDict.segLandingLabel,
+          sample: diagSummary.landing_segment,
+          hint: wDict.segLandingHint,
+        },
       ]
     : [];
 
@@ -510,11 +680,13 @@ export function ChainTopologyBar({
       className={`rounded-xl border px-3 py-2 text-[11px] transition-colors ${
         isUnresolved
           ? "border-[var(--red)]/55 bg-[var(--red-soft)]/45"
-          : isFrontSubExpired
-            ? "border-[var(--red)]/40 bg-[var(--red-soft)]/35"
-            : isFrontSubUnavailable
-              ? "border-[var(--amber)]/45 bg-[var(--amber-soft)]/40"
-              : "border-[var(--accent)]/35 bg-[var(--accent-soft)]/30"
+          : isConfigOnlyMode
+            ? "border-[var(--line)] bg-[var(--bg-elevated)]/75"
+            : isFrontSubExpired
+              ? "border-[var(--red)]/40 bg-[var(--red-soft)]/35"
+              : isFrontSubUnavailable
+                ? "border-[var(--amber)]/45 bg-[var(--amber-soft)]/40"
+                : "border-[var(--accent)]/35 bg-[var(--accent-soft)]/30"
       }`}
     >
       {/* Header row: Title + shared badge + diagnose button */}
@@ -524,14 +696,27 @@ export function ChainTopologyBar({
             className={`h-3.5 w-3.5 shrink-0 ${
               isUnresolved || isFrontSubExpired
                 ? "text-[var(--red)]"
-                : isFrontSubUnavailable
-                  ? "text-[var(--amber)]"
-                  : "text-[var(--accent)]"
+                : isConfigOnlyMode
+                  ? "text-[var(--muted)]"
+                  : isFrontSubUnavailable
+                    ? "text-[var(--amber)]"
+                    : "text-[var(--accent)]"
             }`}
           />
           <span className="shrink-0 whitespace-nowrap font-semibold text-[var(--text)]">
-            链式三跳路径
+            {wDict.chainBarTitle}
           </span>
+          {isConfigOnlyMode && (
+            <span
+              data-testid="chain-config-only-badge"
+              title={
+                isDirectMode ? wDict.chainConfigDirectTip : wDict.chainConfigStoppedTip
+              }
+              className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line-strong)] bg-[var(--card)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--muted)]"
+            >
+              {isDirectMode ? wDict.chainConfigDirectBadge : wDict.chainConfigStoppedBadge}
+            </span>
+          )}
           {isUnresolved && (
             <span
               data-testid="chain-unresolved-badge"
@@ -567,10 +752,14 @@ export function ChainTopologyBar({
           )}
           {!isUnresolved && sharedOtherCount > 0 && (
             <span
-              title={`该前置多选组当前共被 ${topology?.shared_landing_count ?? sharedOtherCount + 1} 个落地节点共享，切前置时会自动保护共享健康落地`}
+              title={formatI18nTemplate(wDict.chainSharedLandingsTip, {
+                total: topology?.shared_landing_count ?? sharedOtherCount + 1,
+              })}
               className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line-strong)] bg-[var(--card)] px-1.5 py-[1px] text-[10px] font-medium text-[var(--text-secondary)]"
             >
-              与另 {sharedOtherCount} 个落地共享
+              {formatI18nTemplate(wDict.chainSharedLandingsBadge, {
+                count: sharedOtherCount,
+              })}
             </span>
           )}
           {frontSelectionStatusNote && !isUnresolved && (
@@ -579,9 +768,9 @@ export function ChainTopologyBar({
                 isLegacyChain && legacyDisplay
                   ? legacyDisplay.detailText
                   : diagVerifiedFrontId
-                    ? "前置节点已由本次三段诊断从控制器实时核对"
+                    ? wDict.chainNoteDiagVerifiedTip
                     : topology?.selection_verified_live === false && configuredFrontId
-                      ? "当前显示的是已保存配置中的前置节点，尚未经控制器实时核对；点击右侧「三段诊断」可做实时核验"
+                      ? wDict.chainNoteSavedUnverifiedTip
                       : frontSelectionStatusNote
               }
               className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--card)]/90 px-1.5 py-[1px] text-[10px] text-[var(--muted)]"
@@ -598,7 +787,7 @@ export function ChainTopologyBar({
               onClick={() => setDiagExpanded((v) => !v)}
               className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
             >
-              <span>{diagExpanded ? "收起结果" : "查看结果"}</span>
+              <span>{diagExpanded ? wDict.chainHideResultBtn : wDict.chainViewResultBtn}</span>
               {diagExpanded ? (
                 <ChevronUp className="h-3 w-3 shrink-0" />
               ) : (
@@ -609,9 +798,15 @@ export function ChainTopologyBar({
           <button
             type="button"
             data-testid="chain-diagnose-btn"
-            disabled={diagnosing || !activeNodeId || !runtime.running}
+            disabled={diagnosing || !activeNodeId || isConfigOnlyMode}
             onClick={() => void handleRunDiagnose()}
-            title="纯只读隔离核三段归因，不改动现役连接与节点状态"
+            title={
+              isDirectMode
+                ? wDict.chainDiagnoseTipDirect
+                : isProxyStopped
+                  ? wDict.chainDiagnoseTipStopped
+                  : wDict.chainDiagnoseTipReady
+            }
             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--accent)]/50 bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-55"
           >
             {diagnosing ? (
@@ -619,7 +814,7 @@ export function ChainTopologyBar({
             ) : (
               <Activity className="h-3 w-3 shrink-0" />
             )}
-            <span>{diagnosing ? "诊断中..." : "三段诊断"}</span>
+            <span>{diagnosing ? wDict.chainDiagnosingBtn : wDict.chainDiagnoseBtn}</span>
           </button>
         </div>
       </div>
@@ -647,7 +842,7 @@ export function ChainTopologyBar({
             className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--red)]/55 bg-[var(--red-soft)]/70 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red)] hover:text-[var(--accent-ink)]"
           >
             <AlertTriangle className="h-3 w-3 shrink-0" />
-            <span className="max-w-[200px] truncate">{frontTitle}</span>
+            <span className="max-w-[200px] truncate">{frontDisplayTitle}</span>
           </button>
         ) : (
           <div
@@ -668,19 +863,20 @@ export function ChainTopologyBar({
                     : "text-[var(--accent)]"
               }`}
             />
-            <span className="max-w-[165px] truncate font-medium" title={frontTitle}>
-              {frontTitle}
+            <span className="max-w-[165px] truncate font-medium" title={frontRawTitle}>
+              {frontDisplayTitle}
             </span>
             {relayGroup && displayFrontNode && frontSwitchOptions.length <= 1 && (
               <span
                 className="max-w-[130px] truncate text-[10px] text-[var(--muted)]"
-                title={
+                title={formatI18nTemplate(
                   diagVerifiedFrontId || topology?.selection_verified_live
-                    ? `当前前置：${displayFrontNode.name}`
-                    : `已保存前置（未实时核对）：${displayFrontNode.name}`
-                }
+                    ? wDict.chainCurrentFrontTip
+                    : wDict.chainSavedFrontTip,
+                  { name: displayFrontRawName }
+                )}
               >
-                ({displayFrontNode.name})
+                ({displayFrontDisplayName})
               </span>
             )}
             {relayGroupId && frontSwitchOptions.length > 1 && (
@@ -688,12 +884,16 @@ export function ChainTopologyBar({
                 <AppSelect
                   size="xs"
                   value={displayFrontId ?? ""}
-                  disabled={switchingFront}
+                  disabled={switchingFront || isConfigOnlyMode}
                   onChange={(val) => void handleQuickSwitchFront(val)}
                   options={frontSwitchOptions}
-                  placeholder="切换前置"
-                  aria-label="快速切换前置节点"
-                  title="原地切换前置多选组当前节点（主路由保持不变）"
+                  placeholder={wDict.chainSwitchFrontPlaceholder}
+                  aria-label={wDict.chainSwitchFrontAria}
+                  title={
+                    isConfigOnlyMode
+                      ? wDict.chainSwitchFrontDisabledTip
+                      : wDict.chainSwitchFrontReadyTip
+                  }
                 />
               </div>
             )}
@@ -704,11 +904,19 @@ export function ChainTopologyBar({
 
         {/* Hop 3: Landing exit */}
         <span
-          title={`落地出口：${landingLabel}`}
-          className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-lg border border-[var(--green)]/40 bg-[var(--green-soft)]/50 px-2 py-0.5 text-[10.5px] font-medium text-[var(--text)]"
+          title={formatI18nTemplate(wDict.chainLandingTooltip, { name: landingRawName })}
+          className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-lg border px-2 py-0.5 text-[10.5px] font-medium text-[var(--text)] ${
+            isConfigOnlyMode
+              ? "border-[var(--line)] bg-[var(--card)]"
+              : "border-[var(--green)]/40 bg-[var(--green-soft)]/50"
+          }`}
         >
-          <MapPin className="h-3 w-3 shrink-0 text-[var(--green)]" />
-          <span className="max-w-[170px] truncate">{landingLabel}</span>
+          <MapPin
+            className={`h-3 w-3 shrink-0 ${
+              isConfigOnlyMode ? "text-[var(--muted)]" : "text-[var(--green)]"
+            }`}
+          />
+          <span className="max-w-[170px] truncate">{landingDisplayLabel}</span>
         </span>
       </div>
 
@@ -766,7 +974,7 @@ export function ChainTopologyBar({
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {(() => {
-                const meta = formatChainOutcomeLabel(diagSummary.outcome);
+                const meta = formatChainOutcomeLabel(diagSummary.outcome, dict.watchdog);
                 return (
                   <span
                     className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold ${tonePillClass(
@@ -778,11 +986,11 @@ export function ChainTopologyBar({
                 );
               })()}
               <span className="text-[10.5px] font-medium text-[var(--text)]">
-                {formatChainActionLabel(diagSummary.suggested_action)}
+                {formatChainActionLabel(diagSummary.suggested_action, wDict)}
               </span>
               {!diagSummary.blame_allowed && (
                 <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-1.5 py-[1px] text-[10px] text-[var(--muted)]">
-                  不记落地失稳
+                  {wDict.chainNoBlameBadge}
                 </span>
               )}
             </div>
@@ -793,7 +1001,7 @@ export function ChainTopologyBar({
               className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--muted)] hover:text-[var(--accent)]"
             >
               <RefreshCw className={`h-2.5 w-2.5 ${diagnosing ? "animate-spin" : ""}`} />
-              <span>重测</span>
+              <span>{wDict.chainRetestBtn}</span>
             </button>
           </div>
 
@@ -805,7 +1013,7 @@ export function ChainTopologyBar({
 
           <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
             {segmentItems.map((item) => {
-              const fmt = formatSegmentSample(item.sample);
+              const fmt = formatSegmentSample(item.sample, dict.watchdog);
               return (
                 <div
                   key={item.key}

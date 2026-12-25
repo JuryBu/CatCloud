@@ -566,7 +566,17 @@ fn build_ai_diagnostics_markdown(
     let elevated_label = if is_elevated { "是" } else { "否" };
     let portable_label = if is_portable { "是" } else { "否" };
     let core_state_label = if rt.running { "运行中" } else { "已停止" };
-    let proxy_mode_label = cfg.proxy_mode.as_str();
+    let effective_proxy_mode = if rt.running {
+        &rt.proxy_mode
+    } else {
+        &cfg.proxy_mode
+    };
+    let proxy_mode_label = effective_proxy_mode.as_str();
+    let current_route_cell = if route_mode == "single" {
+        format!("单节点直选 → 节点「{active_node_name}」（地区：{active_node_region}）")
+    } else {
+        format!("分组「{active_group_name}」 → 节点「{active_node_name}」（地区：{active_node_region}）")
+    };
     let sys_proxy_label = if cfg.system_proxy.enabled {
         "已开启"
     } else {
@@ -702,7 +712,7 @@ fn build_ai_diagnostics_markdown(
 | 应用版本 / 环境 | CatCloud v{app_version} · {os_label} · 管理员权限：{elevated_label} · 便携模式：{portable_label} |\n\
 | 代理核心 | {core_state_label}（Mihomo {core_version}，内核内存：{core_mem_text}） |\n\
 | 代理模式 / 路由方式 | `{proxy_mode_label}` / `{route_mode}` |\n\
-| 当前路线组 / 节点 | 分组「{active_group_name}」 → 节点「{active_node_name}」（地区：{active_node_region}） |\n\
+| 当前路线组 / 节点 | {current_route_cell} |\n\
 | 本地端口 | 混合端口 `{mixed_port}` / 控制端口 `{controller_port}` / DNS `{dns_port}` |\n\
 | 流量接管 | 系统代理：{sys_proxy_label} · 虚拟网卡（TUN）：{tun_label}（协议栈 `{tun_stack_label}`）{tun_service_diag_suffix} |\n\
 | 内存档位 | `{mem_tier_label}`（GOGC={gogc_val}） |\n\
@@ -938,7 +948,12 @@ pub(in crate::commands) fn build_ai_onboarding_prompt_markdown(
     };
 
     let core_state = if rt.running { "运行中" } else { "未启动" };
-    let proxy_mode_zh = match cfg.proxy_mode {
+    let effective_proxy_mode = if rt.running {
+        &rt.proxy_mode
+    } else {
+        &cfg.proxy_mode
+    };
+    let proxy_mode_zh = match effective_proxy_mode {
         ProxyMode::Rule => "规则分流（国内外自动分流）",
         ProxyMode::Global => "全局代理",
         ProxyMode::Direct => "全部直连",
@@ -1103,7 +1118,12 @@ fn build_web_ai_realtime_snapshot_section(
             format!("智能多选组「{active_group_name}」 → 当前生效节点「{active_node_name}」（地区：{active_node_region}）")
         };
         let core_state = if rt.running { "运行中" } else { "未启动" };
-        let proxy_mode_zh = match cfg.proxy_mode {
+        let effective_proxy_mode = if rt.running {
+            &rt.proxy_mode
+        } else {
+            &cfg.proxy_mode
+        };
+        let proxy_mode_zh = match effective_proxy_mode {
             ProxyMode::Rule => "规则分流（国内外自动分流）",
             ProxyMode::Global => "全局代理",
             ProxyMode::Direct => "全部直连",
@@ -1226,12 +1246,24 @@ fn build_web_ai_realtime_snapshot_section(
                 "Based on my current state above, please tell me the **single next step** I should take right now.",
             ),
         };
+        let effective_proxy_mode = if rt.running {
+            &rt.proxy_mode
+        } else {
+            &cfg.proxy_mode
+        };
+        let routing_line = if route_mode == "single" {
+            format!("route_mode=single, node={active_node_name} ({active_node_region})")
+        } else {
+            format!(
+                "route_mode={route_mode}, group={active_group_name}, node={active_node_name} ({active_node_region})"
+            )
+        };
         format!(
             "{heading}\n\
 \n\
 - App / OS: CatCloud v{app_version} · {os_label} · elevated={is_elevated}\n\
 - Inventory: subscriptions={sub_count}, nodes={total_nodes} (enabled={enabled_nodes}, tested={tested_nodes}), groups={group_count}, relays={relay_count}\n\
-- Routing: route_mode={route_mode}, group={active_group_name}, node={active_node_name} ({active_node_region})\n\
+- Routing: {routing_line}\n\
 - Core & Takeover: core_running={}, proxy_mode={}, system_proxy={}, tun={}\n\
 - Domestic Boost: {preaccel_brief}\n\
 - Last Error: {err_text}\n\
@@ -1244,7 +1276,7 @@ fn build_web_ai_realtime_snapshot_section(
 \n\
 {ask_line}",
             rt.running,
-            cfg.proxy_mode.as_str(),
+            effective_proxy_mode.as_str(),
             cfg.system_proxy.enabled,
             tun_en,
         )
@@ -1538,6 +1570,35 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
         .as_ref()
         .and_then(|d| d.tun_service_version.clone())
         .or_else(|| svc_snap.service_version.clone());
+    let effective_proxy_mode = if rt.running {
+        &rt.proxy_mode
+    } else {
+        &cfg.proxy_mode
+    };
+    let preaccel_active = if let Some(dto) = runtime_dto.as_ref() {
+        if dto.preaccel_active {
+            true
+        } else if !rt.running && live_conns.is_some() {
+            let verify_state_trimmed = dto.global_preaccel_verify_state.trim();
+            let verify_blocked = cfg.preaccel.enabled
+                && matches!(verify_state_trimmed, "degraded" | "probing");
+            let proxy_active_with_live = crate::commands::tray_runtime::is_proxy_takeover_active(
+                true,
+                &cfg,
+                dto.tun_admin_ready,
+            );
+            !verify_blocked
+                && *effective_proxy_mode != ProxyMode::Direct
+                && proxy_active_with_live
+                && cfg.preaccel.enabled
+                && relay_count > 0
+                && dto.preaccel_relay_name.is_some()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let route_summary = serde_json::json!({
         "route_mode": route_mode,
         "active_group_name": active_group_name,
@@ -1551,7 +1612,7 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
         "tun_service_status": &tun_service_status,
         "tun_service_available": tun_service_available,
         "tun_service_version": &tun_service_version,
-        "preaccel_active": cfg.preaccel.enabled,
+        "preaccel_active": preaccel_active,
         "preaccel_relay_name": preaccel_relay_name,
         "preaccel_effective_carrier": runtime_dto
             .as_ref()
@@ -1576,7 +1637,7 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
         "data_dir": data_dir_display,
         "core_running": rt.running,
         "core_version": rt.version,
-        "proxy_mode": cfg.proxy_mode,
+        "proxy_mode": effective_proxy_mode,
         "mixed_port": if rt.running { rt.mixed_port } else { cfg.mixed_port },
         "controller_port": if rt.running { rt.controller_port } else { cfg.controller_port },
         "dns_listen_port": if rt.running { rt.dns_listen_port } else { cfg.dns_listen_port },
@@ -1664,5 +1725,112 @@ pub async fn export_sanitized_diagnostics(
     .unwrap_or_default();
 
     build_sanitized_diagnostics_report_with_disk_logs(&state, live_snap.as_ref(), Some(disk_logs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{MultiGroup, PreAccelRelay, ProxyNode, RouteTargetMode};
+
+    #[test]
+    fn diagnostics_single_mode_omits_unrelated_group_and_uses_live_proxy_mode_and_preaccel_active() {
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_diag_single_runtime_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::AppPaths::from_data_dir(tmp.clone(), true).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("storage");
+
+        storage
+            .upsert_subscription(&catcloud_core::models::SubscriptionRecord {
+                id: "sub-1".into(),
+                name: "Test Sub".into(),
+                ..Default::default()
+            })
+            .expect("upsert subscription");
+        storage
+            .upsert_node(&ProxyNode {
+                id: "n-tw".into(),
+                sub_id: "sub-1".into(),
+                name: "台湾家宽 01".into(),
+                region_code: "TW".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .expect("upsert node");
+        storage
+            .upsert_multi_group(&MultiGroup {
+                id: "grp-bolivia".into(),
+                name: "玻利维亚独立组".into(),
+                member_node_ids: vec!["n-tw".into()],
+                active_node_id: Some("n-tw".into()),
+                independent_routing: true,
+                ..Default::default()
+            })
+            .expect("upsert group");
+        storage
+            .upsert_preaccel_relay(&PreAccelRelay {
+                id: "r-1".into(),
+                name: "杭州443".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .expect("upsert relay");
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Single;
+        cfg.active_single_node_id = Some("n-tw".into());
+        cfg.proxy_mode = ProxyMode::Rule;
+        cfg.preaccel.enabled = true;
+        cfg.system_proxy.enabled = true;
+
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, cfg, storage, job_guard);
+
+        // 1. Core stopped: `route_summary["preaccel_active"]` MUST be false even when `cfg.preaccel.enabled == true`.
+        let stopped_report =
+            build_sanitized_diagnostics_report(&state, None).expect("stopped diagnostics");
+        assert_eq!(stopped_report["route_summary"]["preaccel_active"], false);
+        let stopped_md = stopped_report["ai_prompt_markdown"].as_str().unwrap();
+        assert!(stopped_md.contains("单节点直选 → 节点「台湾家宽 01」"));
+        assert!(!stopped_md.contains("分组「玻利维亚独立组」 → 节点「台湾家宽 01」"));
+
+        // 2. Core running in live Direct mode (diverging from static `cfg.proxy_mode = Rule`):
+        //    diagnostics MUST reflect live `rt.proxy_mode` ("direct") and `preaccel_active == false`.
+        state.update_cached_runtime(CoreRuntimeStatus {
+            running: true,
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        });
+        let direct_report =
+            build_sanitized_diagnostics_report(&state, None).expect("direct diagnostics");
+        assert_eq!(direct_report["proxy_mode"], "direct");
+        assert_eq!(direct_report["route_summary"]["preaccel_active"], false);
+        let direct_md = direct_report["ai_prompt_markdown"].as_str().unwrap();
+        assert!(direct_md.contains("`direct` / `single`"));
+
+        // 3. Non-Chinese web AI snapshot in Single mode omits unrelated group name and uses live proxy_mode.
+        let rt = state.snapshot_runtime();
+        let cfg_snap = state.snapshot_config();
+        let dto = build_runtime_info_dto(&state).expect("runtime dto");
+        let en_snap = build_web_ai_realtime_snapshot_section(
+            "en",
+            "0.1.0",
+            "windows x86_64",
+            false,
+            &cfg_snap,
+            &rt,
+            Some(&dto),
+            &GlobalPreAccelStatus::default(),
+            (1, 1, 1, 0, 1, 1),
+            None,
+            &[],
+        );
+        assert!(en_snap.contains("route_mode=single, node=台湾家宽 01 (TW)"));
+        assert!(!en_snap.contains("group=玻利维亚独立组"));
+        assert!(en_snap.contains("proxy_mode=direct"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 

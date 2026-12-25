@@ -182,17 +182,27 @@ export function resolvePreAccelSummary(
     }
 
     let subBadgeText: string | null = null;
+    let badgeText: string = copy.activeBadge;
+    let tone: PreAccelSummaryTone = "green";
     let plainText: string;
     let detailText: string;
 
     if (realWinDivertActive) {
       if (verifyState === "probing") {
+        badgeText = copy.probingBadge;
         subBadgeText = copy.probingShort;
+        tone = "amber";
         plainText = fmtRelay(copy.proxyDualProbingPlainWithRelay, copy.proxyDualProbingPlainNoRelay);
         detailText = fmtRelay(
           copy.proxyDualProbingDetailWithRelay,
           copy.proxyDualProbingDetailNoRelay
         );
+      } else if (verifyState === "degraded" || verifyState === "failed") {
+        badgeText = copy.degradedBadge;
+        subBadgeText = copy.degradedShort;
+        tone = "amber";
+        plainText = fmtRelay(copy.proxyDegradedPlainWithRelay, copy.proxyDegradedPlainNoRelay);
+        detailText = verifyMessage || lastError || copy.proxyDegradedFallbackDetail;
       } else if (verifyState === "verified") {
         subBadgeText = verifyLatencyMs ? `${verifyLatencyMs} ms` : null;
         plainText = fmtRelayMs(
@@ -215,14 +225,18 @@ export function resolvePreAccelSummary(
         );
       }
     } else if (verifyState === "probing") {
+      badgeText = copy.probingBadge;
       subBadgeText = copy.probingShort;
+      tone = "amber";
       plainText = fmtRelay(copy.proxyDualProbingPlainWithRelay, copy.proxyDualProbingPlainNoRelay);
       detailText = fmtRelay(
         copy.proxyProbingOtherDetailWithRelay,
         copy.proxyProbingOtherDetailNoRelay
       );
-    } else if (verifyState === "degraded") {
+    } else if (verifyState === "degraded" || verifyState === "failed") {
+      badgeText = copy.degradedBadge;
       subBadgeText = copy.degradedShort;
+      tone = "amber";
       plainText = fmtRelay(copy.proxyDegradedPlainWithRelay, copy.proxyDegradedPlainNoRelay);
       detailText = verifyMessage || lastError || copy.proxyDegradedFallbackDetail;
     } else if (installState === "downloading" || installState === "verifying") {
@@ -249,11 +263,11 @@ export function resolvePreAccelSummary(
       installState,
       verifyState,
       verifyLatencyMs,
-      badgeText: copy.activeBadge,
+      badgeText,
       subBadgeText,
       plainText,
       detailText,
-      tone: "green",
+      tone,
     };
   }
 

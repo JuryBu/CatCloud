@@ -148,24 +148,30 @@ struct TelemetryForwarderState {
     auth_down_total: u64,
     delta_up_since_snap: u64,
     delta_down_since_snap: u64,
+    emitted_up_total: u64,
+    emitted_down_total: u64,
     core_mem_bytes: u64,
     active_connections: usize,
     tunnel_connections: usize,
     last_traffic_at: Option<Instant>,
+    was_window_visible: bool,
 }
 
 impl TelemetryForwarderState {
-    fn new(observed_gen: u64) -> Self {
+    fn new(observed_gen: u64, initially_visible: bool) -> Self {
         Self {
             observed_gen,
             auth_up_total: 0,
             auth_down_total: 0,
             delta_up_since_snap: 0,
             delta_down_since_snap: 0,
+            emitted_up_total: 0,
+            emitted_down_total: 0,
             core_mem_bytes: 0,
             active_connections: 0,
             tunnel_connections: 0,
             last_traffic_at: None,
+            was_window_visible: initially_visible,
         }
     }
 
@@ -176,11 +182,58 @@ impl TelemetryForwarderState {
             self.auth_down_total = 0;
             self.delta_up_since_snap = 0;
             self.delta_down_since_snap = 0;
+            self.emitted_up_total = 0;
+            self.emitted_down_total = 0;
             self.core_mem_bytes = 0;
             self.active_connections = 0;
             self.tunnel_connections = 0;
             self.last_traffic_at = None;
         }
+    }
+
+    /// Record latest window visibility and return `true` when transitioning hidden -> visible.
+    fn observe_window_visibility(&mut self, visible: bool) -> bool {
+        let became_visible = !self.was_window_visible && visible;
+        self.was_window_visible = visible;
+        became_visible
+    }
+
+    /// Compute monotonic cumulative `(up, down)` totals for the current session without ever
+    /// stepping backwards relative to previously emitted values.
+    fn effective_totals_monotonic(&mut self) -> (u64, u64) {
+        let up = self
+            .auth_up_total
+            .saturating_add(self.delta_up_since_snap)
+            .max(self.emitted_up_total);
+        let down = self
+            .auth_down_total
+            .saturating_add(self.delta_down_since_snap)
+            .max(self.emitted_down_total);
+        self.emitted_up_total = up;
+        self.emitted_down_total = down;
+        (up, down)
+    }
+
+    /// Reconcile against Mihomo's authoritative `/connections` snapshot while keeping reported
+    /// session totals monotonic (never jumping backwards after long hidden-window delta periods).
+    fn reconcile_connections_totals(
+        &mut self,
+        snap_upload_total: u64,
+        snap_download_total: u64,
+    ) -> (u64, u64) {
+        let next_up = snap_upload_total
+            .max(self.auth_up_total)
+            .max(self.emitted_up_total);
+        let next_down = snap_download_total
+            .max(self.auth_down_total)
+            .max(self.emitted_down_total);
+        self.auth_up_total = next_up;
+        self.auth_down_total = next_down;
+        self.delta_up_since_snap = 0;
+        self.delta_down_since_snap = 0;
+        self.emitted_up_total = next_up;
+        self.emitted_down_total = next_down;
+        (next_up, next_down)
     }
 }
 
@@ -752,6 +805,49 @@ fn persist_folded_summaries(app_h: &tauri::AppHandle, summaries: Vec<FoldedWarnS
     }
 }
 
+fn is_domestic_im_bypass_learning_enabled(cfg: &catcloud_core::models::AppConfig) -> bool {
+    cfg.tun.enabled
+        && catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(
+            cfg,
+        )
+}
+
+/// Gate for low-frequency hidden-window `/connections` polling: skips controller access entirely
+/// when the domestic IM/remote-desktop TUN bypass learning feature is disabled or TUN is inactive.
+fn should_poll_hidden_im_bypass(
+    im_due: bool,
+    runtime_running: bool,
+    tun_active_in_core: bool,
+    cfg: &catcloud_core::models::AppConfig,
+) -> bool {
+    im_due && runtime_running && tun_active_in_core && is_domestic_im_bypass_learning_enabled(cfg)
+}
+
+/// Shared session-generation guard for both visible and hidden `/connections` fetches: rejects
+/// snapshots whose async fetch spanned a core restart (`cur_gen != req_gen`) or completed after
+/// the core stopped.
+fn should_accept_connections_snapshot_for_session(
+    req_gen: u64,
+    cur_gen: u64,
+    runtime_running: bool,
+) -> bool {
+    cur_gen == req_gen && runtime_running
+}
+
+/// Post-`await` guard before feeding a fetched `/connections` snapshot into the domestic IM bypass
+/// learning cache: enforces both core session generation continuity and live TUN/switch state.
+fn should_accept_im_bypass_snapshot(
+    req_gen: u64,
+    cur_gen: u64,
+    runtime_running: bool,
+    tun_active_in_core: bool,
+    cfg: &catcloud_core::models::AppConfig,
+) -> bool {
+    should_accept_connections_snapshot_for_session(req_gen, cur_gen, runtime_running)
+        && tun_active_in_core
+        && is_domestic_im_bypass_learning_enabled(cfg)
+}
+
 pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppState) {
     // 1. Traffic & memory forwarder -> emits `catcloud://traffic` only while a GUI window is
     // visible & unminimized, pauses `/connections` polling while hidden/minimized, and updates
@@ -764,20 +860,20 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
         tauri::async_runtime::spawn(async move {
             // Track Mihomo's authoritative cumulative totals from `/connections` separately from
             // intra-poll 1Hz `/traffic` deltas so the two sources NEVER double-count each other.
-            let mut session = TelemetryForwarderState::new(initial_gen);
+            let initially_visible = lifecycle::has_visible_gui_window(&app_h);
+            let mut session = TelemetryForwarderState::new(initial_gen, initially_visible);
             let mut last_tray_sync = Instant::now();
             let mut last_im_observe_at: Option<Instant> = None;
             let mut conn_poll = tokio::time::interval(Duration::from_secs(2));
             conn_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            let maybe_observe_im_bypass = |st: &AppState, conns: &[catcloud_core::core_adapter::ActiveConnection]| {
-                let cfg = st.snapshot_config();
-                if !(cfg.tun.enabled
-                    && catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(&cfg))
-                {
+            let maybe_observe_im_bypass = |st: &AppState,
+                                           cfg: &catcloud_core::models::AppConfig,
+                                           conns: &[catcloud_core::core_adapter::ActiveConnection]| {
+                if !is_domestic_im_bypass_learning_enabled(cfg) {
                     return;
                 }
-                let observed = catcloud_core::core_adapter::domestic_im_bypass::extract_observed_domestic_im_direct_ipv4s(conns);
+                let observed = catcloud_core::core_adapter::domestic_im_bypass::extract_observed_domestic_bypass_targets(conns);
                 if observed.is_empty() {
                     return;
                 }
@@ -791,7 +887,7 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                     } else {
                         vec![fake_ip_range.as_str()]
                     };
-                    let res = catcloud_core::core_adapter::domestic_im_bypass::record_observed_domestic_im_ips(
+                    let res = catcloud_core::core_adapter::domestic_im_bypass::record_observed_domestic_bypass_targets(
                         &data_dir,
                         &runtime_dir,
                         &fake_ranges,
@@ -802,7 +898,7 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                             "info",
                             "虚拟网卡",
                             &format!(
-                                "运行态自动识别到 {} 个新的国内 IM 直连 /24 网段并已写入绕过缓存（总计 {} 段，将在下次开启或重载虚拟网卡时自动生效）",
+                                "运行态自动识别到 {} 个新的国内 IM/远控直连网段并已写入绕过缓存（总计 {} 条，将在下次开启或重载虚拟网卡时自动生效）",
                                 res.added_count, res.total_count
                             ),
                         );
@@ -814,6 +910,7 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                 tokio::select! {
                     _ = conn_poll.tick() => {
                         let has_visible_window = lifecycle::has_visible_gui_window(&app_h);
+                        let _ = session.observe_window_visibility(has_visible_window);
                         if let Some(st) = app_h.try_state::<AppState>() {
                             session.reset_if_gen_changed(st.core_session_generation());
                             let traffic_quiet = session
@@ -839,16 +936,48 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                 // Low-frequency background check (every 5 minutes) when hidden in
                                 // tray so built-in carrier IM IP pools (e.g. NTQQ after Wi-Fi
                                 // roaming) are still harvested cleanly with near-zero overhead.
+                                // Check the bypass switch BEFORE hitting the controller, and verify
+                                // core session generation AFTER `await` so snapshots spanning a
+                                // core restart are discarded instead of polluting the new session.
                                 let im_due = last_im_observe_at
                                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
-                                if im_due
-                                    && st.snapshot_runtime().running
-                                    && st.snapshot_runtime().tun_active_in_core
-                                    && st.adapter.has_live_controller().await
+                                let pre_rt = st.snapshot_runtime();
+                                let pre_cfg = st.snapshot_config();
+                                if should_poll_hidden_im_bypass(
+                                    im_due,
+                                    pre_rt.running,
+                                    pre_rt.tun_active_in_core,
+                                    &pre_cfg,
+                                ) && st.adapter.has_live_controller().await
                                 {
-                                    last_im_observe_at = Some(Instant::now());
+                                    let req_gen = st.core_session_generation();
                                     if let Ok(snap) = st.adapter.list_connections().await {
-                                        maybe_observe_im_bypass(&st, &snap.connections);
+                                        let cur_gen = st.core_session_generation();
+                                        let post_rt = st.snapshot_runtime();
+                                        let post_cfg = st.snapshot_config();
+                                        if !should_accept_connections_snapshot_for_session(
+                                            req_gen,
+                                            cur_gen,
+                                            post_rt.running,
+                                        ) {
+                                            session.reset_if_gen_changed(cur_gen);
+                                            continue;
+                                        }
+                                        session.reset_if_gen_changed(cur_gen);
+                                        if should_accept_im_bypass_snapshot(
+                                            req_gen,
+                                            cur_gen,
+                                            post_rt.running,
+                                            post_rt.tun_active_in_core,
+                                            &post_cfg,
+                                        ) {
+                                            last_im_observe_at = Some(Instant::now());
+                                            maybe_observe_im_bypass(
+                                                &st,
+                                                &post_cfg,
+                                                &snap.connections,
+                                            );
+                                        }
                                     }
                                 }
                                 continue;
@@ -857,16 +986,29 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                 let req_gen = st.core_session_generation();
                                 if let Ok(snap) = st.adapter.list_connections().await {
                                     let cur_gen = st.core_session_generation();
-                                    if cur_gen != req_gen || !st.snapshot_runtime().running {
+                                    let post_rt = st.snapshot_runtime();
+                                    if !should_accept_connections_snapshot_for_session(
+                                        req_gen,
+                                        cur_gen,
+                                        post_rt.running,
+                                    ) {
                                         session.reset_if_gen_changed(cur_gen);
                                         continue;
                                     }
                                     session.reset_if_gen_changed(cur_gen);
+                                    let post_cfg = st.snapshot_config();
                                     if last_im_observe_at
                                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                                        && should_accept_im_bypass_snapshot(
+                                            req_gen,
+                                            cur_gen,
+                                            post_rt.running,
+                                            post_rt.tun_active_in_core,
+                                            &post_cfg,
+                                        )
                                     {
                                         last_im_observe_at = Some(Instant::now());
-                                        maybe_observe_im_bypass(&st, &snap.connections);
+                                        maybe_observe_im_bypass(&st, &post_cfg, &snap.connections);
                                     }
                                     let conn_summary =
                                         commands::summarize_connections(&snap.connections);
@@ -875,22 +1017,17 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                     if snap.memory > 0 {
                                         session.core_mem_bytes = snap.memory;
                                     }
-                                    // Reconcile strictly to Mihomo's authoritative session totals and reset
-                                    // the intra-poll delta accumulator to prevent double-counting drift.
-                                    if snap.upload_total >= session.auth_up_total {
-                                        session.auth_up_total = snap.upload_total;
-                                    }
-                                    if snap.download_total >= session.auth_down_total {
-                                        session.auth_down_total = snap.download_total;
-                                    }
-                                    session.delta_up_since_snap = 0;
-                                    session.delta_down_since_snap = 0;
+                                    let (up_total, down_total) = session
+                                        .reconcile_connections_totals(
+                                            snap.upload_total,
+                                            snap.download_total,
+                                        );
                                     let quiet_now = session
                                         .last_traffic_at
                                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                                     if let Ok(mut m) = st.cached_metrics.write() {
-                                        m.up_total_bytes = session.auth_up_total;
-                                        m.down_total_bytes = session.auth_down_total;
+                                        m.up_total_bytes = up_total;
+                                        m.down_total_bytes = down_total;
                                         m.core_mem_bytes = session.core_mem_bytes;
                                         m.app_connections = conn_summary.app_connections;
                                         m.tunnel_connections = conn_summary.tunnel_connections;
@@ -907,8 +1044,8 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                         let payload = TrafficEventPayload {
                                             up_bps: 0,
                                             down_bps: 0,
-                                            up_total_bytes: session.auth_up_total,
-                                            down_total_bytes: session.auth_down_total,
+                                            up_total_bytes: up_total,
+                                            down_total_bytes: down_total,
                                             active_connections: session.active_connections,
                                             tunnel_connections: session.tunnel_connections,
                                             core_memory_mb: (session.core_mem_bytes as f64) / (1024.0 * 1024.0),
@@ -954,23 +1091,58 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                 session.last_traffic_at = Some(Instant::now());
                                 session.delta_up_since_snap = session.delta_up_since_snap.saturating_add(tick.up);
                                 session.delta_down_since_snap = session.delta_down_since_snap.saturating_add(tick.down);
+                                let has_visible_window = lifecycle::has_visible_gui_window(&app_h);
+                                let became_visible = session.observe_window_visibility(has_visible_window);
+                                if became_visible && st.adapter.has_live_controller().await {
+                                    // Immediately reconcile `/connections` on hidden -> visible transition
+                                    // so the first frame pushed to the reopened capsule/main window never
+                                    // shows stale frozen connection counts or jumps backwards 2s later.
+                                    let req_gen = st.core_session_generation();
+                                    if let Ok(Ok(snap)) = tokio::time::timeout(
+                                        Duration::from_millis(400),
+                                        st.adapter.list_connections(),
+                                    )
+                                    .await
+                                    {
+                                        let cur_gen = st.core_session_generation();
+                                        if cur_gen == req_gen && st.snapshot_runtime().running {
+                                            let conn_summary =
+                                                commands::summarize_connections(&snap.connections);
+                                            session.active_connections = conn_summary.app_connections;
+                                            session.tunnel_connections = conn_summary.tunnel_connections;
+                                            if snap.memory > 0 {
+                                                session.core_mem_bytes = snap.memory;
+                                            }
+                                            let _ = session.reconcile_connections_totals(
+                                                snap.upload_total,
+                                                snap.download_total,
+                                            );
+                                            if let Ok(mut m) = st.cached_metrics.write() {
+                                                m.app_connections = conn_summary.app_connections;
+                                                m.tunnel_connections = conn_summary.tunnel_connections;
+                                                m.direct_connections = conn_summary.direct_connections;
+                                                m.proxied_connections = conn_summary.proxied_connections;
+                                            }
+                                        } else {
+                                            session.reset_if_gen_changed(cur_gen);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let (up_total, down_total) = session.effective_totals_monotonic();
                                 if let Ok(mut m) = st.cached_metrics.write() {
                                     m.up_bps = tick.up;
                                     m.down_bps = tick.down;
-                                    m.up_total_bytes = session
-                                        .auth_up_total
-                                        .saturating_add(session.delta_up_since_snap);
-                                    m.down_total_bytes = session
-                                        .auth_down_total
-                                        .saturating_add(session.delta_down_since_snap);
+                                    m.up_total_bytes = up_total;
+                                    m.down_total_bytes = down_total;
                                     m.core_mem_bytes = session.core_mem_bytes;
                                 }
-                                if lifecycle::has_visible_gui_window(&app_h) {
+                                if has_visible_window {
                                     let payload = TrafficEventPayload {
                                         up_bps: tick.up,
                                         down_bps: tick.down,
-                                        up_total_bytes: session.auth_up_total.saturating_add(session.delta_up_since_snap),
-                                        down_total_bytes: session.auth_down_total.saturating_add(session.delta_down_since_snap),
+                                        up_total_bytes: up_total,
+                                        down_total_bytes: down_total,
                                         active_connections: session.active_connections,
                                         tunnel_connections: session.tunnel_connections,
                                         core_memory_mb: (session.core_mem_bytes as f64) / (1024.0 * 1024.0),
@@ -1519,5 +1691,80 @@ mod tests {
             "warning",
             "[TCP] dial DIRECT 198.19.0.1:51234 --> 223.6.6.6:853 error: operation was canceled"
         ));
+    }
+
+    #[test]
+    fn telemetry_state_tracks_visibility_transition_and_keeps_totals_monotonic() {
+        let mut st = TelemetryForwarderState::new(1, false);
+        assert!(!st.observe_window_visibility(false));
+        assert!(st.observe_window_visibility(true));
+        assert!(!st.observe_window_visibility(true));
+        assert!(!st.observe_window_visibility(false));
+        assert!(st.observe_window_visibility(true));
+
+        // Simulate traffic deltas accumulated while hidden, followed by a smaller snapshot value.
+        st.auth_up_total = 1_000;
+        st.auth_down_total = 2_000;
+        st.delta_up_since_snap = 500;
+        st.delta_down_since_snap = 800;
+        assert_eq!(st.effective_totals_monotonic(), (1_500, 2_800));
+
+        // Snapshot reports slightly lower cumulative counters than already-emitted delta sum:
+        // totals MUST stay monotonic (never jump backwards).
+        assert_eq!(st.reconcile_connections_totals(1_400, 2_600), (1_500, 2_800));
+        assert_eq!(st.effective_totals_monotonic(), (1_500, 2_800));
+
+        // Higher snapshot advances monotonically.
+        assert_eq!(st.reconcile_connections_totals(2_000, 4_000), (2_000, 4_000));
+
+        // New core session generation resets monotonic floor cleanly.
+        st.reset_if_gen_changed(2);
+        assert_eq!(st.effective_totals_monotonic(), (0, 0));
+    }
+
+    #[test]
+    fn p2_6_hidden_im_bypass_skips_when_disabled_and_rejects_cross_generation_snapshots() {
+        let mut enabled_cfg = catcloud_core::models::AppConfig::default();
+        enabled_cfg.tun.enabled = true;
+        enabled_cfg.tun.auto_route = true;
+        enabled_cfg.tun.bypass_domestic_im_tun = true;
+        enabled_cfg.rules_override.domestic_direct_enabled = true;
+        enabled_cfg.rules_override.custom_rules_only = false;
+
+        // 1. Pre-poll gate skips controller access when switch/TUN/runtime/interval not eligible.
+        assert!(should_poll_hidden_im_bypass(true, true, true, &enabled_cfg));
+        assert!(!should_poll_hidden_im_bypass(false, true, true, &enabled_cfg));
+        assert!(!should_poll_hidden_im_bypass(true, false, true, &enabled_cfg));
+        assert!(!should_poll_hidden_im_bypass(true, true, false, &enabled_cfg));
+
+        let mut bypass_off = enabled_cfg.clone();
+        bypass_off.tun.bypass_domestic_im_tun = false;
+        assert!(
+            !should_poll_hidden_im_bypass(true, true, true, &bypass_off),
+            "hidden polling must skip list_connections when bypass switch is off"
+        );
+
+        let mut tun_off = enabled_cfg.clone();
+        tun_off.tun.enabled = false;
+        assert!(!should_poll_hidden_im_bypass(true, true, true, &tun_off));
+
+        let mut custom_only = enabled_cfg.clone();
+        custom_only.rules_override.custom_rules_only = true;
+        assert!(!should_poll_hidden_im_bypass(true, true, true, &custom_only));
+
+        // 2. Post-await generation check rejects snapshots spanning a core restart (even if both
+        //    generations have TUN and bypass enabled) or completed after stop/TUN teardown.
+        assert!(should_accept_connections_snapshot_for_session(7, 7, true));
+        assert!(!should_accept_connections_snapshot_for_session(7, 8, true));
+        assert!(!should_accept_connections_snapshot_for_session(7, 7, false));
+
+        assert!(should_accept_im_bypass_snapshot(7, 7, true, true, &enabled_cfg));
+        assert!(
+            !should_accept_im_bypass_snapshot(7, 8, true, true, &enabled_cfg),
+            "cross-restart snapshot MUST be discarded instead of entering new session cache"
+        );
+        assert!(!should_accept_im_bypass_snapshot(7, 7, false, true, &enabled_cfg));
+        assert!(!should_accept_im_bypass_snapshot(7, 7, true, false, &enabled_cfg));
+        assert!(!should_accept_im_bypass_snapshot(7, 7, true, true, &bypass_off));
     }
 }

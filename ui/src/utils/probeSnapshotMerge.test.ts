@@ -732,4 +732,86 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(mergedSyntheticIncoming.recent_instability_count, 2);
     assert.equal(mergedSyntheticIncoming.recent_6h_storm_count, 1);
   });
+
+  it("BUG-07: partial L0-only latency retest never wipes existing L1 cleanliness/IP/AI fields when prev only tracked builtin_latency in per_probe_ok", () => {
+    const prev = makeSnap({
+      ok: true,
+      latency_ms: 85,
+      cf_loc: "TW",
+      yt_gl: "TW",
+      google_clean: true,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: true,
+      ip_clean: true,
+      ip_risk_level: "residential",
+      ip_asn: "AS3462 HiNet",
+      ip_risk_flags: "",
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_ok: { builtin_latency: true },
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: { builtin_latency: 85 },
+    });
+    const partialL0Only: ProbeSnapshot = {
+      node_id: "node-jp-01",
+      tested_at: "2026-12-24T10:00:00Z",
+      ok: true,
+      latency_ms: 72,
+      jitter_ms: 1.8,
+      loss_pct: 0,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      ip_clean: null,
+      ip_risk_level: null,
+      ip_asn: null,
+      ip_risk_flags: null,
+      unlocked_sites: {},
+      per_probe_ok: { builtin_latency: true },
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: { builtin_latency: 72 },
+      per_probe_tested_at: { builtin_latency: "2026-12-24T10:00:00Z" },
+    };
+
+    const merged = mergeProbeSnapshotSafe(prev, partialL0Only);
+    assert.equal(merged.latency_ms, 72);
+    assert.equal(merged.google_clean, true);
+    assert.equal(merged.cf_loc, "TW");
+    assert.equal(merged.yt_gl, "TW");
+    assert.equal(merged.keepalive_60s_ok, true);
+    assert.equal(merged.ip_clean, true);
+    assert.equal(merged.ip_risk_level, "residential");
+    assert.equal(merged.ip_asn, "AS3462 HiNet");
+    assert.equal(merged.unlocked_sites.chatgpt, true);
+    assert.equal(merged.unlocked_sites.claude, true);
+  });
+
+  it("BUG-15b: authoritative branch normalizes recent_google_dirty_count and clears last_google_dirty_at when rolled off to 0", () => {
+    const prev = makeSnap({
+      recent_google_dirty_count: 2,
+      last_google_dirty_at: "2026-12-23T08:00:00Z",
+    });
+    const authRolledOff = makeSnap({
+      tested_at: "2026-12-24T10:00:00Z",
+      recent_google_dirty_count: 0,
+      last_google_dirty_at: "2026-12-23T08:00:00Z",
+    });
+    const merged = mergeProbeSnapshotSafe(prev, authRolledOff, { authoritative: true });
+    assert.equal(merged.recent_google_dirty_count, 0);
+    assert.equal(merged.last_google_dirty_at, null);
+
+    const authUndefined = makeSnap({
+      tested_at: "2026-12-24T10:05:00Z",
+      recent_google_dirty_count: undefined,
+      last_google_dirty_at: undefined,
+    });
+    const mergedCarry = mergeProbeSnapshotSafe(prev, authUndefined, { authoritative: true });
+    assert.equal(mergedCarry.recent_google_dirty_count, 2);
+    assert.equal(mergedCarry.last_google_dirty_at, "2026-12-23T08:00:00Z");
+  });
 });

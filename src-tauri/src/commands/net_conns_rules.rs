@@ -38,6 +38,7 @@ use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::state::AppState;
 use crate::commands::state::ExitIpInfoDto;
 use crate::commands::state::SiteCheckItemDto;
+use crate::commands::state::TargetedManualCloseScope;
 use crate::commands::state::TrafficEventPayload;
 use crate::commands::state::mask_ip_address;
 use crate::commands::state::summarize_connections;
@@ -456,23 +457,84 @@ pub(in crate::commands) fn normalize_quick_site_probe_url(raw: &str) -> String {
 }
 
 
+/// Combine cold warmup probe (`first`) and warm keep-alive retest (`second`) honestly:
+/// - Never pass off a round-1 warmup success as final `ok = true` when the round-2 warm retest
+///   fails on transport/timeout (`second == None`), instead reporting `ok = Some(false)` with
+///   explicit `cold_latency_ms` / `cold_ok` / `warm_ok` / `sample_stage` diagnostics.
+fn finalize_quick_site_probe_result(
+    id: String,
+    name: String,
+    url: String,
+    first: Option<(u64, bool)>,
+    second: Option<(u64, bool)>,
+) -> SiteCheckItemDto {
+    let Some((cold_ms, cold_ok)) = first else {
+        return SiteCheckItemDto {
+            id,
+            name,
+            url,
+            latency_ms: None,
+            ok: Some(false),
+            cold_latency_ms: None,
+            cold_ok: Some(false),
+            warm_ok: None,
+            sample_stage: Some("cold_failed".to_string()),
+        };
+    };
+    match second {
+        Some((warm_ms, warm_ok)) => SiteCheckItemDto {
+            id,
+            name,
+            url,
+            latency_ms: Some(warm_ms),
+            ok: Some(warm_ok),
+            cold_latency_ms: Some(cold_ms),
+            cold_ok: Some(cold_ok),
+            warm_ok: Some(warm_ok),
+            sample_stage: Some(
+                if warm_ok {
+                    "warm_ok"
+                } else {
+                    "warm_status_failed"
+                }
+                .to_string(),
+            ),
+        },
+        None => SiteCheckItemDto {
+            id,
+            name,
+            url,
+            latency_ms: None,
+            ok: Some(false),
+            cold_latency_ms: Some(cold_ms),
+            cold_ok: Some(cold_ok),
+            warm_ok: Some(false),
+            sample_stage: Some("warm_failed_after_cold".to_string()),
+        },
+    }
+}
+
 #[tauri::command]
 pub async fn check_quick_sites(state: State<'_, AppState>) -> Result<Vec<SiteCheckItemDto>, String> {
     let cfg = state.snapshot_config();
     let rt = state.adapter.status().await;
-    let mut builder = reqwest::Client::builder()
+    state.update_cached_runtime(rt.clone());
+    if !rt.running {
+        return Err("代理核心尚未运行，无法执行代理站点测活".to_string());
+    }
+    if rt.proxy_mode == ProxyMode::Direct || cfg.proxy_mode == ProxyMode::Direct {
+        return Err("当前为直连模式，已跳过代理站点测活（防止本机直连海外站点）".to_string());
+    }
+    let proxy_url = format!("socks5h://127.0.0.1:{}", rt.mixed_port);
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("初始化网站测活代理通道失败：{e}"))?;
+    let client = reqwest::Client::builder()
         .no_proxy()
+        .proxy(proxy)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(7))
         .pool_max_idle_per_host(8)
-        .redirect(reqwest::redirect::Policy::none());
-    if rt.running {
-        let proxy_url = format!("socks5h://127.0.0.1:{}", rt.mixed_port);
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let client = builder
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("初始化网站测活客户端失败：{e}"))?;
 
@@ -495,38 +557,28 @@ pub async fn check_quick_sites(state: State<'_, AppState>) -> Result<Vec<SiteChe
                     let status = resp.status().as_u16();
                     let _ = read_bounded_response_bytes(resp, 16 * 1024).await;
                     let ms = t0.elapsed().as_millis() as u64;
-                    (ms, check_status(status))
+                    Some((ms, check_status(status)))
                 }
-                Err(_) => {
-                    return SiteCheckItemDto {
-                        id: site.id,
-                        name: site.name,
-                        url: site.url,
-                        latency_ms: None,
-                        ok: Some(false),
-                    };
-                }
+                Err(_) => None,
             };
+            if first.is_none() {
+                return finalize_quick_site_probe_result(site.id, site.name, site.url, None, None);
+            }
 
             // 2. Measure true warm RTT over the reused connection (still strictly checking expected_status).
+            //    If the warm retest fails, NEVER mask it with the cold warmup result.
             let t1 = Instant::now();
-            let (final_ms, final_ok) = match cli.get(&probe_url).send().await {
+            let second = match cli.get(&probe_url).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let _ = read_bounded_response_bytes(resp, 16 * 1024).await;
                     let ms = t1.elapsed().as_millis() as u64;
-                    (ms, check_status(status))
+                    Some((ms, check_status(status)))
                 }
-                Err(_) => first,
+                Err(_) => None,
             };
 
-            SiteCheckItemDto {
-                id: site.id,
-                name: site.name,
-                url: site.url,
-                latency_ms: Some(final_ms),
-                ok: Some(final_ok),
-            }
+            finalize_quick_site_probe_result(site.id, site.name, site.url, first, second)
         }));
     }
 
@@ -555,16 +607,36 @@ pub async fn get_active_connections(
 }
 
 
+/// Decide whether `close_all_connections` should refresh the global 30s planned-close window:
+/// ONLY after `adapter.close_all_connections()` succeeds AND either at least one live connection
+/// existed before the call or pre-close enumeration failed (cannot prove zero closures).
+fn should_suppress_global_after_close_all(
+    close_succeeded: bool,
+    pre_close_total_conns: Option<usize>,
+) -> bool {
+    close_succeeded && pre_close_total_conns.is_none_or(|n| n > 0)
+}
+
 #[tauri::command]
 pub async fn close_connection(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     if !state.adapter.has_live_controller().await {
         return Err("代理核心尚未运行，无法操作连接".to_string());
     }
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err("连接 ID 不能为空".to_string());
+    }
+    // Pre-reserve a short targeted connection-ID ticket (never refreshing the 30s global grace
+    // window!). If the adapter call fails or is cancelled, dropping `ticket` revokes it cleanly.
+    let ticket = state.guard_targeted_manual_close(TargetedManualCloseScope::ConnectionId(
+        trimmed_id.to_string(),
+    ));
     state
         .adapter
-        .close_connection(&id)
+        .close_connection(trimmed_id)
         .await
         .map_err(|e| format!("断开指定连接失败：{e}"))?;
+    ticket.confirm();
     Ok(true)
 }
 
@@ -577,11 +649,62 @@ pub async fn close_group_connections(
     if !state.adapter.has_live_controller().await {
         return Err("代理核心尚未运行，无法操作连接".to_string());
     }
-    state
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let (resolved_name, resolved_group_id) = {
+        let (_, topology) = state.routing_snapshot();
+        if let Some(compiled) = topology.group_names.get(trimmed) {
+            (compiled.clone(), Some(trimmed.to_string()))
+        } else if let Some((gid, compiled)) = topology
+            .group_names
+            .iter()
+            .find(|(_, cn)| cn.trim() == trimmed)
+        {
+            (compiled.clone(), Some(gid.clone()))
+        } else if let Some((gid, compiled)) = state.storage.lock().ok().and_then(|db| {
+            db.list_multi_groups().ok().and_then(|groups| {
+                groups
+                    .into_iter()
+                    .find(|g| g.id.trim() == trimmed || g.name.trim() == trimmed)
+                    .map(|g| {
+                        let compiled = topology
+                            .group_names
+                            .get(g.id.trim())
+                            .cloned()
+                            .unwrap_or_else(|| g.name.trim().to_string());
+                        (g.id, compiled)
+                    })
+            })
+        }) {
+            (compiled, Some(gid))
+        } else {
+            (trimmed.to_string(), None)
+        }
+    };
+    let mut proxy_names = vec![resolved_name.clone()];
+    if trimmed != resolved_name {
+        proxy_names.push(trimmed.to_string());
+    }
+    // Pre-reserve a short group-scoped ticket so sibling groups (especially the primary group) are
+    // NEVER blinded by a 30s global grace window; auto-revoked on adapter error or zero closures.
+    let ticket = state.guard_targeted_manual_close(TargetedManualCloseScope::Group {
+        group_id: resolved_group_id,
+        proxy_names,
+    });
+    let closed = state
         .adapter
-        .close_connections_for_group_or_node(Some(&group_name), None)
+        .close_connections_for_group_or_node(Some(resolved_name.as_str()), None)
         .await
-        .map_err(|e| format!("断开分组连接失败：{e}"))
+        .map_err(|e| format!("断开分组连接失败：{e}"))?;
+    if closed > 0 {
+        ticket.confirm();
+        state.reset_session_storm_for_group(&resolved_name);
+    } else {
+        ticket.cancel();
+    }
+    Ok(closed)
 }
 
 
@@ -590,17 +713,23 @@ pub async fn close_all_connections(state: State<'_, AppState>) -> Result<usize, 
     if !state.adapter.has_live_controller().await {
         return Err("代理核心尚未运行，无法操作连接".to_string());
     }
-    let count = state
-        .adapter
-        .list_connections()
-        .await
-        .map(|s| summarize_connections(&s.connections).app_connections)
-        .unwrap_or(0);
+    let (count, total_conns) = match state.adapter.list_connections().await {
+        Ok(s) => (
+            summarize_connections(&s.connections).app_connections,
+            Some(s.connections.len()),
+        ),
+        Err(_) => (0, None),
+    };
+    // Do NOT refresh the 30s global planned-close window before `close_all_connections()` succeeds;
+    // only suppress globally once the close succeeds and actually affected live connections.
     state
         .adapter
         .close_all_connections()
         .await
         .map_err(|e| format!("断开全部连接失败：{e}"))?;
+    if should_suppress_global_after_close_all(true, total_conns) {
+        state.suppress_planned_closes();
+    }
     Ok(count)
 }
 
@@ -689,6 +818,11 @@ pub struct CompiledYamlPreviewDto {
 #[tauri::command]
 pub fn compile_preview_yaml(state: State<'_, AppState>) -> Result<CompiledYamlPreviewDto, String> {
     let cfg = state.snapshot_config();
+    let rt = state.snapshot_runtime();
+    let mut eff_cfg = crate::commands::tray_runtime::effective_config_for_runtime(&state, &cfg);
+    if rt.running && cfg.tun.enabled && rt.tun_active_in_core {
+        eff_cfg.tun.enabled = true;
+    }
     let (nodes, groups, relays) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         (
@@ -697,27 +831,64 @@ pub fn compile_preview_yaml(state: State<'_, AppState>) -> Result<CompiledYamlPr
             db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
         )
     };
+    let (extra_rules, extra_filters) = state
+        .campus_tracker
+        .lock()
+        .map(|t| {
+            (
+                t.active_direct_rules().to_vec(),
+                t.active_fake_ip_filters().to_vec(),
+            )
+        })
+        .unwrap_or_default();
     let allocated = AllocatedPorts {
-        bind_host: cfg.bind_address.clone(),
-        mixed_port: cfg.mixed_port,
-        controller_port: cfg.controller_port,
-        dns_port: cfg.dns_listen_port,
+        bind_host: if rt.running && !rt.bind_host.trim().is_empty() {
+            rt.bind_host.clone()
+        } else if eff_cfg.allow_lan {
+            eff_cfg.bind_address.clone()
+        } else {
+            "127.0.0.1".to_string()
+        },
+        mixed_port: if rt.running {
+            rt.mixed_port
+        } else {
+            eff_cfg.mixed_port
+        },
+        controller_port: if rt.running {
+            rt.controller_port
+        } else {
+            eff_cfg.controller_port
+        },
+        dns_port: if rt.running {
+            rt.dns_listen_port
+        } else {
+            eff_cfg.dns_listen_port
+        },
         shifted: Vec::new(),
     };
     let empty_filter = HashMap::new();
     let input = CompileInput {
-        config: &cfg,
+        config: &eff_cfg,
         nodes: &nodes,
         groups: &groups,
         relays: &relays,
         controller_secret: "preview-redacted-secret",
         allocated_ports: &allocated,
-        extra_prepend_rules: &[],
-        extra_fake_ip_filters: &[],
+        extra_prepend_rules: &extra_rules,
+        extra_fake_ip_filters: &extra_filters,
         group_filtered_members: &empty_filter,
     };
-    let im_bypass_cidrs =
-        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &cfg);
+    let im_bypass_cidrs = if rt.running {
+        state.snapshot_active_im_bypass_cidrs()
+    } else if eff_cfg.tun.enabled
+        && catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(
+            &eff_cfg,
+        )
+    {
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &eff_cfg)
+    } else {
+        Vec::new()
+    };
     let compiled = compile_mihomo_config_with_tun_excludes(
         &input,
         Some(&state.paths.runtime_dir),
@@ -919,6 +1090,67 @@ pub fn audit_dangling_rules(
 }
 
 
+fn resolve_dangling_rule_rewrite_target(
+    cfg: &AppConfig,
+    groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    target_group: Option<&str>,
+) -> Result<String, String> {
+    if cfg.route_mode == catcloud_core::models::RouteTargetMode::Single {
+        let compiled_independent_targets: std::collections::HashSet<String> = groups
+            .iter()
+            .filter(|g| g.independent_routing)
+            .map(|g| {
+                let trimmed = g.name.trim();
+                if trimmed.is_empty() {
+                    g.id.trim().to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let single_group_name = catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
+        let requested = target_group.map(str::trim).filter(|s| !s.is_empty());
+        return match requested {
+            Some(req)
+                if req == single_group_name || compiled_independent_targets.contains(req) =>
+            {
+                Ok(req.to_string())
+            }
+            Some(req) => Err(format!(
+                "当前处于单节点直选模式，目标分组「{req}」未开启独立分流不会被编译生效；请改写为「{single_group_name}」或已启用独立分流的分组"
+            )),
+            None => {
+                let has_valid_single = cfg
+                    .active_single_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| nodes.iter().any(|n| n.id == id && n.enabled));
+                if has_valid_single {
+                    Ok(single_group_name.to_string())
+                } else {
+                    Ok(catcloud_core::core_adapter::resolve_default_fallback_group_name(
+                        cfg, groups,
+                    ))
+                }
+            }
+        };
+    }
+
+    let valid_targets =
+        catcloud_core::core_adapter::collect_valid_rule_target_names(groups, nodes);
+    Ok(target_group
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && valid_targets.contains(*s))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            catcloud_core::core_adapter::resolve_default_fallback_group_name(cfg, groups)
+        }))
+}
+
+
 #[tauri::command]
 pub async fn repair_dangling_rules(
     app: AppHandle,
@@ -928,26 +1160,23 @@ pub async fn repair_dangling_rules(
     restart_core_if_needed: Option<bool>,
 ) -> Result<catcloud_core::core_adapter::DanglingRuleRepairReport, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
     let (groups, nodes) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let g = db.list_multi_groups().map_err(|e| e.to_string())?;
         let n = db.list_nodes().map_err(|e| e.to_string())?;
         (g, n)
     };
-    let mut cfg = state.clone_config();
+    let mut cfg = (*prev_cfg).clone();
     let action = match mode.trim().to_ascii_lowercase().as_str() {
         "remove" | "delete" | "clean" => catcloud_core::core_adapter::DanglingRuleRepairAction::Remove,
         "rewrite" | "remap" => {
-            let valid_targets =
-                catcloud_core::core_adapter::collect_valid_rule_target_names(&groups, &nodes);
-            let dest = target_group
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && valid_targets.contains(*s))
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    catcloud_core::core_adapter::resolve_default_fallback_group_name(&cfg, &groups)
-                });
+            let dest = resolve_dangling_rule_rewrite_target(
+                &cfg,
+                &groups,
+                &nodes,
+                target_group.as_deref(),
+            )?;
             catcloud_core::core_adapter::DanglingRuleRepairAction::RewriteToGroup {
                 target_group: dest,
             }
@@ -988,7 +1217,27 @@ pub async fn repair_dangling_rules(
         state.snapshot_runtime().running || state.adapter.has_live_controller().await;
     if changed {
         if core_running {
-            let _ = trigger_reload_if_running(&app, &state, false).await;
+            if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+                if outcome.rejected {
+                    let _ = state.persist_non_preaccel_config(&prev_cfg);
+                    let detail = outcome
+                        .error
+                        .as_deref()
+                        .map(format_mihomo_error_for_user)
+                        .unwrap_or_else(|| "核心配置预检未通过".to_string());
+                    state.log_app_event(
+                        "error",
+                        "分流规则",
+                        &format!("修复悬空规则后核心热重载被拒绝，已自动回滚原规则配置：{detail}"),
+                    );
+                    let restored_cfg = state.snapshot_config();
+                    emit_config_updated(&app, &restored_cfg);
+                    sync_tray_and_window_side_effects(&app, &state, &restored_cfg);
+                    return Err(format!(
+                        "修复悬空规则后核心热重载被拒绝，已自动回滚：{detail}"
+                    ));
+                }
+            }
         } else if restart_core_if_needed.unwrap_or(false)
             && (cfg.system_proxy.enabled || cfg.tun.enabled)
             && has_enabled_nodes(&state).unwrap_or(false)
@@ -1017,5 +1266,214 @@ pub fn export_shell_env(state: State<'_, AppState>, shell: String) -> String {
     let port = if rt.running { rt.mixed_port } else { cfg.mixed_port };
     let plat = default_platform();
     plat.export_shell_env_snippet(&shell, "127.0.0.1", port, port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
+    use catcloud_core::models::RouteTargetMode;
+
+    #[test]
+    fn dangling_rule_rewrite_target_restricts_single_mode_to_single_or_independent_groups() {
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Single;
+        cfg.active_single_node_id = Some("n-1".into());
+
+        let nodes = vec![ProxyNode {
+            id: "n-1".into(),
+            name: "台湾 01".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let groups = vec![
+            MultiGroup {
+                id: "g-idle".into(),
+                name: "闲置多选组".into(),
+                independent_routing: false,
+                ..Default::default()
+            },
+            MultiGroup {
+                id: "grp-bolivia".into(),
+                name: "玻利维亚独立组".into(),
+                independent_routing: true,
+                ..Default::default()
+            },
+        ];
+
+        // Non-independent group is pruned in Single mode -> MUST be rejected.
+        assert!(resolve_dangling_rule_rewrite_target(&cfg, &groups, &nodes, Some("闲置多选组")).is_err());
+
+        // Independent group and SINGLE_NODE_GROUP_NAME are allowed.
+        assert_eq!(
+            resolve_dangling_rule_rewrite_target(&cfg, &groups, &nodes, Some("玻利维亚独立组"))
+                .unwrap(),
+            "玻利维亚独立组"
+        );
+        assert_eq!(
+            resolve_dangling_rule_rewrite_target(&cfg, &groups, &nodes, Some(SINGLE_NODE_GROUP_NAME))
+                .unwrap(),
+            SINGLE_NODE_GROUP_NAME
+        );
+        assert_eq!(
+            resolve_dangling_rule_rewrite_target(&cfg, &groups, &nodes, None).unwrap(),
+            SINGLE_NODE_GROUP_NAME
+        );
+    }
+
+    #[test]
+    fn quick_site_probe_result_never_masks_warm_retest_failure_as_ok_true() {
+        // 1. Warmup succeeded (204) but warm retest failed -> MUST report ok=false, warm_ok=false,
+        //    latency_ms=None, preserving cold diagnostic metadata honestly.
+        let warm_fail = finalize_quick_site_probe_result(
+            "site-1".into(),
+            "Example".into(),
+            "https://example.invalid/generate_204".into(),
+            Some((180, true)),
+            None,
+        );
+        assert_eq!(warm_fail.ok, Some(false));
+        assert_eq!(warm_fail.latency_ms, None);
+        assert_eq!(warm_fail.cold_latency_ms, Some(180));
+        assert_eq!(warm_fail.cold_ok, Some(true));
+        assert_eq!(warm_fail.warm_ok, Some(false));
+        assert_eq!(
+            warm_fail.sample_stage.as_deref(),
+            Some("warm_failed_after_cold")
+        );
+
+        // 2. Both cold and warm succeed -> reports warm latency and ok=true.
+        let warm_ok = finalize_quick_site_probe_result(
+            "site-2".into(),
+            "Example".into(),
+            "https://example.invalid/generate_204".into(),
+            Some((210, true)),
+            Some((65, true)),
+        );
+        assert_eq!(warm_ok.ok, Some(true));
+        assert_eq!(warm_ok.latency_ms, Some(65));
+        assert_eq!(warm_ok.cold_latency_ms, Some(210));
+        assert_eq!(warm_ok.cold_ok, Some(true));
+        assert_eq!(warm_ok.warm_ok, Some(true));
+        assert_eq!(warm_ok.sample_stage.as_deref(), Some("warm_ok"));
+
+        // 3. Cold succeeds, warm returns unexpected HTTP status -> ok=false, sample_stage=warm_status_failed.
+        let warm_bad_status = finalize_quick_site_probe_result(
+            "site-3".into(),
+            "Example".into(),
+            "https://example.invalid/generate_204".into(),
+            Some((150, true)),
+            Some((70, false)),
+        );
+        assert_eq!(warm_bad_status.ok, Some(false));
+        assert_eq!(warm_bad_status.latency_ms, Some(70));
+        assert_eq!(warm_bad_status.warm_ok, Some(false));
+        assert_eq!(
+            warm_bad_status.sample_stage.as_deref(),
+            Some("warm_status_failed")
+        );
+
+        // 4. Cold warmup itself failed -> ok=false, cold_ok=false, warm_ok=None.
+        let cold_fail = finalize_quick_site_probe_result(
+            "site-4".into(),
+            "Example".into(),
+            "https://example.invalid/generate_204".into(),
+            None,
+            None,
+        );
+        assert_eq!(cold_fail.ok, Some(false));
+        assert_eq!(cold_fail.latency_ms, None);
+        assert_eq!(cold_fail.cold_ok, Some(false));
+        assert_eq!(cold_fail.warm_ok, None);
+        assert_eq!(cold_fail.sample_stage.as_deref(), Some("cold_failed"));
+    }
+
+    #[test]
+    fn close_all_global_suppression_gate_and_targeted_ticket_lifecycle() {
+        assert!(!should_suppress_global_after_close_all(false, Some(10)));
+        assert!(!should_suppress_global_after_close_all(false, None));
+        assert!(!should_suppress_global_after_close_all(true, Some(0)));
+        assert!(should_suppress_global_after_close_all(true, Some(1)));
+        assert!(should_suppress_global_after_close_all(true, None));
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-manual-close-ticket-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let storage = catcloud_core::storage::Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            paths,
+            AppConfig::default(),
+            storage,
+            Arc::new(catcloud_core::process_guard::JobGuard::new().unwrap()),
+        );
+        let t0 = Instant::now();
+
+        // 1. Pre-reserved ticket is active during in-flight window and NEVER sets global planned-close grace.
+        {
+            let guard = state.guard_targeted_manual_close_at(
+                TargetedManualCloseScope::ConnectionId("conn-fail".into()),
+                t0,
+            );
+            assert!(
+                !state.is_in_planned_close_window(Duration::from_secs(30)),
+                "targeted manual close must never trigger 30s global planned-close window"
+            );
+            let snap = state.snapshot_active_targeted_manual_closes(t0 + Duration::from_secs(1));
+            assert!(snap.connection_ids.contains("conn-fail"));
+            // Dropping without confirm simulates adapter failure -> immediately revoked.
+            drop(guard);
+        }
+        assert!(
+            state
+                .snapshot_active_targeted_manual_closes(t0 + Duration::from_secs(1))
+                .is_empty(),
+            "failed targeted close must immediately revoke pre-reserved ticket"
+        );
+
+        // 2. Zero-close group cancellation also revokes cleanly without global grace.
+        {
+            let guard = state.guard_targeted_manual_close_at(
+                TargetedManualCloseScope::Group {
+                    group_id: Some("grp-indep".into()),
+                    proxy_names: vec!["独立组A".into()],
+                },
+                t0,
+            );
+            guard.cancel();
+        }
+        assert!(
+            state
+                .snapshot_active_targeted_manual_closes(t0 + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(!state.is_in_planned_close_window(Duration::from_secs(30)));
+
+        // 3. Confirmed group close stays scoped to that group for 30s and expires cleanly after.
+        {
+            let guard = state.guard_targeted_manual_close_at(
+                TargetedManualCloseScope::Group {
+                    group_id: Some("grp-indep".into()),
+                    proxy_names: vec!["独立组A".into()],
+                },
+                t0,
+            );
+            guard.confirm_at(t0 + Duration::from_secs(1));
+        }
+        let active_mid = state.snapshot_active_targeted_manual_closes(t0 + Duration::from_secs(15));
+        assert!(active_mid.matches_group("grp-indep", "独立组A"));
+        assert!(!active_mid.matches_group("grp-main", "主力台湾"));
+        assert!(!state.is_in_planned_close_window(Duration::from_secs(30)));
+        assert!(
+            state
+                .snapshot_active_targeted_manual_closes(t0 + Duration::from_secs(35))
+                .is_empty()
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 

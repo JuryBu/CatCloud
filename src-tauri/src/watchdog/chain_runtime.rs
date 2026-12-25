@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::paths::AppPaths;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::chain_attribution::{self, ChainAttributionSummary};
 use super::preaccel_guard::PreAccelGuardSnapshot;
+pub use crate::commands::ChainAttributionRecord;
 use crate::commands::{AppState, TopologyVersion};
 
 const MAX_RECORDS: usize = 20;
+const MAX_RECORDS_BY_GROUP: usize = 64;
+const MAX_TARGET_ATTRIBUTION_IDS: usize = 8;
 const INCIDENT_WINDOW: Duration = Duration::from_secs(90);
 const SINGLE_EXIT_REPEAT_MIN_GAP: Duration = Duration::from_secs(10);
 const PATH_COOLDOWN: Duration = Duration::from_secs(120);
@@ -22,15 +25,6 @@ const PATH_COOLDOWN: Duration = Duration::from_secs(120);
 /// (`preaccel_guard::commit_pending_selector_inhibitions`), covering the 180s unreadable
 /// pending-selector retry budget plus scheduling/drain margin.
 pub(super) const PENDING_SELECTOR_INHIBIT_WINDOW: Duration = Duration::from_secs(240);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ChainAttributionRecord {
-    sampled_at: String,
-    version: Value,
-    summary: Value,
-    action: String,
-    recovered: Option<bool>,
-}
 
 #[derive(Debug, Clone, Serialize)]
 struct PreAccelLiveHealthSnapshot {
@@ -75,10 +69,30 @@ struct RelaySample {
     probe_unknown: bool,
 }
 
+/// Proof returned by an explicit forced cross-cloud review for a pure repeated single-exit target.
+/// Kept strictly orthogonal to `verified_healthy_for_request` so `AllComparedFailed` NEVER grants
+/// E2E healthy immunity, stale-mux clearance, or parked silent-drop replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum RepeatReviewProof {
+    #[default]
+    None,
+    /// Post-readback verified `Comparison::ControlHealthy` with independent backup coverage
+    /// (and not `confirmed_domestic_cloud`).
+    ControlHealthy,
+    /// Post-readback verified `VerifyOutcome::AllComparedFailed` (>= 2 independent clouds
+    /// confirmed dual-failed for this target exit — proves switching clouds cannot rescue this
+    /// exit, NOT that the domestic cloud is globally healthy).
+    AllComparedFailed,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CrossCloudTarget {
     pub cloud_id: String,
     pub node_id: String,
+    /// Monotonic per-request sequence assigned when this target slot is created; checked BEFORE
+    /// `take()` in `finish_cloud_review_inner` so a stale/expired finish can NEVER clobber a
+    /// newer review slot for the same `(version, cloud_id, node_id)`.
+    pub request_seq: u64,
     pub stale_suspected_at: Option<Instant>,
     pub stale_revision: u64,
     /// Orthogonal flag tracking whether this review also represents a shared cloud-wide outage
@@ -89,10 +103,32 @@ pub(super) struct CrossCloudTarget {
     /// coalesced onto this target, allowing independent lifecycle tracking from `stale_revision`.
     pub shared_revision: u64,
     /// True when this target was confirmed as a non-stale domestic-cloud outage by isolated
-    /// three-tier chain attribution (`confirmed && stale_suspected_at.is_none()`), instructing
-    /// `cross_cloud::run_forced_tick` not to stamp long E2E healthy immunity on a single flash-green
-    /// 204 and to run a same-lease confirmation probe / throughput audit follow-up instead.
+    /// three-tier chain attribution (`proven_domestic_cloud && stale_suspected_at.is_none()`),
+    /// instructing `cross_cloud::run_forced_tick` not to stamp long E2E healthy immunity on a
+    /// single flash-green 204 and to run a same-lease confirmation probe / throughput audit
+    /// follow-up instead.
     pub confirmed_domestic_cloud: bool,
+    /// True ONLY when this request originated solely from a single-exit repeated suspect
+    /// (`repeated_single_exit && !shared && !enqueue_immediately && stale_suspected_at.is_none()`).
+    /// Any in-place coalesce/upgrade or stale-stripped requeue clears this monotonically to `false`.
+    pub repeat_only_origin: bool,
+    /// Explicit attribution record IDs associated with this review (including coalesced requests),
+    /// ensuring asynchronous `cross_cloud` action writebacks update ONLY the exact originating
+    /// record(s) without fuzzy fallback onto unrelated records sharing the same `(version, node)`.
+    pub attribution_ids: Vec<String>,
+}
+
+fn push_unique_attribution_id(ids: &mut Vec<String>, aid: Option<&str>) {
+    let Some(trimmed) = aid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if ids.iter().any(|existing| existing == trimmed) {
+        return;
+    }
+    if ids.len() >= MAX_TARGET_ATTRIBUTION_IDS {
+        ids.remove(0);
+    }
+    ids.push(trimmed.to_owned());
 }
 
 impl CrossCloudTarget {
@@ -156,6 +192,10 @@ pub(super) enum FinishCloudReviewResult {
     /// an earlier (weaker/non-stale) review was in flight; clearance was NOT granted and the
     /// upgraded target was re-queued at the front for immediate re-verification.
     UpgradedRequeued,
+    /// Caller specified an `expected_request_seq` that did not match the currently reviewing slot
+    /// (empty or replaced by a newer request); the live slot was NOT touched and callers must NOT
+    /// clear newer parked state.
+    NoMatch,
 }
 
 const MAX_QUEUED_CLOUD_REQUESTS: usize = 8;
@@ -165,7 +205,13 @@ struct Incidents {
     observed: HashMap<String, (String, Instant)>,
     single_exit_suspects: HashMap<(u64, String, String), Instant>,
     cleared_stale_reviews: HashMap<(u64, String, String), Instant>,
+    /// Short-lived (90s, non-sliding) per-`(selection_gen, cloud_id, node_id)` proof tickets
+    /// issued strictly for settled `repeat_only_origin` reviews so the same exit does not loop
+    /// `0 -> 1 -> Hold(0) -> 0 -> 1` forever. Never suppresses `observed` recording or sibling
+    /// `shared`/`confirmed`/`stale` escalation.
+    cleared_repeat_reviews: HashMap<(u64, String, String), (RepeatReviewProof, Instant)>,
     epoch: Option<(u64, u64)>,
+    next_request_seq: u64,
     next_stale_rev: u64,
     next_shared_rev: u64,
     request: Option<(TopologyVersion, Instant, CrossCloudTarget)>,
@@ -175,6 +221,11 @@ struct Incidents {
 }
 
 impl Incidents {
+    fn alloc_request_seq(&mut self) -> u64 {
+        self.next_request_seq = self.next_request_seq.saturating_add(1).max(1);
+        self.next_request_seq
+    }
+
     fn alloc_stale_rev(&mut self) -> u64 {
         self.next_stale_rev = self.next_stale_rev.saturating_add(1).max(1);
         self.next_stale_rev
@@ -274,6 +325,36 @@ impl Incidents {
         ))
     }
 
+    fn active_repeat_review_proof(
+        &mut self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        now: Instant,
+    ) -> RepeatReviewProof {
+        let epoch = (version.core_session_id, version.topology_gen);
+        if self.epoch != Some(epoch) {
+            return RepeatReviewProof::None;
+        }
+        self.cleared_repeat_reviews.retain(|(sel_gen, _, _), (_, at)| {
+            *sel_gen == version.route_selection_gen
+                && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
+        });
+        self.cleared_repeat_reviews
+            .get(&(
+                version.route_selection_gen,
+                cloud.to_owned(),
+                node.to_owned(),
+            ))
+            .map(|(proof, _)| *proof)
+            .unwrap_or(RepeatReviewProof::None)
+    }
+
+    fn revoke_repeat_reviews_for_cloud(&mut self, cloud: &str) {
+        self.cleared_repeat_reviews
+            .retain(|(_, c, _), _| c != cloud);
+    }
+
     #[cfg(test)]
     fn observe(
         &mut self,
@@ -286,6 +367,7 @@ impl Incidents {
         self.observe_detailed(version, cloud, node, confirmed, false, None, now)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn observe_detailed(
         &mut self,
@@ -295,6 +377,32 @@ impl Incidents {
         confirmed: bool,
         allow_repeated_single_exit: bool,
         stale_suspected_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        self.observe_detailed_with_evidence(
+            version,
+            cloud,
+            node,
+            confirmed,
+            confirmed,
+            allow_repeated_single_exit,
+            stale_suspected_at,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_detailed_with_evidence(
+        &mut self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        enqueue_immediately: bool,
+        proven_domestic_cloud: bool,
+        allow_repeated_single_exit: bool,
+        stale_suspected_at: Option<Instant>,
+        attribution_id: Option<&str>,
         now: Instant,
     ) -> bool {
         if cloud.is_empty() || node.is_empty() {
@@ -313,13 +421,35 @@ impl Incidents {
             *sel_gen == version.route_selection_gen
                 && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
         });
+        self.cleared_repeat_reviews.retain(|(sel_gen, _, _), (_, at)| {
+            *sel_gen == version.route_selection_gen
+                && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
+        });
         let shared = self
             .observed
             .get(cloud)
             .is_some_and(|(previous, _)| previous != node);
         self.observed
             .insert(cloud.to_owned(), (node.to_owned(), now));
-        let repeated_single_exit = if allow_repeated_single_exit {
+        if shared || enqueue_immediately || proven_domestic_cloud || stale_suspected_at.is_some() {
+            self.revoke_repeat_reviews_for_cloud(cloud);
+        }
+        let repeat_suppressed_by_proof = allow_repeated_single_exit
+            && !shared
+            && !enqueue_immediately
+            && !proven_domestic_cloud
+            && stale_suspected_at.is_none()
+            && self
+                .cleared_repeat_reviews
+                .contains_key(&(version.route_selection_gen, cloud.to_owned(), node.to_owned()));
+        let repeated_single_exit = if repeat_suppressed_by_proof {
+            self.single_exit_suspects.remove(&(
+                version.route_selection_gen,
+                cloud.to_owned(),
+                node.to_owned(),
+            ));
+            false
+        } else if allow_repeated_single_exit {
             let key = (
                 version.route_selection_gen,
                 cloud.to_owned(),
@@ -346,20 +476,31 @@ impl Incidents {
         self.queued_requests.retain(|(expected, at, target)| {
             *expected == version && target.entry_alive(*at, now)
         });
-        if !(shared || confirmed || repeated_single_exit) {
+        let immediate_enqueue = enqueue_immediately || proven_domestic_cloud;
+        if !(shared || immediate_enqueue || repeated_single_exit) {
             return false;
         }
-        let is_confirmed_domestic_cloud = confirmed && stale_suspected_at.is_none();
+        let is_confirmed_domestic_cloud = proven_domestic_cloud && stale_suspected_at.is_none();
+        let is_pure_repeat_origin =
+            repeated_single_exit && !shared && !immediate_enqueue && stale_suspected_at.is_none();
+        // Only shared multi-exit faults or explicit strong/proven cloud signals establish a
+        // shared-cloud blocking scope across sibling exits; pure single-exit repeat suspects and
+        // per-exit stale-tunnel checks hold ONLY their own target exit (F5).
+        let has_shared_cloud_concern = stale_suspected_at.is_none() && !is_pure_repeat_origin;
         // Exact `(version, cloud, node)` deduplication with in-place orthogonal upgrade of BOTH
         // `stale_suspected_at`/`stale_revision` AND `includes_shared_cloud_concern`/`shared_revision`
         // (keeping each concern's own timestamp independent so neither artificially extends the other's TTL).
+        // Any coalescing monotonically revokes `repeat_only_origin` so merged reviews can never
+        // mint a pure repeat-review suppression ticket.
         if let Some((expected, at, req)) = self.request.as_mut()
             && *expected == version
             && req.entry_alive(*at, now)
             && req.cloud_id == cloud
             && req.node_id == node
         {
-            if stale_suspected_at.is_none() {
+            req.repeat_only_origin = false;
+            push_unique_attribution_id(&mut req.attribution_ids, attribution_id);
+            if has_shared_cloud_concern {
                 let next_shared = self.next_shared_rev.saturating_add(1).max(1);
                 self.next_shared_rev = next_shared;
                 req.includes_shared_cloud_concern = true;
@@ -383,7 +524,9 @@ impl Incidents {
             && rev_target.cloud_id == cloud
             && rev_target.node_id == node
         {
-            if stale_suspected_at.is_none() {
+            rev_target.repeat_only_origin = false;
+            push_unique_attribution_id(&mut rev_target.attribution_ids, attribution_id);
+            if has_shared_cloud_concern {
                 let next_shared = self.next_shared_rev.saturating_add(1).max(1);
                 self.next_shared_rev = next_shared;
                 rev_target.includes_shared_cloud_concern = true;
@@ -406,7 +549,9 @@ impl Incidents {
             .iter_mut()
             .find(|(_, _, req)| req.cloud_id == cloud && req.node_id == node)
         {
-            if stale_suspected_at.is_none() {
+            req.repeat_only_origin = false;
+            push_unique_attribution_id(&mut req.attribution_ids, attribution_id);
+            if has_shared_cloud_concern {
                 let next_shared = self.next_shared_rev.saturating_add(1).max(1);
                 self.next_shared_rev = next_shared;
                 req.includes_shared_cloud_concern = true;
@@ -424,24 +569,30 @@ impl Incidents {
             }
             return false;
         }
+        let request_seq = self.alloc_request_seq();
         let stale_revision = if stale_suspected_at.is_some() {
             self.alloc_stale_rev()
         } else {
             0
         };
-        let shared_revision = if stale_suspected_at.is_none() {
+        let shared_revision = if has_shared_cloud_concern {
             self.alloc_shared_rev()
         } else {
             0
         };
+        let mut attribution_ids = Vec::new();
+        push_unique_attribution_id(&mut attribution_ids, attribution_id);
         let target = CrossCloudTarget {
             cloud_id: cloud.to_owned(),
             node_id: node.to_owned(),
+            request_seq,
             stale_suspected_at,
             stale_revision,
-            includes_shared_cloud_concern: stale_suspected_at.is_none(),
+            includes_shared_cloud_concern: has_shared_cloud_concern,
             shared_revision,
             confirmed_domestic_cloud: is_confirmed_domestic_cloud,
+            repeat_only_origin: is_pure_repeat_origin,
+            attribution_ids,
         };
         let primary_request_occupied = self
             .request
@@ -451,9 +602,10 @@ impl Incidents {
         // Non-stale shared-cloud observations coalesce onto the single active review for `cloud`
         // (sparing repeated identical probes when 4 exits fail on one broken cloud), while
         // orthogonally stamping `includes_shared_cloud_concern = true`, bumping `shared_revision`,
-        // preserving stronger `confirmed_domestic_cloud` evidence, and updating the shared concern
-        // clock `*at` without touching `stale_suspected_at`.
-        if same_cloud_pending && stale_suspected_at.is_none() {
+        // preserving stronger `confirmed_domestic_cloud` evidence, revoking `repeat_only_origin`,
+        // attaching originating `attribution_id`, and updating the shared concern clock `*at`
+        // without touching `stale_suspected_at`.
+        if same_cloud_pending && has_shared_cloud_concern {
             let next_shared = self.alloc_shared_rev();
             if let Some((v, at, req)) = self.request.as_mut()
                 && *v == version
@@ -463,6 +615,8 @@ impl Incidents {
                 req.includes_shared_cloud_concern = true;
                 req.shared_revision = next_shared;
                 req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
+                req.repeat_only_origin = false;
+                push_unique_attribution_id(&mut req.attribution_ids, attribution_id);
                 *at = (*at).max(now);
             }
             if let Some((v, at, rev)) = self.reviewing.as_mut()
@@ -473,6 +627,8 @@ impl Incidents {
                 rev.includes_shared_cloud_concern = true;
                 rev.shared_revision = next_shared;
                 rev.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
+                rev.repeat_only_origin = false;
+                push_unique_attribution_id(&mut rev.attribution_ids, attribution_id);
                 *at = (*at).max(now);
             }
             for (v, at, req) in &mut self.queued_requests {
@@ -480,6 +636,8 @@ impl Incidents {
                     req.includes_shared_cloud_concern = true;
                     req.shared_revision = next_shared;
                     req.confirmed_domestic_cloud |= is_confirmed_domestic_cloud;
+                    req.repeat_only_origin = false;
+                    push_unique_attribution_id(&mut req.attribution_ids, attribution_id);
                     *at = (*at).max(now);
                 }
             }
@@ -642,6 +800,7 @@ pub(crate) struct ChainRuntime {
     /// atomically linearizable with local selection commits and controller dispatches.
     health_publish_epoch: Arc<AtomicU64>,
     records: Mutex<Option<VecDeque<ChainAttributionRecord>>>,
+    records_by_group: Mutex<Option<HashMap<String, ChainAttributionRecord>>>,
 }
 
 impl Default for ChainRuntime {
@@ -667,6 +826,7 @@ impl ChainRuntime {
             relay: RwLock::new(None),
             health_publish_epoch,
             records: Mutex::new(None),
+            records_by_group: Mutex::new(None),
         }
     }
 
@@ -707,6 +867,76 @@ fn read_records(path: &Path) -> VecDeque<ChainAttributionRecord> {
         .unwrap_or_default();
     records.truncate(MAX_RECORDS);
     records
+}
+
+fn extract_record_group_id(record: &ChainAttributionRecord) -> Option<String> {
+    if let Some(gid) = record
+        .summary
+        .get("origin_group_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(gid.to_owned());
+    }
+    if record
+        .summary
+        .get("origin_route_unconfirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    record
+        .summary
+        .get("business_group_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_records_by_group(
+    dir: &Path,
+    history: &VecDeque<ChainAttributionRecord>,
+) -> HashMap<String, ChainAttributionRecord> {
+    let path = dir.join("chain-attributions-by-group.json");
+    let mut map: HashMap<String, ChainAttributionRecord> = std::fs::metadata(&path)
+        .ok()
+        .filter(|metadata| metadata.len() <= 512 * 1024)
+        .and_then(|_| std::fs::read(&path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    map.retain(|k, _| !k.trim().is_empty());
+    // Backfill from newest-first global history for backward compatibility after upgrades before
+    // `chain-attributions-by-group.json` existed.
+    for record in history {
+        if let Some(gid) = extract_record_group_id(record) {
+            map.entry(gid).or_insert_with(|| record.clone());
+        }
+    }
+    prune_records_by_group(&mut map);
+    map
+}
+
+fn prune_records_by_group(map: &mut HashMap<String, ChainAttributionRecord>) {
+    while map.len() > MAX_RECORDS_BY_GROUP {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by(|(_, a), (_, b)| a.sampled_at.cmp(&b.sampled_at))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+}
+
+fn action_is_updatable_pending(action: &str) -> bool {
+    matches!(
+        action,
+        "check_cloud" | "verify_backup" | "verified_exit_fault" | "observe_only"
+    )
 }
 
 impl ChainRuntime {
@@ -756,6 +986,7 @@ impl ChainRuntime {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe_cloud_incident(
         &self,
         version: TopologyVersion,
@@ -765,14 +996,40 @@ impl ChainRuntime {
         allow_repeated_single_exit: bool,
         stale_suspected_at: Option<Instant>,
     ) -> bool {
+        self.observe_cloud_incident_with_evidence(
+            version,
+            cloud,
+            node,
+            confirmed,
+            confirmed,
+            allow_repeated_single_exit,
+            stale_suspected_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_cloud_incident_with_evidence(
+        &self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        enqueue_immediately: bool,
+        proven_domestic_cloud: bool,
+        allow_repeated_single_exit: bool,
+        stale_suspected_at: Option<Instant>,
+        attribution_id: Option<&str>,
+    ) -> bool {
         self.incidents.lock().is_ok_and(|mut incidents| {
-            incidents.observe_detailed(
+            incidents.observe_detailed_with_evidence(
                 version,
                 cloud,
                 node,
-                confirmed,
+                enqueue_immediately,
+                proven_domestic_cloud,
                 allow_repeated_single_exit,
                 stale_suspected_at,
+                attribution_id,
                 Instant::now(),
             )
         })
@@ -817,6 +1074,7 @@ impl ChainRuntime {
             && rev.entry_alive(*at, now)
             && rev.cloud_id == expected.cloud_id
             && rev.node_id == expected.node_id
+            && (expected.request_seq == 0 || rev.request_seq == expected.request_seq)
         {
             Some(rev.clone())
         } else {
@@ -848,28 +1106,24 @@ impl ChainRuntime {
     /// Returns `true` when an in-flight/queued cross-cloud review should block failover for
     /// `(version, cloud, node)`:
     /// - Always blocks if `(version, cloud, node)` itself owns an active or queued review;
-    /// - When `stale_already_cleared == true` (this exact exit already passed its own isolated
-    ///   stale-mux review on `cloud`), ONLY a shared non-stale cloud-wide outage review still
-    ///   blocks it — sibling per-exit stale-mux reviews queued for OTHER exits on `cloud` do NOT
-    ///   block replaying this already-cleared exit!
-    /// - Otherwise blocks whenever `cloud` has any pending review (sparing innocent exits).
+    /// - For OTHER sibling exits on `cloud`, ONLY blocks when `cloud` has an active in-window
+    ///   shared-cloud concern (`includes_shared_cloud_concern == true`: multi-exit fault, strong
+    ///   cloud suspicion, or proven domestic cloud fault). Single-exit weak repeat suspects
+    ///   (`repeat_only_origin`) and per-exit stale-mux reviews hold ONLY their own target exit and
+    ///   never stall unrelated sibling groups sharing the same cloud (F5).
     pub(super) fn cloud_review_blocking_target(
         &self,
         version: TopologyVersion,
         cloud: &str,
         node: &str,
-        stale_already_cleared: bool,
+        _stale_already_cleared: bool,
     ) -> bool {
         let now = Instant::now();
         self.incidents.lock().is_ok_and(|incidents| {
             if incidents.pending_for_target(version, cloud, node, now) {
                 return true;
             }
-            if stale_already_cleared {
-                incidents.pending_shared_cloud_concern(version, cloud, now)
-            } else {
-                incidents.pending(version, cloud, now)
-            }
+            incidents.pending_shared_cloud_concern(version, cloud, now)
         })
     }
 
@@ -895,6 +1149,32 @@ impl ChainRuntime {
         })
     }
 
+    pub(super) fn active_repeat_review_proof(
+        &self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+    ) -> RepeatReviewProof {
+        self.incidents
+            .lock()
+            .map(|mut incidents| {
+                incidents.active_repeat_review_proof(version, cloud, node, Instant::now())
+            })
+            .unwrap_or(RepeatReviewProof::None)
+    }
+
+    pub(super) fn revoke_repeat_reviews_for_cloud(&self, cloud: &str) {
+        if let Ok(mut incidents) = self.incidents.lock() {
+            incidents.revoke_repeat_reviews_for_cloud(cloud);
+        }
+    }
+
+    pub(super) fn revoke_all_repeat_reviews(&self) {
+        if let Ok(mut incidents) = self.incidents.lock() {
+            incidents.cleared_repeat_reviews.clear();
+        }
+    }
+
     pub(super) fn finish_cloud_review(&self, version: TopologyVersion) {
         self.finish_cloud_review_with_stale_clearance(version, false);
     }
@@ -909,8 +1189,10 @@ impl ChainRuntime {
             None,
             None,
             None,
+            None,
             mark_healthy_cleared,
             false,
+            RepeatReviewProof::None,
         );
     }
 
@@ -923,6 +1205,7 @@ impl ChainRuntime {
     ///   retiring an expired stale review), the expired/settled stale fields are stripped and the
     ///   pure-shared concern is re-queued at front preserving its original `at` timestamp
     ///   (`shared_requeued: true`), NEVER reviving expired stale and NEVER extending TTL!
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_cloud_review_for_target(
         &self,
@@ -937,22 +1220,56 @@ impl ChainRuntime {
         self.finish_cloud_review_inner(
             version,
             Some((cloud_id, node_id)),
+            None,
             Some(verified_stale_revision),
             Some(verified_shared_revision),
             mark_healthy_cleared,
             preserve_unverified_shared,
+            RepeatReviewProof::None,
+        )
+        .0
+    }
+
+    /// Extended request-seq-verified finish that also mints a short-lived `RepeatReviewProof`
+    /// suppression ticket strictly when a pure `repeat_only_origin` request settles cleanly inside
+    /// `incidents.lock()` (never taking or clearing a mismatched newer request slot).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_cloud_review_for_target_with_proof(
+        &self,
+        version: TopologyVersion,
+        cloud_id: &str,
+        node_id: &str,
+        expected_request_seq: u64,
+        verified_stale_revision: u64,
+        verified_shared_revision: u64,
+        mark_healthy_cleared: bool,
+        preserve_unverified_shared: bool,
+        repeat_proof: RepeatReviewProof,
+    ) -> (FinishCloudReviewResult, RepeatReviewProof) {
+        self.finish_cloud_review_inner(
+            version,
+            Some((cloud_id, node_id)),
+            (expected_request_seq > 0).then_some(expected_request_seq),
+            Some(verified_stale_revision),
+            Some(verified_shared_revision),
+            mark_healthy_cleared,
+            preserve_unverified_shared,
+            repeat_proof,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_cloud_review_inner(
         &self,
         version: TopologyVersion,
         expected_target: Option<(&str, &str)>,
+        expected_request_seq: Option<u64>,
         verified_stale_revision: Option<u64>,
         verified_shared_revision: Option<u64>,
         mark_healthy_cleared: bool,
         preserve_unverified_shared: bool,
-    ) -> FinishCloudReviewResult {
+        repeat_proof: RepeatReviewProof,
+    ) -> (FinishCloudReviewResult, RepeatReviewProof) {
         let now = Instant::now();
         if let Ok(mut incidents) = self.incidents.lock() {
             let matches_review = incidents.reviewing.as_ref().is_some_and(
@@ -960,11 +1277,24 @@ impl ChainRuntime {
                     *expected == version
                         && expected_target
                             .is_none_or(|(c, n)| target.cloud_id == c && target.node_id == n)
+                        && expected_request_seq
+                            .is_none_or(|seq| target.request_seq == seq)
                 },
             );
-            if matches_review
-                && let Some((expected, at, target)) = incidents.reviewing.take()
-            {
+            if !matches_review {
+                if expected_request_seq.is_some() {
+                    return (FinishCloudReviewResult::NoMatch, RepeatReviewProof::None);
+                }
+                return (
+                    FinishCloudReviewResult::Settled {
+                        stale_cleared: false,
+                        replay_parked: false,
+                        shared_requeued: false,
+                    },
+                    RepeatReviewProof::None,
+                );
+            }
+            if let Some((expected, at, target)) = incidents.reviewing.take() {
                 let stale_in_window = target.stale_concern_alive(now);
                 let shared_in_window = target.shared_concern_alive(at, now);
                 // HARD INVARIANT 1: if an in-place stale upgrade bumped `target.stale_revision`
@@ -976,7 +1306,10 @@ impl ChainRuntime {
                         incidents
                             .queued_requests
                             .push_front((expected, at, target));
-                        return FinishCloudReviewResult::UpgradedRequeued;
+                        return (
+                            FinishCloudReviewResult::UpgradedRequeued,
+                            RepeatReviewProof::None,
+                        );
                     }
                 }
                 let stale_cleared =
@@ -1003,15 +1336,24 @@ impl ChainRuntime {
                     .is_some_and(|verified_srev| target.shared_revision > verified_srev);
                 let should_requeue_shared =
                     shared_in_window && (newer_shared_arrived || preserve_unverified_shared);
+                let target_cloud_id = target.cloud_id.clone();
+                let target_node_id = target.node_id.clone();
+                let target_repeat_only = target.repeat_only_origin;
+                let target_confirmed_cloud = target.confirmed_domestic_cloud;
+                let target_had_stale = target.stale_suspected_at.is_some();
                 let shared_requeued = if should_requeue_shared {
+                    let requeued_seq = incidents.alloc_request_seq();
                     let pure_shared = CrossCloudTarget {
                         cloud_id: target.cloud_id,
                         node_id: target.node_id,
+                        request_seq: requeued_seq,
                         stale_suspected_at: None,
                         stale_revision: 0,
                         includes_shared_cloud_concern: true,
                         shared_revision: target.shared_revision,
                         confirmed_domestic_cloud: target.confirmed_domestic_cloud,
+                        repeat_only_origin: false,
+                        attribution_ids: target.attribution_ids,
                     };
                     incidents
                         .queued_requests
@@ -1020,25 +1362,60 @@ impl ChainRuntime {
                 } else {
                     false
                 };
+                // Pure repeat-origin proof ticket: issued ONLY inside `incidents.lock()` on an
+                // unmerged, non-stale, non-confirmed, in-window review that did not requeue.
+                let issued_repeat_proof = if repeat_proof != RepeatReviewProof::None
+                    && target_repeat_only
+                    && !target_had_stale
+                    && !target_confirmed_cloud
+                    && !shared_requeued
+                    && !preserve_unverified_shared
+                    && !newer_shared_arrived
+                    && now.saturating_duration_since(at) <= INCIDENT_WINDOW
+                {
+                    incidents
+                        .cleared_repeat_reviews
+                        .retain(|(sel_gen, _, _), (_, recorded)| {
+                            *sel_gen == expected.route_selection_gen
+                                && now.saturating_duration_since(*recorded) <= INCIDENT_WINDOW
+                        });
+                    incidents.cleared_repeat_reviews.insert(
+                        (
+                            expected.route_selection_gen,
+                            target_cloud_id,
+                            target_node_id,
+                        ),
+                        (repeat_proof, now),
+                    );
+                    repeat_proof
+                } else {
+                    RepeatReviewProof::None
+                };
                 // Pure-shared verified healthy review replays its owner's parked hit ONLY when
                 // no newer shared concern re-queued this target (and NEVER writes `cleared_stale_reviews`).
                 let pure_shared_cleared = mark_healthy_cleared
-                    && target.stale_suspected_at.is_none()
+                    && !target_had_stale
                     && shared_in_window
                     && !shared_requeued;
                 let replay_parked = (stale_cleared || pure_shared_cleared) && !shared_requeued;
-                return FinishCloudReviewResult::Settled {
-                    stale_cleared,
-                    replay_parked,
-                    shared_requeued,
-                };
+                return (
+                    FinishCloudReviewResult::Settled {
+                        stale_cleared,
+                        replay_parked,
+                        shared_requeued,
+                    },
+                    issued_repeat_proof,
+                );
             }
         }
-        FinishCloudReviewResult::Settled {
-            stale_cleared: false,
-            replay_parked: false,
-            shared_requeued: false,
-        }
+        (
+            FinishCloudReviewResult::Settled {
+                stale_cleared: false,
+                replay_parked: false,
+                shared_requeued: false,
+            },
+            RepeatReviewProof::None,
+        )
     }
 
     #[cfg(test)]
@@ -2060,6 +2437,11 @@ impl ChainRuntime {
         })
     }
 
+    pub(super) fn alloc_attribution_id(&self) -> String {
+        format!("attr-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    #[cfg(test)]
     pub(super) fn record(
         &self,
         dir: &Path,
@@ -2067,16 +2449,33 @@ impl ChainRuntime {
         summary: &ChainAttributionSummary,
         action: &str,
         recovered: Option<bool>,
-    ) {
+    ) -> Option<String> {
+        self.record_with_id(dir, version, summary, action, recovered, None)
+    }
+
+    pub(super) fn record_with_id(
+        &self,
+        dir: &Path,
+        version: TopologyVersion,
+        summary: &ChainAttributionSummary,
+        action: &str,
+        recovered: Option<bool>,
+        attribution_id: Option<String>,
+    ) -> Option<String> {
         let Ok(details) = serde_json::to_value(summary) else {
-            return;
+            return None;
         };
         let Ok(revision) = serde_json::to_value(version) else {
-            return;
+            return None;
         };
+        let aid = attribution_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.alloc_attribution_id());
         self.append_record(
             dir,
             ChainAttributionRecord {
+                attribution_id: Some(aid.clone()),
                 sampled_at: Utc::now().to_rfc3339(),
                 version: revision,
                 summary: details,
@@ -2084,17 +2483,78 @@ impl ChainRuntime {
                 recovered,
             },
         );
+        Some(aid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_test_record(&self, dir: &Path, record: ChainAttributionRecord) {
+        self.append_record(dir, record);
     }
 
     fn append_record(&self, dir: &Path, record: ChainAttributionRecord) {
         let path = dir.join("chain-attributions.json");
+        let by_group_path = dir.join("chain-attributions-by-group.json");
         let Ok(mut records) = self.records.lock() else {
             return;
         };
         let items = records.get_or_insert_with(|| read_records(&path));
-        items.push_front(record);
+        items.push_front(record.clone());
         items.truncate(MAX_RECORDS);
         Self::write_records(&path, items);
+        if let Ok(mut by_group_guard) = self.records_by_group.lock() {
+            let map = by_group_guard.get_or_insert_with(|| read_records_by_group(dir, items));
+            if let Some(gid) = extract_record_group_id(&record) {
+                map.insert(gid, record);
+                prune_records_by_group(map);
+                Self::write_records_by_group(&by_group_path, map);
+            }
+        }
+    }
+
+    /// Update the action on the exact attribution record identified by `attribution_id` without
+    /// appending or reordering records. Returns `true` if a pending record matched and was
+    /// updated; returns `false` (safe no-op) if the ID was already evicted, terminal, or unknown.
+    pub(super) fn record_action_by_id(
+        &self,
+        dir: &Path,
+        attribution_id: &str,
+        action: &str,
+    ) -> bool {
+        let aid = attribution_id.trim();
+        if aid.is_empty() {
+            return false;
+        }
+        let path = dir.join("chain-attributions.json");
+        let by_group_path = dir.join("chain-attributions-by-group.json");
+        let Ok(mut records) = self.records.lock() else {
+            return false;
+        };
+        let items = records.get_or_insert_with(|| read_records(&path));
+        let mut updated_history = false;
+        if let Some(record) = items.iter_mut().find(|item| {
+            item.attribution_id.as_deref() == Some(aid)
+                && action_is_updatable_pending(item.action.as_str())
+        }) {
+            record.action = action.to_owned();
+            Self::write_records(&path, items);
+            updated_history = true;
+        }
+        let mut updated_by_group = false;
+        if let Ok(mut by_group_guard) = self.records_by_group.lock() {
+            let map = by_group_guard.get_or_insert_with(|| read_records_by_group(dir, items));
+            for rec in map.values_mut() {
+                if rec.attribution_id.as_deref() == Some(aid)
+                    && action_is_updatable_pending(rec.action.as_str())
+                {
+                    rec.action = action.to_owned();
+                    updated_by_group = true;
+                }
+            }
+            if updated_by_group {
+                Self::write_records_by_group(&by_group_path, map);
+            }
+        }
+        updated_history || updated_by_group
     }
 
     pub(super) fn record_action(
@@ -2116,21 +2576,49 @@ impl ChainRuntime {
         let Some(record) = items.iter_mut().find(|item| {
             item.version == revision
                 && item.summary["node_id"] == node
-                && matches!(
-                    item.action.as_str(),
-                    "check_cloud" | "verify_backup" | "verified_exit_fault"
-                )
+                && action_is_updatable_pending(item.action.as_str())
         }) else {
             return;
         };
+        let matched_aid = record.attribution_id.clone();
+        let matched_ts = record.sampled_at.clone();
         record.action = action.to_owned();
         Self::write_records(&dir.join("chain-attributions.json"), items);
+        if let Ok(mut by_group_guard) = self.records_by_group.lock() {
+            let map = by_group_guard.get_or_insert_with(|| read_records_by_group(dir, items));
+            let mut changed = false;
+            for rec in map.values_mut() {
+                let is_same = match matched_aid.as_deref() {
+                    Some(aid) => rec.attribution_id.as_deref() == Some(aid),
+                    None => {
+                        rec.sampled_at == matched_ts
+                            && rec.version == revision
+                            && rec.summary["node_id"] == node
+                    }
+                };
+                if is_same && action_is_updatable_pending(rec.action.as_str()) {
+                    rec.action = action.to_owned();
+                    changed = true;
+                }
+            }
+            if changed {
+                Self::write_records_by_group(&dir.join("chain-attributions-by-group.json"), map);
+            }
+        }
     }
 
     fn write_records(path: &Path, items: &VecDeque<ChainAttributionRecord>) {
         if let Ok(payload) = serde_json::to_vec(items) {
             if AppPaths::atomic_write(path, &payload).is_err() {
                 tracing::warn!("chain decision retained in memory; snapshot write failed");
+            }
+        }
+    }
+
+    fn write_records_by_group(path: &Path, map: &HashMap<String, ChainAttributionRecord>) {
+        if let Ok(payload) = serde_json::to_vec(map) {
+            if AppPaths::atomic_write(path, &payload).is_err() {
+                tracing::warn!("per-group chain decision retained in memory; snapshot write failed");
             }
         }
     }
@@ -2148,6 +2636,51 @@ impl AppState {
             .iter()
             .filter_map(|record| serde_json::to_value(record).ok())
             .collect()
+    }
+
+    pub fn snapshot_latest_chain_attributions_by_group(
+        &self,
+    ) -> HashMap<String, ChainAttributionRecord> {
+        let Ok(mut records) = self.chain_runtime.records.lock() else {
+            return HashMap::new();
+        };
+        let items = records.get_or_insert_with(|| {
+            read_records(&self.paths.runtime_dir.join("chain-attributions.json"))
+        });
+        let Ok(mut by_group) = self.chain_runtime.records_by_group.lock() else {
+            return HashMap::new();
+        };
+        by_group
+            .get_or_insert_with(|| read_records_by_group(&self.paths.runtime_dir, items))
+            .clone()
+    }
+
+    pub fn snapshot_single_latest_chain_attribution(
+        &self,
+        node_id: &str,
+    ) -> Option<ChainAttributionRecord> {
+        let target = node_id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let Ok(mut records) = self.chain_runtime.records.lock() else {
+            return None;
+        };
+        let items = records.get_or_insert_with(|| {
+            read_records(&self.paths.runtime_dir.join("chain-attributions.json"))
+        });
+        items
+            .iter()
+            .find(|rec| {
+                extract_record_group_id(rec).is_none()
+                    && !rec
+                        .summary
+                        .get("origin_route_unconfirmed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    && rec.summary.get("node_id").and_then(Value::as_str) == Some(target)
+            })
+            .cloned()
     }
 
     pub fn snapshot_preaccel_live_health(&self) -> Option<Value> {
@@ -2341,6 +2874,7 @@ mod tests {
             runtime.append_record(
                 &folder,
                 ChainAttributionRecord {
+                    attribution_id: None,
                     sampled_at: index.to_string(),
                     version: Value::Null,
                     summary: Value::Null,
@@ -2617,11 +3151,14 @@ mod tests {
                 CrossCloudTarget {
                     cloud_id: "cloud-z".into(),
                     node_id: "exit-z".into(),
+                    request_seq: 0,
                     stale_suspected_at: Some(Instant::now()),
                     stale_revision: 5,
                     includes_shared_cloud_concern: true,
                     shared_revision: 1,
                     confirmed_domestic_cloud: false,
+                    repeat_only_origin: false,
+                    attribution_ids: Vec::new(),
                 },
             ));
         }
@@ -2660,11 +3197,14 @@ mod tests {
         let expired_stale_target = CrossCloudTarget {
             cloud_id: "cloud-y".into(),
             node_id: "exit-y".into(),
+            request_seq: 0,
             stale_suspected_at: Some(Instant::now() - Duration::from_secs(95)),
             stale_revision: 7,
             includes_shared_cloud_concern: true,
             shared_revision: 2,
             confirmed_domestic_cloud: false,
+            repeat_only_origin: false,
+            attribution_ids: Vec::new(),
         };
         {
             let mut guard = runtime.incidents.lock().unwrap();
@@ -3549,5 +4089,264 @@ mod tests {
             "requeue_selector_plan_if_empty must also reject pre-manual plans on an empty slot"
         );
         assert!(runtime.pending_selector(15).is_none());
+    }
+
+    #[test]
+    fn repeat_review_proof_mints_only_for_pure_repeat_and_rejects_stale_seq_or_shared_coalesce() {
+        let runtime = ChainRuntime::default();
+        let ver = TopologyVersion {
+            core_session_id: 7,
+            topology_gen: 2,
+            route_selection_gen: 11,
+        };
+        let t0 = Instant::now();
+        {
+            let mut inc = runtime.incidents.lock().unwrap();
+            // Beat 1: records single-exit anchor without enqueuing.
+            assert!(!inc.observe_detailed(ver, "cloud-sh", "tw-06", false, true, None, t0));
+            // Beat 2 (>= 10s later): promotes pure repeat_only_origin request.
+            let t1 = t0 + SINGLE_EXIT_REPEAT_MIN_GAP + Duration::from_secs(1);
+            assert!(inc.observe_detailed(ver, "cloud-sh", "tw-06", false, true, None, t1));
+        }
+        let req = runtime
+            .take_cross_cloud_request(ver)
+            .expect("pure repeat request dequeued");
+        assert!(req.repeat_only_origin);
+        assert!(req.request_seq > 0);
+
+        // Wrong request_seq MUST return NoMatch and leave the live reviewing slot untouched.
+        let (stale_res, stale_proof) = runtime.finish_cloud_review_for_target_with_proof(
+            ver,
+            "cloud-sh",
+            "tw-06",
+            req.request_seq + 999,
+            req.stale_revision,
+            req.shared_revision,
+            false,
+            false,
+            RepeatReviewProof::AllComparedFailed,
+        );
+        assert_eq!(stale_res, FinishCloudReviewResult::NoMatch);
+        assert_eq!(stale_proof, RepeatReviewProof::None);
+        assert!(runtime.cloud_review_pending_for_target(ver, "cloud-sh", "tw-06"));
+
+        // Exact request_seq with AllComparedFailed mints a short-lived repeat-review proof ticket.
+        let (ok_res, minted) = runtime.finish_cloud_review_for_target_with_proof(
+            ver,
+            "cloud-sh",
+            "tw-06",
+            req.request_seq,
+            req.stale_revision,
+            req.shared_revision,
+            false,
+            false,
+            RepeatReviewProof::AllComparedFailed,
+        );
+        assert!(matches!(
+            ok_res,
+            FinishCloudReviewResult::Settled {
+                stale_cleared: false,
+                shared_requeued: false,
+                ..
+            }
+        ));
+        assert_eq!(minted, RepeatReviewProof::AllComparedFailed);
+        assert_eq!(
+            runtime.active_repeat_review_proof(ver, "cloud-sh", "tw-06"),
+            RepeatReviewProof::AllComparedFailed
+        );
+        // Any route_selection_gen bump immediately invalidates the ticket.
+        let next_ver = TopologyVersion {
+            route_selection_gen: ver.route_selection_gen + 1,
+            ..ver
+        };
+        assert_eq!(
+            runtime.active_repeat_review_proof(next_ver, "cloud-sh", "tw-06"),
+            RepeatReviewProof::None
+        );
+        // A sibling exit on the SAME cloud immediately revokes the ticket and escalates shared.
+        let _ = runtime.observe_cloud_incident(ver, "cloud-sh", "tw-07", false, true, None);
+        assert_eq!(
+            runtime.active_repeat_review_proof(ver, "cloud-sh", "tw-06"),
+            RepeatReviewProof::None
+        );
+        let shared_req = runtime
+            .take_cross_cloud_request(ver)
+            .expect("shared cloud incident must enqueue");
+        assert!(!shared_req.repeat_only_origin);
+        let (_, shared_minted) = runtime.finish_cloud_review_for_target_with_proof(
+            ver,
+            "cloud-sh",
+            &shared_req.node_id,
+            shared_req.request_seq,
+            shared_req.stale_revision,
+            shared_req.shared_revision,
+            false,
+            false,
+            RepeatReviewProof::AllComparedFailed,
+        );
+        assert_eq!(
+            shared_minted,
+            RepeatReviewProof::None,
+            "non-repeat shared cloud review must NEVER mint a repeat-review proof"
+        );
+    }
+
+    #[test]
+    fn f4_attribution_id_out_of_order_writeback_updates_exact_record_and_evicted_is_noop() {
+        let folder = std::env::temp_dir().join(format!(
+            "catcloud-f4-attr-id-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let runtime = ChainRuntime::default();
+        let ver = TopologyVersion {
+            core_session_id: 4,
+            topology_gen: 1,
+            route_selection_gen: 1,
+        };
+        let rev = serde_json::to_value(ver).unwrap();
+
+        // Two records A and B sharing the exact same (version, node_id, pending action) on different groups.
+        runtime.append_record(
+            &folder,
+            ChainAttributionRecord {
+                attribution_id: Some("attr-A".into()),
+                sampled_at: "2026-12-24T10:00:00Z".into(),
+                version: rev.clone(),
+                summary: serde_json::json!({
+                    "node_id": "shared-exit",
+                    "origin_group_id": "grp-main",
+                    "business_group_id": "grp-main"
+                }),
+                action: "check_cloud".into(),
+                recovered: None,
+            },
+        );
+        runtime.append_record(
+            &folder,
+            ChainAttributionRecord {
+                attribution_id: Some("attr-B".into()),
+                sampled_at: "2026-12-24T10:00:05Z".into(),
+                version: rev.clone(),
+                summary: serde_json::json!({
+                    "node_id": "shared-exit",
+                    "origin_group_id": "grp-indep",
+                    "business_group_id": "grp-indep"
+                }),
+                action: "check_cloud".into(),
+                recovered: None,
+            },
+        );
+
+        // Out-of-order: B settles first, then A arrives late — each must ONLY mutate itself.
+        assert!(runtime.record_action_by_id(&folder, "attr-B", "fresh_control_healthy"));
+        assert!(runtime.record_action_by_id(&folder, "attr-A", "cloud_not_blamed"));
+        // Terminal records cannot be overwritten by a second duplicate callback.
+        assert!(!runtime.record_action_by_id(&folder, "attr-A", "business_switched"));
+        // Unknown / evicted ID is a strict no-op without changing count or order.
+        assert!(!runtime.record_action_by_id(&folder, "attr-evicted", "cloud_switched"));
+
+        let items = runtime.records.lock().unwrap().clone().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].attribution_id.as_deref(), Some("attr-B"));
+        assert_eq!(items[0].action, "fresh_control_healthy");
+        assert_eq!(items[1].attribution_id.as_deref(), Some("attr-A"));
+        assert_eq!(items[1].action, "cloud_not_blamed");
+
+        let by_group = runtime.records_by_group.lock().unwrap().clone().unwrap();
+        assert_eq!(by_group["grp-main"].action, "cloud_not_blamed");
+        assert_eq!(by_group["grp-indep"].action, "fresh_control_healthy");
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn f5_f6_strong_suspicion_does_not_set_confirmed_domestic_cloud_and_weak_repeat_does_not_block_sibling()
+    {
+        let runtime = ChainRuntime::default();
+        let ver = TopologyVersion {
+            core_session_id: 9,
+            topology_gen: 1,
+            route_selection_gen: 3,
+        };
+        let t0 = Instant::now();
+
+        // F6: strong suspicion (e.g. domestic_cloud=Incomplete) enqueues immediately with
+        // `enqueue_immediately = true, proven_domestic_cloud = false` -> MUST NOT stamp
+        // `confirmed_domestic_cloud = true`, while preserving exact attribution_id.
+        assert!(runtime.observe_cloud_incident_with_evidence(
+            ver,
+            "cloud-sh",
+            "exit-1",
+            true,
+            false,
+            true,
+            None,
+            Some("attr-suspicion-1"),
+        ));
+        let req_susp = runtime
+            .take_cross_cloud_request(ver)
+            .expect("strong suspicion enqueues cross-cloud review");
+        assert!(
+            !req_susp.confirmed_domestic_cloud,
+            "Incomplete/strong suspicion must NEVER set confirmed_domestic_cloud=true"
+        );
+        assert_eq!(req_susp.attribution_ids, vec!["attr-suspicion-1".to_string()]);
+        runtime.finish_cloud_review(ver);
+
+        // F5: pure single-exit repeat suspect holds ONLY its own target exit and MUST NOT block
+        // an unrelated sibling exit on the same cloud until genuine shared evidence exists.
+        let rt_f5 = ChainRuntime::default();
+        {
+            let mut inc = rt_f5.incidents.lock().unwrap();
+            assert!(!inc.observe_detailed_with_evidence(
+                ver,
+                "cloud-hz",
+                "exit-indep",
+                false,
+                false,
+                true,
+                None,
+                Some("attr-r1"),
+                t0,
+            ));
+            let t1 = t0 + SINGLE_EXIT_REPEAT_MIN_GAP + Duration::from_secs(1);
+            assert!(inc.observe_detailed_with_evidence(
+                ver,
+                "cloud-hz",
+                "exit-indep",
+                false,
+                false,
+                true,
+                None,
+                Some("attr-r2"),
+                t1,
+            ));
+        }
+        assert!(
+            rt_f5.cloud_review_blocking_target(ver, "cloud-hz", "exit-indep", false),
+            "owning exit must still be held for its own repeat review"
+        );
+        assert!(
+            !rt_f5.cloud_review_blocking_target(ver, "cloud-hz", "exit-primary", false),
+            "single-exit weak repeat suspect MUST NOT block an unrelated primary exit on the same cloud"
+        );
+        // Once a second distinct exit on the same cloud genuinely faults -> shared cloud concern
+        // activates and protects all sibling exits.
+        let _ = rt_f5.observe_cloud_incident_with_evidence(
+            ver,
+            "cloud-hz",
+            "exit-primary",
+            false,
+            false,
+            false,
+            None,
+            Some("attr-shared-2"),
+        );
+        assert!(
+            rt_f5.cloud_review_blocking_target(ver, "cloud-hz", "exit-third", false),
+            "genuine multi-exit shared fault must still protect sibling exits"
+        );
     }
 }

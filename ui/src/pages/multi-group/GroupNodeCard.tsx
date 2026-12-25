@@ -23,7 +23,11 @@ import {
   formatRelativeTestedAt,
   resolveLatencyTestedAtMs,
 } from "../../utils/probeMetricsDisplay";
-import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
+import {
+  formatNodeDisplayName,
+  getRegionLabel,
+  resolveNodeRegionCode,
+} from "../../utils/regions";
 import { getLegacyRawDialerProxy } from "../../utils/nodePreAccelDisposition";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
@@ -124,6 +128,7 @@ export interface GroupNodeCardProps {
   isActive: boolean;
   isLiveActive: boolean;
   isChainOnlyGroup?: boolean;
+  isIndependentGroup?: boolean;
   isMember: boolean;
   isProbing: boolean;
   isSelecting: boolean;
@@ -157,6 +162,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   isActive,
   isLiveActive,
   isChainOnlyGroup = false,
+  isIndependentGroup = false,
   isMember,
   isProbing,
   isSelecting,
@@ -214,6 +220,10 @@ export const GroupNodeCard = memo(function GroupNodeCard({
       })
     : "";
   const regionCode = resolveNodeRegionCode(node);
+  const displayNodeName = formatNodeDisplayName(node.name, {
+    hideLeadingFlagCode: true,
+    regionCode,
+  });
   const isHighMult = node.multiplier > 1.05;
   const isLowMult = node.multiplier < 0.95;
 
@@ -226,7 +236,8 @@ export const GroupNodeCard = memo(function GroupNodeCard({
         ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] hover:shadow-xs"
         : "border border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)]";
 
-  const isCardAlreadyActive = isLiveActive || (isChainOnlyGroup && isActive);
+  const isSecondaryGroupActive = (isChainOnlyGroup || isIndependentGroup) && isActive;
+  const isCardAlreadyActive = isLiveActive || isSecondaryGroupActive;
   const handleCardUse = () => {
     if (isCardAlreadyActive || isSelecting) return;
     onUseNode(node);
@@ -247,9 +258,13 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           ? "当前正在使用此节点"
           : isChainOnlyGroup && isActive
             ? "本前置池当前已选定此节点"
-            : isChainOnlyGroup
-              ? "原地切换为本前置池当前节点（不改变主路由）"
-              : dict.groups.cardClickToUseTip
+            : isIndependentGroup && isActive
+              ? "本独立分流组当前已选定此节点"
+              : isChainOnlyGroup
+                ? "原地切换为本前置池当前节点（不改变主路由）"
+                : isIndependentGroup
+                  ? "原地切换为本独立分流组当前节点（不改变主路由）"
+                  : dict.groups.cardClickToUseTip
       }
       className={`group relative flex flex-col justify-between gap-2.5 rounded-xl p-3 transition-all ${
         isCardAlreadyActive ? "cursor-default" : "cursor-pointer"
@@ -268,7 +283,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
             title={node.name}
             className="min-w-0 flex-1 truncate text-xs font-semibold text-[var(--text)]"
           >
-            {node.name}
+            {displayNodeName}
           </span>
         </div>
 
@@ -654,35 +669,41 @@ export const GroupNodeCard = memo(function GroupNodeCard({
 
           <button
             type="button"
-            disabled={isLiveActive || (isChainOnlyGroup && isActive) || isSelecting}
+            disabled={isCardAlreadyActive || isSelecting}
             onClick={() => onUseNode(node)}
             title={
               isLiveActive
                 ? "当前正在使用此节点"
                 : isChainOnlyGroup && isActive
                   ? "本前置池当前已选定此节点"
-                  : isChainOnlyGroup
-                    ? "原地切换为本前置池当前节点（不改变主路由）"
-                    : isActive
-                      ? "启用此组并立即切换为当前使用节点"
-                      : isMember
-                        ? "立即切换为当前使用节点"
-                        : "加入本组并立即切换为当前使用节点"
+                  : isIndependentGroup && isActive
+                    ? "本独立分流组当前已选定此节点"
+                    : isChainOnlyGroup
+                      ? "原地切换为本前置池当前节点（不改变主路由）"
+                      : isIndependentGroup
+                        ? "原地切换为本独立分流组当前节点（不改变主路由）"
+                        : isActive
+                          ? "启用此组并立即切换为当前使用节点"
+                          : isMember
+                            ? "立即切换为当前使用节点"
+                            : "加入本组并立即切换为当前使用节点"
             }
             className={`inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
-              isLiveActive || (isChainOnlyGroup && isActive)
+              isCardAlreadyActive
                 ? "border border-[var(--green)]/40 bg-[var(--card)] text-[var(--green)] opacity-85"
                 : "bg-[var(--accent)] text-[var(--accent-ink)] hover:opacity-90 disabled:opacity-50"
             }`}
           >
             {isSelecting ? (
               <Loader2 className="h-3 w-3 animate-spin" />
-            ) : isLiveActive || (isChainOnlyGroup && isActive) ? (
+            ) : isCardAlreadyActive ? (
               <Check className="h-3 w-3" />
             ) : (
               <Play className="h-2.5 w-2.5 fill-current" />
             )}
-            <span>{isLiveActive || (isChainOnlyGroup && isActive) ? "在用" : "用它"}</span>
+            <span>
+              {isLiveActive ? "在用" : isSecondaryGroupActive ? "已选" : "用它"}
+            </span>
           </button>
         </div>
       </div>

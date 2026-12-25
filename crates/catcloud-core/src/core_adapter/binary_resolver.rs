@@ -3,9 +3,12 @@ use crate::models::{AppConfig, CoreKind};
 use crate::paths::AppPaths;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Official MetaCubeX Mihomo releases page used for first-launch download guidance.
 pub const MIHOMO_OFFICIAL_RELEASES_URL: &str = "https://github.com/MetaCubeX/mihomo/releases";
@@ -101,6 +104,24 @@ pub fn ensure_unix_executable(path: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedFileSha256Entry {
+    len: u64,
+    modified_ns: Option<u128>,
+    created_ns: Option<u128>,
+    sha256: String,
+    cached_at: Instant,
+}
+
+const FILE_SHA256_CACHE_MAX_ENTRIES: usize = 32;
+const FILE_SHA256_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn system_time_to_unix_nanos(ts: std::io::Result<SystemTime>) -> Option<u128> {
+    ts.ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
 /// Compute lowercase hex SHA-256 of a file using a bounded streaming buffer.
 pub fn compute_file_sha256(path: &Path) -> CatResult<String> {
     let mut file = File::open(path)?;
@@ -114,6 +135,50 @@ pub fn compute_file_sha256(path: &Path) -> CatResult<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Metadata-keyed cached SHA-256 for hot-path parity checks (e.g. helper service status polls on
+/// ~60 MB `mihomo.exe`). Recomputes immediately whenever file size, mtime, or ctime changes, or
+/// after `FILE_SHA256_CACHE_TTL` (5 min), eliminating ~30 MB/s background page-cache churn.
+pub fn compute_file_sha256_cached(path: &Path) -> CatResult<String> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+    let modified_ns = system_time_to_unix_nanos(meta.modified());
+    let created_ns = system_time_to_unix_nanos(meta.created());
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let now = Instant::now();
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileSha256Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.len == len
+                && entry.modified_ns == modified_ns
+                && entry.created_ns == created_ns
+                && now.saturating_duration_since(entry.cached_at) < FILE_SHA256_CACHE_TTL
+            {
+                return Ok(entry.sha256.clone());
+            }
+        }
+    }
+
+    let sha256 = compute_file_sha256(path)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= FILE_SHA256_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedFileSha256Entry {
+                len,
+                modified_ns,
+                created_ns,
+                sha256: sha256.clone(),
+                cached_at: now,
+            },
+        );
+    }
+    Ok(sha256)
 }
 
 /// Build platform-specific download guidance for installing an official Mihomo binary.
@@ -649,6 +714,30 @@ mod tests {
             res.path.unwrap(),
             crate::paths::normalize_os_path(&std::fs::canonicalize(&sibling_bin).unwrap())
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_file_sha256_cached_matches_uncached_and_invalidates_on_change() {
+        let (root, _, _) = make_temp_env("sha256-cached");
+        let file = root.join("sample.bin");
+        std::fs::write(&file, b"payload-v1").unwrap();
+
+        let first = compute_file_sha256_cached(&file).unwrap();
+        assert_eq!(first, compute_file_sha256(&file).unwrap());
+        let second = compute_file_sha256_cached(&file).unwrap();
+        assert_eq!(second, first);
+
+        // Changing file length must immediately invalidate the cached digest.
+        std::fs::write(&file, b"payload-v2-longer").unwrap();
+        let updated = compute_file_sha256_cached(&file).unwrap();
+        assert_ne!(updated, first);
+        assert_eq!(updated, compute_file_sha256(&file).unwrap());
+
+        // Removing the file must fail closed instead of returning a stale cached hash.
+        std::fs::remove_file(&file).unwrap();
+        assert!(compute_file_sha256_cached(&file).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

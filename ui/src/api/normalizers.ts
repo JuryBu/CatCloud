@@ -3,7 +3,7 @@
  * and browser preview fallback.
  */
 
-import { DEFAULT_GLOBAL_TARGET_PROCESSES } from "../utils/platform";
+import { DEFAULT_GLOBAL_TARGET_PROCESSES } from "../utils/platform.ts";
 import type {
   AcceleratedProcessStat,
   AppConfig,
@@ -11,6 +11,7 @@ import type {
   GlobalPreAccelStatus,
   LiveCaptureEventItem,
   LiveCaptureStatusDto,
+  MultiGroupMode,
   PreAccelInstallState,
   PreAccelVerifyState,
   TrafficSample,
@@ -123,6 +124,20 @@ const VALID_PREACCEL_VERIFY_STATES = new Set<PreAccelVerifyState>([
   "degraded",
   "failed",
 ]);
+
+const VALID_MULTI_GROUP_MODES = new Set<MultiGroupMode>([
+  "sticky_best",
+  "manual",
+  "conditional_pool",
+  "load_balance_consistent_hash",
+  "load_balance_round_robin",
+]);
+
+export function normalizeMultiGroupMode(raw: unknown): MultiGroupMode {
+  if (typeof raw !== "string") return "sticky_best";
+  const normalized = raw.trim().toLowerCase() as MultiGroupMode;
+  return VALID_MULTI_GROUP_MODES.has(normalized) ? normalized : "sticky_best";
+}
 
 const DETECTED_BY_PRIORITY: Record<string, number> = {
   system_proxy_host: 5,

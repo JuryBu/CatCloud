@@ -6,6 +6,7 @@ import {
   Coins,
   Link2,
   Loader2,
+  Lock,
   Pencil,
   Play,
   Settings2,
@@ -45,6 +46,7 @@ import {
   detectFormulaPreset,
   evaluateFormulaSafely,
 } from "../utils/formulaEvaluator";
+import { buildFrontGroupReferenceIndex, isPureChainRelayGroup } from "../utils/groupRole";
 import {
   MISSING_LATENCY_PENALTY_MS,
   hasValidDownMbps,
@@ -55,6 +57,7 @@ import { INVALID_MATCH_RULE_MSG, parseUserMatchRules } from "../utils/mihomoRule
 import {
   type ContinentId,
   buildContinentRegionStats,
+  formatNodeDisplayName,
   getRegionLabel,
   nodeMatchesContinentAndRegion,
   resolveNodeRegionCode,
@@ -64,11 +67,16 @@ import { isBoolPref, oneOfPref, usePersistedState } from "../utils/uiPrefs";
 import {
   GroupConfigDrawer,
   type TriggerMeta,
+  applyPrimaryTriggerExpr,
+  applyPrimaryTriggerMeta,
   formatDynamicFilter,
+  getGroupModeMeta,
   getPrimaryTriggerExpr,
   getPrimaryTriggerMeta,
+  isDynamicGroupMemberPool,
   normalizeGroupForBackend,
   parseUploadTriggerInfo,
+  toggleUploadTriggerExpr,
 } from "./multi-group/GroupConfigDrawer";
 import {
   GroupFilterBar,
@@ -81,7 +89,6 @@ import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import {
   buildUnavailableSubMap,
   describeLegacyDialerStatus,
-  getEffectiveChainDialerTarget,
   isChainDialerBroken,
   resolveEffectiveNodeSubAvailability,
   resolveLegacyDialerTarget,
@@ -265,6 +272,8 @@ export function MultiGroupPage() {
   const [confirmClearMembers, setConfirmClearMembers] = useState(false);
   const [confirmReplaceWithFiltered, setConfirmReplaceWithFiltered] = useState(false);
   const replaceConfirmTimerRef = useRef<number | null>(null);
+  const [confirmPromoteIndepGroupId, setConfirmPromoteIndepGroupId] = useState<string | null>(null);
+  const promoteIndepTimerRef = useRef<number | null>(null);
   const [switchingNext, setSwitchingNext] = useState(false);
   const [selectingNodeId, setSelectingNodeId] = useState<string | null>(null);
   const [togglingPreAccelNodeId, setTogglingPreAccelNodeId] = useState<string | null>(null);
@@ -369,6 +378,11 @@ export function MultiGroupPage() {
 
   const dirtyGroupIdsRef = useRef(dirtyGroupIds);
   dirtyGroupIdsRef.current = dirtyGroupIds;
+  const draftGenByIdRef = useRef<Record<string, number>>({});
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const triggerMetasRef = useRef(triggerMetas);
+  triggerMetasRef.current = triggerMetas;
   const latestMembersRef = useRef<Record<string, string[]>>({});
   const clearConfirmTimerRef = useRef<number | null>(null);
   const section5Ref = useRef<HTMLDivElement | null>(null);
@@ -407,6 +421,9 @@ export function MultiGroupPage() {
       if (clearConfirmTimerRef.current !== null) window.clearTimeout(clearConfirmTimerRef.current);
       if (replaceConfirmTimerRef.current !== null) {
         window.clearTimeout(replaceConfirmTimerRef.current);
+      }
+      if (promoteIndepTimerRef.current !== null) {
+        window.clearTimeout(promoteIndepTimerRef.current);
       }
     };
   }, []);
@@ -619,22 +636,13 @@ export function MultiGroupPage() {
     return map;
   }, [groups]);
 
-  const dependentLandingsByGroupId = useMemo(() => {
-    const map = new Map<string, ProxyNode[]>();
-    for (const n of nodes) {
-      if (!n.enabled) continue;
-      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
-      if (target?.kind !== "group") continue;
-      const gid = target.group_id;
-      const list = map.get(gid);
-      if (list) {
-        list.push(n);
-      } else {
-        map.set(gid, [n]);
-      }
-    }
-    return map;
-  }, [nodes, nodeById, groupById]);
+  const frontRefIndex = useMemo(
+    () => buildFrontGroupReferenceIndex(nodes, groups),
+    [nodes, groups]
+  );
+
+  const configuredLandingsByGroupId = frontRefIndex.configuredLandingsByGroupId;
+  const enabledLandingsByGroupId = frontRefIndex.enabledLandingsByGroupId;
 
   const subNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -722,7 +730,10 @@ export function MultiGroupPage() {
       .map((id) => id.trim())
       .filter((id) => id.length > 0);
 
-    const rawFilter = selectedGroup.dynamic_filter;
+    // Manual mode strictly intersects configured `member_node_ids` with enabled nodes
+    // and never applies a legacy/stale `dynamic_filter`.
+    const isManual = selectedGroup.mode === "manual";
+    const rawFilter = isManual ? null : selectedGroup.dynamic_filter;
     const filter: DynamicFilterSpec | null =
       rawFilter && typeof rawFilter === "object" ? (rawFilter as DynamicFilterSpec) : null;
 
@@ -779,7 +790,7 @@ export function MultiGroupPage() {
       for (const id of trimmedManualIds) {
         if (seen.has(id)) continue;
         const node = nodeById.get(id);
-        if (node && node.enabled && matchesDynamicFilter(node)) {
+        if (node && node.enabled && (isManual || matchesDynamicFilter(node))) {
           seen.add(id);
           ids.push(id);
         }
@@ -787,7 +798,7 @@ export function MultiGroupPage() {
       return ids;
     }
 
-    if (selectedGroup.dynamic_filter || selectedGroup.mode === "conditional_pool") {
+    if (isDynamicGroupMemberPool(selectedGroup)) {
       return enabledNodes.filter(matchesDynamicFilter).map((n) => n.id);
     }
     return [] as string[];
@@ -1074,7 +1085,9 @@ export function MultiGroupPage() {
   }, [filteredNodes, memberIdSet]);
 
   const measuredMemberNotice = useMemo(() => {
-    if (!selectedGroup || selectedGroup.hard_gates.length === 0) return null;
+    if (!selectedGroup || selectedGroup.mode === "manual" || selectedGroup.hard_gates.length === 0) {
+      return null;
+    }
     let testedMemberCount = 0;
     let failedTestedCount = 0;
     for (const id of selectedGroup.member_node_ids) {
@@ -1104,16 +1117,36 @@ export function MultiGroupPage() {
 
   const activeRuleCount = useMemo(() => {
     if (!selectedGroup) return 0;
+    if (selectedGroup.mode === "manual") {
+      return selectedGroup.match_rules.length > 0 ? 1 : 0;
+    }
     let count = selectedGroup.hard_gates.length;
     if (currentTriggerExpr.trim()) count += 1;
     if (selectedGroup.match_rules.length > 0) count += 1;
     return count;
   }, [selectedGroup, currentTriggerExpr]);
 
-  const otherGroups = useMemo(
-    () => groups.filter((g) => g.id !== selectedGroup?.id),
-    [groups, selectedGroup]
-  );
+  const referencedFrontGroupIds = frontRefIndex.configuredIds;
+
+  const pureChainRelayGroupIds = useMemo(() => {
+    const activeId = isGroupMode ? runtimeActiveGroupId : null;
+    const set = new Set<string>();
+    for (const g of groups) {
+      if (isPureChainRelayGroup(g, groups, nodes, activeId, referencedFrontGroupIds)) {
+        set.add(g.id);
+      }
+    }
+    return set;
+  }, [groups, nodes, isGroupMode, runtimeActiveGroupId, referencedFrontGroupIds]);
+
+  const otherGroups = useMemo(() => {
+    const currentFallbackId = selectedGroup?.fallback_pool_id ?? null;
+    return groups.filter((g) => {
+      if (g.id === selectedGroup?.id) return false;
+      if (!pureChainRelayGroupIds.has(g.id)) return true;
+      return Boolean(currentFallbackId && g.id === currentFallbackId);
+    });
+  }, [groups, selectedGroup?.id, selectedGroup?.fallback_pool_id, pureChainRelayGroupIds]);
 
   const formulaSyntaxCheck = useMemo(() => {
     if (!selectedGroup) return { ok: true, error: null as string | null, source: "local" as const };
@@ -1159,39 +1192,48 @@ export function MultiGroupPage() {
 
   const updateSelectedGroup = (updater: (group: MultiGroup) => MultiGroup) => {
     if (!selectedGroup) return;
-    setGroups((prev) => prev.map((g) => (g.id === selectedGroup.id ? updater(g) : g)));
-    setDirtyGroupIds((prev) => ({ ...prev, [selectedGroup.id]: true }));
+    const targetId = selectedGroup.id;
+    draftGenByIdRef.current[targetId] = (draftGenByIdRef.current[targetId] ?? 0) + 1;
+    dirtyGroupIdsRef.current = { ...dirtyGroupIdsRef.current, [targetId]: true };
+    setGroups((prev) => prev.map((g) => (g.id === targetId ? updater(g) : g)));
+    setDirtyGroupIds((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
   };
 
   const updateTriggerMeta = (patch: Partial<TriggerMeta>) => {
     if (!selectedGroup) return;
-    const nextMeta = { ...currentTriggerMeta, ...patch };
+    const targetId = selectedGroup.id;
+    const baseMeta = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(selectedGroup);
+    const nextMeta: TriggerMeta = {
+      consecutiveFailures: Math.max(
+        1,
+        Math.round(
+          patch.consecutiveFailures !== undefined && Number.isFinite(patch.consecutiveFailures)
+            ? patch.consecutiveFailures
+            : baseMeta.consecutiveFailures
+        )
+      ),
+      bypassCooldownOnDisconnect:
+        patch.bypassCooldownOnDisconnect !== undefined
+          ? Boolean(patch.bypassCooldownOnDisconnect)
+          : baseMeta.bypassCooldownOnDisconnect,
+    };
+    triggerMetasRef.current = {
+      ...triggerMetasRef.current,
+      [targetId]: nextMeta,
+    };
     setTriggerMetas((prev) => ({
       ...prev,
-      [selectedGroup.id]: nextMeta,
+      [targetId]: nextMeta,
     }));
-    updateSelectedGroup((g) => {
-      const expr = getPrimaryTriggerExpr(g).trim();
-      if (!expr) return g;
-      const rest = Array.isArray(g.trigger_rules) ? g.trigger_rules.slice(1) : [];
-      return {
-        ...g,
-        trigger_rules: [
-          {
-            expr,
-            consecutive_failures: nextMeta.consecutiveFailures,
-            bypass_cooldown_on_disconnect: nextMeta.bypassCooldownOnDisconnect,
-          },
-          ...rest,
-        ],
-      };
-    });
+    updateSelectedGroup((g) => applyPrimaryTriggerMeta(g, nextMeta));
   };
 
   const selectedGroupRef = useRef(selectedGroup);
   selectedGroupRef.current = selectedGroup;
   const storeGroupsRef = useRef(storeGroups);
   storeGroupsRef.current = storeGroups;
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
   const runtimeRouteModeRef = useRef(runtimeRouteMode);
   runtimeRouteModeRef.current = runtimeRouteMode;
   const runtimeActiveGroupIdRef = useRef(runtimeActiveGroupId);
@@ -1202,8 +1244,8 @@ export function MultiGroupPage() {
   isProbeEngineBusyRef.current = isProbeEngineBusy;
   const selectingNodeIdRef = useRef(selectingNodeId);
   selectingNodeIdRef.current = selectingNodeId;
-  const dependentLandingsByGroupIdRef = useRef(dependentLandingsByGroupId);
-  dependentLandingsByGroupIdRef.current = dependentLandingsByGroupId;
+  const referencedFrontGroupIdsRef = useRef(referencedFrontGroupIds);
+  referencedFrontGroupIdsRef.current = referencedFrontGroupIds;
 
   const persistGroupMembers = useCallback(
     async (
@@ -1301,28 +1343,24 @@ export function MultiGroupPage() {
         }
         const closeOld = grp.switch_mode === "force_close_old";
         const persistedGroup = storeGroupsRef.current.find((g) => g.id === grp.id);
-        const isSecondaryIndependent =
-          Boolean(persistedGroup?.independent_routing) &&
+        const isPrimaryActiveGroup =
           runtimeRouteModeRef.current === "group" &&
           Boolean(runtimeActiveGroupIdRef.current) &&
-          grp.id !== runtimeActiveGroupIdRef.current;
-        const hasDependentLandings =
-          (dependentLandingsByGroupIdRef.current.get(grp.id)?.length ?? 0) > 0;
-        const isSystemActiveThisGroup =
-          runtimeRouteModeRef.current === "group" &&
-          runtimeActiveGroupIdRef.current === grp.id;
-        const isFallbackPoolTarget = storeGroupsRef.current.some(
-          (other) => other.fallback_pool_id === grp.id
+          grp.id === runtimeActiveGroupIdRef.current;
+        const isSecondaryIndependent =
+          Boolean(persistedGroup?.independent_routing) && !isPrimaryActiveGroup;
+        const isChainOnlyRelayGroup = Boolean(
+          persistedGroup &&
+            isPureChainRelayGroup(
+              persistedGroup,
+              storeGroupsRef.current,
+              nodesRef.current,
+              runtimeRouteModeRef.current === "group"
+                ? runtimeActiveGroupIdRef.current
+                : null,
+              referencedFrontGroupIdsRef.current
+            )
         );
-        const hasBusinessMatchRules = Boolean(
-          persistedGroup?.match_rules.some((r) => r.trim().length > 0)
-        );
-        const isChainOnlyRelayGroup =
-          hasDependentLandings &&
-          !isSystemActiveThisGroup &&
-          !persistedGroup?.independent_routing &&
-          !isFallbackPoolTarget &&
-          !hasBusinessMatchRules;
         const switched = await appActions.selectGroupNode(
           grp.id,
           node.id,
@@ -1425,18 +1463,84 @@ export function MultiGroupPage() {
     );
   };
 
+  const isRuntimeActiveGroup =
+    isGroupMode && Boolean(selectedGroup) && runtimeActiveGroupId === selectedGroup?.id;
+
+  const selectedGroupConfiguredLandings = selectedGroup
+    ? (configuredLandingsByGroupId.get(selectedGroup.id) ?? [])
+    : [];
+  const selectedGroupEnabledLandings = selectedGroup
+    ? (enabledLandingsByGroupId.get(selectedGroup.id) ?? [])
+    : [];
+  const selectedPersistedGroup = selectedGroup
+    ? (storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup)
+    : null;
+  const isSelectedGroupChainOnly = Boolean(
+    selectedGroup &&
+      selectedPersistedGroup &&
+      isPureChainRelayGroup(
+        selectedPersistedGroup,
+        storeGroups,
+        nodes,
+        isGroupMode ? runtimeActiveGroupId : null,
+        referencedFrontGroupIds
+      )
+  );
+  const isSelectedGroupSecondaryIndependent = Boolean(
+    selectedGroup &&
+      selectedPersistedGroup?.independent_routing &&
+      !isRuntimeActiveGroup
+  );
+
+  const hasOwnActiveMember = Boolean(
+    selectedGroup &&
+      selectedGroup.active_node_id &&
+      selectedGroup.member_node_ids.includes(selectedGroup.active_node_id)
+  );
   const hasProtectedActiveMember = Boolean(
     selectedGroup &&
-      ((selectedGroup.active_node_id &&
-        selectedGroup.member_node_ids.includes(selectedGroup.active_node_id)) ||
-        (runtimeActiveNodeId && selectedGroup.member_node_ids.includes(runtimeActiveNodeId)))
+      (isRuntimeActiveGroup
+        ? hasOwnActiveMember ||
+          (Boolean(runtimeActiveNodeId) &&
+            selectedGroup.member_node_ids.includes(runtimeActiveNodeId))
+        : (isSelectedGroupSecondaryIndependent || isSelectedGroupChainOnly) &&
+          hasOwnActiveMember)
   );
+
+  const filterBarDict = useMemo(() => {
+    if (isRuntimeActiveGroup || !hasProtectedActiveMember) {
+      return dict;
+    }
+    const customConfirm = isSelectedGroupSecondaryIndependent
+      ? "当前独立分流组包含正在使用的出口节点，清空后将影响本组独立分流（不会改动首页主路由），确定清空吗？"
+      : isSelectedGroupChainOnly
+        ? "当前链式前置池包含正在使用的前置节点，清空后将影响依赖它的链式落地节点（不会改动首页主路由），确定清空吗？"
+        : dict.groups.clearActiveProtectedConfirm;
+    return {
+      ...dict,
+      groups: {
+        ...dict.groups,
+        clearActiveProtectedConfirm: customConfirm,
+      },
+    };
+  }, [
+    dict,
+    hasProtectedActiveMember,
+    isRuntimeActiveGroup,
+    isSelectedGroupChainOnly,
+    isSelectedGroupSecondaryIndependent,
+  ]);
 
   useEffect(() => {
     setConfirmClearMembers(false);
+    setConfirmPromoteIndepGroupId(null);
     if (clearConfirmTimerRef.current !== null) {
       window.clearTimeout(clearConfirmTimerRef.current);
       clearConfirmTimerRef.current = null;
+    }
+    if (promoteIndepTimerRef.current !== null) {
+      window.clearTimeout(promoteIndepTimerRef.current);
+      promoteIndepTimerRef.current = null;
     }
   }, [selectedGroupId]);
 
@@ -1482,37 +1586,85 @@ export function MultiGroupPage() {
       appActions.showToast("当前组里还没有节点，请先点卡片右上角「+ 加组」加入本组", "warn");
       return;
     }
+    const targetGroupId = selectedGroup.id;
+    const targetGroupName = selectedGroup.name;
+    const targetGroupIndependent = Boolean(selectedGroup.independent_routing);
+    const startRuntime = appStore.getState().runtime;
+    const startRouteMode = startRuntime.route_mode;
+    const startActiveGroupId = startRuntime.active_group_id;
     setSwitchingNext(true);
     try {
-      await flushPendingGroupMemberUpdates(selectedGroup.id);
-      const res = await catcloudApi.switchNextBestNode(selectedGroup.id);
-      const rt = await catcloudApi.getRuntimeInfo();
-      const persistedGroup = storeGroupsRef.current.find((g) => g.id === selectedGroup.id);
-      const isChainOnlySwitch =
-        (dependentLandingsByGroupIdRef.current.get(selectedGroup.id)?.length ?? 0) > 0 &&
-        !(
-          runtimeRouteModeRef.current === "group" &&
-          runtimeActiveGroupIdRef.current === selectedGroup.id
-        ) &&
-        !persistedGroup?.independent_routing;
-      appActions.syncRuntime(
-        isChainOnlySwitch
-          ? rt
-          : {
-              ...rt,
-              route_mode: "group",
-              active_group_id: rt.active_group_id || selectedGroup.id,
-              active_group_name: rt.active_group_name || selectedGroup.name,
-            }
+      await flushPendingGroupMemberUpdates(targetGroupId);
+      const res = await catcloudApi.switchNextBestNode(targetGroupId);
+      const liveState = appStore.getState();
+      const persistedGroup = liveState.groups.find((g) => g.id === targetGroupId);
+      const isPrimaryActiveTarget =
+        liveState.runtime.route_mode === "group" &&
+        liveState.runtime.active_group_id === targetGroupId;
+      const isChainOnlySwitch = Boolean(
+        persistedGroup &&
+          isPureChainRelayGroup(
+            persistedGroup,
+            liveState.groups,
+            nodesRef.current,
+            liveState.runtime.route_mode === "group"
+              ? liveState.runtime.active_group_id
+              : null,
+            referencedFrontGroupIdsRef.current
+          )
       );
-      setGroups((prev) => {
-        const next = prev.map((g) =>
-          g.id === selectedGroup.id ? { ...g, active_node_id: res.active_node_id } : g
+      const isSecondaryIndependentSwitch =
+        Boolean(persistedGroup?.independent_routing || targetGroupIndependent) &&
+        !isPrimaryActiveTarget;
+      const keepPrimaryUnchanged = isChainOnlySwitch || isSecondaryIndependentSwitch;
+
+      // Never overwrite the primary route with a whole-runtime readback when switching
+      // a secondary independent group or a chain-only front pool.
+      if (!keepPrimaryUnchanged) {
+        const rt = await catcloudApi.getRuntimeInfo();
+        const latestRt = appStore.getState().runtime;
+        const primaryChangedConcurrently =
+          latestRt.route_mode !== startRouteMode ||
+          (latestRt.active_group_id !== startActiveGroupId &&
+            latestRt.active_group_id !== targetGroupId);
+        if (!primaryChangedConcurrently) {
+          const nextSyncedRuntime = !isPrimaryActiveTarget
+            ? rt
+            : {
+                ...rt,
+                route_mode: "group" as const,
+                active_group_id: rt.active_group_id || targetGroupId,
+                active_group_name: rt.active_group_name || targetGroupName,
+                active_node_id: rt.active_node_id || res.active_node_id,
+                active_node_name: rt.active_node_name || res.active_node_name,
+              };
+          appActions.syncRuntime(
+            nextSyncedRuntime,
+            isPrimaryActiveTarget ? { forceInvalidateExitIp: true } : undefined
+          );
+        }
+      }
+      // Authoritative global patch: only update this group's active_node_id without leaking other groups' unsaved drafts.
+      appActions.patchGroupActiveNode(targetGroupId, res.active_node_id);
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === targetGroupId ? { ...g, active_node_id: res.active_node_id } : g
+        )
+      );
+      const formattedNextNodeName = formatNodeDisplayName(res.active_node_name);
+      if (isSecondaryIndependentSwitch) {
+        appActions.showToast(
+          `已将独立分流组「${formatGroupDisplayName(targetGroupName)}」切至下一个最快节点：${formattedNextNodeName}（主路由保持不变）`,
+          "ok"
         );
-        appActions.syncGroups(next);
-        return next;
-      });
-      appActions.showToast(`已切至下一个最快节点：${res.active_node_name}`, "ok");
+      } else if (isChainOnlySwitch) {
+        appActions.showToast(
+          `已将前置池「${formatGroupDisplayName(targetGroupName)}」切至下一个最快节点：${formattedNextNodeName}（主路由保持不变）`,
+          "ok"
+        );
+      } else {
+        appActions.showToast(`已切至下一个最快节点：${formattedNextNodeName}`, "ok");
+      }
     } catch (err) {
       appActions.showToast(`切换失败：${formatErrorMessage(err)}`, "warn");
     } finally {
@@ -1522,95 +1674,155 @@ export function MultiGroupPage() {
 
   const handleGroupCreated = (saved: MultiGroup) => {
     latestMembersRef.current[saved.id] = saved.member_node_ids;
-    setGroups((prev) => {
-      const next = [...prev, saved];
-      appActions.syncGroups(next);
-      return next;
-    });
+    appActions.upsertAuthoritativeGroup(saved);
+    setGroups((prev) => [...prev, saved]);
     setSelectedId(saved.id);
     setViewMode("all");
   };
 
   const handleGroupDeleted = (group: MultiGroup) => {
     cancelPendingGroupMemberUpdates(group.id);
-    const next = groups.filter((g) => g.id !== group.id);
     delete latestMembersRef.current[group.id];
-    setGroups(next);
-    appActions.syncGroups(next);
+    delete draftGenByIdRef.current[group.id];
+    appActions.deleteAuthoritativeGroup(group.id);
+    setDirtyGroupIds((prev) => {
+      if (!prev[group.id]) return prev;
+      const nextDirty = { ...prev };
+      delete nextDirty[group.id];
+      dirtyGroupIdsRef.current = nextDirty;
+      return nextDirty;
+    });
+    setTriggerMetas((prev) => {
+      if (!prev[group.id]) return prev;
+      const nextMetas = { ...prev };
+      delete nextMetas[group.id];
+      triggerMetasRef.current = nextMetas;
+      return nextMetas;
+    });
+    const nextLocal = groups.filter((g) => g.id !== group.id);
+    setGroups(nextLocal);
     if (selectedGroup?.id === group.id) {
-      setSelectedId(next[0]?.id ?? "");
+      setSelectedId(nextLocal[0]?.id ?? "");
     }
+    void appActions.refreshRuntime();
+    void appActions.refreshDanglingRulesAudit();
   };
 
   const handleCommitRename = async () => {
     if (!selectedGroup) return;
     const trimmed = nameDraft.trim();
     setEditingName(false);
-    if (
-      !trimmed ||
-      trimmed === selectedGroup.name ||
-      trimmed === formatGroupDisplayName(selectedGroup.name)
-    ) {
+    // Compare strictly against persisted raw key (`selectedGroup.name`), never formatted display label.
+    if (!trimmed || trimmed === selectedGroup.name) {
       return;
     }
 
-    const wasDirty = Boolean(dirtyGroupIds[selectedGroup.id]);
-    await flushPendingGroupMemberUpdates(selectedGroup.id);
-    const persistedBase =
-      appStore.getState().groups.find((g) => g.id === selectedGroup.id) ?? selectedGroup;
+    const targetId = selectedGroup.id;
+    await flushPendingGroupMemberUpdates(targetId);
+    // Always derive rename payload from authoritative global baseline so unsaved strategy drafts are never persisted.
+    const persistedBase = appStore.getState().groups.find((g) => g.id === targetId);
+    if (!persistedBase) return;
     const latestMembers =
-      latestMembersRef.current[selectedGroup.id] ?? persistedBase.member_node_ids;
-    const renamePayloadSource: MultiGroup = {
+      getPendingGroupMemberIds(targetId) ??
+      latestMembersRef.current[targetId] ??
+      persistedBase.member_node_ids;
+    const renamePayload: MultiGroup = {
       ...persistedBase,
       member_node_ids: latestMembers,
       name: trimmed,
     };
 
     try {
-      const payload = wasDirty
-        ? renamePayloadSource
-        : normalizeGroupForBackend(renamePayloadSource, currentTriggerMeta);
-      const saved = await catcloudApi.upsertMultiGroup(payload);
-      appActions.syncGroups(
-        appStore.getState().groups.map((g) => (g.id === saved.id ? saved : g))
-      );
-      setGroups((prev) =>
-        prev.map((g) => {
-          if (g.id !== saved.id) return g;
-          return wasDirty ? { ...g, name: saved.name } : saved;
-        })
-      );
-      if (!wasDirty) {
-        setDirtyGroupIds((prev) => ({ ...prev, [saved.id]: false }));
+      const saved = await catcloudApi.upsertMultiGroup(renamePayload);
+      const pendingMemberIds = getPendingGroupMemberIds(saved.id);
+      if (!pendingMemberIds) {
+        latestMembersRef.current[saved.id] = saved.member_node_ids;
       }
+      // Merge ONLY `name` into local state so any strategy edits made while rename was in flight stay intact.
+      setGroups((prev) =>
+        prev.map((g) => (g.id === saved.id ? { ...g, name: saved.name } : g))
+      );
+      appActions.upsertAuthoritativeGroup(saved);
       appActions.showToast(`已重命名为：${formatGroupDisplayName(saved.name)}`, "ok");
     } catch (err) {
       appActions.showToast(`重命名失败：${formatErrorMessage(err)}`, "warn");
     }
   };
 
+  const applySavedGroupReceipt = (
+    saved: MultiGroup,
+    submitGen: number
+  ): { clearedDirty: boolean } => {
+    const pendingMemberIds = getPendingGroupMemberIds(saved.id);
+    if (!pendingMemberIds) {
+      latestMembersRef.current[saved.id] = saved.member_node_ids;
+    }
+    const unchanged = (draftGenByIdRef.current[saved.id] ?? 0) === submitGen;
+    if (unchanged) {
+      dirtyGroupIdsRef.current = { ...dirtyGroupIdsRef.current, [saved.id]: false };
+      setDirtyGroupIds((prev) => ({ ...prev, [saved.id]: false }));
+      if (triggerMetasRef.current[saved.id]) {
+        const nextMetas = { ...triggerMetasRef.current };
+        delete nextMetas[saved.id];
+        triggerMetasRef.current = nextMetas;
+        setTriggerMetas(nextMetas);
+      }
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === saved.id
+            ? pendingMemberIds
+              ? { ...saved, member_node_ids: pendingMemberIds }
+              : saved
+            : g
+        )
+      );
+    } else {
+      // Newer local edits arrived while save RPC was in flight: preserve draft fields & dirty flag,
+      // updating only authoritative baseline metadata (`name`, `member_node_ids`, `active_node_id`).
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.id === saved.id
+            ? {
+                ...g,
+                name: saved.name,
+                member_node_ids:
+                  pendingMemberIds ?? latestMembersRef.current[saved.id] ?? saved.member_node_ids,
+                active_node_id: saved.active_node_id,
+              }
+            : g
+        )
+      );
+    }
+    appActions.upsertAuthoritativeGroup(saved);
+    return { clearedDirty: unchanged };
+  };
+
   const handleSaveSelectedGroup = async () => {
     if (!selectedGroup || savingGroup) return;
+    const targetId = selectedGroup.id;
     setSavingGroup(true);
     try {
-      await flushPendingGroupMemberUpdates(selectedGroup.id);
+      await flushPendingGroupMemberUpdates(targetId);
+      const draftToSave = groupsRef.current.find((g) => g.id === targetId) ?? selectedGroup;
+      const submitGen = draftGenByIdRef.current[targetId] ?? 0;
+      const metaToSave = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(draftToSave);
       const latestMemberIds =
-        appStore.getState().groups.find((g) => g.id === selectedGroup.id)?.member_node_ids ??
-        latestMembersRef.current[selectedGroup.id] ??
-        selectedGroup.member_node_ids;
+        getPendingGroupMemberIds(targetId) ??
+        appStore.getState().groups.find((g) => g.id === targetId)?.member_node_ids ??
+        latestMembersRef.current[targetId] ??
+        draftToSave.member_node_ids;
       const payload = normalizeGroupForBackend(
-        { ...selectedGroup, member_node_ids: latestMemberIds },
-        currentTriggerMeta
+        { ...draftToSave, member_node_ids: latestMemberIds },
+        metaToSave
       );
       const saved = await catcloudApi.upsertMultiGroup(payload);
-      latestMembersRef.current[saved.id] = saved.member_node_ids;
-      setGroups((prev) => {
-        const next = prev.map((g) => (g.id === saved.id ? saved : g));
-        appActions.syncGroups(next);
-        return next;
-      });
-      setDirtyGroupIds((prev) => ({ ...prev, [saved.id]: false }));
-      appActions.showToast(`策略已保存并生效：${formatGroupDisplayName(saved.name)}`, "ok");
+      const { clearedDirty } = applySavedGroupReceipt(saved, submitGen);
+      appActions.showToast(
+        clearedDirty
+          ? `策略已保存并生效：${formatGroupDisplayName(saved.name)}`
+          : `上一版策略已保存：「${formatGroupDisplayName(saved.name)}」有新改动待再次应用`,
+        clearedDirty ? "ok" : "info"
+      );
     } catch (err) {
       appActions.showToast(`保存策略失败：${formatErrorMessage(err)}`, "warn");
     } finally {
@@ -1653,34 +1865,19 @@ export function MultiGroupPage() {
   };
 
   const setPrimaryTriggerExpr = (nextExpr: string) => {
+    if (!selectedGroup) return;
+    const targetId = selectedGroup.id;
     updateSelectedGroup((g) => {
-      const rest = Array.isArray(g.trigger_rules) ? g.trigger_rules.slice(1) : [];
-      const trimmed = nextExpr.trim();
-      return {
-        ...g,
-        trigger_expr: trimmed ? nextExpr : null,
-        trigger_rules: trimmed
-          ? [
-              {
-                expr: nextExpr,
-                consecutive_failures: currentTriggerMeta.consecutiveFailures,
-                bypass_cooldown_on_disconnect: currentTriggerMeta.bypassCooldownOnDisconnect,
-              },
-              ...rest,
-            ]
-          : rest,
-      };
+      const meta = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(g);
+      return applyPrimaryTriggerExpr(g, nextExpr, meta);
     });
   };
 
   const handleToggleUploadTrigger = () => {
     if (!selectedGroup) return;
-    if (uploadTriggerInfo.enabled) {
-      setPrimaryTriggerExpr("");
-    } else {
-      const val = Number.isFinite(uploadTriggerInfo.threshold) ? uploadTriggerInfo.threshold : 2.0;
-      setPrimaryTriggerExpr(`${uploadTriggerInfo.prefix} < ${val}`);
-    }
+    const toggled = toggleUploadTriggerExpr(currentTriggerExpr);
+    if (!toggled.changed) return;
+    setPrimaryTriggerExpr(toggled.nextExpr);
   };
 
   const handleUploadThresholdChange = (raw: string) => {
@@ -1743,18 +1940,25 @@ export function MultiGroupPage() {
 
   const handleEvaluateBackend = async () => {
     if (!selectedGroup || evaluating || anyEvaluating || savingGroup) return;
-    await flushPendingGroupMemberUpdates(selectedGroup.id);
-    if (isSelectedDirty) {
+    const targetId = selectedGroup.id;
+    await flushPendingGroupMemberUpdates(targetId);
+    if (dirtyGroupIdsRef.current[targetId]) {
       setSavingGroup(true);
       try {
-        const payload = normalizeGroupForBackend(selectedGroup, currentTriggerMeta);
+        const draftToSave = groupsRef.current.find((g) => g.id === targetId) ?? selectedGroup;
+        const submitGen = draftGenByIdRef.current[targetId] ?? 0;
+        const metaToSave = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(draftToSave);
+        const latestMemberIds =
+          getPendingGroupMemberIds(targetId) ??
+          appStore.getState().groups.find((g) => g.id === targetId)?.member_node_ids ??
+          latestMembersRef.current[targetId] ??
+          draftToSave.member_node_ids;
+        const payload = normalizeGroupForBackend(
+          { ...draftToSave, member_node_ids: latestMemberIds },
+          metaToSave
+        );
         const saved = await catcloudApi.upsertMultiGroup(payload);
-        setGroups((prev) => {
-          const next = prev.map((g) => (g.id === saved.id ? saved : g));
-          appActions.syncGroups(next);
-          return next;
-        });
-        setDirtyGroupIds((prev) => ({ ...prev, [saved.id]: false }));
+        applySavedGroupReceipt(saved, submitGen);
       } catch (err) {
         appActions.showToast(`保存策略失败：${formatErrorMessage(err)}`, "warn");
         return;
@@ -1762,7 +1966,7 @@ export function MultiGroupPage() {
         setSavingGroup(false);
       }
     }
-    await appActions.runEvaluateMultiGroup(selectedGroup.id);
+    await appActions.runEvaluateMultiGroup(targetId);
   };
 
   const handleToggleNodePreAccelOverride = useCallback(
@@ -1780,7 +1984,7 @@ export function MultiGroupPage() {
         await appActions.setNodesPreAccelOverride(
           [node.id],
           cycle.nextMode,
-          `${node.name}：${cycle.toastLabel}`
+          `${formatNodeDisplayName(node.name)}：${cycle.toastLabel}`
         );
       } finally {
         togglingPreAccelRef.current = null;
@@ -1793,29 +1997,6 @@ export function MultiGroupPage() {
   const activeNodeInSelectedGroup = selectedGroup?.active_node_id
     ? (nodeById.get(selectedGroup.active_node_id) ?? null)
     : null;
-
-  const isRuntimeActiveGroup =
-    isGroupMode && Boolean(selectedGroup) && runtimeActiveGroupId === selectedGroup?.id;
-
-  const selectedGroupDependentLandings = selectedGroup
-    ? (dependentLandingsByGroupId.get(selectedGroup.id) ?? [])
-    : [];
-  const selectedPersistedGroup = selectedGroup
-    ? (storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup)
-    : null;
-  const isSelectedGroupFallbackTarget = selectedGroup
-    ? storeGroups.some((other) => other.fallback_pool_id === selectedGroup.id)
-    : false;
-  const selectedGroupHasBusinessRules = Boolean(
-    selectedPersistedGroup?.match_rules.some((r) => r.trim().length > 0)
-  );
-  const isSelectedGroupChainOnly =
-    Boolean(selectedGroup) &&
-    selectedGroupDependentLandings.length > 0 &&
-    !isRuntimeActiveGroup &&
-    !selectedPersistedGroup?.independent_routing &&
-    !isSelectedGroupFallbackTarget &&
-    !selectedGroupHasBusinessRules;
 
   const customHardGates = useMemo(() => {
     if (!selectedGroup) return [];
@@ -1882,6 +2063,11 @@ export function MultiGroupPage() {
                         type="text"
                         autoFocus
                         value={nameDraft}
+                        title={
+                          nameDraft.trim()
+                            ? `预览：${formatGroupDisplayName(nameDraft.trim())}`
+                            : undefined
+                        }
                         onChange={(e) => setNameDraft(e.target.value)}
                         onBlur={() => void handleCommitRename()}
                         onKeyDown={(e) => {
@@ -1894,13 +2080,17 @@ export function MultiGroupPage() {
                     </form>
                   ) : (
                     <div className="inline-flex min-w-0 max-w-full items-center gap-2">
-                      <h1 className="truncate text-base font-semibold tracking-tight text-[var(--text)]">
+                      <h1
+                        title={selectedGroup.name}
+                        className="truncate text-base font-semibold tracking-tight text-[var(--text)]"
+                      >
                         {selectedGroupDisplayName}
                       </h1>
                       <button
                         type="button"
                         onClick={() => {
-                          setNameDraft(selectedGroupDisplayName);
+                          // Initialize rename input with raw persisted `selectedGroup.name` (never display-formatted label).
+                          setNameDraft(selectedGroup.name);
                           setEditingName(true);
                         }}
                         title="点击修改多选组名称"
@@ -1920,12 +2110,101 @@ export function MultiGroupPage() {
                   ) : isSelectedGroupChainOnly ? (
                     <span
                       data-testid="multigroup-header-chain-only-badge"
-                      title={`此组正被 ${selectedGroupDependentLandings.length} 个链式落地引用（${selectedGroupDependentLandings.map((n) => n.name).join("、")}），仅作链式前置接力，不可设为主路由；点击下方节点可原地切换前置`}
+                      title={
+                        selectedGroupEnabledLandings.length > 0
+                          ? `此组已配置为 ${selectedGroupConfiguredLandings.length} 个链式落地的前置接力（当前启用 ${selectedGroupEnabledLandings.length} 个：${selectedGroupConfiguredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}），仅作链式前置接力，不可设为主路由；点击下方节点可原地切换前置`
+                          : `此组已配置为 ${selectedGroupConfiguredLandings.length} 个停用落地的前置接力（${selectedGroupConfiguredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}），仅作链式前置接力，不可设为主路由`
+                      }
                       className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]"
                     >
                       <Link2 className="h-3 w-3 shrink-0" />
-                      <span>仅作链式前置 · {selectedGroupDependentLandings.length} 落地</span>
+                      <span>
+                        {selectedGroupEnabledLandings.length > 0
+                          ? `仅作链式前置 · ${selectedGroupEnabledLandings.length} 落地`
+                          : `仅作链式前置 · ${selectedGroupConfiguredLandings.length} 停用落地`}
+                      </span>
                     </span>
+                  ) : selectedGroup.independent_routing ? (
+                    <div className="inline-flex shrink-0 flex-wrap items-center gap-1.5">
+                      <span
+                        data-testid="multigroup-header-indep-role-badge"
+                        title={
+                          !isGroupMode
+                            ? selectedGroup.match_rules.length > 0
+                              ? dict.groups.indepSingleModeActiveBanner
+                              : "独立分流已开启（单节点模式下照常生效；自定义独立入口/专属监听端口可保持为空，也可在右侧第 5 节按需添加规则）"
+                            : selectedGroup.match_rules.length > 0
+                              ? "该组已开启独立分流，命中其规则的流量会自动走此组，无需设为全机主兜底组"
+                              : "该组已开启独立分流（当前无内置匹配规则；自定义独立入口/专属监听端口可保持为空，也可在右侧第 5 节按需添加规则）"
+                        }
+                        className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                          selectedGroup.match_rules.length > 0
+                            ? "border-[var(--amber)]/45 bg-[var(--amber-soft)] text-[var(--amber)]"
+                            : "border-dashed border-[var(--amber)]/45 bg-[var(--amber-soft)]/45 text-[var(--amber)]"
+                        }`}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--amber)]" />
+                        <span>
+                          {selectedGroup.match_rules.length > 0
+                            ? "独立分流中"
+                            : "独立 · 无内置规则"}
+                        </span>
+                      </span>
+                      {confirmPromoteIndepGroupId === selectedGroup.id ? (
+                        <span
+                          data-testid="multigroup-promote-indep-confirm"
+                          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--amber)]/55 bg-[var(--amber-soft)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--amber)]"
+                        >
+                          <span>确定将全机默认流量也切到此独立分流组？</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmPromoteIndepGroupId(null);
+                              if (promoteIndepTimerRef.current !== null) {
+                                window.clearTimeout(promoteIndepTimerRef.current);
+                                promoteIndepTimerRef.current = null;
+                              }
+                              void appActions.setActiveGroup(selectedGroup.id);
+                            }}
+                            className="rounded-full bg-[var(--amber)] px-2 py-0.2 text-[10px] font-semibold text-[var(--accent-ink)] hover:opacity-90"
+                          >
+                            确认设为兜底
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmPromoteIndepGroupId(null);
+                              if (promoteIndepTimerRef.current !== null) {
+                                window.clearTimeout(promoteIndepTimerRef.current);
+                                promoteIndepTimerRef.current = null;
+                              }
+                            }}
+                            className="rounded-full border border-[var(--line-strong)] bg-[var(--card)] px-1.5 py-0.2 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text)]"
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="multigroup-promote-indep-btn"
+                          title="该组已开启独立分流无需设为主组；若确需将全机默认兜底流量也走此组，可点击此弱入口二次确认"
+                          onClick={() => {
+                            setConfirmPromoteIndepGroupId(selectedGroup.id);
+                            if (promoteIndepTimerRef.current !== null) {
+                              window.clearTimeout(promoteIndepTimerRef.current);
+                            }
+                            promoteIndepTimerRef.current = window.setTimeout(() => {
+                              setConfirmPromoteIndepGroupId(null);
+                              promoteIndepTimerRef.current = null;
+                            }, 6000);
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--amber)]/55 hover:text-[var(--text-secondary)]"
+                        >
+                          <span>设为主兜底</span>
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <button
                       type="button"
@@ -1937,35 +2216,62 @@ export function MultiGroupPage() {
                     </button>
                   )}
 
-                  {selectedGroupDependentLandings.length > 0 && !isSelectedGroupChainOnly && (
+                  {selectedGroupConfiguredLandings.length > 0 && !isSelectedGroupChainOnly && (
                     <span
                       data-testid="multigroup-header-chain-relay-badge"
-                      title={`同时作为链式前置池，被以下 ${selectedGroupDependentLandings.length} 个落地节点引用：${selectedGroupDependentLandings.map((n) => n.name).join("、")}`}
+                      title={
+                        selectedGroupEnabledLandings.length > 0
+                          ? `同时作为链式前置池，已配置 ${selectedGroupConfiguredLandings.length} 个落地（当前启用 ${selectedGroupEnabledLandings.length} 个）：${selectedGroupConfiguredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}`
+                          : `同时作为链式前置池，已配置 ${selectedGroupConfiguredLandings.length} 个停用落地：${selectedGroupConfiguredLandings.map((n) => formatNodeDisplayName(n.name)).join("、")}`
+                      }
                       className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]"
                     >
                       <Link2 className="h-3 w-3 shrink-0" />
-                      <span>前置池 · {selectedGroupDependentLandings.length} 落地</span>
+                      <span>
+                        {selectedGroupEnabledLandings.length > 0
+                          ? `前置池 · ${selectedGroupEnabledLandings.length} 落地`
+                          : `前置池 · ${selectedGroupConfiguredLandings.length} 停用落地`}
+                      </span>
                     </span>
                   )}
 
-                  {detectFormulaPreset(selectedGroup.formula_expr) === "cheap_first" && (
+                  {selectedGroup.mode === "manual" && (
                     <button
                       type="button"
-                      data-testid="group-cheap-first-badge"
+                      data-testid="group-manual-mode-badge"
                       onClick={() => setDrawerOpen(true)}
-                      title="已开启按倍率省流优先：低倍率节点优先，故障借高倍率兜底，便宜恢复后后台无感切回"
-                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--green)]/50 bg-[var(--green-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--green)] transition-colors hover:border-[var(--green)]"
+                      title={dict.groups.manualModeNoticeDesc}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:border-[var(--accent)]"
                     >
-                      <Coins className="h-3 w-3 shrink-0" />
-                      <span>省流优先</span>
+                      <Lock className="h-3 w-3 shrink-0" />
+                      <span>{getGroupModeMeta("manual", dict).shortLabel}</span>
                     </button>
                   )}
+
+                  {selectedGroup.mode !== "manual" &&
+                    detectFormulaPreset(selectedGroup.formula_expr) === "cheap_first" && (
+                      <button
+                        type="button"
+                        data-testid="group-cheap-first-badge"
+                        onClick={() => setDrawerOpen(true)}
+                        title="已开启按倍率省流优先：低倍率节点优先，故障借高倍率兜底，便宜恢复后后台无感切回"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--green)]/50 bg-[var(--green-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--green)] transition-colors hover:border-[var(--green)]"
+                      >
+                        <Coins className="h-3 w-3 shrink-0" />
+                        <span>省流优先</span>
+                      </button>
+                    )}
 
                   {/* Persistent Independent Routing Status Capsule */}
                   <button
                     type="button"
+                    data-testid="multigroup-header-indep-capsule"
                     onClick={handleOpenIndepSection}
-                    title="点击展开右侧策略抽屉并定位到「5. 分流规则（独立分流）」"
+                    title={
+                      selectedGroup.independent_routing && !isGroupMode
+                        ? `${dict.groups.indepSingleModeActiveBanner}。点击展开右侧策略抽屉查看规则`
+                        : "点击展开右侧策略抽屉并定位到「5. 分流规则（独立分流）」"
+                    }
                     className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
                       selectedGroup.independent_routing
                         ? selectedGroup.match_rules.length > 0
@@ -1976,7 +2282,9 @@ export function MultiGroupPage() {
                   >
                     <span
                       className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        selectedGroup.independent_routing ? "bg-[var(--amber)]" : "bg-[var(--muted)]/55"
+                        selectedGroup.independent_routing
+                          ? "bg-[var(--amber)]"
+                          : "bg-[var(--muted)]/55"
                       }`}
                     />
                     <span>
@@ -2011,11 +2319,14 @@ export function MultiGroupPage() {
                       <span className="mx-1.5 opacity-50">·</span>
                       {isRuntimeActiveGroup ? "正在用：" : "组内选定："}
                       <span
+                        title={activeNodeInSelectedGroup?.name}
                         className={`font-medium ${
                           isRuntimeActiveGroup ? "text-[var(--green)]" : "text-[var(--text-secondary)]"
                         }`}
                       >
-                        {activeNodeInSelectedGroup ? activeNodeInSelectedGroup.name : "尚未选定"}
+                        {activeNodeInSelectedGroup
+                          ? formatNodeDisplayName(activeNodeInSelectedGroup.name)
+                          : "尚未选定"}
                       </span>
                     </>
                   ) : (
@@ -2205,6 +2516,16 @@ export function MultiGroupPage() {
               </div>
             </div>
 
+            {!isGroupMode && selectedGroup.independent_routing && (
+              <div
+                data-testid="multigroup-single-indep-active-banner"
+                className="mt-2.5 flex items-center gap-2 rounded-xl border border-[var(--amber)]/40 bg-[var(--amber-soft)]/55 px-3 py-1.5 text-[11px] font-medium text-[var(--amber)]"
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--amber)]" />
+                <span>{dict.groups.indepSingleModeActiveBanner}</span>
+              </div>
+            )}
+
             {measuredMemberNotice && (
               <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-3 py-1.5 text-[11px] text-[var(--amber)]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -2309,7 +2630,7 @@ export function MultiGroupPage() {
             filteredCount={filteredNodes.length}
             safeNodePage={safeNodePage}
             totalNodePages={totalNodePages}
-            dict={dict}
+            dict={filterBarDict}
           />
 
           {/* Responsive Node Card Grid Container */}
@@ -2352,6 +2673,7 @@ export function MultiGroupPage() {
                   let chainTargetLabel: string | null = null;
                   let chainTargetTooltip: string | null = null;
                   let chainBrokenBadgeText: string | null = null;
+                  const nodeDisplayName = formatNodeDisplayName(node.name);
                   if (node.chain_dialer) {
                     if (chainDialerBroken) {
                       chainTargetLabel = "未解析";
@@ -2359,8 +2681,9 @@ export function MultiGroupPage() {
                     } else if (node.chain_dialer.kind === "node") {
                       const frontNode = nodeById.get(node.chain_dialer.node_id);
                       if (frontNode) {
-                        chainTargetLabel = frontNode.name;
-                        chainTargetTooltip = `链式路径：前置节点「${frontNode.name}」→ 落地「${node.name}」`;
+                        const frontDisplay = formatNodeDisplayName(frontNode.name);
+                        chainTargetLabel = frontDisplay;
+                        chainTargetTooltip = `链式路径：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
                       }
                     } else {
                       const frontGroup = groupById.get(node.chain_dialer.group_id);
@@ -2370,7 +2693,7 @@ export function MultiGroupPage() {
                           ? nodeById.get(frontGroup.active_node_id)
                           : null;
                         chainTargetLabel = grpDisplayName;
-                        chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
+                        chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
                       }
                     }
                   } else {
@@ -2385,18 +2708,21 @@ export function MultiGroupPage() {
                         chainBrokenBadgeText = legacyInfo.cardBrokenBadge;
                       } else if (legacyRes.status === "resolved_node") {
                         const frontNode = nodeById.get(legacyRes.nodeId);
-                        chainTargetLabel = frontNode?.name ?? legacyRes.rawName;
-                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置节点「${chainTargetLabel}」→ 落地「${node.name}」`;
+                        const frontDisplay = formatNodeDisplayName(
+                          frontNode?.name ?? legacyRes.rawName
+                        );
+                        chainTargetLabel = frontDisplay;
+                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
                       } else if (legacyRes.status === "resolved_group") {
                         const frontGroup = groupById.get(legacyRes.groupId);
                         const grpDisplayName = frontGroup
                           ? formatGroupDisplayName(frontGroup.name)
-                          : legacyRes.rawName;
+                          : formatGroupDisplayName(legacyRes.rawName);
                         const activeFront = frontGroup?.active_node_id
                           ? nodeById.get(frontGroup.active_node_id)
                           : null;
                         chainTargetLabel = grpDisplayName;
-                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
+                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
                       }
                     }
                   }
@@ -2407,10 +2733,11 @@ export function MultiGroupPage() {
                       snap={probes[node.id]}
                       healthHint={runtimeNodeHealthHints?.[node.id]}
                       subName={subNameById.get(node.sub_id) ?? "订阅节点"}
-                      hardGates={selectedGroup.hard_gates}
+                      hardGates={selectedGroup.mode === "manual" ? [] : selectedGroup.hard_gates}
                       isActive={isActive}
                       isLiveActive={isActive && isRuntimeActiveGroup}
                       isChainOnlyGroup={isSelectedGroupChainOnly}
+                      isIndependentGroup={isSelectedGroupSecondaryIndependent}
                       preaccelEnabled={configPreaccelEnabled}
                       skip443Native={configSkip443Native}
                       hasEnabledRelay={hasEnabledPreaccelRelay}
@@ -2535,6 +2862,7 @@ export function MultiGroupPage() {
           selectedGroup={selectedGroup}
           selectedGroupDisplayName={selectedGroupDisplayName}
           otherGroups={otherGroups}
+          pureChainRelayGroupIds={pureChainRelayGroupIds}
           isWideDesktop={isWideDesktop}
           advancedOpen={advancedOpen}
           setAdvancedOpen={setAdvancedOpen}

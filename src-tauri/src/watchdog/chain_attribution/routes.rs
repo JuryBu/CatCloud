@@ -5,6 +5,7 @@ use catcloud_core::core_adapter::config_compiler::{
 };
 use catcloud_core::models::{
     AppConfig, MultiGroup, PreAccelRelay, ProxyMode, ProxyNode, RouteTargetMode,
+    SubscriptionUnavailableReason, collect_unavailable_subscription_ids,
 };
 use catcloud_core::preaccel::generator::build_compiled_relay_id_to_proxy_name;
 use catcloud_core::preaccel::{
@@ -18,6 +19,7 @@ use crate::watchdog::chain_probe::ProbePath;
 use super::controller::{ControllerSnapshot, ProxyView};
 
 const MAX_CANDIDATE_SCAN: usize = 12;
+const MAX_RAW_MEMBER_SCAN: usize = 64;
 const MAX_SHARED_LANDINGS: usize = 4;
 
 #[derive(Clone)]
@@ -65,13 +67,37 @@ impl Route {
     }
 }
 
+pub(super) enum OriginGroupSpec<'a> {
+    /// Caller did not specify a source group (e.g., manual node-only diagnosis); fall back to
+    /// matching primary first, then independent groups.
+    Unspecified,
+    /// Caller knows the exact originating business group ID; validate strictly against that group
+    /// in live selector and NEVER silently fall back to another group on mismatch/drift.
+    BusinessGroup(&'a str),
+    /// Pure-front relay pool initiated the check via a dependent business landing node; look up
+    /// references from the specified dependent business group (if provided) without conflating
+    /// origin identity.
+    PureFrontDependent {
+        dependent_business_group_id: Option<&'a str>,
+    },
+}
+
+pub(super) enum BusinessGroupLookup<'a> {
+    Confirmed(&'a str, &'a str, &'a ProxyView),
+    OriginUnconfirmed,
+    None,
+}
+
 pub(super) struct Routes {
     pub current: Route,
     pub fronts: Vec<Route>,
     pub references: Vec<Route>,
     pub business_group: Option<String>,
     pub business_group_name: Option<String>,
+    pub origin_route_unconfirmed: bool,
+    pub has_business_backup_candidates: bool,
     pub shared_landings: Option<Vec<ProxyNode>>,
+    pub unavailable_subs: HashMap<String, SubscriptionUnavailableReason>,
 }
 
 struct Resolver<'a> {
@@ -87,8 +113,13 @@ pub(super) fn build(
     topology: &CompiledRoutingTopology,
     live: &ControllerSnapshot,
     node_id: &str,
+    origin_spec: OriginGroupSpec<'_>,
 ) -> Result<Routes, &'static str> {
     let db = st.storage.try_lock().map_err(|_| "节点资料暂不可读")?;
+    let subs = db
+        .list_subscriptions()
+        .map_err(|_| "订阅资料暂不可读")?;
+    let unavailable_subs = collect_unavailable_subscription_ids(&subs, chrono::Utc::now());
     let mut relays = db
         .list_preaccel_relays(true)
         .map_err(|_| "国内云资料暂不可读")?;
@@ -122,42 +153,78 @@ pub(super) fn build(
         for id in resolver
             .members(group_id, group)
             .filter(|id| *id != front.id.as_str())
-            .take(MAX_CANDIDATE_SCAN)
+            .take(MAX_RAW_MEMBER_SCAN)
         {
             if let Ok(route) = resolver.route(&landing, Some(id)) {
+                if route
+                    .front
+                    .as_ref()
+                    .is_some_and(|f| unavailable_subs.contains_key(&f.sub_id))
+                {
+                    continue;
+                }
                 fronts.push(route);
-            }
-        }
-        shared_landings = resolver.protected_landings(group_id, node_id);
-    }
-    let groups = db.list_multi_groups().map_err(|_| "业务组资料暂不可读")?;
-    let business = resolver.business_group(cfg, &groups, node_id);
-    let mut references = Vec::new();
-    if let Some((group_id, _, proxy)) = &business {
-        for id in resolver
-            .members(group_id, proxy)
-            .filter(|id| *id != node_id)
-            .take(MAX_CANDIDATE_SCAN)
-        {
-            if let Some(node) = resolver.node(id) {
-                if distinct_endpoint(&landing, &node) {
-                    if let Ok(route) = resolver.route(&node, None) {
-                        references.push(route);
-                    }
+                if fronts.len() >= MAX_CANDIDATE_SCAN {
+                    break;
                 }
             }
         }
+        shared_landings = resolver.protected_landings(group_id, node_id, &unavailable_subs);
     }
-    let (business_group, business_group_name) = business.map_or((None, None), |(id, name, _)| {
-        (Some(id.to_owned()), Some(name.to_owned()))
-    });
+    let groups = db.list_multi_groups().map_err(|_| "业务组资料暂不可读")?;
+    let business_lookup = resolver.business_group(cfg, &groups, node_id, origin_spec);
+    let mut references = Vec::new();
+    let mut has_business_backup_candidates = false;
+    let (business_group, business_group_name, origin_route_unconfirmed) = match business_lookup {
+        BusinessGroupLookup::Confirmed(group_id, group_name, proxy) => {
+            has_business_backup_candidates = resolver
+                .members(group_id, proxy)
+                .any(|id| id != node_id && resolver.node(id).is_some());
+            for id in resolver
+                .members(group_id, proxy)
+                .filter(|id| *id != node_id)
+                .take(MAX_RAW_MEMBER_SCAN)
+            {
+                if let Some(node) = resolver.node(id) {
+                    if unavailable_subs.contains_key(&node.sub_id) {
+                        continue;
+                    }
+                    if distinct_endpoint(&landing, &node) {
+                        if let Ok(route) = resolver.route(&node, None) {
+                            if route
+                                .front
+                                .as_ref()
+                                .is_some_and(|f| unavailable_subs.contains_key(&f.sub_id))
+                            {
+                                continue;
+                            }
+                            references.push(route);
+                            if references.len() >= MAX_CANDIDATE_SCAN {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                Some(group_id.to_owned()),
+                Some(group_name.to_owned()),
+                false,
+            )
+        }
+        BusinessGroupLookup::OriginUnconfirmed => (None, None, true),
+        BusinessGroupLookup::None => (None, None, false),
+    };
     Ok(Routes {
         current,
         fronts,
         references,
         business_group,
         business_group_name,
+        origin_route_unconfirmed,
+        has_business_backup_candidates,
         shared_landings,
+        unavailable_subs,
     })
 }
 
@@ -349,45 +416,142 @@ impl Resolver<'_> {
         cfg: &'a AppConfig,
         groups: &'a [MultiGroup],
         landing_id: &str,
-    ) -> Option<(&'a str, &'a str, &'a ProxyView)> {
-        if cfg.route_mode == RouteTargetMode::Single || cfg.proxy_mode != ProxyMode::Rule {
-            return None;
-        }
-        let primary = cfg
-            .active_group_id
-            .as_deref()
-            .filter(|id| {
-                self.topology.group_names.contains_key(*id)
-                    && !self.topology.chain_only_group_ids.contains(*id)
-            })
-            .or_else(|| {
-                groups.iter().map(|group| group.id.as_str()).find(|id| {
-                    self.topology.group_names.contains_key(*id)
-                        && !self.topology.chain_only_group_ids.contains(*id)
-                })
-            });
-        let node_name = self.topology.node_names.get(landing_id)?;
-        let select_active = |id: &'a str| {
-            let group = self.select_group(id)?;
+        origin_spec: OriginGroupSpec<'_>,
+    ) -> BusinessGroupLookup<'a> {
+        let select_active = |id: &str| -> Option<(&'a str, &'a str, &'a ProxyView)> {
+            let node_name = self.topology.node_names.get(landing_id)?;
+            let (stored_id, group_name) = self.topology.group_names.get_key_value(id)?;
+            if self.topology.chain_only_group_ids.contains(stored_id.as_str()) {
+                return None;
+            }
+            let group = self.select_group(stored_id.as_str())?;
             if group.selected()? != node_name.as_str()
-                || !self.members(id, group).any(|id| id == landing_id)
+                || !self
+                    .members(stored_id.as_str(), group)
+                    .any(|member_id| member_id == landing_id)
             {
                 return None;
             }
-            Some((id, self.topology.group_names.get(id)?.as_str(), group))
+            Some((stored_id.as_str(), group_name.as_str(), group))
         };
-        primary.and_then(select_active).or_else(|| {
-            groups
-                .iter()
-                .filter(|group| {
-                    group.independent_routing
-                        && !self.topology.chain_only_group_ids.contains(&group.id)
-                })
-                .find_map(|group| select_active(group.id.as_str()))
-        })
+
+        if cfg.proxy_mode != ProxyMode::Rule {
+            return match origin_spec {
+                OriginGroupSpec::BusinessGroup(_) => BusinessGroupLookup::OriginUnconfirmed,
+                _ => BusinessGroupLookup::None,
+            };
+        }
+
+        let is_independent_business_group = |gid: &str| {
+            !self.topology.chain_only_group_ids.contains(gid)
+                && groups
+                    .iter()
+                    .any(|g| g.id == gid && g.independent_routing)
+        };
+
+        if cfg.route_mode == RouteTargetMode::Single {
+            return match origin_spec {
+                OriginGroupSpec::BusinessGroup(req_gid) => {
+                    let req_gid = req_gid.trim();
+                    if req_gid.is_empty() || !is_independent_business_group(req_gid) {
+                        return BusinessGroupLookup::OriginUnconfirmed;
+                    }
+                    match select_active(req_gid) {
+                        Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                        None => BusinessGroupLookup::OriginUnconfirmed,
+                    }
+                }
+                OriginGroupSpec::PureFrontDependent {
+                    dependent_business_group_id: Some(dep_gid),
+                } => {
+                    let dep_gid = dep_gid.trim();
+                    match (!dep_gid.is_empty() && is_independent_business_group(dep_gid))
+                        .then(|| select_active(dep_gid))
+                        .flatten()
+                    {
+                        Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                        None => BusinessGroupLookup::None,
+                    }
+                }
+                OriginGroupSpec::Unspecified
+                | OriginGroupSpec::PureFrontDependent {
+                    dependent_business_group_id: None,
+                } => {
+                    let found = groups
+                        .iter()
+                        .filter(|group| {
+                            group.independent_routing
+                                && !self.topology.chain_only_group_ids.contains(&group.id)
+                        })
+                        .find_map(|group| select_active(group.id.as_str()));
+                    match found {
+                        Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                        None => BusinessGroupLookup::None,
+                    }
+                }
+            };
+        }
+
+        match origin_spec {
+            OriginGroupSpec::BusinessGroup(req_gid) => {
+                let req_gid = req_gid.trim();
+                if req_gid.is_empty() {
+                    return BusinessGroupLookup::OriginUnconfirmed;
+                }
+                match select_active(req_gid) {
+                    Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                    None => BusinessGroupLookup::OriginUnconfirmed,
+                }
+            }
+            OriginGroupSpec::PureFrontDependent {
+                dependent_business_group_id: Some(dep_gid),
+            } => {
+                let dep_gid = dep_gid.trim();
+                match (!dep_gid.is_empty()).then(|| select_active(dep_gid)).flatten() {
+                    Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                    None => BusinessGroupLookup::None,
+                }
+            }
+            OriginGroupSpec::Unspecified
+            | OriginGroupSpec::PureFrontDependent {
+                dependent_business_group_id: None,
+            } => {
+                let primary = cfg
+                    .active_group_id
+                    .as_deref()
+                    .filter(|id| {
+                        self.topology.group_names.contains_key(*id)
+                            && !self.topology.chain_only_group_ids.contains(*id)
+                    })
+                    .or_else(|| {
+                        groups.iter().map(|group| group.id.as_str()).find(|id| {
+                            self.topology.group_names.contains_key(*id)
+                                && !self.topology.chain_only_group_ids.contains(*id)
+                        })
+                    });
+                let found = primary.and_then(select_active).or_else(|| {
+                    groups
+                        .iter()
+                        .filter(|group| {
+                            group.independent_routing
+                                && !self.topology.chain_only_group_ids.contains(&group.id)
+                        })
+                        .find_map(|group| select_active(group.id.as_str()))
+                });
+                match found {
+                    Some((id, name, view)) => BusinessGroupLookup::Confirmed(id, name, view),
+                    None => BusinessGroupLookup::None,
+                }
+            }
+        }
     }
 
-    fn protected_landings(&self, group_id: &str, landing_id: &str) -> Option<Vec<ProxyNode>> {
+    fn protected_landings(
+        &self,
+        group_id: &str,
+        landing_id: &str,
+        unavailable_subs: &HashMap<String, SubscriptionUnavailableReason>,
+    ) -> Option<Vec<ProxyNode>> {
         let mut dependents: Vec<&str> = self
             .topology
             .chain_group_dependents
@@ -437,6 +601,7 @@ impl Resolver<'_> {
                 return None;
             }
             self.node(id)
+                .filter(|node| !unavailable_subs.contains_key(&node.sub_id))
         }).collect()
     }
 }
@@ -446,4 +611,10 @@ pub(super) fn distinct_endpoint(left: &ProxyNode, right: &ProxyNode) -> bool {
         && !right.server.trim().is_empty()
         && (normalize_relay_host_key(&left.server) != normalize_relay_host_key(&right.server)
             || left.port != right.port)
+}
+
+pub(super) fn distinct_normalized_host(left: &ProxyNode, right: &ProxyNode) -> bool {
+    let lh = normalize_relay_host_key(&left.server);
+    let rh = normalize_relay_host_key(&right.server);
+    !lh.is_empty() && !rh.is_empty() && lh != rh
 }

@@ -131,6 +131,10 @@ pub(super) struct PreAccelGuardTickReport {
     /// `Comparison::ControlHealthy` + post-probe route/reference readback without needing any
     /// stale tunnel drain and without any subsequent ordinary-tick relay fault.
     pub forced_cloud_review_verified_healthy: bool,
+    /// Orthogonal repeat-review proof (`ControlHealthy` or post-readback `AllComparedFailed`) for
+    /// pure `repeat_only_origin` targets; unconditionally cleared if this tick mitigates/observes
+    /// a relay fault, enters smooth restore, or degrades to direct.
+    pub forced_repeat_review_proof: super::chain_runtime::RepeatReviewProof,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +285,9 @@ pub(crate) struct PreAccelGuardState {
     /// latency (`>= 2` adjacent completed ticks) breaks through while skipped/aborted ticks or
     /// recycled grace generations break continuity.
     pub grace_high_latency_streaks: HashMap<u64, (u64, u32)>,
+    /// Round-robin cursor rotating across eligible cross-entry independent witness exits during
+    /// single-cloud E2E blackhole corroboration.
+    pub relay_witness_cursor: usize,
 }
 
 impl PreAccelGuardState {
@@ -317,6 +324,7 @@ impl PreAccelGuardState {
         // `has_pending_preaccel_guard_clear_pin_after(0)` return `true` forever after any prior
         // consumed manual selection, permanently starving automatic failover/recovery!
         self.grace_high_latency_streaks.clear();
+        self.relay_witness_cursor = 0;
     }
 
     pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
@@ -625,6 +633,40 @@ impl PreAccelGuardState {
         require_verified_backup: bool,
         suppress_subcase_3c_blind_switch: bool,
         inhibited_return_relay_names: &HashSet<String>,
+    ) -> PreAccelGuardDecision {
+        self.evaluate_with_full_context_and_demotion_evidence(
+            snapshot,
+            fallback_order,
+            backup_priority_order,
+            fallback_is_lb,
+            lb_members,
+            fallback_lb_unexpanded,
+            fallback_inner_is_direct,
+            now,
+            verified_backup,
+            require_verified_backup,
+            suppress_subcase_3c_blind_switch,
+            inhibited_return_relay_names,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_full_context_and_demotion_evidence(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_order: &[String],
+        backup_priority_order: &[String],
+        fallback_is_lb: bool,
+        lb_members: &[String],
+        fallback_lb_unexpanded: bool,
+        fallback_inner_is_direct: bool,
+        now: Instant,
+        verified_backup: Option<&str>,
+        require_verified_backup: bool,
+        suppress_subcase_3c_blind_switch: bool,
+        inhibited_return_relay_names: &HashSet<String>,
+        recent_full_speed_pair: bool,
     ) -> PreAccelGuardDecision {
         if snapshot.samples.is_empty() {
             return PreAccelGuardDecision::Hold;
@@ -1261,6 +1303,14 @@ impl PreAccelGuardState {
             };
 
             if let Some((departed_name, departed_faulty)) = departed_trigger {
+                if !departed_faulty && recent_full_speed_pair {
+                    tracing::info!(
+                        departed = %departed_name,
+                        active = %active_name,
+                        "preaccel guard vetoed Subcase 3d-pre pin: both domestic relays passed same-batch bidirectional full-speed check within 45s and departed relay is healthy"
+                    );
+                    return PreAccelGuardDecision::Hold;
+                }
                 let to_name = active_name.to_string();
                 self.pinned_backup_by_guard = Some(to_name.clone());
                 self.degraded_to_direct_by_guard = false;
@@ -3382,6 +3432,177 @@ pub(crate) fn is_relay_definitively_broken_for_override(
     })
 }
 
+/// Detect common-mode local WAN uplink bufferbloat across an entire domestic 204 probe batch:
+/// returns `true` ONLY when:
+/// 1. Heavy uplink burst (`>= 512 KiB/s` within 30s tail) or active high-throughput traffic
+///    overlapped the domestic probe window;
+/// 2. ZERO domestic relays explicitly failed (`confirmed_failed.is_empty()`) or returned
+///    `Unknown` (`unknown_relays.is_empty()`), and ZERO relays were marked `e2e_blackhole`;
+/// 3. At least 2 enabled domestic relays were probed, ALL returned `Some(ms)` (none timed out),
+///    and EVERY single reachable domestic relay simultaneously exceeded
+///    `PREACCEL_GUARD_HIGH_LATENCY_MS` (`>= 120ms`).
+///
+/// Single-relay degradation, timeouts, or E2E blackholes NEVER satisfy this predicate and remain
+/// handled immediately by existing fault recovery.
+pub(crate) fn is_domestic_probe_batch_uplink_bufferbloat(
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    uplink_contaminated: bool,
+) -> bool {
+    if !uplink_contaminated
+        || !confirmed_failed.is_empty()
+        || !unknown_relays.is_empty()
+        || samples.len() < 2
+    {
+        return false;
+    }
+    samples.iter().all(|s| {
+        !s.e2e_blackhole
+            && !s.throughput_collapsed
+            && s.live_delay_ms
+                .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+    })
+}
+
+/// Strictly read-only diagnostic breakdown of historical global connections still residing on a
+/// concrete non-active domestic pre-acceleration relay (`ObserveOnly`: NEVER authorizes DELETE).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InactiveGlobalRelayObservation {
+    pub total_matched: usize,
+    pub active_bidirectional: usize,
+    pub active_upload_only: usize,
+    pub quiet_observed: usize,
+    pub unknown_or_newborn: usize,
+    pub unknown_start: usize,
+    pub counter_regressed: usize,
+    pub oldest_trusted_age_secs: Option<u64>,
+}
+
+/// Read-only classifier for global connections riding concrete non-active domestic relays between
+/// two complete `/connections` snapshots. Strictly excludes:
+/// - empty/duplicate IDs;
+/// - non-global chains (`!cross_cloud::global_drain_chain(&conn.chains)`);
+/// - any affinity chain (`PREACCEL_AFFINITY_GROUP_PREFIX`), `DIRECT`, `REJECT`, `PASS`, or
+///   degraded-DIRECT token;
+/// - active carrier(s) (active concrete relay and all active LB members);
+/// - chains matching zero or >1 concrete enabled domestic relays (fail-closed on ambiguity).
+///
+/// Explicitly checks counter monotonicity (recording regression instead of `saturating_sub`) and
+/// parses RFC3339 `start` safely (unparseable/future timestamps increment `unknown_start` without
+/// falling back to UNIX epoch). Never returns closable IDs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn classify_inactive_global_relay_connections(
+    before: &[ActiveConnection],
+    after: &[ActiveConnection],
+    known_concrete_relays: &HashSet<String>,
+    active_carriers: &HashSet<String>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> HashMap<String, InactiveGlobalRelayObservation> {
+    let mut before_by_id: HashMap<&str, &ActiveConnection> = HashMap::new();
+    let mut dup_before: HashSet<&str> = HashSet::new();
+    for conn in before {
+        let id = conn.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if before_by_id.insert(id, conn).is_some() {
+            dup_before.insert(id);
+        }
+    }
+    let mut seen_after: HashSet<&str> = HashSet::new();
+    let mut dup_after: HashSet<&str> = HashSet::new();
+    for conn in after {
+        let id = conn.id.trim();
+        if !id.is_empty() && !seen_after.insert(id) {
+            dup_after.insert(id);
+        }
+    }
+
+    let mut out: HashMap<String, InactiveGlobalRelayObservation> = HashMap::new();
+    for conn in after {
+        let id = conn.id.trim();
+        if id.is_empty() || dup_after.contains(id) {
+            continue;
+        }
+        if !cross_cloud::global_drain_chain(&conn.chains) {
+            continue;
+        }
+        if conn.chains.iter().any(|c| {
+            c.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX)
+                || c.eq_ignore_ascii_case("DIRECT")
+                || c.eq_ignore_ascii_case("REJECT")
+                || c.eq_ignore_ascii_case("PASS")
+                || c == PREACCEL_DEGRADED_DIRECT_TOKEN
+                || active_carriers.contains(c)
+        }) {
+            continue;
+        }
+        let mut matched_relays = conn
+            .chains
+            .iter()
+            .filter(|c| known_concrete_relays.contains(*c) && !active_carriers.contains(*c));
+        let Some(relay_name) = matched_relays.next() else {
+            continue;
+        };
+        if matched_relays.next().is_some() {
+            continue;
+        }
+        let obs = out.entry(relay_name.clone()).or_default();
+        obs.total_matched += 1;
+
+        match chrono::DateTime::parse_from_rfc3339(conn.start.trim()) {
+            Ok(parsed) => {
+                let start_utc = parsed.with_timezone(&chrono::Utc);
+                if start_utc > now_utc {
+                    obs.unknown_start += 1;
+                } else {
+                    let age_secs = now_utc
+                        .signed_duration_since(start_utc)
+                        .num_seconds()
+                        .max(0) as u64;
+                    obs.oldest_trusted_age_secs = Some(
+                        obs.oldest_trusted_age_secs
+                            .map_or(age_secs, |prev| prev.max(age_secs)),
+                    );
+                }
+            }
+            Err(_) => {
+                obs.unknown_start += 1;
+            }
+        }
+
+        if dup_before.contains(id) {
+            obs.unknown_or_newborn += 1;
+            continue;
+        }
+        let Some(prev) = before_by_id.get(id) else {
+            obs.unknown_or_newborn += 1;
+            continue;
+        };
+        if prev.start != conn.start || prev.chains != conn.chains {
+            obs.unknown_or_newborn += 1;
+            continue;
+        }
+        if conn.upload < prev.upload || conn.download < prev.download {
+            obs.counter_regressed += 1;
+            obs.unknown_or_newborn += 1;
+            continue;
+        }
+        let delta_up = conn.upload - prev.upload;
+        let delta_down = conn.download - prev.download;
+        if delta_down > 0 {
+            obs.active_bidirectional += 1;
+        } else if delta_up > 0 {
+            obs.active_upload_only += 1;
+        } else {
+            obs.quiet_observed += 1;
+        }
+    }
+    out
+}
+
 /// Filter `Hold`-path drain targets against active smooth-return / soft-failover grace windows
 /// using the unified [`is_relay_definitively_broken_for_override`] predicate. Any skipped relay is
 /// removed from `drained_degraded_relays` so future deterioration breaks through immediately.
@@ -4151,9 +4372,20 @@ pub(super) fn resolve_inhibited_return_relay_names(
         && !topology.bindings.is_empty()
         && let Some((nodes, groups)) = db_snap
     {
-        let entry_keys =
-            commands::resolve_active_preaccel_entry_host_keys(&live_cfg, &nodes, &groups, &topology);
-        let inhibited_dks = st.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now);
+        let partitioned_entries = commands::resolve_partitioned_preaccel_entry_host_keys(
+            &live_cfg, &nodes, &groups, &topology,
+        );
+        let partitioned_inhibits =
+            st.snapshot_partitioned_inhibited_relay_dial_keys(&partitioned_entries, now);
+        if !partitioned_inhibits.independent_only_per_exit.is_empty() {
+            tracing::debug!(
+                independent_only_count = partitioned_inhibits.independent_only_per_exit.len(),
+                primary_count = partitioned_inhibits.primary_per_exit.len(),
+                relay_wide_count = partitioned_inhibits.relay_wide.len(),
+                "isolated non-primary independent-group per-exit relay return inhibitions from primary route"
+            );
+        }
+        let inhibited_dks = partitioned_inhibits.effective_for_primary_return();
         relay_lookup
             .iter()
             .filter(|(_, r)| inhibited_dks.contains(&PreAccelGuardState::relay_dial_key(r)))
@@ -5337,6 +5569,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick_with_wave(
     let mut wave_review: Option<super::relay_wave_book::WaveReviewReceipt> = None;
     let mut wave_probe_started = false;
     let mut forced_cloud_review_verified_healthy = false;
+    let mut forced_repeat_review_proof = super::chain_runtime::RepeatReviewProof::None;
+    let tick_start_version = st.routing_snapshot().0;
     let outcome = maybe_run_preaccel_guard_tick_inner(
         app_h,
         st,
@@ -5357,6 +5591,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick_with_wave(
         &mut wave_review,
         &mut wave_probe_started,
         &mut forced_cloud_review_verified_healthy,
+        &mut forced_repeat_review_proof,
     )
     .await;
     if matches!(
@@ -5364,8 +5599,12 @@ pub(super) async fn maybe_run_preaccel_guard_tick_with_wave(
         PreAccelGuardTickOutcome::MitigatedFaultyRelay
             | PreAccelGuardTickOutcome::FaultyRelayObserved
             | PreAccelGuardTickOutcome::SmoothRestored
-    ) {
+    ) || guard_state.cross_cloud_retry_pending
+        || guard_state.degraded_to_direct_by_guard
+        || !st.is_routing_version(tick_start_version)
+    {
         forced_cloud_review_verified_healthy = false;
+        forced_repeat_review_proof = super::chain_runtime::RepeatReviewProof::None;
     }
     if let Some(ticket) = due_wave_ticket
         && wave_review.is_none()
@@ -5398,6 +5637,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick_with_wave(
         outcome,
         wave_review,
         forced_cloud_review_verified_healthy,
+        forced_repeat_review_proof,
     }
 }
 
@@ -5422,6 +5662,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
     wave_review_out: &mut Option<super::relay_wave_book::WaveReviewReceipt>,
     wave_probe_started_out: &mut bool,
     forced_verified_healthy_out: &mut bool,
+    forced_repeat_proof_out: &mut super::chain_runtime::RepeatReviewProof,
 ) -> PreAccelGuardTickOutcome {
     let has_health_recheck_request = health_recheck_epoch.is_some();
     guard_state.cross_cloud_retry_pending = false;
@@ -5644,6 +5885,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .await;
         let forced_outcome = forced_report.outcome;
         *forced_verified_healthy_out = forced_report.verified_healthy_for_request;
+        *forced_repeat_proof_out = forced_report.repeat_review_proof;
         // If forced cross-cloud review definitively concluded without switching or pending retry
         // while an ordinary check is due, fall through so domestic 204 / DegradeToDirect is never
         // starved during all-relay outages.
@@ -5894,6 +6136,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
         DEFAULT_DOMESTIC_204_PRIMARY
     };
 
+    let domestic_probe_start_ms = chrono::Utc::now().timestamp_millis();
     let relay_lookup = build_compiled_relay_lookup(&enabled_relays);
     let mut samples: Vec<RelayLiveSample> = Vec::with_capacity(relay_names.len());
     let mut confirmed_failed_domestic_relays: HashSet<String> = HashSet::new();
@@ -6531,65 +6774,68 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                 .find(|sample| sample.proxy_name == active_name)
                                 .and_then(|sample| sample.live_delay_ms)
                                 .map(|ms| ms as f64);
-                            // Persist conditionally under the 7-column dial identity FIRST; ONLY
-                            // publish in-memory blackhole flags / verified backup if DB confirms
-                            // the sampled identity still matches (0 rows = stale edit, Err = unknown).
+                            // Verify winning backup identity BEFORE mutating DB with `0.0/0.0` so
+                            // an edited/disabled/collapsed backup never leaves the active relay
+                            // poisoned as a persisted blackhole without an executable switch!
                             let (db_persisted, backup_identity_ok, confirmed_also_failed) =
                                 if let Ok(db) = st.storage.lock() {
-                                    let persisted = matches!(
-                                        db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
-                                            &active_relay.id,
-                                            &sampled_active_identity,
-                                            active_rtt,
-                                            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                                            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                                            Some(Some(ref_node_name.as_str())),
-                                        ),
-                                        Ok(true)
-                                    );
-                                    if !persisted {
+                                    let backup_ok = sampled_backup_identities
+                                        .get(&verified.name)
+                                        .is_some_and(|(bid, expected, sampled_was_collapsed)| {
+                                            db.get_preaccel_relay(bid).ok().flatten().is_some_and(
+                                                |cur| {
+                                                    cur.enabled
+                                                        && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                                                            == *expected
+                                                        && (*sampled_was_collapsed
+                                                            || !is_relay_throughput_collapsed(&cur))
+                                                },
+                                            )
+                                        });
+                                    if !backup_ok {
                                         (false, false, HashSet::new())
                                     } else {
-                                        // Publish row-version + streak reset atomically inside
-                                        // `storage.lock()` immediately after committing `0.0/0.0`.
-                                        st.reset_relay_low_down_streak(&active_relay.id);
-                                        st.bump_relay_health_row_version(
-                                            &active_relay.id,
-                                            true,
-                                            active_rtt.is_some(),
+                                        let persisted = matches!(
+                                            db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                                                &active_relay.id,
+                                                &sampled_active_identity,
+                                                active_rtt,
+                                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                                Some(Some(ref_node_name.as_str())),
+                                            ),
+                                            Ok(true)
                                         );
-                                        let backup_ok = sampled_backup_identities
-                                            .get(&verified.name)
-                                            .is_some_and(|(bid, expected, sampled_was_collapsed)| {
-                                                db.get_preaccel_relay(bid).ok().flatten().is_some_and(
-                                                    |cur| {
-                                                        cur.enabled
-                                                            && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
-                                                                == *expected
-                                                            && (*sampled_was_collapsed
-                                                                || !is_relay_throughput_collapsed(
-                                                                    &cur,
-                                                                ))
-                                                    },
-                                                )
-                                            });
-                                        let mut confirmed_failed: HashSet<String> = HashSet::new();
-                                        for failed_name in &verified.also_failed {
-                                            if let Some((fid, expected, _)) =
-                                                sampled_backup_identities.get(failed_name)
-                                            {
-                                                if db.get_preaccel_relay(fid).ok().flatten().is_some_and(
-                                                    |cur| {
-                                                        cur.enabled
-                                                            && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
-                                                                == *expected
-                                                    },
-                                                ) {
-                                                    confirmed_failed.insert(failed_name.clone());
+                                        if !persisted {
+                                            (false, false, HashSet::new())
+                                        } else {
+                                            // Publish row-version + streak reset atomically inside
+                                            // `storage.lock()` immediately after committing `0.0/0.0`.
+                                            st.reset_relay_low_down_streak(&active_relay.id);
+                                            st.bump_relay_health_row_version(
+                                                &active_relay.id,
+                                                true,
+                                                active_rtt.is_some(),
+                                            );
+                                            let mut confirmed_failed: HashSet<String> =
+                                                HashSet::new();
+                                            for failed_name in &verified.also_failed {
+                                                if let Some((fid, expected, _)) =
+                                                    sampled_backup_identities.get(failed_name)
+                                                {
+                                                    if db.get_preaccel_relay(fid).ok().flatten().is_some_and(
+                                                        |cur| {
+                                                            cur.enabled
+                                                                && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                                                                    == *expected
+                                                        },
+                                                    ) {
+                                                        confirmed_failed.insert(failed_name.clone());
+                                                    }
                                                 }
                                             }
+                                            (true, true, confirmed_failed)
                                         }
-                                        (true, backup_ok, confirmed_failed)
                                     }
                                 } else {
                                     (false, false, HashSet::new())
@@ -6863,7 +7109,55 @@ async fn maybe_run_preaccel_guard_tick_inner(
         eval_now,
         is_pinned_on_select,
     );
-    let mut decision = guard_state.evaluate_with_full_context_and_inner_direct(
+    let domestic_probe_uplink_bufferbloat = is_domestic_probe_batch_uplink_bufferbloat(
+        &snapshot.samples,
+        &confirmed_failed_domestic_relays,
+        &unknown_domestic_relays,
+        super::policy::is_watchdog_uplink_burst_or_tail_contaminated(st, domestic_probe_start_ms),
+    );
+    let recent_full_speed_pair = !fallback_is_lb
+        && snapshot.select_target == PREACCEL_FALLBACK_GROUP
+        && !st.has_local_network_suppression()
+        && !has_relay_dial_alerts
+        && snapshot
+            .effective_relay_name
+            .as_deref()
+            .and_then(|active_name| {
+                let prev_name = guard_state
+                    .last_observed_actual_relay
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !is_control_proxy_entry(p) && *p != active_name)?;
+                let active_idx =
+                    fallback_priority_index(&snapshot, &fallback_order, active_name)?;
+                let prev_idx = fallback_priority_index(&snapshot, &fallback_order, prev_name)?;
+                if prev_idx >= active_idx {
+                    return None;
+                }
+                let active_sample = snapshot.samples.iter().find(|s| s.proxy_name == active_name)?;
+                let prev_sample = snapshot.samples.iter().find(|s| s.proxy_name == prev_name)?;
+                let sample_clean_fast = |s: &RelayLiveSample| {
+                    !is_live_sample_faulty(s)
+                        && !s.low_down_debouncing
+                        && !inhibited_return_relay_names.contains(&s.proxy_name)
+                        && s.live_delay_ms
+                            .is_some_and(|ms| ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS)
+                };
+                if !sample_clean_fast(active_sample) || !sample_clean_fast(prev_sample) {
+                    return None;
+                }
+                let active_relay = *relay_lookup.get(active_name)?;
+                let prev_relay = *relay_lookup.get(prev_name)?;
+                Some(st.has_recent_same_batch_full_health_pair(
+                    prev_relay,
+                    active_relay,
+                    Duration::from_secs(45),
+                    6.0,
+                    eval_now,
+                ))
+            })
+            .unwrap_or(false);
+    let mut decision = guard_state.evaluate_with_full_context_and_demotion_evidence(
         &snapshot,
         &fallback_order,
         &backup_priority_order,
@@ -6876,7 +7170,27 @@ async fn maybe_run_preaccel_guard_tick_inner(
         true,
         suppress_subcase_3c_blind_switch,
         &inhibited_return_relay_names,
+        recent_full_speed_pair,
     );
+    // Common-mode uplink bufferbloat guard: if ALL reachable domestic relays simultaneously spiked
+    // `>= 120ms` during a heavy uplink burst or its 30s drain tail with zero confirmed relay
+    // failures/blackholes, NEVER penalize or switch on pure high-latency (Subcase 3b) and NEVER
+    // stamp a 20m->60m->180m `"*"` global return inhibition.
+    if domestic_probe_uplink_bufferbloat
+        && matches!(
+            &decision,
+            PreAccelGuardDecision::SwitchToBackup {
+                inhibit_global_return: true,
+                ..
+            }
+        )
+    {
+        tracing::debug!(
+            "preaccel guard suppressed pure high-latency switch: common-mode uplink bufferbloat detected across all domestic relays"
+        );
+        *guard_state = prev_state.clone();
+        decision = PreAccelGuardDecision::Hold;
+    }
     // Never degrade the entire domestic pool to DIRECT when the active relay's probe is merely
     // `Unknown` (unconfirmed local controller/transport error), when zero relays explicitly
     // confirmed failure while `Unknown` results exist, OR when the active concrete relay lacks any
@@ -7113,12 +7427,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 // when outer selector is pinned/single-relay, inactive configured LB members MUST
                 // NEVER shield a departed hard-faulted relay from hard override!
                 let active_lb_members: &[String] = if active_is_lb { &lb_members } else { &[] };
-                let soft_grace_high_lat_override = update_grace_high_latency_streaks(
-                    &mut guard_state.grace_high_latency_streaks,
-                    guard_state.guard_tick_seq,
-                    &snapshot.samples,
-                    &smooth_graces,
-                );
+                let soft_grace_high_lat_override = if domestic_probe_uplink_bufferbloat {
+                    HashSet::new()
+                } else {
+                    update_grace_high_latency_streaks(
+                        &mut guard_state.grace_high_latency_streaks,
+                        guard_state.guard_tick_seq,
+                        &snapshot.samples,
+                        &smooth_graces,
+                    )
+                };
                 // Only mask `prev -> curr` as an already-handled graceful departure when `prev` is
                 // NOT definitively broken; if `prev` has since deteriorated into hard outage /
                 // blackhole / collapse / sustained high latency, keep `prev` visible for override!
@@ -12497,6 +12815,7 @@ mod tests {
     #[tokio::test]
     async fn r9_drain_aba_transition_unchanged_sets_sticky_abort_without_settling() {
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -12544,23 +12863,43 @@ mod tests {
         let state = Arc::new(raw_state);
         let version = state.publish_test_routing_version();
         let st_srv = Arc::clone(&state);
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
 
         let srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                // Simulate concurrent `begin_routing_transition()` active during `list_connections`
-                // return, followed shortly by `RoutingUpdate::Unchanged` (same version restored!).
-                st_srv.set_test_routing_transitioning(true);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_conns.len(),
-                    body_conns
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                st_srv.set_test_routing_transitioning(false);
+            let (mut sock, _) = listener.accept().await.expect("accept /connections");
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+
+            // Drain full HTTP request headers until `\r\n\r\n` to prevent Windows loopback RST (10054).
+            let mut req_buf = Vec::with_capacity(512);
+            let mut tmp = [0u8; 256];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.len() >= 8192 {
+                            break;
+                        }
+                    }
+                }
             }
+
+            // Hold `transitioning = true` deterministically across pass-1 evaluation until notified.
+            st_srv.set_test_routing_transitioning(true);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_conns.len(),
+                body_conns
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write /connections");
+            let _ = sock.shutdown().await;
+
+            // Deterministically complete `RoutingUpdate::Unchanged` (`transitioning -> false`)
+            // only after pass-1 sticky abort has been observed, without any wall-clock sleep race.
+            let _ = release_rx.await;
+            st_srv.set_test_routing_transitioning(false);
         });
 
         let hard_dead: HashMap<String, Option<Instant>> = HashMap::new();
@@ -12571,17 +12910,34 @@ mod tests {
             &HashSet::new(),
             "r9-aba-test",
             false,
-            false,
+            true, // `always_second_pass = true`: proves sticky abort skips pass 2!
             &[],
             Some((version, &hard_dead)),
             None,
             None,
         )
         .await;
-        // Wait for simulated `RoutingUpdate::Unchanged` to finish restoring `is_routing_version`.
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        srv.abort();
-        assert!(state.is_routing_version(version));
+
+        // Prove pass 1 genuinely observed mid-flight `transitioning == true` (never degenerated into R10).
+        assert!(
+            !state.is_routing_version(version),
+            "pass 1 must observe in-flight transitioning == true before Unchanged completion"
+        );
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("mock server join timeout")
+            .expect("mock server task");
+
+        assert!(
+            state.is_routing_version(version),
+            "simulated RoutingUpdate::Unchanged must restore exact TopologyVersion"
+        );
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "sticky pass-1 version_aborted MUST prevent pass 2 even with always_second_pass = true"
+        );
         assert!(
             outcome.aborted_by_version_or_shutdown,
             "transient VersionInvalid during pass 1 MUST set sticky aborted_by_version_or_shutdown even under Unchanged ABA"
@@ -15262,5 +15618,418 @@ mod tests {
             Some(t0),
             t0 + Duration::from_secs(90),
         ));
+    }
+
+    #[test]
+    fn domestic_probe_batch_bufferbloat_requires_common_mode_all_relays_and_uplink_burst() {
+        let empty = HashSet::new();
+        let all_high = vec![
+            RelayLiveSample {
+                proxy_name: "SH-443".into(),
+                live_delay_ms: Some(540),
+                throughput_degraded: false,
+                throughput_collapsed: false,
+                low_down_debouncing: false,
+                e2e_blackhole: false,
+            },
+            RelayLiveSample {
+                proxy_name: "HZ-443".into(),
+                live_delay_ms: Some(610),
+                throughput_degraded: false,
+                throughput_collapsed: false,
+                low_down_debouncing: false,
+                e2e_blackhole: false,
+            },
+        ];
+        // Common-mode high RTT across ALL reachable domestic relays during uplink burst -> suppress.
+        assert!(is_domestic_probe_batch_uplink_bufferbloat(
+            &all_high, &empty, &empty, true
+        ));
+        // Without uplink contamination -> NEVER suppress.
+        assert!(!is_domestic_probe_batch_uplink_bufferbloat(
+            &all_high, &empty, &empty, false
+        ));
+        // Single-relay degradation while backup stays fast (35ms) -> differential fault, NEVER suppress.
+        let mut differential = all_high.clone();
+        differential[1].live_delay_ms = Some(35);
+        assert!(!is_domestic_probe_batch_uplink_bufferbloat(
+            &differential,
+            &empty,
+            &empty,
+            true
+        ));
+        // Confirmed failure or E2E blackhole -> NEVER suppress.
+        let failed: HashSet<String> = ["SH-443".to_string()].into_iter().collect();
+        assert!(!is_domestic_probe_batch_uplink_bufferbloat(
+            &all_high, &failed, &empty, true
+        ));
+        let mut blackhole = all_high.clone();
+        blackhole[0].e2e_blackhole = true;
+        assert!(!is_domestic_probe_batch_uplink_bufferbloat(
+            &blackhole, &empty, &empty, true
+        ));
+    }
+
+    #[test]
+    fn inactive_global_relay_observer_classifies_upload_only_bidirectional_quiet_and_protects_scope()
+    {
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-21T15:15:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mk = |id: &str, chains: Vec<&str>, start: &str, up: u64, down: u64| ActiveConnection {
+            id: id.into(),
+            chains: chains.into_iter().map(str::to_string).collect(),
+            start: start.into(),
+            upload: up,
+            download: down,
+            ..Default::default()
+        };
+        let global = PREACCEL_SELECT_GROUP;
+        let aff = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}host-a");
+
+        let before = vec![
+            // Active upload-only telemetry stream (191 MiB up, 0 down delta) -> MUST classify ActiveUploadOnly.
+            mk("c-up", vec!["HZ-Old", global], "2026-12-21T22:26:00+08:00", 191_000_000, 230_000),
+            // Active bidirectional stream -> ActiveBidirectional.
+            mk("c-bi", vec!["HZ-Old", global], "2026-12-21T14:27:00Z", 10_000, 50_000),
+            // Truly quiet stream (0 up / 0 down delta) -> QuietObserved (still read-only!).
+            mk("c-quiet", vec!["HZ-Old", global], "2026-12-21T14:28:00Z", 5_000, 5_000),
+            // Counter regressed -> unknown_or_newborn + counter_regressed (no saturating_sub masking).
+            mk("c-reg", vec!["HZ-Old", global], "2026-12-21T14:30:00Z", 9_000, 9_000),
+            // Invalid & future timestamps -> unknown_start (never epoch fallback).
+            mk("c-badts", vec!["HZ-Old", global], "not-rfc3339", 100, 100),
+            mk("c-fut", vec!["HZ-Old", global], "2026-12-21T15:25:00Z", 100, 100),
+            // Protected scopes that MUST be excluded: active carrier, LB member, affinity, DIRECT.
+            mk("c-act", vec!["SH-Active", global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-lb", vec!["LB-Active", global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-aff", vec!["HZ-Old", &aff, global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-dir", vec!["DIRECT", global], "2026-12-21T14:20:00Z", 100, 100),
+        ];
+        let after = vec![
+            mk("c-up", vec!["HZ-Old", global], "2026-12-21T22:26:00+08:00", 191_500_000, 230_000),
+            mk("c-bi", vec!["HZ-Old", global], "2026-12-21T14:27:00Z", 10_000, 55_000),
+            mk("c-quiet", vec!["HZ-Old", global], "2026-12-21T14:28:00Z", 5_000, 5_000),
+            mk("c-reg", vec!["HZ-Old", global], "2026-12-21T14:30:00Z", 8_000, 9_000),
+            mk("c-badts", vec!["HZ-Old", global], "not-rfc3339", 100, 100),
+            mk("c-fut", vec!["HZ-Old", global], "2026-12-21T15:25:00Z", 100, 100),
+            mk("c-new", vec!["HZ-Old", global], "2026-12-21T15:14:50Z", 10, 10),
+            mk("c-act", vec!["SH-Active", global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-lb", vec!["LB-Active", global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-aff", vec!["HZ-Old", &aff, global], "2026-12-21T14:20:00Z", 100, 100),
+            mk("c-dir", vec!["DIRECT", global], "2026-12-21T14:20:00Z", 100, 100),
+        ];
+        let known: HashSet<String> = ["SH-Active", "HZ-Old", "LB-Active"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let active: HashSet<String> = ["SH-Active", "LB-Active"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let obs = classify_inactive_global_relay_connections(&before, &after, &known, &active, now_utc);
+        assert_eq!(obs.len(), 1);
+        let hz = obs.get("HZ-Old").expect("HZ-Old observation");
+        assert_eq!(hz.total_matched, 7);
+        assert_eq!(hz.active_upload_only, 1);
+        assert_eq!(hz.active_bidirectional, 1);
+        assert_eq!(hz.quiet_observed, 3); // c-quiet + c-badts + c-fut had 0 delta
+        assert_eq!(hz.unknown_or_newborn, 2); // c-reg + c-new
+        assert_eq!(hz.counter_regressed, 1);
+        assert_eq!(hz.unknown_start, 2); // c-badts + c-fut
+        // 22:26:00+08:00 == 14:26:00Z -> 49 minutes = 2940s before 15:15:00Z.
+        assert_eq!(hz.oldest_trusted_age_secs, Some(2940));
+    }
+
+    #[test]
+    fn subcase_3d_pre_vetoes_pin_when_recent_same_batch_full_speed_pair_exonerates_healthy_primary()
+    {
+        let t0 = Instant::now();
+        let fallback_order = vec!["Ali-SH-AnyTLS".to_string(), "Ali-HZ-AnyTLS".to_string()];
+        let backup_order = fallback_order.clone();
+        let empty_inhibited = HashSet::new();
+        let snap_demote_healthy = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(44), false),
+                sample("Ali-HZ-AnyTLS", Some(46), false),
+            ],
+        };
+
+        // 1. Both relays verified full-speed in the same background batch within 45s AND primary is
+        //    healthy (<60ms, non-faulty) -> MUST Hold (prevents 04:53:21 collateral pin!).
+        let mut st_veto = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let dec_veto = st_veto.evaluate_with_full_context_and_demotion_evidence(
+            &snap_demote_healthy,
+            &fallback_order,
+            &backup_order,
+            false,
+            &[],
+            false,
+            false,
+            t0,
+            None,
+            true,
+            false,
+            &empty_inhibited,
+            true,
+        );
+        assert_eq!(dec_veto, PreAccelGuardDecision::Hold);
+        assert!(st_veto.pinned_backup_by_guard.is_none());
+
+        // 2. Without recent same-batch full-speed evidence (`false`) -> preserves legacy flash-green pin.
+        let mut st_legacy = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let dec_legacy = st_legacy.evaluate_with_full_context_and_demotion_evidence(
+            &snap_demote_healthy,
+            &fallback_order,
+            &backup_order,
+            false,
+            &[],
+            false,
+            false,
+            t0,
+            None,
+            true,
+            false,
+            &empty_inhibited,
+            false,
+        );
+        assert!(matches!(
+            dec_legacy,
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+
+        // 3. Even WITH `recent_full_speed_pair = true`, if primary ACTUALLY probes faulty right now
+        //    (e.g. None / >=120ms / e2e_blackhole), MUST pin immediately (never delay real faults!).
+        let mut st_real_fault = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_primary_dead = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(46), false),
+            ],
+        };
+        let dec_fault = st_real_fault.evaluate_with_full_context_and_demotion_evidence(
+            &snap_primary_dead,
+            &fallback_order,
+            &backup_order,
+            false,
+            &[],
+            false,
+            false,
+            t0,
+            None,
+            true,
+            false,
+            &empty_inhibited,
+            true,
+        );
+        assert!(matches!(
+            dec_fault,
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+    }
+
+    #[test]
+    fn independent_group_only_per_exit_inhibit_does_not_block_primary_relay_return() {
+        use std::sync::Arc;
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::{
+            AppConfig, MultiGroup, PreAccelRelay, ProxyNode, RouteTargetMode, SubscriptionRecord,
+        };
+        use catcloud_core::paths::AppPaths;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::Storage;
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-p104-guard-inhibit-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+
+        let sub = SubscriptionRecord {
+            id: "sub-1".into(),
+            name: "Sub-1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let n_primary = ProxyNode {
+            id: "n-primary".into(),
+            sub_id: "sub-1".into(),
+            name: "Primary Exit".into(),
+            server: "198.51.100.10".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_indep = ProxyNode {
+            id: "n-indep".into(),
+            sub_id: "sub-1".into(),
+            name: "Indep Exit".into(),
+            server: "198.51.100.20".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut grp_primary = MultiGroup::default();
+        grp_primary.id = "grp-primary".into();
+        grp_primary.name = "主路组".into();
+        grp_primary.member_node_ids = vec!["n-primary".into()];
+        grp_primary.active_node_id = Some("n-primary".into());
+
+        // Rule-bearing independent group with a DIFFERENT physical entry `198.51.100.20:443`.
+        let mut grp_indep = MultiGroup::default();
+        grp_indep.id = "grp-indep".into();
+        grp_indep.name = "规则独立组".into();
+        grp_indep.independent_routing = true;
+        grp_indep.match_rules = vec!["DOMAIN-SUFFIX,service.example.invalid".into()];
+        grp_indep.member_node_ids = vec!["n-indep".into()];
+        grp_indep.active_node_id = Some("n-indep".into());
+
+        storage.upsert_subscription(&sub).unwrap();
+        storage.upsert_node(&n_primary).unwrap();
+        storage.upsert_node(&n_indep).unwrap();
+        storage.upsert_multi_group(&grp_primary).unwrap();
+        storage.upsert_multi_group(&grp_indep).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-primary".into());
+        let app_state =
+            commands::AppState::new(paths, cfg, storage, Arc::new(JobGuard::new().unwrap()));
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.group_names.insert("grp-primary".into(), "主路组".into());
+        topo.group_names
+            .insert("grp-indep".into(), "规则独立组".into());
+        topo.select_group_ids.insert("grp-primary".into());
+        topo.select_group_ids.insert("grp-indep".into());
+        topo.group_members
+            .insert("grp-primary".into(), vec!["n-primary".into()]);
+        topo.group_members
+            .insert("grp-indep".into(), vec!["n-indep".into()]);
+        topo.bindings
+            .insert("n-primary".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-indep".into(), CompiledDialerBinding::GlobalPreAccel);
+        app_state.publish_test_topology(topo.clone());
+        let version = app_state.routing_snapshot().0;
+
+        let relay_pref = PreAccelRelay {
+            id: "r-pref".into(),
+            name: "Relay-Pref".into(),
+            server: "192.0.2.10".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let relay_wide_bad = PreAccelRelay {
+            id: "r-wide".into(),
+            name: "Relay-Wide".into(),
+            server: "192.0.2.20".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let relays = vec![relay_pref.clone(), relay_wide_bad.clone()];
+        let lookup = build_compiled_relay_lookup(&relays);
+        let pref_dk = PreAccelGuardState::relay_dial_key(&relay_pref);
+        let wide_dk = PreAccelGuardState::relay_dial_key(&relay_wide_bad);
+        let t0 = Instant::now();
+
+        // 1. Only independent group entry `198.51.100.20:443` has per-exit inhibition on `r-pref`:
+        //    primary return MUST NOT be blocked from `Relay-Pref`, while relay-wide (`*`) still blocks `Relay-Wide`.
+        let _ = app_state.record_preaccel_exit_relay_inhibit("198.51.100.20:443", &pref_dk, t0);
+        let _ = app_state.record_preaccel_exit_relay_inhibit(
+            commands::PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            &wide_dk,
+            t0,
+        );
+        let inhibited = resolve_inhibited_return_relay_names(
+            &app_state,
+            version,
+            &lookup,
+            t0 + Duration::from_secs(5),
+            true,
+        );
+        assert!(
+            !inhibited.contains("Relay-Pref"),
+            "independent-group-only per-exit inhibit MUST NOT block primary route return to Relay-Pref: {inhibited:?}"
+        );
+        assert!(
+            inhibited.contains("Relay-Wide"),
+            "confirmed relay-wide inhibit MUST still block primary route return"
+        );
+
+        // 2. Primary route's OWN physical entry `198.51.100.10:443` inhibited on `r-pref` MUST block primary return!
+        let _ = app_state.record_preaccel_exit_relay_inhibit("198.51.100.10:443", &pref_dk, t0);
+        let inhibited_primary = resolve_inhibited_return_relay_names(
+            &app_state,
+            version,
+            &lookup,
+            t0 + Duration::from_secs(5),
+            true,
+        );
+        assert!(
+            inhibited_primary.contains("Relay-Pref"),
+            "primary entry per-exit inhibit MUST still block primary return"
+        );
+
+        // 3. When primary and independent group share the same physical entry (`198.51.100.20:443`),
+        //    an inhibition on that shared entry naturally blocks primary return too.
+        app_state.clear_all_preaccel_exit_relay_inhibits();
+        let _ = app_state.record_preaccel_exit_relay_inhibit("198.51.100.20:443", &pref_dk, t0);
+        {
+            let db = app_state.storage.lock().unwrap();
+            let mut shared_primary = grp_primary.clone();
+            shared_primary.member_node_ids = vec!["n-indep".into()];
+            shared_primary.active_node_id = Some("n-indep".into());
+            db.upsert_multi_group(&shared_primary).unwrap();
+        }
+        topo.group_members
+            .insert("grp-primary".into(), vec!["n-indep".into()]);
+        app_state.publish_test_topology(topo);
+        let ver_shared = app_state.routing_snapshot().0;
+        let inhibited_shared = resolve_inhibited_return_relay_names(
+            &app_state,
+            ver_shared,
+            &lookup,
+            t0 + Duration::from_secs(5),
+            true,
+        );
+        assert!(
+            inhibited_shared.contains("Relay-Pref"),
+            "shared physical entry between primary and independent group MUST still protect primary"
+        );
+
+        drop(app_state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

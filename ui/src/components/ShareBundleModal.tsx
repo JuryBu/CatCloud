@@ -31,6 +31,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  LOCAL_CHAIN_CLONES_SUB_ID,
   type LanSyncFirewallStatusDto,
   type ShareBundlePreview,
   type SubscriptionUpdateMode,
@@ -44,7 +45,8 @@ import {
 } from "../api/tauri";
 import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../i18n";
 import { appActions, useAppSelector } from "../store/appStore";
-import { getRegionLabel, resolveNodeRegionCode } from "../utils/regions";
+import { formatNodeDisplayName, getRegionLabel, resolveNodeRegionCode } from "../utils/regions";
+import { formatGroupDisplayName } from "../utils/releaseUrl";
 import { AppSelect } from "./AppSelect";
 
 export type ShareBundleTransport =
@@ -215,6 +217,14 @@ export function ShareBundleModal({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [nowUnixSec, setNowUnixSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
+  const writableSubscriptions = useMemo(
+    () =>
+      subscriptions.filter(
+        (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID && !s.nodes_locked
+      ),
+    [subscriptions]
+  );
+
   // Refs for race-free cancellation & unmount cleanup
   const activeSendSessionRef = useRef<string | null>(null);
   const activeSendAllowMultiRef = useRef<boolean>(false);
@@ -223,10 +233,10 @@ export function ShareBundleModal({
   const sendRequestGenRef = useRef<number>(0);
   const receiveRequestGenRef = useRef<number>(0);
   const copyTimerRef = useRef<number | null>(null);
-  const subscriptionsLenRef = useRef<number>(subscriptions.length);
+  const writableSubscriptionsLenRef = useRef<number>(writableSubscriptions.length);
 
   modalOpenRef.current = open;
-  subscriptionsLenRef.current = subscriptions.length;
+  writableSubscriptionsLenRef.current = writableSubscriptions.length;
 
   const busy =
     exporting || pickingZip || importing || startingSend || startingReceive || previewingSync;
@@ -308,7 +318,7 @@ export function ShareBundleModal({
       setImportNodeSearch("");
       setImportNewSubName(res.preview.manifest.name?.trim() || dict.sync.defaultSyncPackName);
       setImportTab(res.preview.nodes.length > 0 ? "nodes" : "relays");
-      if (subscriptionsLenRef.current === 0) {
+      if (writableSubscriptionsLenRef.current === 0) {
         setImportDestMode("new");
       }
     },
@@ -411,7 +421,7 @@ export function ShareBundleModal({
     setImportRelayIds(new Set());
     setImportDestMode("new");
     setImportNewSubName("");
-    setImportTargetSubId(subscriptions[0]?.id ?? "");
+    setImportTargetSubId(writableSubscriptions[0]?.id ?? "");
     setImportUpdateMode("merge_dedup");
     setImportError(null);
     setImportCompletedWarnings(null);
@@ -427,16 +437,16 @@ export function ShareBundleModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, defaultTab, defaultPackName, initialNodeIds, initialRelayIds, initialTransport]);
 
-  // Keep valid targetSubId if subscriptions change
+  // Keep valid targetSubId if writable subscriptions change (exclude locked & local chain-clone virtual subs)
   useEffect(() => {
     if (!open) return;
-    if (subscriptions.length === 0) {
+    if (writableSubscriptions.length === 0) {
       if (importDestMode === "existing") setImportDestMode("new");
       if (importTargetSubId !== "") setImportTargetSubId("");
-    } else if (!subscriptions.some((s) => s.id === importTargetSubId)) {
-      setImportTargetSubId(subscriptions[0].id);
+    } else if (!writableSubscriptions.some((s) => s.id === importTargetSubId)) {
+      setImportTargetSubId(writableSubscriptions[0].id);
     }
-  }, [open, subscriptions, importDestMode, importTargetSubId]);
+  }, [open, writableSubscriptions, importDestMode, importTargetSubId]);
 
   // Escape to close when not busy
   useEffect(() => {
@@ -897,7 +907,7 @@ export function ShareBundleModal({
       setImportNodeSearch("");
       setImportNewSubName(res.manifest.name?.trim() || dict.share.defaultFriendPackName);
       setImportTab(res.nodes.length > 0 ? "nodes" : "relays");
-      if (subscriptions.length === 0) {
+      if (writableSubscriptions.length === 0) {
         setImportDestMode("new");
       }
     } catch (err) {
@@ -1013,7 +1023,11 @@ export function ShareBundleModal({
       setImportError(dict.sync.needImportSelection);
       return;
     }
-    if (pickedNodes.length > 0 && importDestMode === "existing" && !importTargetSubId) {
+    if (
+      pickedNodes.length > 0 &&
+      importDestMode === "existing" &&
+      (!importTargetSubId || !writableSubscriptions.some((s) => s.id === importTargetSubId))
+    ) {
       setImportError(dict.sync.needTargetSub);
       return;
     }
@@ -1719,7 +1733,9 @@ export function ShareBundleModal({
                               className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--text)]"
                             >
                               <Layers className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                              <span className="max-w-[160px] truncate">{g.name}</span>
+                              <span title={g.name} className="max-w-[160px] truncate">
+                                {formatGroupDisplayName(g.name)}
+                              </span>
                               {g.member_node_ids.length > 0 && (
                                 <span className="cc-mono text-[10px] text-[var(--muted)]">
                                   ({g.member_node_ids.length})
@@ -2027,8 +2043,11 @@ export function ShareBundleModal({
                                   className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--accent)]"
                                 />
                                 <div className="min-w-0 flex-1">
-                                  <div className="truncate font-medium text-[var(--text)]">
-                                    {node.name}
+                                  <div
+                                    title={node.name}
+                                    className="truncate font-medium text-[var(--text)]"
+                                  >
+                                    {formatNodeDisplayName(node.name)}
                                   </div>
                                   <div className="truncate text-[10.5px] text-[var(--muted)]">
                                     {subName} · {node.protocol.toUpperCase()}
@@ -2791,8 +2810,11 @@ export function ShareBundleModal({
                                     className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--accent)]"
                                   />
                                   <div className="min-w-0 flex-1">
-                                    <div className="truncate font-medium text-[var(--text)]">
-                                      {node.name}
+                                    <div
+                                      title={node.name}
+                                      className="truncate font-medium text-[var(--text)]"
+                                    >
+                                      {formatNodeDisplayName(node.name)}
                                     </div>
                                     <div className="cc-mono text-[10px] text-[var(--muted)]">
                                       {node.protocol.toUpperCase()} · :{node.port}
@@ -2890,9 +2912,10 @@ export function ShareBundleModal({
                           {syncPreview.group_names.slice(0, 8).map((gName, idx) => (
                             <span
                               key={`${gName}-${idx}`}
+                              title={gName}
                               className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
                             >
-                              {gName}
+                              {formatGroupDisplayName(gName)}
                             </span>
                           ))}
                           {syncPreview.group_names.length > 8 && (
@@ -2932,7 +2955,7 @@ export function ShareBundleModal({
 
                         <button
                           type="button"
-                          disabled={subscriptions.length === 0}
+                          disabled={writableSubscriptions.length === 0}
                           onClick={() => setImportDestMode("existing")}
                           className={`flex items-start gap-2 rounded-xl border p-2.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                             importDestMode === "existing"
@@ -2944,7 +2967,7 @@ export function ShareBundleModal({
                           <div className="min-w-0">
                             <div className="font-semibold">{dict.nodes.captureUpdateExisting}</div>
                             <div className="mt-0.5 text-[10.5px] text-[var(--muted)]">
-                              {subscriptions.length === 0
+                              {writableSubscriptions.length === 0
                                 ? dict.share.importDestNoExisting
                                 : dict.share.importDestExistingDesc}
                             </div>
@@ -2975,7 +2998,7 @@ export function ShareBundleModal({
                               size="sm"
                               value={importTargetSubId}
                               onChange={setImportTargetSubId}
-                              options={subscriptions.map((sub) => ({
+                              options={writableSubscriptions.map((sub) => ({
                                 value: sub.id,
                                 label: `${sub.name} (${subNodeCounts.get(sub.id) ?? 0})`,
                               }))}

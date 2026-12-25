@@ -337,6 +337,11 @@ export function TrafficSparkline({
   const [isVisible, setIsVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible"
   );
+  const [isWindowIdle, setIsWindowIdle] = useState<boolean>(() =>
+    typeof document === "undefined"
+      ? false
+      : document.documentElement.getAttribute("data-window-idle") === "on"
+  );
   const uiLang = normalizeUiLanguage(
     useAppSelector((s) => s.config.personalization.ui_language)
   );
@@ -356,28 +361,117 @@ export function TrafficSparkline({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const scratchRef = useRef<SparklineScratch | null>(null);
   const lastRenderedVersionRef = useRef<number>(liveVersion);
+  const lastSvgRenderAtRef = useRef<number>(0);
 
   useEffect(() => {
+    const WINDOW_IDLE_FALLBACK_MS = 8_000;
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    let fallbackIdleTimer: number | null = null;
+    let pointerInside = false;
+
+    const clearFallbackTimer = () => {
+      if (fallbackIdleTimer !== null) {
+        window.clearTimeout(fallbackIdleTimer);
+        fallbackIdleTimer = null;
+      }
+    };
+
+    const syncIdleAttr = () => {
+      if (!root) return;
+      setIsWindowIdle(root.getAttribute("data-window-idle") === "on");
+    };
+
     const syncVisibility = () => {
       setIsVisible(document.visibilityState === "visible");
+      if (root?.getAttribute("data-window-idle-managed") === "on") {
+        syncIdleAttr();
+      }
     };
     const onFocus = () => {
+      clearFallbackTimer();
       // Windows WebView2 can restore a minimized window with `focus` without firing `visibilitychange`.
       if (typeof document === "undefined" || !document.hidden) {
         setIsVisible(true);
       }
+      if (root?.getAttribute("data-window-idle-managed") !== "on") {
+        setIsWindowIdle(false);
+      }
     };
+    const onBlur = () => {
+      if (root?.getAttribute("data-window-idle-managed") === "on") return;
+      clearFallbackTimer();
+      if (pointerInside) return;
+      fallbackIdleTimer = window.setTimeout(() => {
+        fallbackIdleTimer = null;
+        if (!document.hasFocus() && !pointerInside) {
+          setIsWindowIdle(true);
+        }
+      }, WINDOW_IDLE_FALLBACK_MS);
+    };
+    const onPointerEnter = () => {
+      pointerInside = true;
+      clearFallbackTimer();
+      if (root?.getAttribute("data-window-idle-managed") !== "on") {
+        setIsWindowIdle(false);
+      }
+    };
+    const onPointerLeave = () => {
+      pointerInside = false;
+      if (
+        root?.getAttribute("data-window-idle-managed") !== "on" &&
+        typeof document !== "undefined" &&
+        !document.hasFocus()
+      ) {
+        clearFallbackTimer();
+        fallbackIdleTimer = window.setTimeout(() => {
+          fallbackIdleTimer = null;
+          if (!document.hasFocus() && !pointerInside) {
+            setIsWindowIdle(true);
+          }
+        }, WINDOW_IDLE_FALLBACK_MS);
+      }
+    };
+
+    let observer: MutationObserver | null = null;
+    if (root && typeof MutationObserver !== "undefined") {
+      observer = new MutationObserver(syncIdleAttr);
+      observer.observe(root, {
+        attributes: true,
+        attributeFilter: ["data-window-idle"],
+      });
+      syncIdleAttr();
+    }
+
     document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    root?.addEventListener("pointerenter", onPointerEnter);
+    root?.addEventListener("pointerleave", onPointerLeave);
     return () => {
+      clearFallbackTimer();
+      observer?.disconnect();
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      root?.removeEventListener("pointerenter", onPointerEnter);
+      root?.removeEventListener("pointerleave", onPointerLeave);
     };
   }, []);
 
+  const IDLE_SVG_THROTTLE_MS = 4_000;
   const redrawPaused = Boolean(paused) || !isVisible || !sparklineEnabled;
   if (!redrawPaused) {
-    lastRenderedVersionRef.current = liveVersion;
+    const now = Date.now();
+    if (!isWindowIdle) {
+      lastRenderedVersionRef.current = liveVersion;
+      lastSvgRenderAtRef.current = now;
+    } else if (
+      liveVersion !== lastRenderedVersionRef.current &&
+      now - lastSvgRenderAtRef.current >= IDLE_SVG_THROTTLE_MS
+    ) {
+      lastRenderedVersionRef.current = liveVersion;
+      lastSvgRenderAtRef.current = now;
+    }
   }
   const effectiveVersion = lastRenderedVersionRef.current;
 
@@ -585,6 +679,7 @@ export function TrafficSparkline({
     return (
       <div
         className={`cc-card rounded-xl px-3 py-2.5 ${className}`}
+        style={{ contain: "layout style paint" }}
         title={
           redrawPaused
             ? "流量动画已暂停（省电模式）"
@@ -611,7 +706,8 @@ export function TrafficSparkline({
         <svg
           viewBox={`0 0 ${vbWidth} ${vbHeight}`}
           preserveAspectRatio="none"
-          className="block h-[40px] w-full overflow-visible"
+          className="block h-[40px] w-full"
+          style={{ contain: "layout style paint" }}
           aria-hidden="true"
         >
           <defs>
@@ -734,7 +830,10 @@ export function TrafficSparkline({
   const titleLabel = activeWindowSec === 600 ? "近 10 分钟流量走势" : "近 2 分钟流量走势";
 
   return (
-    <div className={`cc-card rounded-2xl p-4 ${className}`}>
+    <div
+      className={`cc-card rounded-2xl p-4 ${className}`}
+      style={{ contain: "layout style paint" }}
+    >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="whitespace-nowrap text-sm font-semibold tracking-tight text-[var(--text)]">
@@ -855,6 +954,7 @@ export function TrafficSparkline({
             onMouseMove={handleMouseMove}
             onMouseLeave={handleMouseLeave}
             className="block h-full w-full cursor-crosshair select-none"
+            style={{ contain: "layout style paint" }}
             role="img"
             aria-label={`${titleLabel}，上传与下载速率`}
           >

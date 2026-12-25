@@ -1439,6 +1439,17 @@ fn select_and_persist_group_switch(
                     "node `{explicit}` not found or disabled"
                 )));
             }
+            if group.mode == MultiGroupMode::Manual
+                && !group
+                    .member_node_ids
+                    .iter()
+                    .any(|mid| mid.trim() == explicit)
+            {
+                return Err(CatError::Validation(format!(
+                    "分组「{}」为手动固定模式（manual），节点「{}」不在该组成员列表中，已拒绝切换",
+                    group.id, explicit
+                )));
+            }
             let mut candidate_group = group.clone();
             candidate_group.active_node_id = Some(explicit.to_string());
             if let Err(err) = validate_group_chain_safety(&nodes, &all_groups, &candidate_group) {
@@ -1449,6 +1460,12 @@ fn select_and_persist_group_switch(
             }
             explicit.to_string()
         } else {
+            if group.mode == MultiGroupMode::Manual {
+                return Err(CatError::Validation(format!(
+                    "分组「{}」为手动固定模式（manual），不自动挑选候选节点，请显式指定 --node <node_id> 手动切换",
+                    group.id
+                )));
+            }
             let pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
                 nodes.iter().filter(|n| n.enabled).collect()
             } else {
@@ -1547,7 +1564,9 @@ pub(super) async fn handle_group(
             drop(db);
             let supports_select_controller = matches!(
                 group.mode,
-                MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+                MultiGroupMode::StickyBest
+                    | MultiGroupMode::ConditionalPool
+                    | MultiGroupMode::Manual
             );
             let force_close_old = matches!(group.switch_mode, SwitchMode::ForceCloseOld);
             let (controller_switched, closed_connections) = if supports_select_controller {
@@ -1703,36 +1722,41 @@ pub(super) fn resolve_probe_run_targets(
                 }
             }
             ordered
-        } else if target_group.dynamic_filter.is_some()
-            || target_group.mode == MultiGroupMode::ConditionalPool
+        } else if target_group.mode != MultiGroupMode::Manual
+            && (target_group.dynamic_filter.is_some()
+                || target_group.mode == MultiGroupMode::ConditionalPool)
         {
             all_nodes.into_iter().filter(|n| n.enabled).collect()
         } else {
             Vec::new()
         };
 
-        let group_nodes: Vec<ProxyNode> = if let Some(ref filter) = target_group.dynamic_filter {
-            if base_nodes.is_empty() {
-                Vec::new()
-            } else {
-                let ids: Vec<String> = base_nodes.iter().map(|n| n.id.clone()).collect();
-                let snaps = db.get_probe_snapshots_batch(
-                    &ids,
-                    target_group.primary_probe_id.as_deref(),
-                )?;
-                let primary_probe = target_group.primary_probe_id.as_deref();
-                let mut matched = Vec::with_capacity(base_nodes.len());
-                for n in base_nodes {
-                    if evaluate_dynamic_filter_for_probe(
-                        &n,
-                        snaps.get(&n.id),
-                        filter,
-                        primary_probe,
-                    )? {
-                        matched.push(n);
+        let group_nodes: Vec<ProxyNode> = if target_group.mode != MultiGroupMode::Manual {
+            if let Some(ref filter) = target_group.dynamic_filter {
+                if base_nodes.is_empty() {
+                    Vec::new()
+                } else {
+                    let ids: Vec<String> = base_nodes.iter().map(|n| n.id.clone()).collect();
+                    let snaps = db.get_probe_snapshots_batch(
+                        &ids,
+                        target_group.primary_probe_id.as_deref(),
+                    )?;
+                    let primary_probe = target_group.primary_probe_id.as_deref();
+                    let mut matched = Vec::with_capacity(base_nodes.len());
+                    for n in base_nodes {
+                        if evaluate_dynamic_filter_for_probe(
+                            &n,
+                            snaps.get(&n.id),
+                            filter,
+                            primary_probe,
+                        )? {
+                            matched.push(n);
+                        }
                     }
+                    matched
                 }
-                matched
+            } else {
+                base_nodes
             }
         } else {
             base_nodes
@@ -3068,6 +3092,171 @@ mod tests {
             db.get_multi_group("dyn-pool").unwrap().unwrap().active_node_id.as_deref(),
             Some("safe-1"),
             "failed round-robin must preserve previous active_node_id"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_manual_group_allows_explicit_switch_rejects_auto_rotate_and_eval_keeps_current() {
+        assert_eq!(parse_group_mode("manual").unwrap(), MultiGroupMode::Manual);
+        assert_eq!(parse_group_mode(" MANUAL ").unwrap(), MultiGroupMode::Manual);
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-manual-group-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-1".to_string(),
+            name: "Sub 1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let n1 = make_node("n-1", "198.51.100.1");
+        let n2 = make_node("n-2", "198.51.100.2");
+        db.upsert_node(&n1).unwrap();
+        db.upsert_node(&n2).unwrap();
+        db.upsert_multi_group(&MultiGroup {
+            id: "grp-manual".to_string(),
+            name: "Manual-Group".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: vec!["n-1".to_string(), "n-2".to_string()],
+            active_node_id: Some("n-1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Auto-rotate (`node = None`) MUST be rejected for Manual groups and keep `n-1`.
+        let auto_err = select_and_persist_group_switch(&db, "grp-manual", None)
+            .err()
+            .expect("manual group must reject auto-select switch without --node");
+        assert!(
+            auto_err.to_string().contains("manual") || auto_err.to_string().contains("手动"),
+            "unexpected error: {auto_err}"
+        );
+        assert_eq!(
+            db.get_multi_group("grp-manual")
+                .unwrap()
+                .unwrap()
+                .active_node_id
+                .as_deref(),
+            Some("n-1")
+        );
+
+        // 2. Explicit `--node n-2` MUST succeed and persist `active_node_id = Some("n-2")`.
+        let switched = select_and_persist_group_switch(&db, "grp-manual", Some("n-2"))
+            .expect("manual group must allow explicit --node switch");
+        assert_eq!(switched.previous_node_id.as_deref(), Some("n-1"));
+        assert_eq!(switched.active_node_id, "n-2");
+        assert_eq!(
+            db.get_multi_group("grp-manual")
+                .unwrap()
+                .unwrap()
+                .active_node_id
+                .as_deref(),
+            Some("n-2")
+        );
+        drop(db);
+
+        // 3. `group eval` reports candidate scores while arbiter decision stays `keep_current`.
+        let (eval_out, _) =
+            build_group_eval_payload(&paths, "grp-manual").expect("eval manual group");
+        assert_eq!(eval_out["evaluation"]["mode"], json!("manual"));
+        assert_eq!(eval_out["evaluation"]["pool_size"], json!(2));
+        assert_eq!(eval_out["decision"]["action"], json!("keep_current"));
+        assert_eq!(eval_out["decision"]["target_node_id"], json!("n-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_manual_group_rejects_explicit_switch_to_outside_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-manual-outside-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-1".to_string(),
+            name: "Sub 1".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let n1 = make_node("n-1", "198.51.100.1");
+        let n2 = make_node("n-2", "198.51.100.2");
+        let outside = make_node("n-outside", "198.51.100.99");
+        db.upsert_node(&n1).unwrap();
+        db.upsert_node(&n2).unwrap();
+        db.upsert_node(&outside).unwrap();
+
+        db.upsert_multi_group(&MultiGroup {
+            id: "grp-manual".to_string(),
+            name: "Manual-Group".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: vec!["n-1".to_string(), "n-2".to_string()],
+            active_node_id: Some("n-1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_multi_group(&MultiGroup {
+            id: "grp-manual-empty".to_string(),
+            name: "Manual-Empty".to_string(),
+            mode: MultiGroupMode::Manual,
+            member_node_ids: Vec::new(),
+            active_node_id: None,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Explicit `--node n-outside` for a Manual group MUST fail validation and leave DB untouched.
+        let outside_err = select_and_persist_group_switch(&db, "grp-manual", Some("n-outside"))
+            .err()
+            .expect("manual group must reject switching to a non-member node");
+        assert!(
+            matches!(
+                outside_err.downcast_ref::<CatError>(),
+                Some(CatError::Validation(_))
+            ),
+            "expected CatError::Validation, got: {outside_err:?}"
+        );
+        assert!(
+            outside_err.to_string().contains("不在该组成员列表"),
+            "unexpected error: {outside_err}"
+        );
+        let after = db.get_multi_group("grp-manual").unwrap().unwrap();
+        assert_eq!(
+            after.active_node_id.as_deref(),
+            Some("n-1"),
+            "rejected outside switch must keep original active_node_id"
+        );
+        assert_eq!(after.member_node_ids, vec!["n-1".to_string(), "n-2".to_string()]);
+
+        // 2. Empty Manual group MUST also reject switching to any node outside its empty member list.
+        let empty_err =
+            select_and_persist_group_switch(&db, "grp-manual-empty", Some("n-outside"))
+                .err()
+                .expect("empty manual group must reject switching to non-member node");
+        assert!(
+            matches!(
+                empty_err.downcast_ref::<CatError>(),
+                Some(CatError::Validation(_))
+            ),
+            "expected CatError::Validation, got: {empty_err:?}"
+        );
+        assert_eq!(
+            db.get_multi_group("grp-manual-empty")
+                .unwrap()
+                .unwrap()
+                .active_node_id,
+            None
         );
 
         drop(db);

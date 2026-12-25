@@ -613,6 +613,7 @@ pub struct GroupCreateArgs {
     pub id: String,
     #[arg(long)]
     pub name: Option<String>,
+    /// Selection mode: sticky_best | conditional_pool | load_balance_consistent_hash | load_balance_round_robin | manual
     #[arg(long)]
     pub mode: Option<String>,
     /// Scoring preset: cheap_first (auto-prefer low multiplier & return when recovered) | cost_effective | max_perf

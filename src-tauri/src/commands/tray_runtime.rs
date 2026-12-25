@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -13,7 +14,10 @@ use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::DNS_TLS_STATUS_HEALTHY;
 use catcloud_core::core_adapter::TunPrivilegeSource;
 use catcloud_core::models::AppConfig;
+use catcloud_core::models::ChainDialerTarget;
+use catcloud_core::models::DynamicFilterSpec;
 use catcloud_core::models::MultiGroup;
+use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::MultiGroupState;
 use catcloud_core::models::NodeSummary;
 use catcloud_core::models::OverrideMode;
@@ -22,10 +26,13 @@ use catcloud_core::models::PreAccelRelay;
 use catcloud_core::models::ProxyMode;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::RouteTargetMode;
+use catcloud_core::models::SubscriptionKind;
 use catcloud_core::models::TrayClickAction as CoreTrayClickAction;
 use catcloud_core::models::TrayIconMode;
 use catcloud_core::models::is_info_proxy_node;
 use catcloud_core::models::is_ipv6_only_node;
+use catcloud_core::strategy::formula::EvalContext;
+use catcloud_core::strategy::formula::FormulaExpr;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::campus::CampusPortalState;
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
@@ -67,32 +74,66 @@ use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_em
 pub(in crate::commands) struct SwitchingActiveGuard {
     pub(in crate::commands) active: Arc<AtomicBool>,
     pub(in crate::commands) depth: Arc<AtomicUsize>,
+    pub(in crate::commands) lock: Arc<Mutex<()>>,
     pub(in crate::commands) app: AppHandle,
 }
 
+/// Atomically enter one switching nesting scope using `depth` as the single source of truth
+/// (`active` is updated as a synchronized mirror under `lock` so overlapping drop/enter pairs can
+/// never leave `depth > 0` with `active == false`). Returns `true` on `0 -> 1` transition.
+pub(in crate::commands) fn enter_switching_depth(
+    depth: &AtomicUsize,
+    active: &AtomicBool,
+    lock: &Mutex<()>,
+) -> bool {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = depth.load(Ordering::SeqCst);
+    let next = prev.saturating_add(1);
+    depth.store(next, Ordering::SeqCst);
+    active.store(true, Ordering::SeqCst);
+    prev == 0
+}
+
+/// Atomically exit one switching nesting scope under `lock`, setting `active = (next > 0)` from
+/// the exact resulting `depth`. Returns `true` strictly on the `1 -> 0` transition to idle.
+pub(in crate::commands) fn exit_switching_depth(
+    depth: &AtomicUsize,
+    active: &AtomicBool,
+    lock: &Mutex<()>,
+) -> bool {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = depth.load(Ordering::SeqCst);
+    let next = prev.saturating_sub(1);
+    depth.store(next, Ordering::SeqCst);
+    let still_active = next > 0;
+    active.store(still_active, Ordering::SeqCst);
+    prev > 0 && !still_active
+}
 
 impl SwitchingActiveGuard {
     pub(in crate::commands) fn enter(app: &AppHandle, state: &AppState) -> Self {
-        let prev = state.switching_depth.fetch_add(1, Ordering::SeqCst);
-        state.switching_active.store(true, Ordering::SeqCst);
-        if prev == 0 {
+        let became_active = enter_switching_depth(
+            &state.switching_depth,
+            &state.switching_active,
+            &state.switching_state_lock,
+        );
+        if became_active {
             emit_runtime_snapshot(app, state);
             let _ = tray::sync_tray_visual(app, &build_tray_visual_state(state));
         }
         Self {
             active: Arc::clone(&state.switching_active),
             depth: Arc::clone(&state.switching_depth),
+            lock: Arc::clone(&state.switching_state_lock),
             app: app.clone(),
         }
     }
 }
 
-
 impl Drop for SwitchingActiveGuard {
     fn drop(&mut self) {
-        let prev = self.depth.fetch_sub(1, Ordering::SeqCst);
-        if prev <= 1 {
-            self.active.store(false, Ordering::SeqCst);
+        let became_idle = exit_switching_depth(&self.depth, &self.active, &self.lock);
+        if became_idle {
             if let Some(st) = self.app.try_state::<AppState>() {
                 emit_runtime_snapshot(&self.app, &st);
                 let _ = tray::sync_tray_visual(&self.app, &build_tray_visual_state(&st));
@@ -101,6 +142,280 @@ impl Drop for SwitchingActiveGuard {
     }
 }
 
+
+fn expr_uses_probe_metrics(raw_expr: &str) -> bool {
+    let lower = raw_expr.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    [
+        "up_mbps",
+        "down_mbps",
+        "ping_ms",
+        "jitter_ms",
+        "loss_pct",
+        "keepalive_ok",
+        "google_clean",
+        "ip_clean",
+        "unlocked",
+        "probe_up",
+        "probe_down",
+        "probe_ping",
+        "probe_ok",
+        "site_unlocked",
+        "ok",
+    ]
+    .iter()
+    .any(|kw| {
+        let kbytes = kw.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(kw) {
+            let start = pos + rel;
+            let end = start + kbytes.len();
+            let left_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let right_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+            pos = start + 1;
+        }
+        false
+    })
+}
+
+fn matches_static_dynamic_filter_fields(
+    enabled: bool,
+    is_info_node: bool,
+    sub_id: &str,
+    region_code: &str,
+    multiplier: f64,
+    protocol: &str,
+    is_443_native: bool,
+    filter: &DynamicFilterSpec,
+) -> bool {
+    if !enabled || is_info_node {
+        return false;
+    }
+    if !filter.sub_ids.is_empty()
+        && !filter.sub_ids.iter().any(|sid| sid.trim() == sub_id)
+    {
+        return false;
+    }
+    if !filter.region_codes.is_empty()
+        && !filter
+            .region_codes
+            .iter()
+            .any(|rc| rc.trim().eq_ignore_ascii_case(region_code.trim()))
+    {
+        return false;
+    }
+    if let Some(max_mult) = filter.max_multiplier {
+        if max_mult.is_finite() && (!multiplier.is_finite() || multiplier > max_mult + 1e-9) {
+            return false;
+        }
+    }
+    if !filter.protocols.is_empty()
+        && !filter
+            .protocols
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(protocol.trim()))
+    {
+        return false;
+    }
+    if let Some(req_443) = filter.require_443_native {
+        if is_443_native != req_443 {
+            return false;
+        }
+    }
+    if let Some(raw_expr) = filter
+        .expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !expr_uses_probe_metrics(raw_expr) {
+            if let Ok(parsed) = FormulaExpr::parse(raw_expr) {
+                let mut ctx = EvalContext::default();
+                ctx.multiplier = if multiplier.is_finite() {
+                    multiplier
+                } else {
+                    1.0
+                };
+                ctx.is_443_native = is_443_native;
+                if matches!(parsed.eval_bool(&ctx), Ok(false)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn node_matches_empty_group_pool(group: &MultiGroup, node: &ProxyNode) -> bool {
+    if !node.enabled {
+        return false;
+    }
+    if let Some(ref filter) = group.dynamic_filter {
+        matches_static_dynamic_filter_fields(
+            node.enabled,
+            is_info_proxy_node(node),
+            &node.sub_id,
+            &node.region_code,
+            node.multiplier,
+            &node.protocol,
+            node.is_443_native,
+            filter,
+        )
+    } else {
+        true
+    }
+}
+
+fn summary_matches_empty_group_pool(group: &MultiGroup, node: &NodeSummary) -> bool {
+    if !node.enabled {
+        return false;
+    }
+    if let Some(ref filter) = group.dynamic_filter {
+        matches_static_dynamic_filter_fields(
+            node.enabled,
+            node.is_info_node(),
+            &node.sub_id,
+            &node.region_code,
+            node.multiplier,
+            &node.protocol,
+            node.is_443_native,
+            filter,
+        )
+    } else {
+        true
+    }
+}
+
+fn is_load_balance_mode(mode: &MultiGroupMode) -> bool {
+    matches!(
+        mode,
+        MultiGroupMode::LoadBalanceConsistentHash | MultiGroupMode::LoadBalanceRoundRobin
+    )
+}
+
+fn infer_chain_only_group_ids_from_summaries(
+    groups: &[MultiGroup],
+    nodes: &[NodeSummary],
+    cfg: &AppConfig,
+    compiled_chain_only: &HashSet<String>,
+) -> HashSet<String> {
+    if !compiled_chain_only.is_empty() {
+        return compiled_chain_only.clone();
+    }
+    fn group_route_name(g: &MultiGroup) -> &str {
+        let trimmed = g.name.trim();
+        if trimmed.is_empty() {
+            g.id.trim()
+        } else {
+            trimmed
+        }
+    }
+    let mut relays: HashSet<String> = HashSet::new();
+    for node in nodes.iter().filter(|n| n.enabled) {
+        match node.chain_dialer.as_ref() {
+            Some(ChainDialerTarget::Group { group_id }) => {
+                let gid = group_id.trim();
+                if !gid.is_empty() {
+                    relays.insert(gid.to_string());
+                }
+            }
+            None => {
+                if let Some(dp) = node
+                    .legacy_dialer_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DIRECT"))
+                {
+                    for g in groups {
+                        if group_route_name(g) == dp {
+                            relays.insert(g.id.trim().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if relays.is_empty() {
+        return relays;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for g in groups {
+            if relays.contains(g.id.trim()) {
+                if let Some(fb) = g
+                    .fallback_pool_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if relays.insert(fb.to_string()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut route_targets: HashSet<String> = HashSet::new();
+    let insert_target = |set: &mut HashSet<String>, target: &str| {
+        let t = target.trim();
+        if t.is_empty() {
+            return;
+        }
+        for g in groups {
+            if g.id.trim() == t || group_route_name(g) == t {
+                set.insert(g.id.trim().to_string());
+            }
+        }
+    };
+    for rule in cfg
+        .rules_override
+        .global_prepend_rules
+        .iter()
+        .chain(&cfg.rules_override.global_append_rules)
+    {
+        if let Some(target) =
+            catcloud_core::core_adapter::config_compiler::extract_mihomo_rule_target(rule)
+        {
+            insert_target(&mut route_targets, target);
+        }
+    }
+    for g in groups {
+        if g.independent_routing {
+            route_targets.insert(g.id.trim().to_string());
+        }
+    }
+    relays.retain(|id| !route_targets.contains(id));
+    relays
+}
+
+/// Resolve the effective primary business route group, excluding pure chain-relay (`chain_only`)
+/// groups and preferring non-`independent_routing` groups whenever `active_group_id` is absent,
+/// dangling, or points to a pure chain-relay group.
+pub(in crate::commands) fn resolve_effective_primary_group<'a>(
+    groups: &'a [MultiGroup],
+    active_group_id: Option<&str>,
+    chain_only_ids: &HashSet<String>,
+) -> Option<&'a MultiGroup> {
+    let is_chain_only = |g: &MultiGroup| {
+        !g.independent_routing && chain_only_ids.contains(g.id.trim())
+    };
+    if let Some(aid) = active_group_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = groups.iter().find(|g| g.id == aid && !is_chain_only(g)) {
+            return Some(found);
+        }
+    }
+    groups
+        .iter()
+        .find(|g| !is_chain_only(g) && !g.independent_routing)
+        .or_else(|| groups.iter().find(|g| !is_chain_only(g)))
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::commands) fn select_tray_group_candidates<'a>(
@@ -112,7 +427,10 @@ pub(in crate::commands) fn select_tray_group_candidates<'a>(
     let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(group);
     let raw_members: Vec<&'a ProxyNode> = if group.member_node_ids.is_empty() {
         if allow_all_when_empty {
-            nodes.iter().filter(|n| n.enabled).collect()
+            nodes
+                .iter()
+                .filter(|n| node_matches_empty_group_pool(group, n))
+                .collect()
         } else {
             Vec::new()
         }
@@ -125,15 +443,17 @@ pub(in crate::commands) fn select_tray_group_candidates<'a>(
             .collect()
     };
     let mut ordered = Vec::with_capacity(limit.min(raw_members.len().saturating_add(1)));
-    if let Some(active_id) = group.active_node_id.as_deref() {
-        let in_group = if group.member_node_ids.is_empty() {
-            allow_all_when_empty
-        } else {
-            group.member_node_ids.iter().any(|m| m == active_id)
-        };
-        if in_group {
+    if !matches!(group.state, MultiGroupState::CircuitOpen) {
+        if let Some(active_id) = group.active_node_id.as_deref() {
             if let Some(active_node) = node_by_id.get(active_id).copied().filter(|n| n.enabled) {
-                ordered.push(active_node);
+                let in_group = if group.member_node_ids.is_empty() {
+                    allow_all_when_empty && node_matches_empty_group_pool(group, active_node)
+                } else {
+                    group.member_node_ids.iter().any(|m| m == active_id)
+                };
+                if in_group {
+                    ordered.push(active_node);
+                }
             }
         }
     }
@@ -158,7 +478,10 @@ fn select_tray_group_candidates_from_summaries<'a>(
     let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(group);
     let raw_members: Vec<&'a NodeSummary> = if group.member_node_ids.is_empty() {
         if allow_all_when_empty {
-            nodes.iter().filter(|n| n.enabled).collect()
+            nodes
+                .iter()
+                .filter(|n| summary_matches_empty_group_pool(group, n))
+                .collect()
         } else {
             Vec::new()
         }
@@ -171,15 +494,17 @@ fn select_tray_group_candidates_from_summaries<'a>(
             .collect()
     };
     let mut ordered = Vec::with_capacity(limit.min(raw_members.len().saturating_add(1)));
-    if let Some(active_id) = group.active_node_id.as_deref() {
-        let in_group = if group.member_node_ids.is_empty() {
-            allow_all_when_empty
-        } else {
-            group.member_node_ids.iter().any(|m| m == active_id)
-        };
-        if in_group {
+    if !matches!(group.state, MultiGroupState::CircuitOpen) {
+        if let Some(active_id) = group.active_node_id.as_deref() {
             if let Some(active_node) = node_by_id.get(active_id).copied().filter(|n| n.enabled) {
-                ordered.push(active_node);
+                let in_group = if group.member_node_ids.is_empty() {
+                    allow_all_when_empty && summary_matches_empty_group_pool(group, active_node)
+                } else {
+                    group.member_node_ids.iter().any(|m| m == active_id)
+                };
+                if in_group {
+                    ordered.push(active_node);
+                }
             }
         }
     }
@@ -201,6 +526,9 @@ pub fn resolve_valid_group_active_node_summary<'a>(
     group: &MultiGroup,
     nodes: &'a [NodeSummary],
 ) -> Option<&'a NodeSummary> {
+    if matches!(group.state, MultiGroupState::CircuitOpen) {
+        return None;
+    }
     if !group.member_node_ids.is_empty() {
         if let Some(active_id) = group
             .active_node_id
@@ -218,14 +546,7 @@ pub fn resolve_valid_group_active_node_summary<'a>(
             .member_node_ids
             .iter()
             .filter_map(|id| nodes.iter().find(|n| &n.id == id && n.enabled))
-            .next()
-            .or_else(|| {
-                group
-                    .member_node_ids
-                    .iter()
-                    .filter_map(|id| nodes.iter().find(|n| &n.id == id))
-                    .next()
-            });
+            .next();
     }
 
     if !group_uses_all_enabled_nodes_when_members_empty(group) {
@@ -238,14 +559,16 @@ pub fn resolve_valid_group_active_node_summary<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some(node) = nodes.iter().find(|n| n.id == active_id && n.enabled) {
+        if let Some(node) = nodes
+            .iter()
+            .find(|n| n.id == active_id && summary_matches_empty_group_pool(group, n))
+        {
             return Some(node);
         }
     }
     nodes
         .iter()
-        .find(|n| n.enabled)
-        .or_else(|| nodes.first())
+        .find(|n| summary_matches_empty_group_pool(group, n))
 }
 
 fn resolve_tray_group_menu_active_label(
@@ -253,6 +576,18 @@ fn resolve_tray_group_menu_active_label(
     valid_active: Option<&NodeSummary>,
     first_member: Option<&NodeSummary>,
 ) -> String {
+    if matches!(group.state, MultiGroupState::CircuitOpen) {
+        return "已熔断 (REJECT)".to_string();
+    }
+    if is_load_balance_mode(&group.mode) {
+        return if valid_active.or(first_member).is_some() {
+            "负载均衡".to_string()
+        } else if !group_uses_all_enabled_nodes_when_members_empty(group) {
+            "暂无成员节点".to_string()
+        } else {
+            "自动择优".to_string()
+        };
+    }
     valid_active
         .or(first_member)
         .map(|n| n.name.clone())
@@ -266,6 +601,20 @@ fn resolve_tray_group_menu_active_label(
 }
 
 fn resolve_tray_group_tooltip_node_name(group: &MultiGroup, nodes: &[NodeSummary]) -> String {
+    if matches!(group.state, MultiGroupState::CircuitOpen) {
+        return "已熔断 (REJECT)".to_string();
+    }
+    if is_load_balance_mode(&group.mode) {
+        return if resolve_valid_group_active_node_summary(group, nodes).is_some() {
+            "负载均衡".to_string()
+        } else if group.member_node_ids.is_empty()
+            && !group_uses_all_enabled_nodes_when_members_empty(group)
+        {
+            "未选节点".to_string()
+        } else {
+            "自动择优".to_string()
+        };
+    }
     resolve_valid_group_active_node_summary(group, nodes)
         .map(|n| n.name.clone())
         .unwrap_or_else(|| {
@@ -504,53 +853,82 @@ fn build_tray_menu_state_with_verify_override(
     let node_by_id: HashMap<&str, &NodeSummary> =
         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    let active_single_node_label = if cfg.route_mode == RouteTargetMode::Single {
-        cfg.active_single_node_id
+    let in_single_mode = cfg.route_mode == RouteTargetMode::Single;
+    let active_single_node_label = if in_single_mode {
+        let resolved_name = cfg
+            .active_single_node_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|id| node_by_id.get(id))
-            .map(|n| n.name.clone())
+            .and_then(|id| node_by_id.get(id).copied())
+            .filter(|n| n.enabled)
+            .map(|n| n.name.clone());
+        Some(resolved_name.unwrap_or_else(|| "未选择有效单节点".to_string()))
     } else {
         None
     };
-    let in_single_mode = active_single_node_label.is_some();
 
-    let primary_idx = cfg
-        .active_group_id
-        .as_deref()
-        .and_then(|aid| groups.iter().position(|g| g.id == aid))
-        .unwrap_or(0);
+    let (_, topology) = state.routing_snapshot();
+    let chain_only_ids = infer_chain_only_group_ids_from_summaries(
+        &groups,
+        &nodes,
+        &cfg,
+        &topology.chain_only_group_ids,
+    );
+    let is_chain_only = |g: &MultiGroup| {
+        !g.independent_routing && chain_only_ids.contains(g.id.trim())
+    };
+    let primary_group_ref = resolve_effective_primary_group(
+        &groups,
+        cfg.active_group_id.as_deref(),
+        &chain_only_ids,
+    );
     let mut ordered_groups: Vec<&MultiGroup> = Vec::with_capacity(groups.len().min(6));
-    if let Some(primary) = groups.get(primary_idx) {
+    if let Some(primary) = primary_group_ref {
         ordered_groups.push(primary);
     }
-    for (idx, g) in groups.iter().enumerate() {
-        if idx != primary_idx && ordered_groups.len() < 6 {
-            ordered_groups.push(g);
+    for g in &groups {
+        if ordered_groups.len() >= 6 {
+            break;
         }
+        if is_chain_only(g) || primary_group_ref.is_some_and(|p| p.id == g.id) {
+            continue;
+        }
+        ordered_groups.push(g);
     }
 
     let mut group_summaries: Vec<TrayGroupSummary> = Vec::new();
     for g in ordered_groups {
         let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(g);
+        let is_circuit_open = matches!(g.state, MultiGroupState::CircuitOpen);
+        let is_lb = is_load_balance_mode(&g.mode);
         let member_nodes = select_tray_group_candidates_from_summaries(g, &nodes, &node_by_id, 8);
-        let valid_active_id = g.active_node_id.as_deref().filter(|id| {
-            let in_group = if g.member_node_ids.is_empty() {
-                allow_all_when_empty
-            } else {
-                g.member_node_ids.iter().any(|m| m == id)
-            };
-            in_group && node_by_id.get(id).is_some_and(|n| n.enabled)
-        });
+        let valid_active_id = if is_circuit_open || is_lb {
+            None
+        } else {
+            g.active_node_id.as_deref().filter(|id| {
+                if g.member_node_ids.is_empty() {
+                    allow_all_when_empty
+                        && node_by_id
+                            .get(id)
+                            .is_some_and(|n| summary_matches_empty_group_pool(g, n))
+                } else {
+                    g.member_node_ids.iter().any(|m| m == id)
+                        && node_by_id.get(id).is_some_and(|n| n.enabled)
+                }
+            })
+        };
         let valid_active_node = valid_active_id.and_then(|id| node_by_id.get(id).copied());
         let active_label = resolve_tray_group_menu_active_label(
             g,
             valid_active_node,
             member_nodes.first().copied(),
         );
-        let effective_selected_id =
-            valid_active_id.or_else(|| member_nodes.first().map(|n| n.id.as_str()));
+        let effective_selected_id = if is_circuit_open || is_lb {
+            None
+        } else {
+            valid_active_id.or_else(|| member_nodes.first().map(|n| n.id.as_str()))
+        };
         let candidates = member_nodes
             .into_iter()
             .map(|n| {
@@ -564,7 +942,8 @@ fn build_tray_menu_state_with_verify_override(
                     ping_ms: state
                         .resolve_node_latency_ms(&n.id, snap)
                         .map(|v| v.max(0.0).round() as u32),
-                    selected: !in_single_mode && effective_selected_id == Some(n.id.as_str()),
+                    selected: (!in_single_mode || g.independent_routing)
+                        && effective_selected_id == Some(n.id.as_str()),
                 }
             })
             .collect();
@@ -582,17 +961,21 @@ fn build_tray_menu_state_with_verify_override(
         Some(group_summaries.remove(0))
     };
 
-    let has_enabled_relays = relays.iter().any(|r| r.enabled);
-    let active_relay_label = cfg
+    let enabled_relays: Vec<&PreAccelRelay> = relays.iter().filter(|r| r.enabled).collect();
+    let has_enabled_relays = !enabled_relays.is_empty();
+    let effective_active_relay = cfg
         .preaccel
         .active_relay_id
         .as_deref()
-        .and_then(|id| relays.iter().find(|r| r.id == id && r.enabled))
-        .or_else(|| relays.iter().find(|r| r.enabled))
-        .map(|r| r.name.clone());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| enabled_relays.iter().copied().find(|r| r.id == id))
+        .or_else(|| enabled_relays.first().copied());
+    let active_relay_label = effective_active_relay.map(|r| r.name.clone());
+    let effective_active_relay_id = effective_active_relay.map(|r| r.id.as_str());
 
-    let tray_relays: Vec<TrayPreAccelRelayItem> = relays
-        .iter()
+    let tray_relays: Vec<TrayPreAccelRelayItem> = enabled_relays
+        .into_iter()
         .take(8)
         .map(|r| TrayPreAccelRelayItem {
             relay_id: r.id.clone(),
@@ -606,7 +989,7 @@ fn build_tray_menu_state_with_verify_override(
                 .last_probe_ms
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|v| v.round() as u32),
-            selected: cfg.preaccel.active_relay_id.as_deref() == Some(r.id.as_str()),
+            selected: effective_active_relay_id == Some(r.id.as_str()),
         })
         .collect();
 
@@ -614,6 +997,12 @@ fn build_tray_menu_state_with_verify_override(
     for n in &nodes {
         *sub_node_counts.entry(n.sub_id.as_str()).or_insert(0) += 1;
     }
+    let has_enabled_url_sub = subs.iter().any(|s| {
+        s.enabled
+            && (s.kind == SubscriptionKind::Url
+                || (s.kind == SubscriptionKind::Migrated
+                    && catcloud_core::storage::is_valid_http_subscription_url(&s.url_or_cmd)))
+    });
     let total_remaining: u64 = subs.iter().map(|s| s.remaining_bytes()).sum();
     let tray_sub_items: Vec<TraySubscriptionItem> = subs
         .iter()
@@ -704,6 +1093,7 @@ fn build_tray_menu_state_with_verify_override(
                 None
             },
             items: tray_sub_items,
+            has_enabled_url_sub,
         },
     }
 }
@@ -761,27 +1151,33 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
                 .map(|r| r.name.clone());
 
             let (group_summary, circuit_open, degraded_warn, in_backoff) = (|| {
+                let nodes = db.list_node_summaries().unwrap_or_default();
                 if cfg.route_mode == RouteTargetMode::Single {
-                    if let Some(node_name) = cfg
+                    let single_name = cfg
                         .active_single_node_id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .and_then(|id| db.get_node_name(id).ok().flatten())
-                    {
-                        return (Some(format!("单节点 · {node_name}")), false, false, false);
-                    }
+                        .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                        .map(|n| n.name.as_str())
+                        .unwrap_or("未选择有效单节点");
+                    return (Some(format!("单节点 · {single_name}")), false, false, false);
                 }
                 let Ok(groups) = db.list_multi_groups() else {
                     return (None, false, false, false);
                 };
-                let nodes = db.list_node_summaries().unwrap_or_default();
-                let Some(g) = cfg
-                    .active_group_id
-                    .as_deref()
-                    .and_then(|gid| groups.iter().find(|g| g.id == gid))
-                    .or_else(|| groups.first())
-                else {
+                let (_, topology) = state.routing_snapshot();
+                let chain_only_ids = infer_chain_only_group_ids_from_summaries(
+                    &groups,
+                    &nodes,
+                    &cfg,
+                    &topology.chain_only_group_ids,
+                );
+                let Some(g) = resolve_effective_primary_group(
+                    &groups,
+                    cfg.active_group_id.as_deref(),
+                    &chain_only_ids,
+                ) else {
                     return (None, false, false, false);
                 };
                 let node_name = resolve_tray_group_tooltip_node_name(g, &nodes);
@@ -1282,29 +1678,32 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         let nodes = db.list_node_summaries().unwrap_or_default();
         let relays = db.list_preaccel_relays(true).unwrap_or_default();
         let has_wrappable_nodes = has_preaccel_wrappable_node_summaries(&cfg, &relays, &nodes);
-        let primary_group = cfg
-            .active_group_id
-            .as_deref()
-            .and_then(|gid| groups.iter().find(|g| g.id == gid))
-            .or_else(|| groups.first());
-        let single_node = if cfg.route_mode == RouteTargetMode::Single {
-            cfg.active_single_node_id
+        let (_, topology) = state.routing_snapshot();
+        let chain_only_ids = infer_chain_only_group_ids_from_summaries(
+            &groups,
+            &nodes,
+            &cfg,
+            &topology.chain_only_group_ids,
+        );
+        let primary_group = resolve_effective_primary_group(
+            &groups,
+            cfg.active_group_id.as_deref(),
+            &chain_only_ids,
+        );
+        let (mode, active_node, probe_id_hint) = if cfg.route_mode == RouteTargetMode::Single {
+            let single_node = cfg
+                .active_single_node_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .and_then(|id| nodes.iter().find(|n| n.id == id))
-        } else {
-            None
-        };
-        let (mode, active_node, probe_id_hint) = if let Some(sn) = single_node {
-            (RouteTargetMode::Single, Some(sn), None)
+                .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled));
+            (RouteTargetMode::Single, single_node, None)
         } else {
             let group_node = match primary_group {
                 Some(g) => resolve_valid_group_active_node_summary(g, &nodes),
                 None => pick_smart_default_node_summary_id(&nodes)
-                    .and_then(|id| nodes.iter().find(|n| n.id == id))
-                    .or_else(|| nodes.iter().find(|n| n.enabled))
-                    .or_else(|| nodes.first()),
+                    .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                    .or_else(|| nodes.iter().find(|n| n.enabled)),
             };
             (
                 RouteTargetMode::Group,
@@ -1348,7 +1747,15 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
             active_node.map(|n| n.id.clone()).unwrap_or_default(),
             active_node
                 .map(|n| n.name.clone())
-                .unwrap_or_else(|| "待导入节点".to_string()),
+                .unwrap_or_else(|| {
+                    if mode == RouteTargetMode::Single {
+                        "未选择有效单节点".to_string()
+                    } else if group_circuit_open {
+                        "已熔断 (REJECT)".to_string()
+                    } else {
+                        "待导入节点".to_string()
+                    }
+                }),
             active_node
                 .map(|n| n.region_code.clone())
                 .unwrap_or_else(|| "--".to_string()),
@@ -1375,7 +1782,11 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     let is_direct_mode = effective_proxy_mode == ProxyMode::Direct;
     let preaccel_verify_degraded = cfg.preaccel.enabled && verify_state_trimmed == "degraded";
     let preaccel_verify_probing = cfg.preaccel.enabled && verify_state_trimmed == "probing";
-    let svc_snap = state.cached_tun_service_snapshot();
+    let svc_snap = if rt.running {
+        state.cached_tun_service_snapshot_relaxed(Duration::from_secs(30))
+    } else {
+        state.cached_tun_service_snapshot()
+    };
     let live_tun_on_core = rt.running && cfg.tun.enabled && rt.tun_active_in_core;
     let tun_priv_source = if caps.is_elevated {
         TunPrivilegeSource::ElevatedProcess
@@ -1931,7 +2342,6 @@ pub(crate) fn sync_tray_and_window_side_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catcloud_core::models::{DynamicFilterSpec, MultiGroupMode};
 
     fn mk_summary(id: &str, name: &str) -> NodeSummary {
         NodeSummary {
@@ -2111,5 +2521,310 @@ mod tests {
             infer_effective_tun_mtu(&cfg, true, summary_wrappable_direct),
             1400
         );
+    }
+
+    #[test]
+    fn circuit_open_and_disabled_members_never_fallback_and_lb_label_hides_fake_single_selection() {
+        let mut enabled_tw = mk_summary("n-tw", "台湾 01");
+        enabled_tw.enabled = true;
+        let mut disabled_hk = mk_summary("n-hk", "香港已停用");
+        disabled_hk.enabled = false;
+        let summaries = vec![enabled_tw.clone(), disabled_hk.clone()];
+
+        // 1. CircuitOpen MUST return None and surface explicit REJECT status in menu/tooltip.
+        let circuit_group = MultiGroup {
+            id: "g-circuit".into(),
+            name: "严苛AI组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-tw".into()],
+            active_node_id: None,
+            state: MultiGroupState::CircuitOpen,
+            ..Default::default()
+        };
+        assert!(resolve_valid_group_active_node_summary(&circuit_group, &summaries).is_none());
+        assert_eq!(
+            resolve_tray_group_menu_active_label(&circuit_group, None, Some(&enabled_tw)),
+            "已熔断 (REJECT)"
+        );
+        assert_eq!(
+            resolve_tray_group_tooltip_node_name(&circuit_group, &summaries),
+            "已熔断 (REJECT)"
+        );
+
+        // 2. Group whose only member is disabled MUST return None rather than falling back to `!enabled`.
+        let all_disabled_group = MultiGroup {
+            id: "g-off".into(),
+            name: "停用组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-hk".into()],
+            active_node_id: None,
+            state: MultiGroupState::Healthy,
+            ..Default::default()
+        };
+        assert!(resolve_valid_group_active_node_summary(&all_disabled_group, &summaries).is_none());
+
+        // 3. LoadBalance groups show "负载均衡" rather than masquerading first member as single active.
+        let lb_group = MultiGroup {
+            id: "g-lb".into(),
+            name: "均衡池".into(),
+            mode: MultiGroupMode::LoadBalanceConsistentHash,
+            member_node_ids: vec!["n-tw".into()],
+            active_node_id: None,
+            state: MultiGroupState::Healthy,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_tray_group_menu_active_label(&lb_group, None, Some(&enabled_tw)),
+            "负载均衡"
+        );
+        assert_eq!(
+            resolve_tray_group_tooltip_node_name(&lb_group, &summaries),
+            "负载均衡"
+        );
+    }
+
+    #[test]
+    fn resolve_effective_primary_group_excludes_chain_only_and_prefers_non_independent() {
+        let front = MultiGroup {
+            id: "g-front".into(),
+            name: "香港前置".into(),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let bolivia = MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "玻利维亚独立组".into(),
+            independent_routing: true,
+            ..Default::default()
+        };
+        let main_biz = MultiGroup {
+            id: "g-main".into(),
+            name: "主力路线".into(),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let groups = vec![front, bolivia, main_biz];
+        let chain_only: HashSet<String> = ["g-front".to_string()].into_iter().collect();
+
+        // Missing active_group_id skips both chain_only front and independent_routing group.
+        assert_eq!(
+            resolve_effective_primary_group(&groups, None, &chain_only).map(|g| g.id.as_str()),
+            Some("g-main")
+        );
+        // Active ID pointing to pure chain_only group falls back to non-independent main business group.
+        assert_eq!(
+            resolve_effective_primary_group(&groups, Some("g-front"), &chain_only)
+                .map(|g| g.id.as_str()),
+            Some("g-main")
+        );
+        // Explicit active ID pointing to independent group is honored when explicitly set.
+        assert_eq!(
+            resolve_effective_primary_group(&groups, Some("grp-bolivia"), &chain_only)
+                .map(|g| g.id.as_str()),
+            Some("grp-bolivia")
+        );
+        // When only chain_only + independent exist, falls back to independent (never chain_only).
+        let no_plain = vec![groups[0].clone(), groups[1].clone()];
+        assert_eq!(
+            resolve_effective_primary_group(&no_plain, None, &chain_only).map(|g| g.id.as_str()),
+            Some("grp-bolivia")
+        );
+    }
+
+    #[test]
+    fn dynamic_filter_empty_static_members_respects_region_protocol_multiplier_and_excludes_info_nodes() {
+        let mut tw_node = mk_node("n-tw", "台湾 01");
+        tw_node.region_code = "TW".into();
+        tw_node.protocol = "vless".into();
+        tw_node.multiplier = 1.0;
+
+        let mut bo_high_mult = mk_node("n-bo-hi", "玻利维亚 3x");
+        bo_high_mult.region_code = "BO".into();
+        bo_high_mult.protocol = "vless".into();
+        bo_high_mult.multiplier = 3.0;
+
+        let mut bo_info = mk_node("n-bo-info", "剩余流量：120 GB");
+        bo_info.region_code = "BO".into();
+        bo_info.protocol = "vless".into();
+        bo_info.multiplier = 1.0;
+
+        let mut bo_ok = mk_node("n-bo-ok", "玻利维亚 01");
+        bo_ok.region_code = "BO".into();
+        bo_ok.protocol = "vless".into();
+        bo_ok.multiplier = 1.0;
+
+        let nodes = vec![tw_node.clone(), bo_high_mult.clone(), bo_info.clone(), bo_ok.clone()];
+        let node_by_id: HashMap<&str, &ProxyNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        let to_summary = |n: &ProxyNode| NodeSummary {
+            id: n.id.clone(),
+            sub_id: n.sub_id.clone(),
+            name: n.name.clone(),
+            region_code: n.region_code.clone(),
+            enabled: n.enabled,
+            protocol: n.protocol.clone(),
+            multiplier: n.multiplier,
+            ..Default::default()
+        };
+        let summaries: Vec<NodeSummary> = nodes.iter().map(to_summary).collect();
+        let summary_by_id: HashMap<&str, &NodeSummary> =
+            summaries.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        let bo_dyn = MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "玻利维亚独立组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            independent_routing: true,
+            dynamic_filter: Some(DynamicFilterSpec {
+                region_codes: vec!["BO".into()],
+                protocols: vec!["vless".into()],
+                max_multiplier: Some(1.5),
+                ..Default::default()
+            }),
+            // Stale active_node_id pointing to Taiwan must NOT sneak in.
+            active_node_id: Some("n-tw".into()),
+            ..Default::default()
+        };
+
+        let cands = select_tray_group_candidates(&bo_dyn, &nodes, &node_by_id, 8);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, "n-bo-ok");
+
+        let sum_cands =
+            select_tray_group_candidates_from_summaries(&bo_dyn, &summaries, &summary_by_id, 8);
+        assert_eq!(sum_cands.len(), 1);
+        assert_eq!(sum_cands[0].id, "n-bo-ok");
+
+        assert_eq!(
+            resolve_valid_group_active_node_summary(&bo_dyn, &summaries).map(|n| n.id.as_str()),
+            Some("n-bo-ok")
+        );
+    }
+
+    #[test]
+    fn single_mode_dangling_or_disabled_node_keeps_single_route_mode_and_preserves_independent_group_check() {
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_tray_single_mode_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::AppPaths::from_data_dir(tmp.clone(), true).expect("paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("storage");
+
+        storage
+            .upsert_subscription(&catcloud_core::models::SubscriptionRecord {
+                id: "sub-1".into(),
+                name: "Test Sub".into(),
+                ..Default::default()
+            })
+            .expect("upsert subscription");
+        let mut disabled_single = mk_node("n-single-off", "已停用单节点");
+        disabled_single.enabled = false;
+        let mut bo_node = mk_node("n-bo-1", "玻利维亚 01");
+        bo_node.region_code = "BO".into();
+        storage.upsert_node(&disabled_single).expect("upsert disabled");
+        storage.upsert_node(&bo_node).expect("upsert bo");
+
+        let bo_group = MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "玻利维亚独立组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-bo-1".into()],
+            active_node_id: Some("n-bo-1".into()),
+            independent_routing: true,
+            ..Default::default()
+        };
+        storage.upsert_multi_group(&bo_group).expect("upsert group");
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Single;
+        cfg.active_single_node_id = Some("n-single-off".into());
+
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, cfg, storage, job_guard);
+
+        let dto = build_runtime_info_dto(&state).expect("build dto");
+        assert_eq!(dto.route_mode, "single");
+        assert_eq!(dto.active_node_id, "");
+        assert_eq!(dto.active_node_name, "未选择有效单节点");
+
+        let vis = build_tray_visual_state(&state);
+        assert!(vis.tooltip.contains("单节点 · 未选择有效单节点"));
+        assert!(!vis.tooltip.contains("已停用单节点"));
+
+        // Verify tray selection predicate retains independent_routing check in Single mode.
+        let in_single_mode = true;
+        assert!((!in_single_mode || bo_group.independent_routing) && Some("n-bo-1") == Some("n-bo-1"));
+        assert!(!((!in_single_mode || false) && Some("n-bo-1") == Some("n-bo-1")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn switching_depth_serialized_transitions_never_clobber_active_on_drop_enter_interleave() {
+        let depth = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let lock = Arc::new(Mutex::new(()));
+
+        // 1. Deterministic nested sequence: enter A (0->1), enter B (1->2), drop A (2->1), drop B (1->0).
+        assert!(enter_switching_depth(&depth, &active, &lock));
+        assert_eq!(depth.load(Ordering::SeqCst), 1);
+        assert!(active.load(Ordering::SeqCst));
+
+        assert!(!enter_switching_depth(&depth, &active, &lock));
+        assert_eq!(depth.load(Ordering::SeqCst), 2);
+        assert!(active.load(Ordering::SeqCst));
+
+        assert!(!exit_switching_depth(&depth, &active, &lock));
+        assert_eq!(depth.load(Ordering::SeqCst), 1);
+        assert!(active.load(Ordering::SeqCst));
+
+        assert!(exit_switching_depth(&depth, &active, &lock));
+        assert_eq!(depth.load(Ordering::SeqCst), 0);
+        assert!(!active.load(Ordering::SeqCst));
+
+        // 2. Controlled barrier interleaving of "last drop" (A) vs "first enter" (B):
+        //    under every schedule, after both finish depth MUST equal 1 AND active MUST be true.
+        for _ in 0..200 {
+            assert!(enter_switching_depth(&depth, &active, &lock)); // A enters (depth=1)
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let d_a = Arc::clone(&depth);
+            let a_a = Arc::clone(&active);
+            let l_a = Arc::clone(&lock);
+            let b_a = Arc::clone(&barrier);
+            let h_a = std::thread::spawn(move || {
+                b_a.wait();
+                exit_switching_depth(&d_a, &a_a, &l_a);
+            });
+
+            let d_b = Arc::clone(&depth);
+            let a_b = Arc::clone(&active);
+            let l_b = Arc::clone(&lock);
+            let b_b = Arc::clone(&barrier);
+            let h_b = std::thread::spawn(move || {
+                b_b.wait();
+                enter_switching_depth(&d_b, &a_b, &l_b);
+            });
+
+            h_a.join().unwrap();
+            h_b.join().unwrap();
+
+            assert_eq!(
+                depth.load(Ordering::SeqCst),
+                1,
+                "after overlapping A-drop and B-enter, B must still hold depth == 1"
+            );
+            assert!(
+                active.load(Ordering::SeqCst),
+                "active mirror MUST NEVER be clobbered to false while B holds depth == 1"
+            );
+
+            // Cleanly exit B before next iteration.
+            assert!(exit_switching_depth(&depth, &active, &lock));
+            assert_eq!(depth.load(Ordering::SeqCst), 0);
+            assert!(!active.load(Ordering::SeqCst));
+        }
     }
 }

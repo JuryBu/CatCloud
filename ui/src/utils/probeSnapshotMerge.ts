@@ -78,6 +78,26 @@ function pickNewerOptionalIso(
   return compareIsoTimestamps(inc, p) >= 0 ? inc : p;
 }
 
+function resolveGoogleDirtyFields(
+  prev: ProbeSnapshot | undefined,
+  incoming: ProbeSnapshot
+): Pick<ProbeSnapshot, "recent_google_dirty_count" | "last_google_dirty_at"> {
+  const incomingDirtyCount = normalizeNonNegativeInt(incoming.recent_google_dirty_count);
+  const prevDirtyCount = normalizeNonNegativeInt(prev?.recent_google_dirty_count) ?? 0;
+  const nextRecentGoogleDirtyCount =
+    incomingDirtyCount !== undefined ? incomingDirtyCount : prevDirtyCount;
+  const nextLastGoogleDirtyAt =
+    nextRecentGoogleDirtyCount === 0 && incomingDirtyCount === 0
+      ? null
+      : incoming.last_google_dirty_at !== undefined
+        ? (incoming.last_google_dirty_at ?? prev?.last_google_dirty_at ?? null)
+        : (prev?.last_google_dirty_at ?? null);
+  return {
+    recent_google_dirty_count: nextRecentGoogleDirtyCount,
+    last_google_dirty_at: nextLastGoogleDirtyAt,
+  };
+}
+
 function resolveInstabilityFields(
   prev: ProbeSnapshot | undefined,
   incoming: ProbeSnapshot,
@@ -363,6 +383,7 @@ export function mergeProbeSnapshotSafe(
           BUILTIN_DOWNLOAD_ID
         ) ?? (anyFailedDownloadInAuth && isValidPositive(prevReal?.down_mbps) ? prevReal.down_mbps : null));
     const authInstability = resolveInstabilityFields(prev, incoming, true);
+    const authGoogleDirty = resolveGoogleDirtyFields(prev, incoming);
     return {
       ...incoming,
       tested_at: incoming.tested_at?.trim() ?? "",
@@ -373,6 +394,7 @@ export function mergeProbeSnapshotSafe(
       jitter_ms: incoming.ok ? incoming.jitter_ms : null,
       up_mbps: nextUpMbps,
       down_mbps: nextDownMbps,
+      ...authGoogleDirty,
       ...authInstability,
       unlocked_sites: { ...(incoming.unlocked_sites ?? {}) },
       per_probe_ok: incomingOkMap,
@@ -424,9 +446,27 @@ export function mergeProbeSnapshotSafe(
   const prevProbeIds = Object.keys(prevOkMap);
   const incomingProbeIds = Object.keys(incomingOkMap);
 
+  // Guard against L0-only partial retests (e.g. `per_probe_ok = { builtin_latency: true }`)
+  // falsely matching `isFullDbSnapshot` when `prev` only recorded `builtin_latency` in
+  // `per_probe_ok` yet already carries L1 cleanliness / IP purity / AI unlock metadata.
+  const prevHasL1OrUnlockData =
+    prev.google_clean != null ||
+    prev.cf_loc != null ||
+    prev.yt_gl != null ||
+    prev.keepalive_60s_ok != null ||
+    prev.ip_clean != null ||
+    prev.ip_risk_level != null ||
+    prev.ip_asn != null ||
+    prev.ip_risk_flags != null ||
+    Object.keys(prev.unlocked_sites ?? {}).length > 0;
+  const incomingHasNonLatencyProbe = incomingProbeIds.some(
+    (pid) => !isLatencyProbeId(pid, options)
+  );
+
   const isFullDbSnapshot =
     prevProbeIds.length > 0 &&
-    prevProbeIds.every((pid) => Object.prototype.hasOwnProperty.call(incomingOkMap, pid));
+    prevProbeIds.every((pid) => Object.prototype.hasOwnProperty.call(incomingOkMap, pid)) &&
+    (!prevHasL1OrUnlockData || incomingHasNonLatencyProbe);
 
   const incomingRanLatency =
     incomingProbeIds.some((pid) => isLatencyProbeId(pid, options)) ||
@@ -786,25 +826,7 @@ export function mergeProbeSnapshotSafe(
     }
   }
 
-  const incomingDirtyCount =
-    typeof incoming.recent_google_dirty_count === "number" &&
-    Number.isFinite(incoming.recent_google_dirty_count)
-      ? Math.max(0, Math.floor(incoming.recent_google_dirty_count))
-      : undefined;
-  const prevDirtyCount =
-    typeof prev.recent_google_dirty_count === "number" &&
-    Number.isFinite(prev.recent_google_dirty_count)
-      ? Math.max(0, Math.floor(prev.recent_google_dirty_count))
-      : 0;
-  const nextRecentGoogleDirtyCount =
-    incomingDirtyCount !== undefined ? incomingDirtyCount : prevDirtyCount;
-  const nextLastGoogleDirtyAt =
-    nextRecentGoogleDirtyCount === 0 && incomingDirtyCount === 0
-      ? null
-      : incoming.last_google_dirty_at !== undefined
-        ? (incoming.last_google_dirty_at ?? prev.last_google_dirty_at ?? null)
-        : (prev.last_google_dirty_at ?? null);
-
+  const mergedGoogleDirty = resolveGoogleDirtyFields(prev, incoming);
   const mergedInstability = resolveInstabilityFields(prev, incoming, isFullDbSnapshot);
 
   return {
@@ -821,8 +843,7 @@ export function mergeProbeSnapshotSafe(
     yt_gl: nextYtGl,
     google_clean: nextGoogleClean,
     google_risk_mismatch: nextGoogleRiskMismatch,
-    recent_google_dirty_count: nextRecentGoogleDirtyCount,
-    last_google_dirty_at: nextLastGoogleDirtyAt,
+    ...mergedGoogleDirty,
     ...mergedInstability,
     keepalive_60s_ok: nextKeepalive60sOk,
     ip_clean: nextIpClean,

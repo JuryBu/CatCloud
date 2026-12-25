@@ -47,6 +47,7 @@ import {
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay";
 import { formatGroupDisplayName, getLatencyColor } from "../../utils/releaseUrl";
+import { formatNodeDisplayName } from "../../utils/regions";
 import { getLegacyRawDialerProxy } from "../../utils/nodePreAccelDisposition";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { summarizeProbeFailureCompact } from "../../utils/probeMetricsDisplay";
@@ -412,7 +413,7 @@ function RowMoreActionsMenu({
         data-testid="speedtest-row-more-btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`${dict.speedTest.rowMoreMenuAria}：${node.name}`}
+        aria-label={`${dict.speedTest.rowMoreMenuAria}：${formatNodeDisplayName(node.name)}`}
         title={dict.speedTest.rowMoreMenuAria}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
@@ -631,6 +632,18 @@ function SpeedTestRowInner({
   const legacyDialerName = getLegacyRawDialerProxy(node);
   const hasChainDialer = Boolean(node.chain_dialer || legacyDialerName);
   const isLegacyChain = !node.chain_dialer && Boolean(legacyDialerName);
+  const displayNodeName = formatNodeDisplayName(node.name, {
+    hideLeadingFlagCode: true,
+    regionCode,
+  });
+  const accessibleNodeName = formatNodeDisplayName(node.name);
+  const formattedChainLabel = chainLabel ? formatNodeDisplayName(chainLabel) : null;
+  const formattedChainBadgeTooltip = chainBadgeTooltip
+    ? formatNodeDisplayName(chainBadgeTooltip)
+    : null;
+  const formattedChainBrokenTooltip = chainBrokenTooltip
+    ? formatNodeDisplayName(chainBrokenTooltip)
+    : null;
 
   return (
     <tr
@@ -664,7 +677,7 @@ function SpeedTestRowInner({
           checked={isSelected}
           onChange={() => {}}
           onClick={(e) => onCheckboxClick(e, node.id)}
-          aria-label={`选择节点 ${node.name}`}
+          aria-label={`选择节点 ${accessibleNodeName}`}
           className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
         />
       </td>
@@ -676,7 +689,7 @@ function SpeedTestRowInner({
             className="min-w-0 flex-1 truncate font-semibold text-[var(--text)]"
             title={node.name}
           >
-            {node.name}
+            {displayNodeName}
           </span>
           {isActiveNode && (
             <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]">
@@ -763,10 +776,10 @@ function SpeedTestRowInner({
               }}
               title={
                 isChainDialerBroken
-                  ? (chainBrokenTooltip || dict.speedTest.chainBrokenTooltip)
-                  : (chainBadgeTooltip ||
+                  ? (formattedChainBrokenTooltip || dict.speedTest.chainBrokenTooltip)
+                  : (formattedChainBadgeTooltip ||
                     formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
-                      target: chainLabel ?? "",
+                      target: formattedChainLabel ?? "",
                     }))
               }
               className={
@@ -778,7 +791,7 @@ function SpeedTestRowInner({
               {isChainDialerBroken
                 ? (chainBrokenBadge || dict.speedTest.chainBrokenBadge)
                 : formatI18nTemplate(dict.speedTest.chainBadgePrefix, {
-                    target: chainLabel ?? "",
+                    target: formattedChainLabel ?? "",
                   })}
             </button>
           )}
@@ -1136,8 +1149,8 @@ function SpeedTestRowInner({
             }
             aria-label={
               isSingleActiveNode
-                ? `单节点在用中：${node.name}`
-                : `用它（单节点）：${node.name}`
+                ? `单节点在用中：${accessibleNodeName}`
+                : `用它（单节点）：${accessibleNodeName}`
             }
             className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap border px-1 py-0.5 text-[10px] font-semibold transition-colors ${
               isSingleActiveNode
@@ -1171,7 +1184,7 @@ function SpeedTestRowInner({
                 ? "国内提速对比测速正在后台进行，完成后可测速"
                 : "单测此节点的延迟、谷歌送中/AI 解锁与真实上下行速度，保留其它旧结果"
             }
-            aria-label={`测全套：${node.name}`}
+            aria-label={`测全套：${accessibleNodeName}`}
             className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-[var(--sky)]/45 bg-[var(--sky-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--sky)] transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-55"
           >
             {isProbingThis ? (
@@ -1194,7 +1207,7 @@ function SpeedTestRowInner({
                 ? "国内提速对比测速正在后台进行，完成后可测速"
                 : "只快速复测此节点延迟，不洗掉之前测好的上下行和解锁结果"
             }
-            aria-label={`测延迟：${node.name}`}
+            aria-label={`测延迟：${accessibleNodeName}`}
             className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-1 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:text-[var(--muted)] disabled:opacity-65"
           >
             <Play className="h-2.5 w-2.5 shrink-0" />

@@ -23,9 +23,11 @@ use tauri::{AppHandle, Emitter};
 use crate::commands::{self, AccountGuardStatusDto, AppState, EVENT_ACCOUNT_GUARD};
 use crate::watchdog::LivePreAccelRelayGuidance;
 
+use super::cycle::resolve_group_required_account_guard_services;
 use super::policy::{
     evaluate_pre_switch_fresh_snapshot, google_home_passes_for_snapshot,
-    report_indicates_channel_l1_stall, resolve_pre_switch_fallback_outcome,
+    project_report_verdict_for_services, report_indicates_channel_l1_stall,
+    resolve_pre_switch_fallback_outcome,
 };
 use super::{
     ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS, ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS,
@@ -209,7 +211,7 @@ pub(crate) fn load_preaccel_probe_plan(
     st: &AppState,
     cfg: &catcloud_core::models::AppConfig,
 ) -> (Vec<PreAccelRelay>, PreAccelDispatchStrategy) {
-    if !cfg.preaccel.enabled {
+    if !cfg.preaccel.enabled || st.chain_runtime.last_known_degraded_direct() {
         return (Vec::new(), cfg.preaccel.dispatch_strategy);
     }
     let mut enabled_relays = st
@@ -474,30 +476,90 @@ pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
         .collect()
 }
 
+/// Typed single-batch L0 connectivity observation distinguishing an actual attempted network
+/// timeout/transport failure from unmeasured/client-setup/cancelled/auth-denied outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum L0FailureKind {
+    Timeout,
+    TransportError,
+    HttpError(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum L0ProbeObservation {
+    Passed { status: u16, latency_ms: u64 },
+    AttemptedFailed { kind: L0FailureKind },
+    NotMeasuredOrUnknown,
+}
+
+impl L0ProbeObservation {
+    pub(super) fn is_attempted_channel_failure(self) -> bool {
+        matches!(
+            self,
+            Self::AttemptedFailed {
+                kind: L0FailureKind::Timeout | L0FailureKind::TransportError
+            }
+        )
+    }
+}
+
+pub(super) struct ProbeBatchReceipt {
+    pub reports: HashMap<String, AccountGuardNodeCheckReport>,
+    pub l0_observations: HashMap<String, L0ProbeObservation>,
+}
+
 /// Lightweight single-shot L0 connectivity probe executed alongside L1 account-guard checks
 /// inside the same short-lived isolated core. Returns a confirmed `ok = true` `builtin_latency`
-/// record on HTTP 204 success (or `None` on failure so transient blips never overwrite DB rows).
-async fn probe_lightweight_l0_latency(
+/// record on HTTP 200..=399 success together with a typed per-batch `L0ProbeObservation` so
+/// callers never confuse unmeasured/client-error/cancelled nodes with real transport failures.
+async fn probe_lightweight_l0_latency_detailed(
     proxy_port: u16,
     node_id: &str,
     probe_defs: &[ProbeDefinition],
     timeout: Duration,
-) -> Option<(ProbeResultRecord, u64)> {
+) -> (Option<(ProbeResultRecord, u64)>, L0ProbeObservation) {
     let target_url = probe_defs
         .iter()
         .find(|d| d.id == "builtin_latency")
         .map(|d| d.target_url.trim())
         .filter(|u| !u.is_empty())
         .unwrap_or("https://cp.cloudflare.com/generate_204");
-    let client = build_isolated_http_client(proxy_port, timeout).ok()?;
+    let Ok(client) = build_isolated_http_client(proxy_port, timeout) else {
+        return (None, L0ProbeObservation::NotMeasuredOrUnknown);
+    };
     let started = Instant::now();
-    let resp = tokio::time::timeout(timeout, client.get(target_url).send())
-        .await
-        .ok()?
-        .ok()?;
+    let send_res = tokio::time::timeout(timeout, client.get(target_url).send()).await;
+    let resp = match send_res {
+        Err(_) => {
+            return (
+                None,
+                L0ProbeObservation::AttemptedFailed {
+                    kind: L0FailureKind::Timeout,
+                },
+            );
+        }
+        Ok(Err(err)) => {
+            let kind = if err.is_timeout() {
+                L0FailureKind::Timeout
+            } else if err.is_builder() {
+                return (None, L0ProbeObservation::NotMeasuredOrUnknown);
+            } else {
+                L0FailureKind::TransportError
+            };
+            return (None, L0ProbeObservation::AttemptedFailed { kind });
+        }
+        Ok(Ok(resp)) => resp,
+    };
     let status = resp.status().as_u16();
     if status != 204 && !(200..400).contains(&status) {
-        return None;
+        let obs = if matches!(status, 401 | 403 | 407 | 429) {
+            L0ProbeObservation::NotMeasuredOrUnknown
+        } else {
+            L0ProbeObservation::AttemptedFailed {
+                kind: L0FailureKind::HttpError(status),
+            }
+        };
+        return (None, obs);
     }
     let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0).max(1.0);
     let rounded_ms = (elapsed_ms * 100.0).round() / 100.0;
@@ -514,7 +576,14 @@ async fn probe_lightweight_l0_latency(
         detail: Some(format!("account_guard_l0_ok(status={status}, ms={rounded_ms:.1})")),
         ..Default::default()
     };
-    Some((rec, rounded_ms.round().max(1.0) as u64))
+    let ms = rounded_ms.round().max(1.0) as u64;
+    (
+        Some((rec, ms)),
+        L0ProbeObservation::Passed {
+            status,
+            latency_ms: ms,
+        },
+    )
 }
 
 /// Probe a small batch of nodes through a single ephemeral `IsolatedProbeCore` honoring the
@@ -528,8 +597,33 @@ pub(super) async fn probe_nodes_batch_locked(
     per_request_timeout: Duration,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<HashMap<String, AccountGuardNodeCheckReport>, String> {
+    Ok(probe_nodes_batch_locked_detailed(
+        st,
+        cfg,
+        nodes_and_services,
+        probe_defs,
+        per_request_timeout,
+        cancel_rx,
+    )
+    .await?
+    .reports)
+}
+
+/// Detailed variant of `probe_nodes_batch_locked` that additionally returns per-node typed L0
+/// probe observations strictly scoped to this batch (never persisted to SQLite).
+pub(super) async fn probe_nodes_batch_locked_detailed(
+    st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
+    nodes_and_services: &[(ProxyNode, Vec<AccountGuardService>, usize)],
+    probe_defs: &[ProbeDefinition],
+    per_request_timeout: Duration,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<ProbeBatchReceipt, String> {
     if nodes_and_services.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(ProbeBatchReceipt {
+            reports: HashMap::new(),
+            l0_observations: HashMap::new(),
+        });
     }
     if *cancel_rx.borrow() || st.shutting_down.load(Ordering::SeqCst) {
         return Err("cancelled".to_string());
@@ -580,6 +674,8 @@ pub(super) async fn probe_nodes_batch_locked(
     );
 
     let mut out: HashMap<String, AccountGuardNodeCheckReport> =
+        HashMap::with_capacity(nodes_and_services.len());
+    let mut l0_observations: HashMap<String, L0ProbeObservation> =
         HashMap::with_capacity(nodes_and_services.len());
 
     for bucket in buckets {
@@ -635,9 +731,10 @@ pub(super) async fn probe_nodes_batch_locked(
                         svcs,
                         Err(catcloud_core::CatError::Process("cancelled".into())),
                         None,
+                        L0ProbeObservation::NotMeasuredOrUnknown,
                     );
                 };
-                let (l1_res, l0_res) = tokio::join!(
+                let (l1_res, (l0_res, l0_obs)) = tokio::join!(
                     run_account_guard_probe_for_node_with_config(
                         port,
                         &nid,
@@ -646,9 +743,9 @@ pub(super) async fn probe_nodes_batch_locked(
                         per_request_timeout,
                         probe_cfg,
                     ),
-                    probe_lightweight_l0_latency(port, &nid, &defs, l0_timeout),
+                    probe_lightweight_l0_latency_detailed(port, &nid, &defs, l0_timeout),
                 );
-                (nid, svcs, l1_res, l0_res)
+                (nid, svcs, l1_res, l0_res, l0_obs)
             });
         }
 
@@ -665,13 +762,14 @@ pub(super) async fn probe_nodes_batch_locked(
                 }
                 next = join_set.join_next() => {
                     match next {
-                        Some(Ok((nid, svcs, Ok(mut report), l0_res))) => {
+                        Some(Ok((nid, svcs, Ok(mut report), l0_res, l0_obs))) => {
                             // Treat partial single-provider timeouts (Google + >=1 core AI passed)
                             // as channel-healthy (`FullHealthy`) when L0 204 also succeeded, so
                             // healthy active lines are never penalized as `Degraded` or kicked
                             // back into backoff cooldown by an unrelated single-site outage.
                             let channel_l1_healthy =
                                 !report_indicates_channel_l1_stall(Some(&report), &svcs);
+                            l0_observations.insert(nid.clone(), l0_obs);
                             if let Some((l0_rec, ms)) = l0_res {
                                 report.records.push(l0_rec);
                                 let dual_h = if channel_l1_healthy {
@@ -685,7 +783,8 @@ pub(super) async fn probe_nodes_batch_locked(
                             }
                             out.insert(nid, report);
                         }
-                        Some(Ok((nid, _svcs, Err(err), l0_res))) => {
+                        Some(Ok((nid, _svcs, Err(err), l0_res, l0_obs))) => {
+                            l0_observations.insert(nid.clone(), l0_obs);
                             if let Some((_, ms)) = l0_res {
                                 l0_health_by_node
                                     .insert(nid.clone(), (RuntimeDualHealth::Degraded, ms));
@@ -720,7 +819,10 @@ pub(super) async fn probe_nodes_batch_locked(
         }
     }
 
-    Ok(out)
+    Ok(ProbeBatchReceipt {
+        reports: out,
+        l0_observations,
+    })
 }
 
 const BLOCKED_AI_COUNTRY_CODES: &[&str] =
@@ -922,6 +1024,33 @@ pub async fn verify_candidate_clean_before_switch(
         existing_snap,
         budget,
         false,
+        false,
+    )
+    .await
+}
+
+/// Strict pre-switch cleanliness gate used by recovery-only fast silent-drop escapes and chronic
+/// degradation switches: honors a fresh SQLite-verified `Clean` L1 snapshot at 0 ms (still
+/// enforcing the 24h chronic-dirty guard and immediate `RiskDetected` short-circuit) so freshly
+/// verified standby nodes are NOT starved when an earlier uncached candidate exhausts live-probe
+/// budget, while still refusing to fail-open on `Inconclusive` when no fresh clean snapshot exists.
+pub async fn verify_candidate_clean_before_switch_strict_fresh_or_live(
+    app: &AppHandle,
+    st: &AppState,
+    group: &MultiGroup,
+    candidate: &ProxyNode,
+    existing_snap: Option<&ProbeSnapshot>,
+    budget: Duration,
+) -> PreSwitchVerifyOutcome {
+    verify_candidate_clean_before_switch_inner(
+        app,
+        st,
+        group,
+        candidate,
+        existing_snap,
+        budget,
+        false,
+        true,
     )
     .await
 }
@@ -946,6 +1075,7 @@ pub async fn verify_candidate_clean_before_switch_strict_live(
         existing_snap,
         budget,
         true,
+        true,
     )
     .await
 }
@@ -969,14 +1099,33 @@ async fn verify_candidate_clean_before_switch_inner(
     existing_snap: Option<&ProbeSnapshot>,
     budget: Duration,
     force_live_probe: bool,
+    strict_inconclusive: bool,
 ) -> PreSwitchVerifyOutcome {
     let cfg = st.snapshot_config();
-    if !force_live_probe && (!cfg.account_guard.enabled || !cfg.account_guard.pre_switch_verify) {
+    if !strict_inconclusive && (!cfg.account_guard.enabled || !cfg.account_guard.pre_switch_verify) {
         return PreSwitchVerifyOutcome::Clean;
     }
-    let required_services = AccountGuardService::collect_from_tokens_and_gates(
+    // Resolve group-scoped required services using the single shared account-guard policy:
+    // primary groups guard the full global set union `hard_gates`; non-primary independent groups
+    // guard only services matched by their `hard_gates` or `match_rules` (preserving global IP
+    // `proxy_risk` checks even when no AI service applies).
+    let is_primary = {
+        let (_, topology) = st.routing_snapshot();
+        st.storage
+            .lock()
+            .ok()
+            .and_then(|db| {
+                let groups = db.list_multi_groups().ok()?;
+                let nodes = db.list_nodes().ok()?;
+                commands::resolve_verified_primary_group_id(&cfg, &groups, &nodes, Some(&topology))
+            })
+            .as_deref()
+            .map_or(!group.independent_routing, |pid| pid == group.id.as_str())
+    };
+    let required_services = resolve_group_required_account_guard_services(
+        is_primary,
+        group,
         &cfg.account_guard.protected_services,
-        &group.hard_gates,
     );
     let now_utc = Utc::now();
 
@@ -991,6 +1140,20 @@ async fn verify_candidate_clean_before_switch_inner(
         }
     };
     let effective_snap = db_snap.as_ref().or(existing_snap);
+
+    // When no AI/Google service applies to this non-primary group (e.g. a dedicated listener-only
+    // or pure streaming group with no AI rules/gates), still block global `proxy_risk` while
+    // skipping irrelevant AI service probes.
+    if required_services.is_empty() {
+        if let Some(snap) = effective_snap
+            && snap.ip_risk_level.as_deref() == Some("proxy_risk")
+        {
+            return PreSwitchVerifyOutcome::RiskDetected {
+                reasons: vec!["多源 IP 风险库判定为高危代理/滥用 IP".to_string()],
+            };
+        }
+        return PreSwitchVerifyOutcome::Clean;
+    }
 
     // Fast path (0 ms): reuse fresh L1 snapshot (enforcing 24h chronic-dirty guard).
     // Under `force_live_probe`, still short-circuit explicit `RiskDetected` immediately while
@@ -1016,7 +1179,7 @@ async fn verify_candidate_clean_before_switch_inner(
             &required_services,
             format_pre_switch_inconclusive_reason(
                 "隔离测速通道忙碌或预算不足",
-                force_live_probe,
+                strict_inconclusive,
             ),
         );
     }
@@ -1026,7 +1189,7 @@ async fn verify_candidate_clean_before_switch_inner(
     st.cancel_in_flight_pool_maintenance();
 
     let started = Instant::now();
-    let lock_wait = if force_live_probe {
+    let lock_wait = if strict_inconclusive {
         budget.min(Duration::from_millis(2500))
     } else {
         budget.min(Duration::from_millis(1200))
@@ -1037,7 +1200,7 @@ async fn verify_candidate_clean_before_switch_inner(
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            format_pre_switch_inconclusive_reason("隔离探针锁忙碌", force_live_probe),
+            format_pre_switch_inconclusive_reason("隔离探针锁忙碌", strict_inconclusive),
         );
     };
 
@@ -1047,7 +1210,7 @@ async fn verify_candidate_clean_before_switch_inner(
             &required_services,
             format_pre_switch_inconclusive_reason(
                 "隔离测速已切换至其他任务",
-                force_live_probe,
+                strict_inconclusive,
             ),
         );
     }
@@ -1081,7 +1244,7 @@ async fn verify_candidate_clean_before_switch_inner(
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            format_pre_switch_inconclusive_reason("切前验净剩余时间不足", force_live_probe),
+            format_pre_switch_inconclusive_reason("切前验净剩余时间不足", strict_inconclusive),
         );
     }
 
@@ -1110,7 +1273,7 @@ async fn verify_candidate_clean_before_switch_inner(
     let home_passes = google_home_passes_for_snapshot(effective_snap);
     let per_req = if home_passes >= 3 {
         remaining.min(Duration::from_secs(10))
-    } else if force_live_probe {
+    } else if strict_inconclusive {
         remaining.min(Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS))
     } else {
         remaining.min(Duration::from_secs(4))
@@ -1123,12 +1286,13 @@ async fn verify_candidate_clean_before_switch_inner(
     match probe_res {
         Ok(reports) => {
             persist_confirmed_reports(app, st, &reports);
-            match reports.get(&candidate.id).map(|r| &r.verdict) {
+            let projected = reports
+                .get(&candidate.id)
+                .map(|r| project_report_verdict_for_services(r, &required_services));
+            match projected {
                 Some(AccountGuardVerdict::Clean { .. }) => PreSwitchVerifyOutcome::Clean,
                 Some(AccountGuardVerdict::RiskDetected { reasons, .. }) => {
-                    PreSwitchVerifyOutcome::RiskDetected {
-                        reasons: reasons.clone(),
-                    }
+                    PreSwitchVerifyOutcome::RiskDetected { reasons }
                 }
                 _ => {
                     st.wake_account_guard();
@@ -1137,7 +1301,7 @@ async fn verify_candidate_clean_before_switch_inner(
                         &required_services,
                         format_pre_switch_inconclusive_reason(
                             "切前验净结果未明",
-                            force_live_probe,
+                            strict_inconclusive,
                         ),
                     )
                 }
@@ -1150,7 +1314,7 @@ async fn verify_candidate_clean_before_switch_inner(
                 &required_services,
                 format_pre_switch_inconclusive_reason(
                     "切前验净超时或被取消",
-                    force_live_probe,
+                    strict_inconclusive,
                 ),
             )
         }

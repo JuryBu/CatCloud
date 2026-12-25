@@ -57,6 +57,7 @@ pub(super) fn parse_group_mode(raw: &str) -> Result<MultiGroupMode> {
         "conditional_pool" => Ok(MultiGroupMode::ConditionalPool),
         "load_balance_consistent_hash" => Ok(MultiGroupMode::LoadBalanceConsistentHash),
         "load_balance_round_robin" => Ok(MultiGroupMode::LoadBalanceRoundRobin),
+        "manual" => Ok(MultiGroupMode::Manual),
         other => anyhow::bail!("unsupported group mode `{other}`"),
     }
 }

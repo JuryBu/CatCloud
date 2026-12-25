@@ -248,7 +248,9 @@ fn active_has_measured_trigger_rule_hit(
 /// Static / independent-routing groups with empty `member_node_ids` must never silently
 /// fall back to the full node pool.
 pub(crate) fn group_uses_all_enabled_nodes_when_members_empty(group: &MultiGroup) -> bool {
-    matches!(group.mode, MultiGroupMode::ConditionalPool) || group.dynamic_filter.is_some()
+    group.mode != MultiGroupMode::Manual
+        && (matches!(group.mode, MultiGroupMode::ConditionalPool)
+            || group.dynamic_filter.is_some())
 }
 
 /// Return whether `node_id` is an enabled, valid member of `group`.

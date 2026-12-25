@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+    classify_account_guard_records,
 };
 use catcloud_core::strategy::{
     NodeHealthPool, RuntimeDualHealth, evaluate_group_candidates_with_runtime,
@@ -867,6 +868,195 @@ pub(super) struct GuardCycleOutcome {
 ///   - If at least one non-Google AI service is required and ZERO required AI services passed -> `true`.
 ///   - Otherwise (`GoogleClean` passed cleanly AND at least one core AI service passed cleanly,
 ///     leaving only a partial third-party timeout) -> `false`.
+const BLOCKED_PROJECTED_EXIT_COUNTRIES: &[&str] =
+    &["CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"];
+
+fn is_blocked_projected_country(cc: &str) -> bool {
+    let trimmed = cc.trim();
+    BLOCKED_PROJECTED_EXIT_COUNTRIES
+        .iter()
+        .any(|blocked| trimmed.eq_ignore_ascii_case(blocked))
+}
+
+fn verdict_checked_at(verdict: &AccountGuardVerdict) -> String {
+    match verdict {
+        AccountGuardVerdict::Clean { checked_at, .. }
+        | AccountGuardVerdict::RiskDetected { checked_at, .. }
+        | AccountGuardVerdict::Inconclusive { checked_at, .. } => checked_at.clone(),
+    }
+}
+
+fn with_checked_at(mut verdict: AccountGuardVerdict, ts: String) -> AccountGuardVerdict {
+    if ts.is_empty() {
+        return verdict;
+    }
+    match &mut verdict {
+        AccountGuardVerdict::Clean { checked_at, .. }
+        | AccountGuardVerdict::RiskDetected { checked_at, .. }
+        | AccountGuardVerdict::Inconclusive { checked_at, .. } => *checked_at = ts,
+    }
+    verdict
+}
+
+/// Pure per-group verdict projection over a shared single-probe [`AccountGuardNodeCheckReport`]:
+/// - Keeps one probe per physical node while isolating each consuming group to its own
+///   `required_services`.
+/// - Node-level global IP risk (`ip_risk_level == "proxy_risk"`) and authoritative blocked exit
+///   country (`yt_gl` in CN/HK/...) remain cross-group risks.
+/// - Per-service failures or timeouts belonging ONLY to another group's services NEVER cause
+///   this group to fail over, stall, or trigger `StrictCircuitBreak -> REJECT`.
+/// - Missing records for any service in `required_services` produce `Inconclusive`, never false
+///   `Clean`.
+pub(crate) fn project_report_verdict_for_services(
+    report: &AccountGuardNodeCheckReport,
+    required_services: &[AccountGuardService],
+) -> AccountGuardVerdict {
+    let orig_checked_at = verdict_checked_at(&report.verdict);
+    let has_l1_records = report
+        .records
+        .iter()
+        .any(|r| r.probe_id == "builtin_google_cn" || r.probe_id.starts_with("builtin_unlock_"));
+
+    if has_l1_records {
+        if required_services.is_empty() {
+            let projected = classify_account_guard_records(
+                &report.records,
+                &[],
+                report.verdict.exit_country(),
+                report.verdict.ip_risk_level(),
+            );
+            return match projected {
+                AccountGuardVerdict::RiskDetected { .. } => {
+                    with_checked_at(projected, orig_checked_at)
+                }
+                _ => AccountGuardVerdict::Inconclusive {
+                    reasons: vec!["未配置本组所需保号验净服务".to_string()],
+                    exit_country: report.verdict.exit_country().map(str::to_string),
+                    ip_risk_level: report.verdict.ip_risk_level().map(str::to_string),
+                    checked_services: Vec::new(),
+                    checked_at: orig_checked_at,
+                },
+            };
+        }
+        let projected = classify_account_guard_records(
+            &report.records,
+            required_services,
+            report.verdict.exit_country(),
+            report.verdict.ip_risk_level(),
+        );
+        return with_checked_at(projected, orig_checked_at);
+    }
+
+    // Fallback projection for synthetic reports carrying only a top-level `verdict` and no L1 records.
+    let req_tokens: Vec<String> = required_services
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    let exit_country = report.verdict.exit_country().map(str::to_string);
+    let ip_risk_level = report.verdict.ip_risk_level().map(str::to_string);
+    let has_global_ip_risk = ip_risk_level.as_deref() == Some("proxy_risk");
+    let has_blocked_exit = exit_country
+        .as_deref()
+        .is_some_and(is_blocked_projected_country);
+
+    match &report.verdict {
+        AccountGuardVerdict::Clean {
+            checked_services, ..
+        } => {
+            if has_global_ip_risk || has_blocked_exit {
+                let mut reasons = Vec::new();
+                if has_global_ip_risk {
+                    reasons.push("多源 IP 风险库判定当前出口为高危代理/滥用 IP".to_string());
+                }
+                if let Some(ref cc) = exit_country
+                    && is_blocked_projected_country(cc)
+                {
+                    reasons.push(format!("当前出口 IP 归属受限国家/地区（{cc}）"));
+                }
+                return AccountGuardVerdict::RiskDetected {
+                    reasons,
+                    failed_services: Vec::new(),
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                };
+            }
+            let covered = !required_services.is_empty()
+                && required_services
+                    .iter()
+                    .all(|s| checked_services.iter().any(|cs| cs == s.as_str()));
+            if covered {
+                AccountGuardVerdict::Clean {
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                }
+            } else {
+                AccountGuardVerdict::Inconclusive {
+                    reasons: vec!["缺少本组必需服务的本轮验净记录".to_string()],
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                }
+            }
+        }
+        AccountGuardVerdict::RiskDetected {
+            reasons,
+            failed_services,
+            checked_services,
+            ..
+        } => {
+            let matched_failed: Vec<String> = failed_services
+                .iter()
+                .filter(|fs| required_services.iter().any(|rs| rs.as_str() == fs.as_str()))
+                .cloned()
+                .collect();
+            let global_risk_applies =
+                has_global_ip_risk || has_blocked_exit || failed_services.is_empty();
+            if global_risk_applies || !matched_failed.is_empty() {
+                return AccountGuardVerdict::RiskDetected {
+                    reasons: reasons.clone(),
+                    failed_services: matched_failed,
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                };
+            }
+            let covered = !required_services.is_empty()
+                && required_services
+                    .iter()
+                    .all(|s| checked_services.iter().any(|cs| cs == s.as_str()));
+            if covered {
+                AccountGuardVerdict::Clean {
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                }
+            } else {
+                AccountGuardVerdict::Inconclusive {
+                    reasons: vec!["缺少本组必需服务的本轮验净记录".to_string()],
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                }
+            }
+        }
+        AccountGuardVerdict::Inconclusive { reasons, .. } => AccountGuardVerdict::Inconclusive {
+            reasons: reasons.clone(),
+            exit_country,
+            ip_risk_level,
+            checked_services: req_tokens,
+            checked_at: orig_checked_at,
+        },
+    }
+}
+
 pub(super) fn report_indicates_channel_l1_stall(
     report: Option<&AccountGuardNodeCheckReport>,
     required_services: &[AccountGuardService],
@@ -874,7 +1064,8 @@ pub(super) fn report_indicates_channel_l1_stall(
     let Some(report) = report else {
         return true;
     };
-    if !matches!(report.verdict, AccountGuardVerdict::Inconclusive { .. }) {
+    let projected = project_report_verdict_for_services(report, required_services);
+    if !matches!(projected, AccountGuardVerdict::Inconclusive { .. }) {
         return false;
     }
     if required_services.is_empty() {
@@ -919,10 +1110,15 @@ const ACCOUNT_GUARD_UNSETTLED_RISK_LOG_DEDUP_SECS: u64 = 1800;
 pub(super) struct GuardBackoffTracker {
     standby_warnings: HashMap<String, Vec<(String, String)>>,
     pub(super) inconclusive_counts: HashMap<String, usize>,
+    pub(super) scope_inconclusive_counts: HashMap<(String, String), usize>,
     pub(super) l1_stall_counts: HashMap<(String, String), usize>,
     pub(super) inconclusive_until: HashMap<String, Instant>,
+    pub(super) scope_inconclusive_until: HashMap<(String, String), Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
     pub(super) last_l1_stall_alert_at: HashMap<(String, String), Instant>,
+    /// Independent 15-minute throttle for round-1 `L1VerifyOnlyAlert` fast-verify wakes so a
+    /// rejected/untriggered verify wake never consumes the legacy `last_l1_stall_alert_at` budget.
+    pub(super) last_l1_verify_only_at: HashMap<(String, String), Instant>,
     last_unsettled_risk_log: HashMap<String, (String, Instant)>,
     unsettled_risk_alert: bool,
     pending_recheck_summary: bool,
@@ -967,10 +1163,13 @@ impl GuardBackoffTracker {
     pub(super) fn clear_backoffs_only(&mut self) {
         self.standby_warnings.clear();
         self.inconclusive_counts.clear();
+        self.scope_inconclusive_counts.clear();
         self.l1_stall_counts.clear();
         self.inconclusive_until.clear();
+        self.scope_inconclusive_until.clear();
         self.all_dirty_group_until.clear();
         self.last_l1_stall_alert_at.clear();
+        self.last_l1_verify_only_at.clear();
         self.last_unsettled_risk_log.clear();
     }
 
@@ -1028,27 +1227,45 @@ impl GuardBackoffTracker {
 
     pub(super) fn clear_node(&mut self, node_id: &str) {
         self.inconclusive_counts.remove(node_id);
+        self.scope_inconclusive_counts
+            .retain(|(_, nid), _| nid != node_id);
         self.l1_stall_counts.retain(|(_, nid), _| nid != node_id);
         self.inconclusive_until.remove(node_id);
+        self.scope_inconclusive_until
+            .retain(|(_, nid), _| nid != node_id);
         self.last_l1_stall_alert_at
+            .retain(|(_, nid), _| nid != node_id);
+        self.last_l1_verify_only_at
             .retain(|(_, nid), _| nid != node_id);
     }
 
     pub(super) fn prune_inactive(&mut self, active_node_ids: &HashSet<&str>) {
         self.inconclusive_counts
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.scope_inconclusive_counts
+            .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
         self.l1_stall_counts
             .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
         self.inconclusive_until
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.scope_inconclusive_until
+            .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
         self.last_l1_stall_alert_at
+            .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
+        self.last_l1_verify_only_at
             .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
     }
 
     pub(super) fn prune_inactive_scopes(&mut self, active_scopes: &HashSet<(&str, &str)>) {
+        self.scope_inconclusive_counts
+            .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
+        self.scope_inconclusive_until
+            .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
         self.l1_stall_counts
             .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
         self.last_l1_stall_alert_at
+            .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
+        self.last_l1_verify_only_at
             .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
         let active_scope_ids: HashSet<&str> = active_scopes.iter().map(|(s, _)| *s).collect();
         self.last_unsettled_risk_log
@@ -1057,6 +1274,13 @@ impl GuardBackoffTracker {
 
     pub(super) fn inconclusive_count(&self, node_id: &str) -> usize {
         self.inconclusive_counts.get(node_id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn inconclusive_count_for_scope(&self, scope_id: &str, node_id: &str) -> usize {
+        self.scope_inconclusive_counts
+            .get(&(scope_id.to_string(), node_id.to_string()))
+            .copied()
+            .unwrap_or_else(|| self.inconclusive_count(node_id))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1123,6 +1347,36 @@ impl GuardBackoffTracker {
             .insert((scope_id.to_string(), node_id.to_string()), now);
     }
 
+    pub(super) fn can_emit_l1_verify_only_for_scope(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) -> bool {
+        let key = (scope_id.to_string(), node_id.to_string());
+        let legacy_cooling = self.last_l1_stall_alert_at.get(&key).is_some_and(|prev| {
+            now.saturating_duration_since(*prev)
+                < Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS)
+        });
+        if legacy_cooling {
+            return false;
+        }
+        self.last_l1_verify_only_at.get(&key).is_none_or(|prev| {
+            now.saturating_duration_since(*prev)
+                >= Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS)
+        })
+    }
+
+    pub(super) fn mark_l1_verify_only_emitted_for_scope(
+        &mut self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) {
+        self.last_l1_verify_only_at
+            .insert((scope_id.to_string(), node_id.to_string()), now);
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn record_inconclusive(&mut self, node_id: &str, now: Instant) -> Duration {
         let dur = self.record_inconclusive_backoff_only(node_id, now);
@@ -1170,13 +1424,46 @@ impl GuardBackoffTracker {
         self.inconclusive_until.remove(node_id);
     }
 
-    /// Clear retry backoff for `node_id` and L1 stall state strictly for `(scope_id, node_id)`,
+    /// Advance the `120s -> 300s -> 600s` inconclusive retry backoff strictly for `(scope_id, node_id)`
+    /// so a timeout on service B in one group never forces an A-only group sharing the same node
+    /// into retry backoff.
+    pub(super) fn record_inconclusive_backoff_for_scope(
+        &mut self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) -> Duration {
+        let key = (scope_id.to_string(), node_id.to_string());
+        let count = self.scope_inconclusive_counts.entry(key.clone()).or_insert(0);
+        let idx = (*count).min(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS.len() - 1);
+        let dur = Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[idx]);
+        *count = count.saturating_add(1);
+        self.scope_inconclusive_until.insert(key, now + dur);
+        dur
+    }
+
+    /// Clear retry backoff strictly for `(scope_id, node_id)`.
+    pub(super) fn clear_inconclusive_backoff_for_scope(&mut self, scope_id: &str, node_id: &str) {
+        let key = (scope_id.to_string(), node_id.to_string());
+        self.scope_inconclusive_counts.remove(&key);
+        self.scope_inconclusive_until.remove(&key);
+    }
+
+    /// Clear retry backoff and L1 stall state strictly for `(scope_id, node_id)`,
     /// leaving sibling scopes that still use `node_id` untouched.
     pub(super) fn clear_scope_node(&mut self, scope_id: &str, node_id: &str) {
-        self.clear_inconclusive_backoff_only(node_id);
+        self.clear_inconclusive_backoff_for_scope(scope_id, node_id);
         let key = (scope_id.to_string(), node_id.to_string());
         self.l1_stall_counts.remove(&key);
         self.last_l1_stall_alert_at.remove(&key);
+        self.last_l1_verify_only_at.remove(&key);
+        let still_tracked_elsewhere = self
+            .scope_inconclusive_until
+            .keys()
+            .any(|(_, nid)| nid == node_id);
+        if !still_tracked_elsewhere {
+            self.clear_inconclusive_backoff_only(node_id);
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1201,18 +1488,65 @@ impl GuardBackoffTracker {
             .is_some_and(|until| now < *until)
     }
 
+    pub(super) fn is_scope_node_in_inconclusive_backoff(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) -> bool {
+        let key = (scope_id.to_string(), node_id.to_string());
+        if let Some(until) = self.scope_inconclusive_until.get(&key) {
+            return now < *until;
+        }
+        self.is_node_in_inconclusive_backoff(node_id, now)
+    }
+
     pub(super) fn is_node_inconclusive_retry_due(&self, node_id: &str, now: Instant) -> bool {
         self.inconclusive_until
             .get(node_id)
             .is_some_and(|until| *until <= now)
     }
 
+    pub(super) fn is_scope_node_inconclusive_retry_due(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) -> bool {
+        let key = (scope_id.to_string(), node_id.to_string());
+        if let Some(until) = self.scope_inconclusive_until.get(&key) {
+            return *until <= now;
+        }
+        self.is_node_inconclusive_retry_due(node_id, now)
+    }
+
+    #[cfg(test)]
     pub(super) fn has_due_inconclusive_retry(&self, active_node_ids: &HashSet<&str>, now: Instant) -> bool {
         self.inconclusive_until
             .iter()
             .any(|(nid, until)| active_node_ids.contains(nid.as_str()) && *until <= now)
+            || self
+                .scope_inconclusive_until
+                .iter()
+                .any(|((_, nid), until)| active_node_ids.contains(nid.as_str()) && *until <= now)
     }
 
+    pub(super) fn has_due_inconclusive_retry_for_scopes(
+        &self,
+        active_scopes: &HashSet<(&str, &str)>,
+        now: Instant,
+    ) -> bool {
+        let active_nodes: HashSet<&str> = active_scopes.iter().map(|(_, n)| *n).collect();
+        self.scope_inconclusive_until
+            .iter()
+            .any(|((s, n), until)| active_scopes.contains(&(s.as_str(), n.as_str())) && *until <= now)
+            || self
+                .inconclusive_until
+                .iter()
+                .any(|(nid, until)| active_nodes.contains(nid.as_str()) && *until <= now)
+    }
+
+    #[cfg(test)]
     pub(super) fn next_inconclusive_retry_at(
         &self,
         active_node_ids: &HashSet<&str>,
@@ -1222,9 +1556,39 @@ impl GuardBackoffTracker {
             .iter()
             .filter(|(nid, until)| active_node_ids.contains(nid.as_str()) && **until > now)
             .map(|(_, until)| *until)
+            .chain(
+                self.scope_inconclusive_until
+                    .iter()
+                    .filter(|((_, nid), until)| {
+                        active_node_ids.contains(nid.as_str()) && **until > now
+                    })
+                    .map(|(_, until)| *until),
+            )
             .min()
     }
 
+    pub(super) fn next_inconclusive_retry_at_for_scopes(
+        &self,
+        active_scopes: &HashSet<(&str, &str)>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let active_nodes: HashSet<&str> = active_scopes.iter().map(|(_, n)| *n).collect();
+        self.scope_inconclusive_until
+            .iter()
+            .filter(|((s, n), until)| {
+                active_scopes.contains(&(s.as_str(), n.as_str())) && **until > now
+            })
+            .map(|(_, until)| *until)
+            .chain(
+                self.inconclusive_until
+                    .iter()
+                    .filter(|(nid, until)| active_nodes.contains(nid.as_str()) && **until > now)
+                    .map(|(_, until)| *until),
+            )
+            .min()
+    }
+
+    #[cfg(test)]
     pub(super) fn earliest_active_inconclusive_until(
         &self,
         active_node_ids: &HashSet<&str>,
@@ -1233,6 +1597,30 @@ impl GuardBackoffTracker {
             .iter()
             .filter(|(nid, _)| active_node_ids.contains(nid.as_str()))
             .map(|(_, until)| *until)
+            .chain(
+                self.scope_inconclusive_until
+                    .iter()
+                    .filter(|((_, nid), _)| active_node_ids.contains(nid.as_str()))
+                    .map(|(_, until)| *until),
+            )
+            .min()
+    }
+
+    pub(super) fn earliest_active_inconclusive_until_for_scopes(
+        &self,
+        active_scopes: &HashSet<(&str, &str)>,
+    ) -> Option<Instant> {
+        let active_nodes: HashSet<&str> = active_scopes.iter().map(|(_, n)| *n).collect();
+        self.scope_inconclusive_until
+            .iter()
+            .filter(|((s, n), _)| active_scopes.contains(&(s.as_str(), n.as_str())))
+            .map(|(_, until)| *until)
+            .chain(
+                self.inconclusive_until
+                    .iter()
+                    .filter(|(nid, _)| active_nodes.contains(nid.as_str()))
+                    .map(|(_, until)| *until),
+            )
             .min()
     }
 
@@ -1255,8 +1643,9 @@ impl GuardBackoffTracker {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn should_probe_guard_target(
+pub(super) fn should_probe_guard_target_for_scope(
     mode: GuardCycleMode,
+    scope_id: &str,
     node_id: &str,
     snap: Option<&ProbeSnapshot>,
     required_services: &[AccountGuardService],
@@ -1267,12 +1656,14 @@ pub(super) fn should_probe_guard_target(
 ) -> bool {
     match mode {
         GuardCycleMode::Manual => true,
-        GuardCycleMode::FullPeriodic => !backoffs.is_node_in_inconclusive_backoff(node_id, now_inst),
+        GuardCycleMode::FullPeriodic => {
+            !backoffs.is_scope_node_in_inconclusive_backoff(scope_id, node_id, now_inst)
+        }
         GuardCycleMode::TargetedRetryOrStale => {
-            if backoffs.is_node_in_inconclusive_backoff(node_id, now_inst) {
+            if backoffs.is_scope_node_in_inconclusive_backoff(scope_id, node_id, now_inst) {
                 return false;
             }
-            backoffs.is_node_inconclusive_retry_due(node_id, now_inst)
+            backoffs.is_scope_node_inconclusive_retry_due(scope_id, node_id, now_inst)
                 || is_l1_snapshot_stale(snap, required_services, stale_snapshot_min, now_utc)
         }
     }
@@ -1291,8 +1682,14 @@ pub(super) fn select_target_indices_for_guard_cycle(
         .iter()
         .enumerate()
         .filter(|(_, t)| {
-            should_probe_guard_target(
+            let scope_id = t
+                .group
+                .as_ref()
+                .map(|g| g.id.as_str())
+                .unwrap_or("__single__");
+            should_probe_guard_target_for_scope(
                 mode,
+                scope_id,
                 &t.active_node.id,
                 snaps.get(&t.active_node.id),
                 &t.required_services,
@@ -1382,7 +1779,9 @@ pub(super) fn resolve_pre_switch_fallback_outcome(
         if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
             block_reasons.extend(reasons);
         }
-        if snap.recent_google_dirty_count > 0 {
+        if required_services.contains(&AccountGuardService::GoogleClean)
+            && snap.recent_google_dirty_count > 0
+        {
             let dirty_note = format!(
                 "近 24h 已确认送中 {} 次且未能实时验净，禁止盲切放行",
                 snap.recent_google_dirty_count
@@ -1416,6 +1815,14 @@ pub(crate) fn evaluate_pre_switch_fresh_snapshot(
     stale_snapshot_min: u32,
     now_utc: DateTime<Utc>,
 ) -> Option<PreSwitchVerifyOutcome> {
+    if required_services.is_empty() {
+        if let Some(snap) = effective_snap
+            && let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services)
+        {
+            return Some(PreSwitchVerifyOutcome::RiskDetected { reasons });
+        }
+        return Some(PreSwitchVerifyOutcome::Clean);
+    }
     // Chronic 24h Google-dirty repeat offenders (>= 3 confirmed hits) are ALWAYS rejected up front
     // regardless of whether their L1 snapshot is fresh or stale, aligning with the 24h anti-whitewash ban.
     if required_services.contains(&AccountGuardService::GoogleClean)

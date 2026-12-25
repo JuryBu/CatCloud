@@ -30,12 +30,34 @@ interface CoreLogEntry {
   level: LogLevel;
   module: string;
   message: string;
+  rawTimestamp?: string;
+  rawTimestampMs?: number | null;
 }
 
 interface LogBufferState {
   entries: CoreLogEntry[];
   truncatedCount: number;
 }
+
+interface LogsClearWatermark {
+  clearEpoch: number;
+  clearedAtMs: number;
+  clearedMaxLogTsMs: number;
+  clearedArrivalSeq: number;
+  clearedTailKeys: string[];
+  clearedKeyCounts: Map<string, number>;
+}
+
+let nextLiveArrivalSeq = 0;
+
+const logsClearWatermark: LogsClearWatermark = {
+  clearEpoch: 0,
+  clearedAtMs: 0,
+  clearedMaxLogTsMs: 0,
+  clearedArrivalSeq: 0,
+  clearedTailKeys: [],
+  clearedKeyCounts: new Map<string, number>(),
+};
 
 const MAX_LOG_LINES = 2000;
 const DEFAULT_RENDER_LIMIT = 300;
@@ -119,6 +141,12 @@ interface RawLogPayload {
   level: LogLevel;
   module: string;
   message: string;
+  rawTimestamp?: string;
+  rawTimestampMs?: number | null;
+  /** Local monotonic live-event arrival sequence assigned on real-time receipt. */
+  arrivalSeq?: number;
+  /** Active `logsClearWatermark.clearEpoch` at the instant this live event arrived. */
+  arrivalClearEpoch?: number;
 }
 
 const RAW_CORE_MODULE_RE = /^(mihomo|clash|meta|core|kernel|engine|unknown)$/i;
@@ -202,6 +230,141 @@ function logEntryKey(item: Pick<RawLogPayload, "time" | "level" | "message">): s
   return `${item.time}\u0000${item.level}\u0000${item.message}`;
 }
 
+function logWatermarkKey(
+  item: Pick<RawLogPayload, "time" | "level" | "message" | "rawTimestamp">
+): string {
+  const tsPart = item.rawTimestamp?.trim() || item.time;
+  return `${tsPart}\u0000${item.level}\u0000${item.message}`;
+}
+
+function parseLogTimestampMs(ts?: string): number | null {
+  if (!ts) return null;
+  const trimmed = ts.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Trim a backend recent-logs snapshot against the active frontend clear watermark so
+ * hiding/restoring the window or switching tabs never resurrects lines the user cleared,
+ * while preserving genuinely newer lines produced after the clear click.
+ */
+function filterHistoryAfterClearWatermark(
+  snapshot: RawLogPayload[],
+  watermark: LogsClearWatermark
+): RawLogPayload[] {
+  if (watermark.clearEpoch === 0 || snapshot.length === 0) {
+    return snapshot;
+  }
+
+  let startIndex = 0;
+  let matchedByAnchor = false;
+  const tailKeys = watermark.clearedTailKeys;
+  if (tailKeys.length > 0) {
+    const snapKeys = snapshot.map(logWatermarkKey);
+    const snapFallbackKeys = snapshot.map(logEntryKey);
+    const matchFromTail = (keys: string[], targetKeys: string[]): number => {
+      // Precompute prefix occurrence counts per key so a tail match never claims more
+      // copies of a key than existed before Clear (e.g. `[X]` cleared then identical new `X` arrives).
+      const prefixCountAt = (endExclusive: number, key: string): number => {
+        let count = 0;
+        for (let p = 0; p < endExclusive; p++) {
+          if (keys[p] === key) count += 1;
+        }
+        return count;
+      };
+      const maxWindow = Math.min(targetKeys.length, keys.length, 32);
+      for (let win = maxWindow; win >= 1; win--) {
+        const suffix = targetKeys.slice(targetKeys.length - win);
+        for (let idx = keys.length - win; idx >= 0; idx--) {
+          let ok = true;
+          for (let j = 0; j < win; j++) {
+            if (keys[idx + j] !== suffix[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
+          const endPos = idx + win;
+          let withinClearedCounts = true;
+          const checkedSuffixKeys = new Set<string>();
+          for (let j = 0; j < win; j++) {
+            const k = suffix[j];
+            if (checkedSuffixKeys.has(k)) continue;
+            checkedSuffixKeys.add(k);
+            const allowedMax = watermark.clearedKeyCounts.get(k);
+            if (allowedMax !== undefined && prefixCountAt(endPos, k) > allowedMax) {
+              withinClearedCounts = false;
+              break;
+            }
+          }
+          if (withinClearedCounts) {
+            return endPos;
+          }
+        }
+      }
+      return -1;
+    };
+    const exactAfter = matchFromTail(snapKeys, tailKeys);
+    if (exactAfter >= 0) {
+      startIndex = exactAfter;
+      matchedByAnchor = true;
+    } else {
+      const tailFallbackKeys = tailKeys.map((k) => {
+        const parts = k.split("\u0000");
+        if (parts.length >= 3) {
+          return `${formatLogTimestamp(parts[0])}\u0000${parts[1]}\u0000${parts.slice(2).join("\u0000")}`;
+        }
+        return k;
+      });
+      const fallbackAfter = matchFromTail(snapFallbackKeys, tailFallbackKeys);
+      if (fallbackAfter >= 0) {
+        startIndex = fallbackAfter;
+        matchedByAnchor = true;
+      }
+    }
+  }
+
+  const remaining = startIndex > 0 ? snapshot.slice(startIndex) : snapshot;
+  if (remaining.length === 0) {
+    return [];
+  }
+  if (matchedByAnchor) {
+    // Entries strictly after the cleared tail anchor are genuinely newer than the clear point.
+    return remaining;
+  }
+
+  // Fallback when cleared tail anchor was already evicted from backend ring buffer (or view was empty on clear):
+  // filter by timestamp cutoff and exact seen-key multiset without dropping same-millisecond unseen entries.
+  const remainingCounts = new Map(watermark.clearedKeyCounts);
+  const cutoffTsMs = Math.max(watermark.clearedAtMs, watermark.clearedMaxLogTsMs);
+  return remaining.filter((item) => {
+    const tsMs = item.rawTimestampMs;
+    if (typeof tsMs === "number" && Number.isFinite(tsMs)) {
+      if (tsMs < cutoffTsMs) {
+        return false;
+      }
+      if (tsMs > cutoffTsMs) {
+        return true;
+      }
+    }
+    const key = logWatermarkKey(item);
+    const cnt = remainingCounts.get(key) ?? 0;
+    if (cnt > 0) {
+      remainingCounts.set(key, cnt - 1);
+      return false;
+    }
+    const fallbackKey = logEntryKey(item);
+    const fbCnt = remainingCounts.get(fallbackKey) ?? 0;
+    if (fbCnt > 0) {
+      remainingCounts.set(fallbackKey, fbCnt - 1);
+      return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Deduplicate real-time logs buffered while `getRecentLogs` was in flight against
  * the tail of the returned history snapshot using `(time, level, message)`.
@@ -267,6 +430,8 @@ function mergeBackfilledLogEntries(
       level: raw.level,
       module: raw.module,
       message: raw.message,
+      rawTimestamp: raw.rawTimestamp,
+      rawTimestampMs: raw.rawTimestampMs,
     }));
 
   if (prevEntries.length === 0) {
@@ -565,6 +730,8 @@ export function LogsPage() {
   const pendingBufferRef = useRef<CoreLogEntry[]>([]);
   const liveBatchQueueRef = useRef<RawLogPayload[]>([]);
   const liveBatchTimerRef = useRef<number | null>(null);
+  const fetchSeqRef = useRef<number>(0);
+  const lastHistoryBatchRef = useRef<RawLogPayload[]>([]);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
   const copiedAiTimerRef = useRef<number | null>(null);
@@ -619,6 +786,8 @@ export function LogsPage() {
           level: raw.level,
           module: raw.module,
           message: raw.message,
+          rawTimestamp: raw.rawTimestamp,
+          rawTimestampMs: raw.rawTimestampMs,
         };
       });
 
@@ -669,11 +838,14 @@ export function LogsPage() {
       ): RawLogPayload[] =>
         lines.map((line) => {
           const message = line.payload ?? "";
+          const rawTimestamp = line.timestamp?.trim() || undefined;
           return {
-            time: formatLogTimestamp(line.timestamp),
+            time: formatLogTimestamp(rawTimestamp),
             level: normalizeLogLevel(line.level),
             module: classifyLogModule(message),
             message,
+            rawTimestamp,
+            rawTimestampMs: parseLogTimestampMs(rawTimestamp),
           };
         });
 
@@ -712,6 +884,14 @@ export function LogsPage() {
         }
       };
 
+      const extractLiveAfterClear = (queue: RawLogPayload[]): RawLogPayload[] =>
+        queue.filter(
+          (item) =>
+            typeof item.arrivalSeq === "number" &&
+            item.arrivalSeq > logsClearWatermark.clearedArrivalSeq &&
+            item.arrivalClearEpoch === logsClearWatermark.clearEpoch
+        );
+
       const backfillOnResume = async () => {
         if (disposed || !historyLoaded) return;
         if (backfilling) {
@@ -722,13 +902,36 @@ export function LogsPage() {
         liveBatchQueueRef.current = [];
         backfilling = true;
         backfillEarlyQueue = [];
+        const myFetchSeq = ++fetchSeqRef.current;
+        const myClearEpoch = logsClearWatermark.clearEpoch;
         try {
           const lines = await catcloudApi.getRecentLogs(500);
           if (disposed) return;
           const snapshotBatch = mapRecentLines(lines);
-          const dedupedLive = dedupeEarlyQueueAgainstHistory(snapshotBatch, backfillEarlyQueue);
+          lastHistoryBatchRef.current = snapshotBatch;
+          if (
+            myFetchSeq !== fetchSeqRef.current ||
+            myClearEpoch !== logsClearWatermark.clearEpoch
+          ) {
+            // User clicked Clear while this backfill was in flight: drop pre-clear history,
+            // replay only live entries received after the clear by local arrival sequence/epoch.
+            const liveAfterClear = extractLiveAfterClear(backfillEarlyQueue);
+            backfillEarlyQueue = [];
+            if (liveAfterClear.length > 0) {
+              enqueueEntries(liveAfterClear);
+            }
+            return;
+          }
+          const filteredHistory = filterHistoryAfterClearWatermark(
+            snapshotBatch,
+            logsClearWatermark
+          );
+          const dedupedLive = dedupeEarlyQueueAgainstHistory(
+            filteredHistory,
+            backfillEarlyQueue
+          );
           backfillEarlyQueue = [];
-          const authoritative = snapshotBatch.concat(dedupedLive);
+          const authoritative = filteredHistory.concat(dedupedLive);
           if (authoritative.length === 0) return;
 
           if (pausedRef.current) {
@@ -752,9 +955,17 @@ export function LogsPage() {
             };
           });
         } catch {
-          if (!disposed && backfillEarlyQueue.length > 0) {
-            const pendingLive = backfillEarlyQueue;
-            backfillEarlyQueue = [];
+          // Even if history backfill fails across a Clear click, never drop live lines
+          // that arrived after the clear watermark.
+          const pendingLive =
+            !disposed && backfillEarlyQueue.length > 0
+              ? myFetchSeq === fetchSeqRef.current &&
+                myClearEpoch === logsClearWatermark.clearEpoch
+                ? backfillEarlyQueue
+                : extractLiveAfterClear(backfillEarlyQueue)
+              : [];
+          backfillEarlyQueue = [];
+          if (pendingLive.length > 0) {
             enqueueEntries(pendingLive);
           }
         } finally {
@@ -799,11 +1010,17 @@ export function LogsPage() {
             // returning to visible automatically restores recent 500 lines via backfillOnResume.
             if (typeof document !== "undefined" && document.hidden) return;
             const message = ev.payload.message ?? ev.payload.payload ?? "";
+            const rawTimestamp = ev.payload.timestamp?.trim() || undefined;
+            nextLiveArrivalSeq += 1;
             const item: RawLogPayload = {
-              time: ev.payload.time ?? formatLogTimestamp(ev.payload.timestamp),
+              time: ev.payload.time ?? formatLogTimestamp(rawTimestamp),
               level: normalizeLogLevel(ev.payload.level),
               module: classifyLogModule(message, ev.payload.module),
               message,
+              rawTimestamp,
+              rawTimestampMs: parseLogTimestampMs(rawTimestamp) ?? Date.now(),
+              arrivalSeq: nextLiveArrivalSeq,
+              arrivalClearEpoch: logsClearWatermark.clearEpoch,
             };
             if (!historyLoaded) {
               earlyQueue.push(item);
@@ -832,20 +1049,40 @@ export function LogsPage() {
         }
 
         // 2. Fetch recent history snapshot and merge with deduplicated earlyQueue.
+        const myFetchSeq = ++fetchSeqRef.current;
+        const myClearEpoch = logsClearWatermark.clearEpoch;
         let historyBatch: RawLogPayload[] = [];
         try {
           const lines = await catcloudApi.getRecentLogs(500);
           if (disposed) return;
           historyBatch = mapRecentLines(lines);
+          lastHistoryBatchRef.current = historyBatch;
         } catch {
           /* core may not have emitted logs yet */
         }
 
         if (disposed) return;
-        const dedupedEarly = dedupeEarlyQueueAgainstHistory(historyBatch, earlyQueue);
-        earlyQueue = [];
         historyLoaded = true;
-        enqueueEntries(historyBatch.concat(dedupedEarly));
+        if (
+          myFetchSeq !== fetchSeqRef.current ||
+          myClearEpoch !== logsClearWatermark.clearEpoch
+        ) {
+          // User clicked Clear while initial history fetch was in flight: drop pre-clear history,
+          // keep only real-time lines received after the clear click by arrival sequence/epoch.
+          const liveAfterClear = extractLiveAfterClear(earlyQueue);
+          earlyQueue = [];
+          if (liveAfterClear.length > 0) {
+            enqueueEntries(liveAfterClear);
+          }
+          return;
+        }
+        const filteredHistory = filterHistoryAfterClearWatermark(
+          historyBatch,
+          logsClearWatermark
+        );
+        const dedupedEarly = dedupeEarlyQueueAgainstHistory(filteredHistory, earlyQueue);
+        earlyQueue = [];
+        enqueueEntries(filteredHistory.concat(dedupedEarly));
       };
 
       void bootRealLogStream();
@@ -931,6 +1168,44 @@ export function LogsPage() {
       window.clearTimeout(liveBatchTimerRef.current);
       liveBatchTimerRef.current = null;
     }
+    const nowMs = Date.now();
+    // Invalidate any in-flight history/resume fetches and record clear watermark (without deleting backend logs).
+    fetchSeqRef.current += 1;
+    logsClearWatermark.clearEpoch += 1;
+    logsClearWatermark.clearedAtMs = nowMs;
+    logsClearWatermark.clearedArrivalSeq = nextLiveArrivalSeq;
+
+    // Deduplicate overlap between lastHistoryBatch and live buffers so key counts accurately
+    // reflect how many occurrences existed prior to Clear (never double-counting the same line).
+    const baseHistory = lastHistoryBatchRef.current;
+    const liveCombined: RawLogPayload[] = [
+      ...entriesRef.current,
+      ...pendingBufferRef.current,
+      ...liveBatchQueueRef.current,
+    ];
+    const dedupedTail = dedupeEarlyQueueAgainstHistory(baseHistory, liveCombined);
+    const knownItems: RawLogPayload[] = baseHistory.concat(dedupedTail);
+    let maxTsMs = logsClearWatermark.clearedMaxLogTsMs;
+    const keyCounts = new Map<string, number>();
+    const orderedKeys: string[] = [];
+    for (const item of knownItems) {
+      if (typeof item.rawTimestampMs === "number" && Number.isFinite(item.rawTimestampMs)) {
+        if (item.rawTimestampMs > maxTsMs) maxTsMs = item.rawTimestampMs;
+      }
+      const key = logWatermarkKey(item);
+      orderedKeys.push(key);
+      keyCounts.set(key, (keyCounts.get(key) ?? 0) + 1);
+      const fbKey = logEntryKey(item);
+      if (fbKey !== key) {
+        keyCounts.set(fbKey, (keyCounts.get(fbKey) ?? 0) + 1);
+      }
+    }
+    logsClearWatermark.clearedMaxLogTsMs = maxTsMs;
+    if (orderedKeys.length > 0) {
+      logsClearWatermark.clearedTailKeys = orderedKeys.slice(-64);
+      logsClearWatermark.clearedKeyCounts = keyCounts;
+    }
+
     liveBatchQueueRef.current = [];
     pendingBufferRef.current = [];
     setBufferedWhilePaused(0);

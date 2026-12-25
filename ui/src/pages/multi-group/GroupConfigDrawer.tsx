@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Coins,
+  Lock,
   Plus,
   RotateCcw,
   Save,
@@ -16,14 +17,7 @@ import {
 } from "lucide-react";
 import type { FormEvent, RefObject } from "react";
 import { createPortal } from "react-dom";
-import type {
-  DynamicFilterSpec,
-  FallbackPolicy,
-  GroupEvaluationReport,
-  MultiGroup,
-  MultiGroupMode,
-  TriggerRule,
-} from "../../api/tauri";
+import type { GroupEvaluationReport, MultiGroup } from "../../api/tauri";
 import { AppSelect } from "../../components/AppSelect";
 import type { useUiDict } from "../../i18n";
 import {
@@ -40,245 +34,47 @@ import {
 import { formatMatchRuleChip } from "../../utils/mihomoRuleParser";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
 import { GroupEvalSection } from "./GroupEvalModal";
+import {
+  FALLBACK_POLICIES,
+  GROUP_MODES,
+  type TriggerMeta,
+  applyPrimaryTriggerExpr,
+  applyPrimaryTriggerMeta,
+  buildDynamicFilterUpdate,
+  formatDynamicFilter,
+  getGroupModeMeta,
+  getGroupModeOptions,
+  getPrimaryTriggerExpr,
+  getPrimaryTriggerMeta,
+  isDynamicGroupMemberPool,
+  normalizeGroupForBackend,
+  parseUploadTriggerInfo,
+  toggleUploadTriggerExpr,
+} from "./groupConfigHelpers";
 
-export interface ModeMeta {
-  id: MultiGroupMode;
-  title: string;
-  shortLabel: string;
-  desc: string;
-}
-
-export const GROUP_MODES: readonly ModeMeta[] = [
-  {
-    id: "sticky_best",
-    title: "平时稳选最好（推荐 · 防跳 IP）",
-    shortLabel: "稳选最好",
-    desc: "一直稳用综合表现最好的一条线，不乱跳地区，减少网站风控。",
-  },
-  {
-    id: "load_balance_consistent_hash",
-    title: "同网站固定、多路分摊",
-    shortLabel: "同站分摊",
-    desc: "同一个网站走固定线路，不同网站自动分摊到组内多条线路。",
-  },
-  {
-    id: "load_balance_round_robin",
-    title: "多线路轮流分摊（下载提速）",
-    shortLabel: "轮流分摊",
-    desc: "多个连接轮流走不同线路，适合并发下载和大流量拉取。",
-  },
-  {
-    id: "conditional_pool",
-    title: "按条件自动吸纳节点",
-    shortLabel: "自动吸纳",
-    desc: "订阅更新后，按倍率或谷歌地区条件自动把达标新节点收进本组。",
-  },
-];
-
-export interface FallbackMeta {
-  id: FallbackPolicy;
-  title: string;
-  desc: string;
-  tone: "amber" | "accent" | "red";
-}
-
-export const FALLBACK_POLICIES: readonly FallbackMeta[] = [
-  {
-    id: "degrade_best_warn",
-    title: "先挑最好的顶着，提醒我（推荐）",
-    desc: "即使暂时都不达标也不断网，挑相对最好的一条继续用并提醒你。",
-    tone: "amber",
-  },
-  {
-    id: "cross_pool_escalate",
-    title: "临时借用备用组",
-    desc: "主组撑不住时先借用下面选好的备用组，主组恢复后自动切回。",
-    tone: "accent",
-  },
-  {
-    id: "strict_circuit_break",
-    title: "暂停连接，防止走错线路",
-    desc: "严格防风控模式：没有符合要求的节点时宁可断开也不乱走出口。",
-    tone: "red",
-  },
-];
-
-export interface TriggerMeta {
-  consecutiveFailures: number;
-  bypassCooldownOnDisconnect: boolean;
-}
-
-export function formatDynamicFilter(filter: MultiGroup["dynamic_filter"]): string {
-  if (filter == null) return "";
-  if (typeof filter === "string") return filter;
-  if (typeof filter !== "object") return "";
-
-  const spec = filter as DynamicFilterSpec;
-  if (typeof spec.expr === "string" && spec.expr.trim().length > 0) {
-    return spec.expr;
-  }
-
-  const parts: string[] = [];
-  if (typeof spec.max_multiplier === "number" && Number.isFinite(spec.max_multiplier)) {
-    parts.push(`multiplier <= ${spec.max_multiplier}`);
-  }
-  if (spec.require_google_clean) {
-    parts.push("google_clean == 1");
-  }
-  if (spec.require_443_native === true) {
-    parts.push("is_443_native == 1");
-  } else if (spec.require_443_native === false) {
-    parts.push("is_443_native == 0");
-  }
-  if (Array.isArray(spec.region_codes) && spec.region_codes.length > 0) {
-    parts.push(`region: ${spec.region_codes.join("/")}`);
-  }
-  if (Array.isArray(spec.protocols) && spec.protocols.length > 0) {
-    parts.push(`protocol: ${spec.protocols.join("/")}`);
-  }
-  if (Array.isArray(spec.sub_ids) && spec.sub_ids.length > 0) {
-    parts.push(`sub: ${spec.sub_ids.join(",")}`);
-  }
-  return parts.join(" && ");
-}
-
-export function buildDynamicFilterUpdate(
-  rawText: string,
-  prev: MultiGroup["dynamic_filter"]
-): DynamicFilterSpec | null {
-  const trimmed = rawText.trim();
-  const baseObj: DynamicFilterSpec =
-    prev && typeof prev === "object" ? { ...(prev as DynamicFilterSpec) } : {};
-  if (!trimmed) {
-    const hasOther =
-      (baseObj.sub_ids && baseObj.sub_ids.length > 0) ||
-      (baseObj.region_codes && baseObj.region_codes.length > 0) ||
-      (baseObj.protocols && baseObj.protocols.length > 0) ||
-      baseObj.max_multiplier != null ||
-      Boolean(baseObj.require_google_clean) ||
-      baseObj.require_443_native != null;
-    if (!hasOther) return null;
-    return { ...baseObj, expr: null };
-  }
-  return {
-    sub_ids: baseObj.sub_ids ?? [],
-    region_codes: baseObj.region_codes ?? [],
-    max_multiplier: baseObj.max_multiplier ?? null,
-    protocols: baseObj.protocols ?? [],
-    require_google_clean: baseObj.require_google_clean ?? false,
-    require_443_native: baseObj.require_443_native ?? null,
-    expr: rawText,
-  };
-}
-
-export function getPrimaryTriggerExpr(group: MultiGroup): string {
-  if (Array.isArray(group.trigger_rules) && group.trigger_rules.length > 0) {
-    return group.trigger_rules[0].expr ?? "";
-  }
-  return group.trigger_expr ?? "";
-}
-
-export function getPrimaryTriggerMeta(group: MultiGroup): TriggerMeta {
-  if (Array.isArray(group.trigger_rules) && group.trigger_rules.length > 0) {
-    const first = group.trigger_rules[0];
-    return {
-      consecutiveFailures: first.consecutive_failures ?? 2,
-      bypassCooldownOnDisconnect: first.bypass_cooldown_on_disconnect ?? true,
-    };
-  }
-  return {
-    consecutiveFailures: 2,
-    bypassCooldownOnDisconnect: true,
-  };
-}
-
-export function parseUploadTriggerInfo(expr: string): {
-  enabled: boolean;
-  threshold: number;
-  prefix: string;
-  isSimple: boolean;
-} {
-  const trimmed = expr.trim();
-  if (!trimmed) {
-    return { enabled: false, threshold: 2.0, prefix: "up_mbps", isSimple: true };
-  }
-  const simpleMatch = /^(up_mbps|probe_up\(\s*["'][^"']+["']\s*\))\s*<\s*(\d+(?:\.\d+)?)$/.exec(
-    trimmed
-  );
-  if (simpleMatch) {
-    return {
-      enabled: true,
-      threshold: Number(simpleMatch[2]) || 2.0,
-      prefix: simpleMatch[1],
-      isSimple: true,
-    };
-  }
-  const partialMatch = /(up_mbps|probe_up\(\s*["'][^"']+["']\s*\))\s*<\s*(\d+(?:\.\d+)?)/.exec(
-    trimmed
-  );
-  if (partialMatch) {
-    return {
-      enabled: true,
-      threshold: Number(partialMatch[2]) || 2.0,
-      prefix: partialMatch[1],
-      isSimple: false,
-    };
-  }
-  return { enabled: false, threshold: 2.0, prefix: "up_mbps", isSimple: false };
-}
-
-export function normalizeGroupForBackend(group: MultiGroup, meta: TriggerMeta): MultiGroup {
-  const expr = getPrimaryTriggerExpr(group).trim();
-  const triggerRules: TriggerRule[] = expr
-    ? [
-        {
-          expr,
-          consecutive_failures: Math.max(1, Math.round(meta.consecutiveFailures)),
-          bypass_cooldown_on_disconnect: meta.bypassCooldownOnDisconnect,
-        },
-        ...(Array.isArray(group.trigger_rules) ? group.trigger_rules.slice(1) : []),
-      ]
-    : [];
-
-  let dynamicFilter: DynamicFilterSpec | null = null;
-  if (typeof group.dynamic_filter === "string") {
-    dynamicFilter = group.dynamic_filter.trim()
-      ? {
-          expr: group.dynamic_filter.trim(),
-          sub_ids: [],
-          region_codes: [],
-          max_multiplier: null,
-          protocols: [],
-          require_google_clean: false,
-          require_443_native: null,
-        }
-      : null;
-  } else if (group.dynamic_filter && typeof group.dynamic_filter === "object") {
-    const f = group.dynamic_filter as DynamicFilterSpec;
-    dynamicFilter = {
-      expr: typeof f.expr === "string" && f.expr.trim() ? f.expr.trim() : null,
-      sub_ids: Array.isArray(f.sub_ids) ? f.sub_ids : [],
-      region_codes: Array.isArray(f.region_codes) ? f.region_codes : [],
-      max_multiplier: typeof f.max_multiplier === "number" ? f.max_multiplier : null,
-      protocols: Array.isArray(f.protocols) ? f.protocols : [],
-      require_google_clean: Boolean(f.require_google_clean),
-      require_443_native: typeof f.require_443_native === "boolean" ? f.require_443_native : null,
-    };
-  }
-
-  return {
-    ...group,
-    independent_routing: Boolean(group.independent_routing),
-    dynamic_filter: dynamicFilter,
-    trigger_rules: triggerRules,
-    trigger_expr: expr || null,
-  };
-}
+export {
+  FALLBACK_POLICIES,
+  GROUP_MODES,
+  applyPrimaryTriggerExpr,
+  applyPrimaryTriggerMeta,
+  buildDynamicFilterUpdate,
+  formatDynamicFilter,
+  getGroupModeMeta,
+  getGroupModeOptions,
+  getPrimaryTriggerExpr,
+  getPrimaryTriggerMeta,
+  isDynamicGroupMemberPool,
+  normalizeGroupForBackend,
+  parseUploadTriggerInfo,
+  toggleUploadTriggerExpr,
+};
+export type { FallbackMeta, ModeMeta, TriggerMeta } from "./groupConfigHelpers";
 
 export interface GroupConfigDrawerProps {
   selectedGroup: MultiGroup;
   selectedGroupDisplayName: string;
   otherGroups: MultiGroup[];
+  pureChainRelayGroupIds?: ReadonlySet<string>;
   isWideDesktop: boolean;
   advancedOpen: boolean;
   setAdvancedOpen: (value: boolean | ((prev: boolean) => boolean)) => void;
@@ -327,6 +123,7 @@ export function GroupConfigDrawer({
   selectedGroup,
   selectedGroupDisplayName,
   otherGroups,
+  pureChainRelayGroupIds,
   isWideDesktop,
   advancedOpen,
   setAdvancedOpen,
@@ -362,6 +159,8 @@ export function GroupConfigDrawer({
   onSaveSelectedGroup,
 }: GroupConfigDrawerProps) {
   const activeFormulaPreset = detectFormulaPreset(selectedGroup.formula_expr);
+  const isManualMode = selectedGroup.mode === "manual";
+  const modeOptions = getGroupModeOptions(dict);
 
   const strategyDrawerBody = (
     <>
@@ -392,12 +191,13 @@ export function GroupConfigDrawer({
         <div className="space-y-2">
           <div className="text-xs font-semibold text-[var(--text)]">1. 选点模式</div>
           <div className="space-y-1.5">
-            {GROUP_MODES.map((m) => {
+            {modeOptions.map((m) => {
               const active = selectedGroup.mode === m.id;
               return (
                 <button
                   key={m.id}
                   type="button"
+                  data-testid={`group-mode-opt-${m.id}`}
                   onClick={() => updateSelectedGroup((g) => ({ ...g, mode: m.id }))}
                   className={`w-full rounded-xl border px-3 py-2.5 text-left transition-colors ${
                     active
@@ -414,6 +214,24 @@ export function GroupConfigDrawer({
               );
             })}
           </div>
+
+          {isManualMode && (
+            <div
+              data-testid="group-manual-mode-notice"
+              className="space-y-1 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)]/55 px-3 py-2.5 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--accent)]">
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span>{dict.groups.manualModeNoticeTitle}</span>
+              </div>
+              <p className="leading-relaxed text-[var(--text-secondary)]">
+                {dict.groups.manualModeNoticeDesc}
+              </p>
+              <p className="text-[10px] leading-relaxed text-[var(--muted)]">
+                {dict.groups.manualModeHiddenSettingsHint}
+              </p>
+            </div>
+          )}
 
           {selectedGroup.mode === "conditional_pool" && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11px]">
@@ -433,6 +251,7 @@ export function GroupConfigDrawer({
           )}
 
           {/* 省流与速度偏好（直接前置，一键切按倍率省流） */}
+          {!isManualMode && (
           <div className="space-y-1.5 pt-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
@@ -535,8 +354,48 @@ export function GroupConfigDrawer({
                     : "当前使用自定义公式评分，可在下方「高级设置」中查看或恢复预设。"}
             </p>
           </div>
+          )}
         </div>
 
+        {isManualMode ? (
+          <div className="space-y-2 border-t border-[var(--line)]/70 pt-4">
+            <div className="text-xs font-semibold text-[var(--text)]">
+              {dict.groups.manualModeSwitchSectionTitle}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                updateSelectedGroup((g) => ({
+                  ...g,
+                  switch_mode:
+                    g.switch_mode === "force_close_old" ? "graceful_new_only" : "force_close_old",
+                }))
+              }
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-2 text-left text-[11px] hover:border-[var(--line-strong)]"
+            >
+              <div>
+                <div className="font-medium text-[var(--text-secondary)]">
+                  {dict.groups.switchForceCloseTitle}
+                </div>
+                <div className="text-[10px] text-[var(--muted)]">
+                  {dict.groups.switchForceCloseDesc}
+                </div>
+              </div>
+              <span
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  selectedGroup.switch_mode === "force_close_old"
+                    ? "bg-[var(--green-soft)] text-[var(--green)]"
+                    : "bg-[var(--card)] text-[var(--muted)]"
+                }`}
+              >
+                {selectedGroup.switch_mode === "force_close_old"
+                  ? dict.groups.switchForceCloseOn
+                  : dict.groups.switchForceCloseGraceful}
+              </span>
+            </button>
+          </div>
+        ) : (
+        <>
         {/* 2. 必须满足的要求（门槛） */}
         <div className="space-y-2 border-t border-[var(--line)]/70 pt-4">
           <div className="flex items-center justify-between">
@@ -624,16 +483,24 @@ export function GroupConfigDrawer({
               </span>
               <button
                 type="button"
+                disabled={!uploadTriggerInfo.isSimple}
+                title={!uploadTriggerInfo.isSimple ? dict.groups.uploadTriggerCompoundHint : undefined}
                 onClick={onToggleUploadTrigger}
                 className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition-colors ${
                   uploadTriggerInfo.enabled
                     ? "bg-[var(--green-soft)] text-[var(--green)]"
                     : "bg-[var(--card)] text-[var(--muted)]"
-                }`}
+                } ${!uploadTriggerInfo.isSimple ? "cursor-not-allowed opacity-60" : ""}`}
               >
                 {uploadTriggerInfo.enabled ? "已开启" : "未开启"}
               </button>
             </div>
+
+            {!uploadTriggerInfo.isSimple && (
+              <div className="mt-1.5 text-[10px] leading-relaxed text-[var(--amber)]">
+                {dict.groups.uploadTriggerCompoundHint}
+              </div>
+            )}
 
             {uploadTriggerInfo.enabled && (
               <div className="mt-2 space-y-1">
@@ -715,10 +582,10 @@ export function GroupConfigDrawer({
           >
             <div>
               <div className="font-medium text-[var(--text-secondary)]">
-                切节点时立即断开旧连接
+                {dict.groups.switchForceCloseTitle}
               </div>
               <div className="text-[10px] text-[var(--muted)]">
-                AI 聊天推荐开启，防止卡死在旧线路
+                {dict.groups.switchForceCloseDesc}
               </div>
             </div>
             <span
@@ -728,7 +595,9 @@ export function GroupConfigDrawer({
                   : "bg-[var(--card)] text-[var(--muted)]"
               }`}
             >
-              {selectedGroup.switch_mode === "force_close_old" ? "开启" : "温和"}
+              {selectedGroup.switch_mode === "force_close_old"
+                ? dict.groups.switchForceCloseOn
+                : dict.groups.switchForceCloseGraceful}
             </span>
           </button>
 
@@ -760,6 +629,8 @@ export function GroupConfigDrawer({
           <div className="space-y-1.5">
             {FALLBACK_POLICIES.map((pol) => {
               const selected = selectedGroup.fallback_policy === pol.id;
+              const defaultBusinessFallbackId =
+                otherGroups.find((og) => !pureChainRelayGroupIds?.has(og.id))?.id ?? null;
               return (
                 <button
                   key={pol.id}
@@ -770,7 +641,7 @@ export function GroupConfigDrawer({
                       fallback_policy: pol.id,
                       fallback_pool_id:
                         pol.id === "cross_pool_escalate"
-                          ? (g.fallback_pool_id ?? otherGroups[0]?.id ?? null)
+                          ? (g.fallback_pool_id ?? defaultBusinessFallbackId)
                           : g.fallback_pool_id,
                     }))
                   }
@@ -810,12 +681,22 @@ export function GroupConfigDrawer({
                     { value: "", label: "请选择一个备用多选组" },
                     ...otherGroups.map((og) => ({
                       value: og.id,
-                      label: formatGroupDisplayName(og.name),
+                      label: pureChainRelayGroupIds?.has(og.id)
+                        ? `${formatGroupDisplayName(og.name)}（前置池 · 建议改选业务组）`
+                        : formatGroupDisplayName(og.name),
                     })),
                   ]}
                   className="mt-1 w-full"
                   buttonClassName="rounded-lg bg-[var(--card)]"
                 />
+                {Boolean(
+                  selectedGroup.fallback_pool_id &&
+                    pureChainRelayGroupIds?.has(selectedGroup.fallback_pool_id)
+                ) && (
+                  <p className="mt-1 text-[10px] leading-relaxed text-[var(--amber)]">
+                    当前备用组为纯链式前置池，建议改选其它业务多选组以避免业务流量借用前置中转池。
+                  </p>
+                )}
               </div>
               <label className="block">
                 <span className="text-[11px] text-[var(--muted)]">
@@ -838,6 +719,8 @@ export function GroupConfigDrawer({
             </div>
           )}
         </div>
+        </>
+        )}
 
         {/* 5. 分流规则（网站 / 软件进程 / 复合规则） */}
         <div ref={section5Ref} className="space-y-2.5 border-t border-[var(--line)]/70 pt-4">
@@ -876,11 +759,11 @@ export function GroupConfigDrawer({
               </span>
             </div>
             <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--muted)]">
-              关闭时，只有首页选中本组才会走这里，绝不抢其它组的流量；打开后，即使首页在用别的组，命中下方域名、软件进程或复合规则的流量也会单独走本组
+              关闭时，只有首页选中本组才会走这里，绝不抢其它组的流量；打开后，即使首页在用别的组或单节点，命中下方域名、软件进程或复合规则的流量也会单独走本组
             </p>
             {selectedGroup.independent_routing && selectedGroup.match_rules.length === 0 && (
               <p className="mt-1 text-[10px] font-medium text-[var(--amber)]">
-                提示：请在下方添加至少一条域名、进程或复合规则，独立分流才会匹配生效
+                当前未配置内置匹配规则：若用于自定义独立入口/专属监听端口可保持为空；若需按域名或进程自动分流，请在下方添加规则
               </p>
             )}
           </button>
@@ -946,6 +829,7 @@ export function GroupConfigDrawer({
         </div>
 
         {/* 6. 高级设置（默认折叠：自定义 AST 公式、后端校验与 AI 协同） */}
+        {!isManualMode && (
         <div className="border-t border-[var(--line)]/70 pt-3">
           <button
             type="button"
@@ -1174,13 +1058,14 @@ export function GroupConfigDrawer({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Solid Bottom Apply Strategy Bar (zero bleed-through) */}
       <div className="sticky bottom-0 shrink-0 rounded-b-2xl border-t border-[var(--line)] bg-[var(--card)] px-4 py-3">
         <button
           type="button"
-          disabled={savingGroup || !formulaSyntaxCheck.ok}
+          disabled={savingGroup || (!isManualMode && !formulaSyntaxCheck.ok)}
           onClick={onSaveSelectedGroup}
           className={`inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-opacity disabled:opacity-50 ${
             isSelectedDirty

@@ -2214,3 +2214,610 @@ fn legacy_compiler_rejects_duplicate_groups_one_node_one_group_and_avoids_false_
         "healthy structured Node-B -> Node-A must NOT be killed by a false cycle when Node-A's legacy target is NotFound"
     );
 }
+
+#[test]
+fn single_mode_emits_independent_routing_group_before_match_while_skipping_non_independent_groups()
+{
+    let mut cfg = AppConfig::default();
+    cfg.route_mode = RouteTargetMode::Single;
+    cfg.active_single_node_id = Some("n-main".to_string());
+    // Even if `active_group_id` still points to a non-independent group from prior Group mode,
+    // Single mode MUST keep MATCH on `SINGLE_NODE_GROUP_NAME` and skip non-independent groups.
+    cfg.active_group_id = Some("g-regular".to_string());
+
+    let nodes = vec![
+        sample_node("n-main", "Node-Main-SG", 443, true),
+        sample_node("n-split", "Node-Split-US", 443, true),
+        sample_node("n-reg", "Node-Reg-JP", 443, true),
+    ];
+
+    let g_regular = MultiGroup {
+        id: "g-regular".to_string(),
+        name: "Regular-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec!["DOMAIN-SUFFIX,regular.test".to_string()],
+        member_node_ids: vec!["n-reg".to_string()],
+        active_node_id: Some("n-reg".to_string()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_split = MultiGroup {
+        id: "g-split".to_string(),
+        name: "Split-Example".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec!["DOMAIN-SUFFIX,example.com".to_string()],
+        member_node_ids: vec!["n-split".to_string()],
+        active_node_id: Some("n-split".to_string()),
+        independent_routing: true,
+        ..Default::default()
+    };
+
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let groups = vec![g_regular, g_split];
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("single-mode with independent_routing group must compile");
+
+    assert!(
+        compiled.validation.ok,
+        "issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let pg_names: Vec<&str> = compiled.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert!(pg_names.contains(&SINGLE_NODE_GROUP_NAME));
+    assert!(pg_names.contains(&"Split-Example"));
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let expected_match = format!("MATCH,{SINGLE_NODE_GROUP_NAME}");
+    let idx_match = rules
+        .iter()
+        .position(|r| *r == expected_match)
+        .expect("MATCH targeting SINGLE_NODE_GROUP_NAME must exist");
+    let idx_split = rules
+        .iter()
+        .position(|r| *r == "DOMAIN-SUFFIX,example.com,Split-Example")
+        .expect("independent_routing group rule must be emitted in Single mode");
+    assert!(
+        idx_split < idx_match,
+        "independent_routing rule ({idx_split}) must appear before MATCH ({idx_match})"
+    );
+    assert_eq!(rules.last().copied(), Some(expected_match.as_str()));
+    assert!(
+        !rules.iter().any(|r| r.contains(",Regular-Group")),
+        "non-independent group must NOT emit rules in Single mode: {rules:?}"
+    );
+    assert_eq!(
+        compiled
+            .active_selections
+            .get(SINGLE_NODE_GROUP_NAME)
+            .map(String::as_str),
+        Some("Node-Main-SG")
+    );
+}
+
+#[test]
+fn single_mode_over_32_node_pruning_retains_independent_group_members_fallbacks_and_chain_relays() {
+    let mut nodes: Vec<ProxyNode> = Vec::with_capacity(40);
+    for i in 0..40 {
+        let id = format!("n-{i:02}");
+        let name = format!("Node-{i:02}");
+        let host = format!("node-{i:02}.provider.test");
+        let mut n = sample_node(&id, &name, 443, true);
+        n.server = host.clone();
+        n.raw_config = serde_json::json!({
+            "name": name,
+            "type": "trojan",
+            "server": host,
+            "port": 443,
+            "password": "demo-password",
+            "udp": true
+        });
+        nodes.push(n);
+    }
+    // `n-04` (member of independent split group) chains onto `g-front` (member `n-20`).
+    nodes[4].chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-front".to_string(),
+    });
+    // `n-05` chains onto explicit front node `n-21`.
+    nodes[5].chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "n-21".to_string(),
+    });
+
+    let g_idle = MultiGroup {
+        id: "g-idle".to_string(),
+        name: "Idle-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec!["DOMAIN-SUFFIX,idle.test".to_string()],
+        member_node_ids: vec!["n-30".into(), "n-31".into()],
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_front = MultiGroup {
+        id: "g-front".to_string(),
+        name: "Front-Relay-Pool".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-20".into()],
+        active_node_id: Some("n-20".into()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_backup = MultiGroup {
+        id: "g-backup".to_string(),
+        name: "Split-Backup".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-06".into()],
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_rule_target = MultiGroup {
+        id: "g-rule-target".to_string(),
+        name: "Rule-Target-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-22".into()],
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_split = MultiGroup {
+        id: "g-split".to_string(),
+        name: "Split-AI".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec![
+            "DOMAIN-SUFFIX,example.com".to_string(),
+            "DOMAIN-SUFFIX,aux.example.com,Rule-Target-Group".to_string(),
+            "DOMAIN-SUFFIX,pin.example.com,Node-23".to_string(),
+        ],
+        member_node_ids: vec!["n-04".into(), "n-05".into()],
+        active_node_id: Some("n-04".into()),
+        fallback_pool_id: Some("g-backup".to_string()),
+        independent_routing: true,
+        ..Default::default()
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.core_runtime.compile_all_nodes = false;
+    cfg.route_mode = RouteTargetMode::Single;
+    cfg.active_single_node_id = Some("n-15".to_string());
+    cfg.active_group_id = Some("g-idle".to_string());
+
+    let groups = vec![g_idle, g_front, g_backup, g_rule_target, g_split];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("pruned single mode with independent group + chain relays must compile");
+
+    assert!(
+        compiled.validation.ok,
+        "issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let pg_names: Vec<&str> = compiled.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    for expected in [
+        SINGLE_NODE_GROUP_NAME,
+        "Split-AI",
+        "Split-Backup",
+        "Front-Relay-Pool",
+        "Rule-Target-Group",
+    ] {
+        assert!(
+            pg_names.contains(&expected),
+            "missing expected group `{expected}` in {pg_names:?}"
+        );
+    }
+    assert!(
+        !pg_names.contains(&"Idle-Group"),
+        "unrelated non-independent group must still be pruned: {pg_names:?}"
+    );
+
+    let proxy_names: Vec<&str> = compiled.value["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(proxy_names.len(), 8, "proxies: {proxy_names:?}");
+    for expected in [
+        "Node-04", "Node-05", "Node-06", "Node-15", "Node-20", "Node-21", "Node-22", "Node-23",
+    ] {
+        assert!(
+            proxy_names.contains(&expected),
+            "missing expected proxy `{expected}` in {proxy_names:?}"
+        );
+    }
+    assert!(!proxy_names.contains(&"Node-00"));
+    assert!(!proxy_names.contains(&"Node-30"));
+    assert!(!proxy_names.contains(&"Node-31"));
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let find_p = |name: &str| proxies.iter().find(|p| p["name"] == name).unwrap();
+    assert_eq!(find_p("Node-04")["dialer-proxy"].as_str(), Some("Front-Relay-Pool"));
+    assert_eq!(find_p("Node-05")["dialer-proxy"].as_str(), Some("Node-21"));
+
+    assert!(compiled.topology.chain_only_group_ids.contains("g-front"));
+    assert!(!compiled.topology.chain_only_group_ids.contains("g-split"));
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let expected_match = format!("MATCH,{SINGLE_NODE_GROUP_NAME}");
+    let idx_match = rules
+        .iter()
+        .position(|r| *r == expected_match)
+        .expect("MATCH single node rule");
+    for rule in [
+        "DOMAIN-SUFFIX,example.com,Split-AI",
+        "DOMAIN-SUFFIX,aux.example.com,Rule-Target-Group",
+        "DOMAIN-SUFFIX,pin.example.com,Node-23",
+    ] {
+        let idx = rules
+            .iter()
+            .position(|r| *r == rule)
+            .unwrap_or_else(|| panic!("missing expected rule `{rule}` in {rules:?}"));
+        assert!(idx < idx_match, "rule `{rule}` must precede MATCH");
+    }
+    assert!(!rules.iter().any(|r| r.contains(",Idle-Group")));
+}
+
+#[test]
+fn manual_mode_compiles_as_select_with_active_head_and_no_dynamic_pool_fallback() {
+    let mut cfg = AppConfig::default();
+    cfg.active_group_id = Some("g-manual".to_string());
+
+    let nodes = vec![
+        sample_node("n1", "Node-JP-01", 8443, false),
+        sample_node("n2", "Node-SG-02", 443, true),
+        sample_node("n3", "Node-US-03", 9443, false),
+    ];
+    let g_manual = MultiGroup {
+        id: "g-manual".to_string(),
+        name: "Manual-Fixed".to_string(),
+        mode: MultiGroupMode::Manual,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        active_node_id: Some("n2".to_string()),
+        ..Default::default()
+    };
+    let g_manual_empty = MultiGroup {
+        id: "g-manual-empty".to_string(),
+        name: "Manual-Empty".to_string(),
+        mode: MultiGroupMode::Manual,
+        member_node_ids: Vec::new(),
+        dynamic_filter: Some(crate::models::DynamicFilterSpec {
+            region_codes: vec!["US".to_string()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let groups = vec![g_manual, g_manual_empty];
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("manual mode compile must succeed");
+
+    assert!(
+        compiled.validation.ok,
+        "issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let pg = compiled.value["proxy-groups"].as_sequence().unwrap();
+    let manual_pg = pg
+        .iter()
+        .find(|g| g["name"] == "Manual-Fixed")
+        .expect("Manual-Fixed group");
+    assert_eq!(manual_pg["type"], "select");
+    let manual_proxies: Vec<&str> = manual_pg["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(manual_proxies, vec!["Node-SG-02", "Node-JP-01"]);
+    assert_eq!(
+        compiled.active_selections.get("Manual-Fixed").map(String::as_str),
+        Some("Node-SG-02")
+    );
+    assert!(compiled.topology.select_group_ids.contains("g-manual"));
+
+    // Empty Manual group must NOT fall back to compiling all library nodes like ConditionalPool.
+    let empty_pg = pg
+        .iter()
+        .find(|g| g["name"] == "Manual-Empty")
+        .expect("Manual-Empty group");
+    assert_eq!(empty_pg["type"], "select");
+    let empty_proxies: Vec<&str> = empty_pg["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(empty_proxies, vec!["DIRECT"]);
+}
+
+#[test]
+fn pruned_single_mode_independent_group_domain_regex_preserves_explicit_group_and_node_targets() {
+    // 36 enabled nodes (>32) trigger compile-time pruning.
+    let nodes: Vec<ProxyNode> = (0..36)
+        .map(|idx| {
+            sample_node(
+                &format!("n-{idx:02}"),
+                &format!("Node-{idx:02}"),
+                8443 + idx as u16,
+                false,
+            )
+        })
+        .collect();
+
+    let g_idle = MultiGroup {
+        id: "g-idle".to_string(),
+        name: "Idle-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-00".into()],
+        active_node_id: Some("n-00".into()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_aux = MultiGroup {
+        id: "g-aux".to_string(),
+        name: "Aux-Regex-Target".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-20".into()],
+        active_node_id: Some("n-20".into()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_split = MultiGroup {
+        id: "g-split".to_string(),
+        name: "Split-Regex".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec![
+            r"DOMAIN-REGEX,^self\.example\.com$".to_string(),
+            r"DOMAIN-REGEX,^foo[0-9]{1,3}\.example\.com$,Aux-Regex-Target".to_string(),
+            r"DOMAIN-REGEX,^bar\.example\.com$,Node-23".to_string(),
+        ],
+        member_node_ids: vec!["n-04".into()],
+        active_node_id: Some("n-04".into()),
+        independent_routing: true,
+        ..Default::default()
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.core_runtime.compile_all_nodes = false;
+    cfg.route_mode = RouteTargetMode::Single;
+    cfg.active_single_node_id = Some("n-15".to_string());
+    cfg.active_group_id = Some("g-idle".to_string());
+
+    let groups = vec![g_idle, g_aux, g_split];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("pruned single mode with DOMAIN-REGEX explicit targets must compile");
+
+    assert!(
+        compiled.validation.ok,
+        "unexpected validation issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let pg_names: Vec<&str> = compiled.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    for expected in [SINGLE_NODE_GROUP_NAME, "Split-Regex", "Aux-Regex-Target"] {
+        assert!(
+            pg_names.contains(&expected),
+            "missing expected group `{expected}` in {pg_names:?}"
+        );
+    }
+    assert!(
+        !pg_names.contains(&"Idle-Group"),
+        "unrelated non-independent group must stay pruned: {pg_names:?}"
+    );
+
+    let proxy_names: Vec<&str> = compiled.value["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for expected in ["Node-04", "Node-15", "Node-20", "Node-23"] {
+        assert!(
+            proxy_names.contains(&expected),
+            "missing expected proxy `{expected}` in {proxy_names:?}"
+        );
+    }
+    assert!(!proxy_names.contains(&"Node-00"));
+    assert!(!proxy_names.contains(&"Node-31"));
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let expected_match = format!("MATCH,{SINGLE_NODE_GROUP_NAME}");
+    let idx_match = rules
+        .iter()
+        .position(|r| *r == expected_match)
+        .expect("MATCH single node rule");
+    for rule in [
+        r"DOMAIN-REGEX,^self\.example\.com$,Split-Regex",
+        r"DOMAIN-REGEX,^foo[0-9]{1,3}\.example\.com$,Aux-Regex-Target",
+        r"DOMAIN-REGEX,^bar\.example\.com$,Node-23",
+    ] {
+        let idx = rules
+            .iter()
+            .position(|r| *r == rule)
+            .unwrap_or_else(|| panic!("missing expected rule `{rule}` in {rules:?}"));
+        assert!(idx < idx_match, "rule `{rule}` must precede MATCH");
+    }
+}
+
+#[test]
+fn manual_mode_ignores_legacy_strict_circuit_break_and_circuit_open() {
+    let mut cfg = AppConfig::default();
+    cfg.active_group_id = Some("g-manual-open".to_string());
+
+    let mut landing = sample_node("n3", "Node-US-Landing", 9443, false);
+    landing.chain_dialer = Some(crate::models::ChainDialerTarget::Group {
+        group_id: "g-manual-open".to_string(),
+    });
+    let nodes = vec![
+        sample_node("n1", "Node-JP-01", 8443, false),
+        sample_node("n2", "Node-SG-02", 443, true),
+        landing,
+    ];
+    let g_manual_open = MultiGroup {
+        id: "g-manual-open".to_string(),
+        name: "Manual-Legacy-Open".to_string(),
+        mode: MultiGroupMode::Manual,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        active_node_id: Some("n2".to_string()),
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        state: MultiGroupState::CircuitOpen,
+        ..Default::default()
+    };
+
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let groups = vec![g_manual_open];
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("manual group with legacy StrictCircuitBreak + CircuitOpen must compile");
+
+    assert!(
+        compiled.validation.ok,
+        "unexpected validation issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let pg = compiled.value["proxy-groups"].as_sequence().unwrap();
+    let manual_pg = pg
+        .iter()
+        .find(|g| g["name"] == "Manual-Legacy-Open")
+        .expect("Manual-Legacy-Open group");
+    assert_eq!(manual_pg["type"], "select");
+    let manual_proxies: Vec<&str> = manual_pg["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        manual_proxies,
+        vec!["Node-SG-02", "Node-JP-01"],
+        "Manual group must keep active member at index 0 and never inject REJECT"
+    );
+    assert_eq!(
+        compiled
+            .active_selections
+            .get("Manual-Legacy-Open")
+            .map(String::as_str),
+        Some("Node-SG-02")
+    );
+    let mapping = compiled
+        .group_mappings
+        .iter()
+        .find(|m| m.group_id == "g-manual-open")
+        .expect("group mapping");
+    assert!(!mapping.has_reject_slot);
+    assert_eq!(mapping.active_proxy_name.as_deref(), Some("Node-SG-02"));
+    assert_eq!(
+        compiled
+            .topology
+            .group_members
+            .get("g-manual-open")
+            .cloned()
+            .unwrap_or_default(),
+        vec!["n2".to_string(), "n1".to_string()]
+    );
+    let landing_proxy = compiled.value["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Node-US-Landing")
+        .expect("landing proxy");
+    assert_eq!(
+        landing_proxy["dialer-proxy"].as_str(),
+        Some("Manual-Legacy-Open"),
+        "Manual group with legacy CircuitOpen must remain chain-valid when members are enabled"
+    );
+}

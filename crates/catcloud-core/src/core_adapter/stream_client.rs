@@ -280,6 +280,23 @@ impl CoreTelemetryStore {
             .unwrap_or((0, 0))
     }
 
+    /// Compute peak uplink-only (`max_up`) throughput across traffic samples with
+    /// `timestamp_ms >= cutoff_ms` without cloning the ring buffer.
+    pub fn up_traffic_peak_since(&self, cutoff_ms: i64) -> u64 {
+        self.traffic
+            .read()
+            .map(|guard| {
+                let mut max_up = 0u64;
+                for tick in guard.iter() {
+                    if tick.timestamp_ms >= cutoff_ms && tick.up > max_up {
+                        max_up = tick.up;
+                    }
+                }
+                max_up
+            })
+            .unwrap_or(0)
+    }
+
     pub fn clear_traffic(&self) {
         if let Ok(mut guard) = self.traffic.write() {
             guard.clear();
@@ -1094,6 +1111,10 @@ mod tests {
         assert_eq!(store.traffic_peak_since(2_500), (240_000, 410_000));
         assert_eq!(store.traffic_peak_since(3_000), (80_000, 410_000));
         assert_eq!(store.traffic_peak_since(3_001), (0, 0));
+        assert_eq!(store.up_traffic_peak_since(1_000), 500_000);
+        assert_eq!(store.up_traffic_peak_since(2_000), 240_000);
+        assert_eq!(store.up_traffic_peak_since(3_000), 80_000);
+        assert_eq!(store.up_traffic_peak_since(3_001), 0);
 
         for idx in 0..32 {
             store.push_log(CoreLogLine {

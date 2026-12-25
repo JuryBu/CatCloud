@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::{is_direct_network_error_payload, normalize_relay_endpoint};
+use super::{is_existing_transport_network_error, normalize_relay_endpoint};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -32,7 +32,7 @@ impl TransportError<'_> {
     }
 
     pub(super) fn relay_endpoint(self) -> Option<String> {
-        if !(is_direct_network_error_payload(self.cause)
+        if !(is_existing_transport_network_error(self.cause)
             || self.is_io() && is_local_close(self.cause)
             || self.cause.contains("forcibly closed by the remote host"))
         {

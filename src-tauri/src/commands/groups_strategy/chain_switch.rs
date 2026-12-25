@@ -81,36 +81,35 @@ fn downstream_checks(
     {
         return None;
     }
-    let primary = cfg
-        .active_group_id
-        .as_deref()
-        .filter(|id| {
-            groups.iter().any(|group| group.id == *id)
-                && !topology.chain_only_group_ids.contains(*id)
-        })
-        .or_else(|| {
-            groups
-                .iter()
-                .find(|group| !topology.chain_only_group_ids.contains(&group.id))
-                .map(|group| group.id.as_str())
-        })?;
+    let primary =
+        crate::commands::resolve_verified_primary_group_id(cfg, groups, &[], Some(topology));
     let dependents = topology.chain_group_dependents.get(group_id)?;
     let mut checks = Vec::new();
     let mut is_business = false;
     for group in groups
         .iter()
-        .filter(|group| group.independent_routing || group.id == primary)
+        .filter(|group| group.independent_routing || primary.as_deref() == Some(group.id.as_str()))
     {
         is_business |= group.id == group_id;
-        let members = topology.group_members.get(&group.id)?;
+        let Some(members) = topology.group_members.get(&group.id) else {
+            continue;
+        };
         if !members.iter().any(|id| dependents.contains(id)) {
             continue;
         }
-        let active = group.active_node_id.as_ref()?;
-        if !topology.select_group_ids.contains(&group.id)
-            || !members.contains(active)
-            || dependents.contains(active)
-        {
+        if !topology.select_group_ids.contains(&group.id) {
+            return None;
+        }
+        let Some(active) = group
+            .active_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && members.iter().any(|m| m == *id))
+            .or_else(|| members.first().map(String::as_str))
+        else {
+            continue;
+        };
+        if dependents.iter().any(|dep| dep == active) {
             return None;
         }
         checks.push((
@@ -152,7 +151,7 @@ pub(super) async fn confirm_no_active_downstream(
 fn is_select_mode(group: &MultiGroup) -> bool {
     matches!(
         group.mode,
-        MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+        MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool | MultiGroupMode::Manual
     ) && group.state != MultiGroupState::CircuitOpen
 }
 
@@ -240,14 +239,18 @@ fn affected_groups(
         let affected_group = if id == group_id {
             reset_front
         } else if topology.select_group_ids.contains(id) {
-            group.active_node_id.as_deref().is_some_and(|active| {
-                affected.contains(active) && members.iter().any(|member| member == active)
-            })
+            group
+                .active_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|active| !active.is_empty() && members.iter().any(|member| member == *active))
+                .or_else(|| members.first().map(String::as_str))
+                .is_some_and(|active| affected.contains(active))
         } else {
             !members.is_empty()
                 && members
                     .iter()
-                    .all(|member| affected.contains(member.as_str()))
+                    .any(|member| affected.contains(member.as_str()))
         };
         if affected_group {
             resets.push((Some(group.id.clone()), name.clone()));
@@ -674,6 +677,7 @@ mod tests {
             ("affected", vec!["landing-one", "landing-two"]),
             ("healthy", vec!["landing-one", "landing-two"]),
             ("balancer", vec!["landing-one", "landing-two"]),
+            ("balancer-other", vec!["landing-two", "direct-three"]),
         ] {
             topology.group_names.insert(id.to_owned(), id.to_owned());
             topology.group_members.insert(
@@ -690,6 +694,7 @@ mod tests {
             group("affected", "landing-one"),
             group("healthy", "landing-two"),
             group("balancer", "landing-one"),
+            group("balancer-other", "landing-two"),
         ];
         let scoped = affected_groups(
             &AppConfig::default(),
@@ -701,7 +706,102 @@ mod tests {
         );
         assert_eq!(
             scoped,
-            vec![(Some("affected".to_owned()), "affected".to_owned())]
+            vec![
+                (Some("affected".to_owned()), "affected".to_owned()),
+                (Some("balancer".to_owned()), "balancer".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn chain_switch_handles_implicit_first_select_member_empty_groups_and_mixed_balancer_any() {
+        let mut topology = CompiledRoutingTopology::default();
+        topology
+            .chain_group_dependents
+            .insert("front".into(), vec!["landing-dep".into()]);
+        topology
+            .group_members
+            .insert("front".into(), vec!["relay".into()]);
+        topology
+            .group_members
+            .insert("implicit-safe".into(), vec!["direct-first".into(), "landing-dep".into()]);
+        topology
+            .group_members
+            .insert("implicit-dep".into(), vec!["landing-dep".into(), "direct-second".into()]);
+        topology
+            .group_members
+            .insert("mixed-lb".into(), vec!["landing-dep".into(), "direct-backup".into()]);
+        for id in ["front", "implicit-safe", "implicit-dep", "mixed-lb"] {
+            topology.group_names.insert(id.into(), id.into());
+        }
+        topology.node_names.insert("direct-first".into(), "DirectFirst".into());
+        topology.select_group_ids = ["front", "implicit-safe", "implicit-dep"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let config = AppConfig {
+            active_group_id: Some("implicit-safe".into()),
+            ..Default::default()
+        };
+
+        let mut front_grp = group("front", "relay");
+        front_grp.independent_routing = true;
+        let empty_indep = MultiGroup {
+            id: "empty-indep".into(),
+            independent_routing: true,
+            active_node_id: None,
+            ..Default::default()
+        };
+        let implicit_safe = MultiGroup {
+            id: "implicit-safe".into(),
+            active_node_id: None,
+            ..Default::default()
+        };
+        let implicit_dep = MultiGroup {
+            id: "implicit-dep".into(),
+            independent_routing: true,
+            active_node_id: None,
+            ..Default::default()
+        };
+        let mixed_lb = MultiGroup {
+            id: "mixed-lb".into(),
+            independent_routing: true,
+            active_node_id: None,
+            ..Default::default()
+        };
+
+        // 1. Empty independent group without compiled members is skipped (doesn't abort with None),
+        //    while `implicit-safe` (active_node_id == None) falls back to `members[0]` = `direct-first`.
+        let safe_groups = [front_grp.clone(), empty_indep.clone(), implicit_safe.clone()];
+        assert_eq!(
+            downstream_checks(&topology, &config, &safe_groups, "front"),
+            Some(vec![("implicit-safe".into(), "DirectFirst".into())])
+        );
+
+        // 2. When a downstream select group has `active_node_id == None` and its implicit `members[0]`
+        //    is `landing-dep`, `downstream_checks` MUST block normal business switch (returns None).
+        let blocked_groups = [front_grp.clone(), implicit_safe.clone(), implicit_dep.clone()];
+        assert!(downstream_checks(&topology, &config, &blocked_groups, "front").is_none());
+
+        // 3. `affected_groups` includes both `implicit-dep` (via implicit first member) and `mixed-lb`
+        //    (via `.any()` even though `direct-backup` is unaffected), while excluding `implicit-safe`.
+        let all_groups = [front_grp, implicit_safe, implicit_dep, mixed_lb];
+        let resets = affected_groups(
+            &config,
+            &topology,
+            &all_groups,
+            "front",
+            &HashSet::from(["landing-dep"]),
+            true,
+        );
+        assert_eq!(
+            resets,
+            vec![
+                (Some("front".into()), "front".into()),
+                (Some("implicit-dep".into()), "implicit-dep".into()),
+                (Some("mixed-lb".into()), "mixed-lb".into()),
+            ]
         );
     }
 
@@ -725,5 +825,61 @@ mod tests {
             .bindings
             .insert("relay".to_owned(), CompiledDialerBinding::Direct);
         assert!(has_effective_member(&topology, "front", "relay"));
+    }
+
+    #[test]
+    fn downstream_checks_never_promotes_first_db_group_when_primary_unverified() {
+        let mut topology = CompiledRoutingTopology::default();
+        topology
+            .chain_group_dependents
+            .insert("front".into(), vec!["landing".into()]);
+        topology
+            .group_members
+            .insert("front".into(), vec!["relay".into()]);
+        topology
+            .group_members
+            .insert("non-indep-first".into(), vec!["landing".into(), "other".into()]);
+        topology.select_group_ids.insert("front".into());
+        topology.select_group_ids.insert("non-indep-first".into());
+        topology.group_names.insert("front".into(), "Front".into());
+        topology
+            .group_names
+            .insert("non-indep-first".into(), "FirstDB".into());
+        topology.node_names.insert("other".into(), "Other".into());
+
+        // `front` is NOT independent; `active_group_id` is deleted/unset -> MUST NOT promote
+        // `front` or `non-indep-first` from DB order as primary!
+        let mut deleted_cfg = AppConfig::default();
+        deleted_cfg.route_mode = RouteTargetMode::Group;
+        deleted_cfg.active_group_id = Some("grp-deleted".into());
+
+        let groups_fwd = [
+            group("front", "relay"),
+            group("non-indep-first", "other"),
+        ];
+        let groups_rev = [
+            group("non-indep-first", "other"),
+            group("front", "relay"),
+        ];
+        assert!(downstream_checks(&topology, &deleted_cfg, &groups_fwd, "front").is_none());
+        assert!(downstream_checks(&topology, &deleted_cfg, &groups_rev, "front").is_none());
+
+        // Explicitly pinned independent `front` is still honored as business even with no other primary.
+        let mut indep_front = group("front", "relay");
+        indep_front.independent_routing = true;
+        let groups_indep = [indep_front.clone(), group("non-indep-first", "landing")];
+        // Since `non-indep-first` is NOT verified primary and NOT independent, its inactive state
+        // must not fabricate a primary check, while `front` itself is independent business.
+        assert_eq!(
+            downstream_checks(&topology, &deleted_cfg, &groups_indep, "front"),
+            Some(Vec::new())
+        );
+
+        // Once `non-indep-first` IS explicitly verified as active_group_id and selects `landing`,
+        // `downstream_checks` blocks normal business switch as expected.
+        let mut verified_cfg = AppConfig::default();
+        verified_cfg.route_mode = RouteTargetMode::Group;
+        verified_cfg.active_group_id = Some("non-indep-first".into());
+        assert!(downstream_checks(&topology, &verified_cfg, &groups_indep, "front").is_none());
     }
 }

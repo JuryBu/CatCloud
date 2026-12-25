@@ -21,6 +21,8 @@ import {
 import { AppSelect, type AppSelectOption } from "../../components/AppSelect";
 import { formatBytes, formatRate } from "../../components/TrafficSparkline";
 import { appActions, appStore, useAppSelector } from "../../store/appStore";
+import { resolveAuthoritativeActiveGroup } from "../../utils/groupRole";
+import { formatGroupDisplayName } from "../../utils/releaseUrl";
 import { isBoolPref, usePersistedState } from "../../utils/uiPrefs";
 import {
   CONNECTIONS_PAGE_SIZE,
@@ -126,7 +128,7 @@ const ConnectionRow = memo(function ConnectionRow({
       <td className="min-w-[136px] max-w-[165px] px-2.5 py-2.5">
         <div className="flex flex-wrap items-center gap-1">
           <span
-            title={formatRuleTargetLabel(conn.groupName)}
+            title={conn.groupName}
             className="max-w-[125px] truncate text-[11px] font-medium text-[var(--accent)]"
           >
             {formatRuleTargetLabel(conn.groupName)}
@@ -138,7 +140,7 @@ const ConnectionRow = memo(function ConnectionRow({
           )}
         </div>
         <div
-          title={formatRuleTargetLabel(conn.nodeName)}
+          title={conn.nodeName}
           className="cc-mono mt-0.5 max-w-[155px] truncate text-[11px] text-[var(--text-secondary)]"
         >
           {formatRuleTargetLabel(conn.nodeName)}
@@ -181,7 +183,8 @@ interface ConnectionsTabProps {
 export function ConnectionsTab({ onBreakdownChange }: ConnectionsTabProps) {
   const groups = useAppSelector((s) => s.groups);
   const preAccelRelays = useAppSelector((s) => s.preAccelRelays);
-  const runtimeRunning = useAppSelector((s) => s.runtime.running);
+  const runtime = useAppSelector((s) => s.runtime);
+  const runtimeRunning = runtime.running;
   const preAccelEnabled = useAppSelector(
     (s) => s.runtime.preaccel_active || s.config.preaccel.enabled
   );
@@ -560,10 +563,52 @@ export function ConnectionsTab({ onBreakdownChange }: ConnectionsTabProps) {
     () => [
       { value: "all", label: "全部分组" },
       { value: "DIRECT", label: "直接连接" },
-      ...groups.map((g) => ({ value: g.id, label: g.name })),
+      ...groups.map((g) => ({ value: g.id, label: formatGroupDisplayName(g.name) })),
     ],
     [groups]
   );
+
+  const authoritativeActiveGroup = useMemo(
+    () => resolveAuthoritativeActiveGroup(groups, runtime),
+    [groups, runtime]
+  );
+
+  const closeByGroupTarget = useMemo<{
+    id: string;
+    rawName: string;
+    displayName: string;
+  } | null>(() => {
+    if (connGroupFilter === "DIRECT") {
+      return null;
+    }
+    if (connGroupFilter !== "all") {
+      const found = groups.find((g) => g.id === connGroupFilter);
+      if (found) {
+        return {
+          id: found.id,
+          rawName: found.name,
+          displayName: formatGroupDisplayName(found.name),
+        };
+      }
+      const fromConn = connections.find((c) => c.groupId === connGroupFilter);
+      if (fromConn && fromConn.groupName.toUpperCase() !== "DIRECT") {
+        return {
+          id: connGroupFilter,
+          rawName: fromConn.groupName,
+          displayName: formatGroupDisplayName(fromConn.groupName),
+        };
+      }
+      return null;
+    }
+    if (authoritativeActiveGroup) {
+      return {
+        id: authoritativeActiveGroup.id,
+        rawName: authoritativeActiveGroup.name,
+        displayName: formatGroupDisplayName(authoritativeActiveGroup.name),
+      };
+    }
+    return null;
+  }, [authoritativeActiveGroup, connGroupFilter, connections, groups]);
 
   const connSortOptions = useMemo<AppSelectOption[]>(
     () => [
@@ -588,24 +633,29 @@ export function ConnectionsTab({ onBreakdownChange }: ConnectionsTabProps) {
   }, []);
 
   const handleCloseByGroup = async () => {
-    const targetGroupId =
-      connGroupFilter !== "all" ? connGroupFilter : (groups[0]?.id ?? "");
-    const targetGroupName =
-      groups.find((g) => g.id === targetGroupId)?.name ??
-      connections.find((c) => c.groupId === targetGroupId)?.groupName ??
-      targetGroupId;
-
-    if (!targetGroupName) {
-      appActions.showToast("请先选择要清理连接的分组", "warn");
+    if (!closeByGroupTarget) {
+      appActions.showToast(
+        connGroupFilter === "DIRECT"
+          ? "直接连接不属于策略组，请单条断开或使用「断开全部连接」"
+          : "请先在下方分组筛选框选择要清理旧连接的分组",
+        "info"
+      );
       return;
     }
 
     try {
-      const closed = await catcloudApi.closeGroupConnections(targetGroupName);
+      const closed = await catcloudApi.closeGroupConnections(closeByGroupTarget.rawName);
       setConnections((prev) =>
-        prev.filter((c) => c.groupId !== targetGroupId && c.groupName !== targetGroupName)
+        prev.filter(
+          (c) =>
+            c.groupId !== closeByGroupTarget.id &&
+            c.groupName !== closeByGroupTarget.rawName
+        )
       );
-      appActions.showToast(`已断开「${targetGroupName}」的 ${closed} 条旧连接`, "ok");
+      appActions.showToast(
+        `已断开「${closeByGroupTarget.displayName}」的 ${closed} 条旧连接`,
+        "ok"
+      );
     } catch (err) {
       appActions.showToast(`按分组断开连接失败：${formatErrorMessage(err)}`, "warn");
     }
@@ -727,9 +777,16 @@ export function ConnectionsTab({ onBreakdownChange }: ConnectionsTabProps) {
 
           <button
             type="button"
+            disabled={!closeByGroupTarget}
             onClick={() => void handleCloseByGroup()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--amber)] hover:opacity-90"
-            title="断开所选分组下的旧连接，切换节点后可让新线路立刻生效"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--amber)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+            title={
+              connGroupFilter === "DIRECT"
+                ? "直接连接无对应策略组，无法按分组断开；如需清理请单条断开或点击「断开全部连接」"
+                : !closeByGroupTarget
+                  ? "请先在下方分组筛选框选择要清理的分组（当前无默认主分组）"
+                  : `断开「${closeByGroupTarget.displayName}」下的旧连接，切换节点后可让新线路立刻生效`
+            }
           >
             <Zap className="h-3.5 w-3.5" />
             按分组断开旧连接

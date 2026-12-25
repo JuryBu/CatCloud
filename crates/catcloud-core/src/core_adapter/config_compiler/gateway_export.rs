@@ -16,7 +16,8 @@ use crate::core_adapter::format_host_port;
 use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    AppConfig, MultiGroup, MultiGroupState, PreAccelRelay, ProxyNode, is_info_proxy_node,
+    AppConfig, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProxyNode,
+    is_info_proxy_node,
 };
 use crate::preaccel::generator::{
     AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_compile_plan,
@@ -704,7 +705,7 @@ fn rank_preferred_nodes_for_gateway(
     }
     let mut member_rank: HashMap<&str, usize> = HashMap::new();
     for (g_idx, g) in groups.iter().enumerate() {
-        if g.state != MultiGroupState::CircuitOpen {
+        if g.mode == MultiGroupMode::Manual || g.state != MultiGroupState::CircuitOpen {
             if let Some(aid) = g
                 .active_node_id
                 .as_deref()

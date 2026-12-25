@@ -4,7 +4,9 @@ import {
   type GlobalPreAccelScope,
   type GlobalPreAccelStatus,
   type PreAccelComparisonResult,
+  type PreAccelConfig,
   type PreAccelOverrideMode,
+  type PreAccelRelay,
   type PreAccelSpeedTestResult,
   catcloudApi,
   formatErrorMessage,
@@ -19,6 +21,55 @@ import {
 import { type StoreCore, mergeIncomingAppConfig } from "../core";
 import { selectIsProbeEngineBusy } from "../selectors";
 import type { NavRouteId } from "../types";
+
+export interface PrimaryRelaySelection {
+  relay: PreAccelRelay | null;
+  relayId: string | null;
+  source: "runtime" | "configured" | "priority" | "none";
+}
+
+/**
+ * Pure, side-effect-free selector shared by `PreAccelPage`, `SpeedCompareCard`,
+ * and `preaccelActions.runPreAccelBenchmark` so the primary relay displayed in UI
+ * always matches the exact `relayId` passed to backend comparison.
+ */
+export function selectPrimaryPreAccelRelay(
+  relays: ReadonlyArray<PreAccelRelay>,
+  runtime: Pick<CoreRuntimeInfo, "preaccel_relay_name"> | null | undefined,
+  preaccelConfig?: Pick<PreAccelConfig, "dispatch_strategy" | "active_relay_id"> | null
+): PrimaryRelaySelection {
+  const enabledRelays = [...relays]
+    .filter((r) => r.enabled)
+    .sort((a, b) =>
+      a.priority !== b.priority ? a.priority - b.priority : a.id.localeCompare(b.id)
+    );
+  if (enabledRelays.length === 0) {
+    return { relay: null, relayId: null, source: "none" };
+  }
+
+  const rtName = runtime?.preaccel_relay_name?.trim();
+  if (rtName) {
+    const matched = enabledRelays.find((r) => r.name === rtName || r.id === rtName);
+    if (matched) {
+      return { relay: matched, relayId: matched.id, source: "runtime" };
+    }
+  }
+
+  const configuredId = preaccelConfig?.active_relay_id?.trim() || null;
+  const configuredRelay = configuredId
+    ? (enabledRelays.find((r) => r.id === configuredId) ?? null)
+    : null;
+  const dispatchStrategy = preaccelConfig?.dispatch_strategy ?? "auto";
+  const isMultiCloudLbStrategy =
+    dispatchStrategy === "load_balance" ||
+    (dispatchStrategy === "auto" && !configuredRelay);
+
+  if (!isMultiCloudLbStrategy && configuredRelay) {
+    return { relay: configuredRelay, relayId: configuredRelay.id, source: "configured" };
+  }
+
+  return { relay: enabledRelays[0], relayId: enabledRelays[0].id, source: "priority" };
+}
 
 function isUdpOnlyProtocol(proto: string): boolean {
   const p = proto.trim().toLowerCase();
@@ -470,7 +521,8 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
     },
 
     async runPreAccelBenchmark(
-      nodeId?: string | null
+      nodeId?: string | null,
+      relayIdOverride?: string | null
     ): Promise<PreAccelComparisonResult | null> {
       const existing = core.inFlightTasks.get("preaccel:benchmark");
       if (existing) {
@@ -510,14 +562,17 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
         return null;
       }
 
-      const primaryRelayId = (() => {
-        const rtName = state.runtime.preaccel_relay_name;
-        if (rtName) {
-          const matched = enabledRelays.find((r) => r.name === rtName || r.id === rtName);
-          if (matched) return matched.id;
-        }
-        return enabledRelays[0]?.id ?? null;
-      })();
+      const explicitRelayId = relayIdOverride?.trim() || null;
+      const validOverrideId =
+        explicitRelayId && enabledRelays.some((r) => r.id === explicitRelayId)
+          ? explicitRelayId
+          : null;
+      const primarySelection = selectPrimaryPreAccelRelay(
+        state.preAccelRelays,
+        state.runtime,
+        state.config.preaccel
+      );
+      const primaryRelayId = validOverrideId ?? primarySelection.relayId;
       const requestedNodeId = nodeId?.trim() || null;
 
       return core.runInFlight(

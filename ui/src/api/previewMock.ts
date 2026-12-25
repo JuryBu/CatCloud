@@ -12,6 +12,7 @@ import {
   type ShellEnvKind,
 } from "../utils/platform";
 import { normalizeUiLanguage, type UiLanguage } from "../i18n/types";
+import { isPureChainRelayGroup } from "../utils/groupRole";
 import { getEffectiveChainDialerTarget } from "../utils/subscriptionAvailability";
 import { formatErrorMessage } from "./errors";
 import {
@@ -20,7 +21,7 @@ import {
   hasPreviewUpdateModalFlag,
   isTauriEnv,
 } from "./ipc";
-import { DEFAULT_APP_CONFIG } from "./normalizers";
+import { DEFAULT_APP_CONFIG, normalizeMultiGroupMode } from "./normalizers";
 import {
   LOCAL_CHAIN_CLONES_SUB_ID,
   type ChainDialerTarget,
@@ -118,9 +119,12 @@ import {
   HotSwapCoreResult,
   AccountGuardConfig,
   AccountGuardStatusDto,
+  AccountGuardTargetStatusDto,
   DomesticImBypassStatusDto,
+  WatchdogDecisionEventDto,
   WatchdogDiagnosticsSnapshotDto,
   ActiveChainTopologyDto,
+  ChainAttributionRecordDto,
   ChainAttributionSummaryDto,
 } from "./types";
 
@@ -660,6 +664,7 @@ let mockAccountGuard: AccountGuardStatusDto =
         last_switched_from: null,
         last_switched_to: null,
         closed_connections: 0,
+        l1_stale_hours: 24,
         targets: [],
         recent_events: [],
       }
@@ -682,6 +687,7 @@ let mockAccountGuard: AccountGuardStatusDto =
         last_switched_from: null,
         last_switched_to: null,
         closed_connections: 0,
+        l1_stale_hours: 24,
         targets: [],
         recent_events: [],
       };
@@ -814,7 +820,6 @@ let mockProbeDefs: ProbeDefinition[] = structuredClone(MOCK_PROBE_DEFINITIONS);
 let mockSubscriptions: SubscriptionRecord[] = structuredClone(MOCK_SUBSCRIPTIONS);
 let mockRelays: PreAccelRelay[] = structuredClone(MOCK_PREACCEL_RELAYS);
 let mockQuickSites: SiteCheckItem[] = structuredClone(MOCK_QUICK_SITES);
-let mockActiveNodeIdx = 0;
 let mockUpTotal = 186 * 1024 * 1024;
 let mockDownTotal = 1.42 * 1024 * 1024 * 1024;
 
@@ -1559,30 +1564,129 @@ export const previewApi = {
     return mockRuntime.tun_enabled;
   },
 
-  async switchNextBestNode(groupId = "grp-ai"): Promise<SwitchResult> {
-    const prev = mockNodes[mockActiveNodeIdx] ?? MOCK_NODES[0];
-    mockActiveNodeIdx = (mockActiveNodeIdx + 1) % Math.max(1, Math.min(3, mockNodes.length));
-    const next = mockNodes[mockActiveNodeIdx] ?? MOCK_NODES[0];
+  async switchNextBestNode(groupId = ""): Promise<SwitchResult> {
+    const rawTarget = (groupId ?? "").trim();
+    const isExplicitSingle =
+      rawTarget === "single" || rawTarget === "__single__" || rawTarget === "单节点";
+    const isAutoSentinel = rawTarget === "" || rawTarget === "default";
+    const useSingleMode =
+      isExplicitSingle || (isAutoSentinel && mockRuntime.route_mode === "single");
+
+    if (useSingleMode) {
+      const enabledPool = mockNodes.filter((n) => n.enabled);
+      const pool = enabledPool.length > 0 ? enabledPool : mockNodes;
+      if (pool.length === 0) {
+        throw new Error("当前没有可切换的可用节点");
+      }
+      const prevId = mockRuntime.active_node_id || null;
+      const curIdx = prevId ? pool.findIndex((n) => n.id === prevId) : -1;
+      if (pool.length === 1 && curIdx === 0) {
+        throw new Error("当前没有其他可切换的备用节点");
+      }
+      const next = pool[(curIdx + 1) % pool.length];
+      const snap = mockProbes[next.id];
+      mockRuntime = {
+        ...mockRuntime,
+        route_mode: "single",
+        active_node_id: next.id,
+        active_node_name: next.name,
+        active_node_region: next.region_code,
+        active_node_latency_ms: snap?.latency_ms ?? null,
+        active_node_up_mbps: snap?.up_mbps ?? null,
+        active_chain_topology:
+          mockRuntime.active_chain_topology?.node_id === next.id
+            ? mockRuntime.active_chain_topology
+            : null,
+      };
+      return {
+        group_id: "single",
+        previous_node_id: prevId,
+        active_node_id: next.id,
+        active_node_name: next.name,
+        active_node_region: next.region_code,
+        latency_ms: snap?.latency_ms ?? null,
+        up_mbps: snap?.up_mbps ?? null,
+        closed_connections: 3,
+      };
+    }
+
+    const resolvedGroupId = isAutoSentinel ? mockRuntime.active_group_id : rawTarget;
+    const group = mockGroups.find((g) => g.id === resolvedGroupId);
+    if (!group) {
+      throw new Error(`未找到目标多选组：${resolvedGroupId || "(空)"}`);
+    }
+
+    const nodeById = new Map(mockNodes.map((n) => [n.id, n]));
+    let candidates: ProxyNode[] = [];
+    if (group.member_node_ids.length > 0) {
+      const seen = new Set<string>();
+      for (const id of group.member_node_ids) {
+        if (seen.has(id)) continue;
+        const n = nodeById.get(id);
+        if (n && n.enabled) {
+          seen.add(id);
+          candidates.push(n);
+        }
+      }
+    } else if (
+      group.mode !== "manual" &&
+      (group.dynamic_filter || group.mode === "conditional_pool")
+    ) {
+      candidates = mockNodes.filter((n) => n.enabled);
+    }
+
+    if (candidates.length === 0) {
+      throw new Error(`多选组「${group.name}」暂无可切换的启用成员节点`);
+    }
+
+    const prevId = group.active_node_id ?? null;
+    const curIdx = prevId ? candidates.findIndex((n) => n.id === prevId) : -1;
+    if (candidates.length === 1 && curIdx === 0) {
+      throw new Error(`多选组「${group.name}」没有其他可切换的备用节点`);
+    }
+    const next = candidates[(curIdx + 1) % candidates.length];
     const snap = mockProbes[next.id];
-    mockRuntime = {
-          ...mockRuntime,
-          active_group_id: groupId,
-          active_node_id: next.id,
-          active_node_name: next.name,
-          active_node_region: next.region_code,
-          active_node_latency_ms: snap?.latency_ms ?? null,
-          active_node_up_mbps: snap?.up_mbps ?? null,
-        };
+    group.active_node_id = next.id;
+
+    const isPrimaryGroupActive =
+      mockRuntime.route_mode === "group" && mockRuntime.active_group_id === group.id;
+    const isSecondaryIndependent =
+      Boolean(group.independent_routing) && !isPrimaryGroupActive;
+    const isChainOnly = isPureChainRelayGroup(
+      group,
+      mockGroups,
+      mockNodes,
+      mockRuntime.route_mode === "group" ? mockRuntime.active_group_id : null
+    );
+
+    if (!isSecondaryIndependent && !isChainOnly) {
+      mockRuntime = {
+        ...mockRuntime,
+        route_mode: "group",
+        active_group_id: group.id,
+        active_group_name: group.name,
+        active_node_id: next.id,
+        active_node_name: next.name,
+        active_node_region: next.region_code,
+        active_node_latency_ms: snap?.latency_ms ?? null,
+        active_node_up_mbps: snap?.up_mbps ?? null,
+        active_chain_topology:
+          mockRuntime.active_chain_topology?.node_id === next.id
+            ? mockRuntime.active_chain_topology
+            : null,
+      };
+    }
+
     return {
-          group_id: groupId,
-          previous_node_id: prev.id,
-          active_node_id: next.id,
-          active_node_name: next.name,
-          active_node_region: next.region_code,
-          latency_ms: snap?.latency_ms ?? null,
-          up_mbps: snap?.up_mbps ?? null,
-          closed_connections: 3,
-        };
+      group_id: group.id,
+      previous_node_id: prevId,
+      active_node_id: next.id,
+      active_node_name: next.name,
+      active_node_region: next.region_code,
+      latency_ms: snap?.latency_ms ?? null,
+      up_mbps: snap?.up_mbps ?? null,
+      closed_connections: 3,
+    };
   },
 
   async selectGroupNode(groupId: string, nodeId: string, closeOld = true, activateGroup?: boolean): Promise<SwitchResult> {
@@ -1591,15 +1695,14 @@ export const previewApi = {
     if (group) group.active_node_id = nodeId;
     const node = mockNodes.find((n) => n.id === nodeId) ?? mockNodes[0];
     const snap = mockProbes[nodeId];
+    const isTargetCurrentPrimaryGroup =
+      mockRuntime.route_mode === "group" &&
+      Boolean(mockRuntime.active_group_id) &&
+      mockRuntime.active_group_id === groupId;
     const shouldActivate =
-          activateGroup !== undefined
-            ? activateGroup
-            : !(
-                Boolean(group?.independent_routing) &&
-                mockRuntime.route_mode === "group" &&
-                Boolean(mockRuntime.active_group_id) &&
-                mockRuntime.active_group_id !== groupId
-              );
+      activateGroup !== undefined
+        ? activateGroup
+        : !(Boolean(group?.independent_routing) && !isTargetCurrentPrimaryGroup);
     if (shouldActivate) {
           mockRuntime = {
             ...mockRuntime,
@@ -1682,11 +1785,15 @@ export const previewApi = {
   },
 
   async upsertMultiGroup(group: MultiGroup): Promise<MultiGroup> {
-    const idx = mockGroups.findIndex((g) => g.id === group.id);
-    if (idx >= 0) mockGroups[idx] = structuredClone(group);
-        else mockGroups.push(structuredClone(group));
+    const normalized: MultiGroup = {
+      ...structuredClone(group),
+      mode: normalizeMultiGroupMode(group.mode),
+    };
+    const idx = mockGroups.findIndex((g) => g.id === normalized.id);
+    if (idx >= 0) mockGroups[idx] = normalized;
+    else mockGroups.push(normalized);
     emitMockGroupsUpdated();
-    return structuredClone(group);
+    return structuredClone(normalized);
   },
 
   async deleteMultiGroup(groupId: string): Promise<boolean> {
@@ -4406,8 +4513,60 @@ export const previewApi = {
   },
 
   async switchToCleanNode(): Promise<SwitchResult> {
-    const res = await previewApi.switchNextBestNode(mockRuntime.active_group_id || "grp-ai");
+    const isSingleMode = mockRuntime.route_mode === "single";
+    let targetId: string;
+    if (isSingleMode) {
+      targetId = "single";
+    } else {
+      const activeGroupId = (mockRuntime.active_group_id ?? "").trim();
+      const activeGroup = activeGroupId
+        ? mockGroups.find((g) => g.id === activeGroupId)
+        : undefined;
+      if (!activeGroup) {
+        throw new Error("当前主路由分组待同步，请先确认有效的活动主分组");
+      }
+      const isChainOnly = isPureChainRelayGroup(
+        activeGroup,
+        mockGroups,
+        mockNodes,
+        activeGroup.id
+      );
+      if (isChainOnly) {
+        throw new Error(`多选组「${activeGroup.name}」为纯前置池，无法作为主路由切洁净节点`);
+      }
+      targetId = activeGroup.id;
+    }
+
+    const res = await previewApi.switchNextBestNode(targetId);
     const nowIso = new Date().toISOString();
+    const prevTargets = Array.isArray(mockAccountGuard.targets) ? mockAccountGuard.targets : [];
+    const updatedTarget: AccountGuardTargetStatusDto = {
+      target_kind: isSingleMode ? "single" : "primary_group",
+      group_id: isSingleMode ? null : targetId,
+      group_name: isSingleMode ? null : mockRuntime.active_group_name || null,
+      node_id: res.active_node_id,
+      node_name: res.active_node_name,
+      state: "switched",
+      exit_country: res.active_node_region || "SG",
+      ip_risk_level: "clean",
+      checked_services: Array.isArray(mockAccountGuard.checked_services)
+        ? [...mockAccountGuard.checked_services]
+        : [],
+      failed_services: [],
+      reasons: [],
+      checked_at: nowIso,
+      last_switched_from: res.previous_node_id,
+      last_switched_to: res.active_node_name,
+      closed_connections: res.closed_connections,
+    };
+    const matchesPrimaryTarget = (t: AccountGuardTargetStatusDto) =>
+      isSingleMode
+        ? t.target_kind === "single" || t.target_kind === "single_node"
+        : t.target_kind !== "independent_group" && t.group_id === targetId;
+    const nextTargets = prevTargets.some(matchesPrimaryTarget)
+      ? prevTargets.map((t) => (matchesPrimaryTarget(t) ? updatedTarget : t))
+      : [...prevTargets, updatedTarget];
+
     mockAccountGuard = {
       ...mockAccountGuard,
       enabled: mockAccountGuardConfig.enabled,
@@ -4423,6 +4582,8 @@ export const previewApi = {
       last_switched_from: res.previous_node_id,
       last_switched_to: res.active_node_name,
       closed_connections: res.closed_connections,
+      l1_stale_hours: mockAccountGuard.l1_stale_hours ?? 24,
+      targets: nextTargets,
       last_action_summary: `已一键切至已验净节点「${res.active_node_name}」（断开旧连接 ${res.closed_connections} 条）`,
     };
     emitMockAccountGuard();
@@ -4486,6 +4647,12 @@ export const previewApi = {
     const chainDemo = getPreviewQueryParam("chain_demo") === "1";
     const nowIso = new Date().toISOString();
     const recentIso = new Date(Date.now() - 4 * 60 * 1000).toISOString();
+    const isSingleMode = mockRuntime.route_mode === "single";
+    const activeGroup = !isSingleMode
+      ? mockGroups.find((g) => g.id === (mockRuntime.active_group_id ?? "").trim()) ?? null
+      : null;
+    const primaryGroupId = activeGroup?.id ?? null;
+
     if (!chainDemo) {
       return {
         watchdog_state: {
@@ -4510,63 +4677,92 @@ export const previewApi = {
               ],
             }
           : null,
+        primary_group_id: primaryGroupId,
+        primary_latest_attribution: null,
+        primary_latest_decision: null,
+        latest_attribution_by_group: {},
       };
     }
+
+    const relayGroupId = mockGroups[1]?.id ?? mockGroups[0]?.id ?? "grp-hk-relay-demo";
+    const primaryDecision: WatchdogDecisionEventDto = isSingleMode
+      ? {
+          timestamp: recentIso,
+          group_id: "",
+          group_name: "单节点模式",
+          trigger_reason: "前置到落地路由黑洞，已原地切换前置并保留原落地",
+          action: "switch_node",
+          from_node_id: mockRuntime.active_node_id || mockNodes[0]?.id || "node-jp-01",
+          from_node_name: mockRuntime.active_node_name || mockNodes[0]?.name || "JP-Tokyo-01 · 1x",
+          to_node_id: mockRuntime.active_node_id || mockNodes[0]?.id || "node-jp-01",
+          to_node_name: mockRuntime.active_node_name || mockNodes[0]?.name || "JP-Tokyo-01 · 1x",
+          current_probe_summary: "备选前置双源 74ms，替换后整链 168ms 恢复",
+          candidates: [],
+          next_recheck_at: null,
+          keep_existing_connections: false,
+        }
+      : {
+          timestamp: recentIso,
+          group_id: primaryGroupId ?? relayGroupId,
+          group_name: activeGroup?.name ?? "AI 专线粘性组",
+          trigger_reason: "前置到落地路由黑洞，已原地切换前置并保留原落地",
+          action: "switch_node",
+          from_node_id: mockNodes[4]?.id ?? "node-hk-01",
+          from_node_name: mockNodes[4]?.name ?? "香港 01 [TCP]",
+          to_node_id: mockRuntime.active_node_id || mockNodes[1]?.id || "node-hk-02",
+          to_node_name: mockRuntime.active_node_name || mockNodes[1]?.name || "香港 02 [TCP]",
+          current_probe_summary: "备选前置双源 74ms，替换后整链 168ms 恢复",
+          candidates: [],
+          next_recheck_at: null,
+          keep_existing_connections: false,
+        };
+
+    const primaryAttribution: ChainAttributionRecordDto = {
+      attribution_id: "attr-preview-primary",
+      sampled_at: recentIso,
+      version: { core_session_id: 2, topology_gen: 7, route_selection_gen: 4 },
+      summary: {
+        outcome: "front_to_landing",
+        blame_allowed: false,
+        node_id: mockRuntime.active_node_id,
+        origin_kind: isSingleMode ? "single" : "primary_group",
+        origin_group_id: isSingleMode ? null : primaryGroupId,
+        relay_group_id: relayGroupId,
+        from_relay_id: mockNodes[4]?.id ?? mockNodes[1]?.id ?? "node-hk-01",
+        to_relay_id: mockNodes[1]?.id ?? mockNodes[2]?.id ?? "node-hk-02",
+        cloud_id: MOCK_PREACCEL_RELAYS[0]?.id ?? "relay-cn-sh-443",
+        cloud_scope: "global",
+        affinity_group_name: null,
+        cloud_selection_rechecked: true,
+        alternate_cloud_id: null,
+        business_group_id: isSingleMode ? null : primaryGroupId,
+        business_backup_id: mockNodes[2]?.id ?? "node-jp-01",
+        evidence_note: "现行前置可达，替换前置后同一落地双源可达",
+        suggested_action: "switch_front",
+        local_network: { status: "healthy", delay_ms: 19 },
+        domestic_cloud: { status: "healthy", delay_ms: 31 },
+        front_path: { status: "healthy", delay_ms: 74 },
+        control_path: { status: "failed", delay_ms: null },
+        alternate_path: { status: "healthy", delay_ms: 168 },
+        business_backup_path: { status: "healthy", delay_ms: 122 },
+        landing_segment: { status: "not_probed", delay_ms: null },
+      },
+      action: "front_switched",
+      recovered: true,
+    };
+
+    const latestAttributionByGroup: Record<string, ChainAttributionRecordDto> = primaryGroupId
+      ? { [primaryGroupId]: primaryAttribution }
+      : {};
+
     return {
       watchdog_state: {
         updated_at: nowIso,
         active_backoffs: [],
         cooldown_nodes: [],
-        recent_events: [
-          {
-            timestamp: recentIso,
-            group_id: mockGroups[1]?.id ?? "grp-hk-relay-demo",
-            group_name: "香港TCP链式前置池",
-            trigger_reason: "前置到落地路由黑洞，已原地切换前置并保留原落地",
-            action: "switch_node",
-            from_node_id: mockNodes[4]?.id ?? "node-hk-01",
-            from_node_name: mockNodes[4]?.name ?? "香港 01 [TCP]",
-            to_node_id: mockNodes[1]?.id ?? "node-hk-02",
-            to_node_name: mockNodes[1]?.name ?? "香港 02 [TCP]",
-            current_probe_summary: "备选前置双源 74ms，替换后整链 168ms 恢复",
-            candidates: [],
-            next_recheck_at: null,
-            keep_existing_connections: false,
-          },
-        ],
+        recent_events: [primaryDecision],
       },
-      chain_attributions: [
-        {
-          sampled_at: recentIso,
-          version: { core_session_id: 2, topology_gen: 7, route_selection_gen: 4 },
-          summary: {
-            outcome: "front_to_landing",
-            blame_allowed: false,
-            node_id: mockRuntime.active_node_id,
-            relay_group_id: mockGroups[1]?.id ?? mockGroups[0]?.id ?? "grp-hk-relay-demo",
-            from_relay_id: mockNodes[4]?.id ?? mockNodes[1]?.id ?? "node-hk-01",
-            to_relay_id: mockNodes[1]?.id ?? mockNodes[2]?.id ?? "node-hk-02",
-            cloud_id: MOCK_PREACCEL_RELAYS[0]?.id ?? "relay-cn-sh-443",
-            cloud_scope: "global",
-            affinity_group_name: null,
-            cloud_selection_rechecked: true,
-            alternate_cloud_id: null,
-            business_group_id: mockRuntime.active_group_id,
-            business_backup_id: mockNodes[2]?.id ?? "node-jp-01",
-            evidence_note: "现行前置可达，替换前置后同一落地双源可达",
-            suggested_action: "switch_front",
-            local_network: { status: "healthy", delay_ms: 19 },
-            domestic_cloud: { status: "healthy", delay_ms: 31 },
-            front_path: { status: "healthy", delay_ms: 74 },
-            control_path: { status: "failed", delay_ms: null },
-            alternate_path: { status: "healthy", delay_ms: 168 },
-            business_backup_path: { status: "healthy", delay_ms: 122 },
-            landing_segment: { status: "not_probed", delay_ms: null },
-          },
-          action: "front_switched",
-          recovered: true,
-        },
-      ],
+      chain_attributions: [primaryAttribution],
       preaccel_live_health: {
         sampled_at: nowIso,
         active_relay: mockRuntime.preaccel_relay_name ?? "上海 443 专线",
@@ -4580,6 +4776,10 @@ export const previewApi = {
           },
         ],
       },
+      primary_group_id: primaryGroupId,
+      primary_latest_attribution: primaryAttribution,
+      primary_latest_decision: primaryDecision,
+      latest_attribution_by_group: latestAttributionByGroup,
     };
   },
 

@@ -8,8 +8,9 @@ use catcloud_core::core_adapter::mihomo::ChainRelayTeardownScope;
 use catcloud_core::models::MultiGroup;
 
 use super::chain_attribution::{
-    ChainAttributionAction as Action, ChainAttributionOutcome as Outcome, ChainAttributionSummary,
-    SegmentStatus, assess, assess_live, verify_observed_group_selections,
+    AttributionOriginKind, ChainAttributionAction as Action, ChainAttributionOutcome as Outcome,
+    ChainAttributionSummary, ChainCloudScope, SegmentStatus, assess_live_with_origin,
+    assess_with_origin, verify_observed_group_selections,
 };
 use super::policy::{DualProbeHealth, dual_health_to_runtime};
 use crate::commands::{self, AppState, TopologyVersion};
@@ -54,10 +55,22 @@ pub(super) struct ActiveRouteEvaluation {
     /// coalesced hold or full queue): runner defers the confirmed hit within its original TTL,
     /// while NEVER re-queuing drifted/non-confirmed hits or unrelated non-cloud Holds.
     pub defer_silent_drop_on_unowned_cloud_review: bool,
-    /// Exact domestic cloud id awaited when `park_silent_drop_on_pending_cloud_review == true`,
-    /// ensuring parked hits are partitioned by `(cloud_id, node_id)` and never replayed by another
-    /// cloud's review completion.
+    /// Exact domestic cloud id awaited when `park_silent_drop_on_pending_cloud_review == true`
+    /// (or when `awaiting_cloud_review_for_l1 == true`), ensuring parked hits are partitioned by
+    /// `(cloud_id, node_id)` and never replayed by another cloud's review completion.
     pub pending_cloud_id: Option<String>,
+    /// Non-`None` when this tick bypassed re-entering a repeated single-exit cross-cloud review via
+    /// a short-lived `RepeatReviewProof` ticket. Instructs `runner` to enforce strict recovery-only
+    /// candidate gates (dual-204 FullHealthy + live Clean, zero penalty, zero REJECT, pre-commit
+    /// re-check of cloud/local guards).
+    pub repeat_review_proof: super::chain_runtime::RepeatReviewProof,
+    /// True when this tick was held solely due to a pending non-confirmed cross-cloud review
+    /// (NOT confirmed `DomesticCloud` or `LocalNetwork`), allowing the runner to park an active
+    /// L1 stall alert in a bounded per-group slot instead of silently losing it.
+    pub awaiting_cloud_review_for_l1: bool,
+    /// Exact attribution record ID recorded by `apply_evidence` (if any), allowing callers to
+    /// update the precise record on post-switch or HoldTransient completion without fuzzy lookup.
+    pub attribution_id: Option<String>,
 }
 
 impl Gate {
@@ -496,6 +509,7 @@ async fn refresh_affinity(
     Some(true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn evaluate_active(
     app: &tauri::AppHandle,
@@ -508,7 +522,7 @@ pub(super) async fn evaluate_active(
     l1_stall: bool,
     allow_front_switch: bool,
 ) -> ActiveRouteEvaluation {
-    evaluate_active_with_silent_drop(
+    evaluate_active_with_origin(
         app,
         state,
         node,
@@ -520,10 +534,14 @@ pub(super) async fn evaluate_active(
         allow_front_switch,
         false,
         false,
+        None,
+        None,
+        true,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn evaluate_active_with_silent_drop(
     app: &tauri::AppHandle,
@@ -538,6 +556,42 @@ pub(super) async fn evaluate_active_with_silent_drop(
     confirmed_silent_drop: bool,
     chain_front_deadlock_escaped: bool,
 ) -> ActiveRouteEvaluation {
+    evaluate_active_with_origin(
+        app,
+        state,
+        node,
+        version,
+        health,
+        urgent,
+        storm,
+        l1_stall,
+        allow_front_switch,
+        confirmed_silent_drop,
+        chain_front_deadlock_escaped,
+        None,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_active_with_origin(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    node: &str,
+    version: TopologyVersion,
+    health: DualProbeHealth,
+    urgent: bool,
+    storm: bool,
+    l1_stall: bool,
+    allow_front_switch: bool,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
+    origin_group_id: Option<&str>,
+    origin_kind: Option<AttributionOriginKind>,
+    can_switch_business_backup: bool,
+) -> ActiveRouteEvaluation {
     let (current, topology) = state.routing_snapshot();
     if current != version {
         return ActiveRouteEvaluation {
@@ -550,6 +604,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
             park_silent_drop_on_pending_cloud_review: false,
             defer_silent_drop_on_unowned_cloud_review: false,
             pending_cloud_id: None,
+            repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+            awaiting_cloud_review_for_l1: false,
+            attribution_id: None,
         };
     }
     match topology.bindings.get(node) {
@@ -564,6 +621,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 park_silent_drop_on_pending_cloud_review: false,
                 defer_silent_drop_on_unowned_cloud_review: false,
                 pending_cloud_id: None,
+                repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+                awaiting_cloud_review_for_l1: false,
+                attribution_id: None,
             };
         }
         Some(CompiledDialerBinding::Unresolved { .. }) | None => {
@@ -577,6 +637,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 park_silent_drop_on_pending_cloud_review: false,
                 defer_silent_drop_on_unowned_cloud_review: false,
                 pending_cloud_id: None,
+                repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+                awaiting_cloud_review_for_l1: false,
+                attribution_id: None,
             };
         }
         _ if matches!(health, DualProbeHealth::FullHealthy(_)) && !urgent => {
@@ -590,12 +653,25 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 park_silent_drop_on_pending_cloud_review: false,
                 defer_silent_drop_on_unowned_cloud_review: false,
                 pending_cloud_id: None,
+                repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+                awaiting_cloud_review_for_l1: false,
+                attribution_id: None,
             };
         }
         _ => {}
     }
     let assess_started_at = std::time::Instant::now();
-    let summary = assess_live(state, node, version, health, urgent).await;
+    let summary = assess_live_with_origin(
+        state,
+        node,
+        version,
+        health,
+        urgent,
+        origin_group_id,
+        origin_kind,
+        None,
+    )
+    .await;
     apply_evidence(
         app,
         state,
@@ -609,10 +685,13 @@ pub(super) async fn evaluate_active_with_silent_drop(
         assess_started_at,
         confirmed_silent_drop,
         chain_front_deadlock_escaped,
+        origin_kind,
+        can_switch_business_backup,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn evaluate_front_alert(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -620,8 +699,31 @@ pub(super) async fn evaluate_front_alert(
     version: TopologyVersion,
     storm: bool,
 ) {
+    evaluate_front_alert_with_origin(app, state, node, version, storm, None, None).await;
+}
+
+pub(super) async fn evaluate_front_alert_with_origin(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    node: &str,
+    version: TopologyVersion,
+    storm: bool,
+    front_group_id: Option<&str>,
+    dependent_business_group_id: Option<&str>,
+) {
     let assess_started_at = std::time::Instant::now();
-    let summary = assess(state, node, version, None, true).await;
+    let origin_kind = front_group_id.map(|_| AttributionOriginKind::PureFront);
+    let summary = assess_with_origin(
+        state,
+        node,
+        version,
+        None,
+        true,
+        front_group_id,
+        origin_kind,
+        dependent_business_group_id,
+    )
+    .await;
     let _ = apply_evidence(
         app,
         state,
@@ -635,20 +737,45 @@ pub(super) async fn evaluate_front_alert(
         assess_started_at,
         false,
         false,
+        origin_kind,
+        false,
     )
     .await;
 }
 
-fn cloud_incident_escalation(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloudIncidentEscalation {
+    /// Immediately enqueue cross-cloud verification (proven DomesticCloud, strong suspicion, or
+    /// stale multiplexed tunnel suspicion).
+    enqueue_immediately: bool,
+    /// Strictly true ONLY when isolated three-tier attribution proved `Outcome::DomesticCloud`
+    /// (non-stale). NEVER set for `Outcome::Inconclusive` with `domestic_cloud == Incomplete`.
+    proven_domestic_cloud: bool,
+    allow_repeated_single_exit: bool,
+    stale_suspected_at: Option<std::time::Instant>,
+}
+
+fn cloud_incident_escalation_detailed(
     summary: &ChainAttributionSummary,
     storm: bool,
     live: Option<DualProbeHealth>,
     assess_started_at: std::time::Instant,
-) -> Option<(bool, bool, Option<std::time::Instant>)> {
+) -> Option<CloudIncidentEscalation> {
+    if summary.cloud_signal_ineligible {
+        return None;
+    }
     let severe_live = storm || matches!(live, Some(DualProbeHealth::TotalFailure));
     match summary.outcome {
-        Outcome::DomesticCloud => Some((true, false, None)),
+        Outcome::DomesticCloud => Some(CloudIncidentEscalation {
+            enqueue_immediately: true,
+            proven_domestic_cloud: true,
+            allow_repeated_single_exit: false,
+            stale_suspected_at: None,
+        }),
         Outcome::Inconclusive => {
+            if !summary.has_any_valid_measurement() {
+                return None;
+            }
             let strong_cloud_hint = severe_live
                 && ((summary.local_network.status == SegmentStatus::Healthy
                     && matches!(
@@ -656,14 +783,93 @@ fn cloud_incident_escalation(
                         SegmentStatus::Failed | SegmentStatus::Incomplete
                     ))
                     || summary.alternate_cloud_healthy);
-            Some((strong_cloud_hint, severe_live, None))
+            Some(CloudIncidentEscalation {
+                enqueue_immediately: strong_cloud_hint,
+                proven_domestic_cloud: false,
+                allow_repeated_single_exit: severe_live,
+                stale_suspected_at: None,
+            })
         }
         Outcome::TransientSelfHealed
             if storm && matches!(live, Some(DualProbeHealth::TotalFailure)) =>
         {
-            Some((true, false, Some(assess_started_at)))
+            Some(CloudIncidentEscalation {
+                enqueue_immediately: true,
+                proven_domestic_cloud: false,
+                allow_repeated_single_exit: false,
+                stale_suspected_at: Some(assess_started_at),
+            })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+fn cloud_incident_escalation(
+    summary: &ChainAttributionSummary,
+    storm: bool,
+    live: Option<DualProbeHealth>,
+    assess_started_at: std::time::Instant,
+) -> Option<(bool, bool, Option<std::time::Instant>)> {
+    cloud_incident_escalation_detailed(summary, storm, live, assess_started_at).map(|esc| {
+        (
+            esc.enqueue_immediately,
+            esc.allow_repeated_single_exit,
+            esc.stale_suspected_at,
+        )
+    })
+}
+
+/// Pure source-eligibility guard (F5): returns `true` only when the attribution source is
+/// permitted to contribute shared global-cloud observations and actually traverses `GlobalPreAccel`.
+fn source_eligible_for_global_cloud_observation(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    node: &str,
+    origin_kind: Option<AttributionOriginKind>,
+) -> bool {
+    if summary.cloud_signal_ineligible
+        || summary.origin_route_unconfirmed
+        || summary.affinity_group_name.is_some()
+        || summary.cloud_scope == Some(ChainCloudScope::Affinity)
+        || matches!(origin_kind, Some(AttributionOriginKind::IndependentReadonly))
+    {
+        return false;
+    }
+    if topology.bindings.is_empty() {
+        return summary.cloud_id.is_some();
+    }
+    let binding_global = matches!(
+        topology.bindings.get(node),
+        Some(CompiledDialerBinding::GlobalPreAccel)
+    ) || summary.from_relay_id.as_deref().is_some_and(|fid| {
+        matches!(
+            topology.bindings.get(fid),
+            Some(CompiledDialerBinding::GlobalPreAccel)
+        )
+    });
+    binding_global
+}
+
+/// Pure action-label resolver (F2): single-node or non-switchable business groups NEVER emit
+/// misleading `verify_backup` on `Gate::RecoverOnly`; they emit `observe_only` instead.
+fn resolve_attribution_action_label(
+    decision: Gate,
+    outcome: Outcome,
+    awaiting_cloud: bool,
+    has_backup_capability: bool,
+) -> &'static str {
+    match decision {
+        Gate::ConfirmedLanding => "verified_exit_fault",
+        Gate::RecoverOnly => {
+            if has_backup_capability {
+                "verify_backup"
+            } else {
+                "observe_only"
+            }
+        }
+        _ if awaiting_cloud || outcome == Outcome::DomesticCloud => "check_cloud",
+        _ => "hold",
     }
 }
 
@@ -698,6 +904,8 @@ async fn apply_evidence(
     assess_started_at: std::time::Instant,
     confirmed_silent_drop: bool,
     chain_front_deadlock_escaped: bool,
+    origin_kind: Option<AttributionOriginKind>,
+    can_switch_business_backup: bool,
 ) -> ActiveRouteEvaluation {
     let (_, topology) = state.routing_snapshot();
     if !state.is_routing_version(version)
@@ -715,24 +923,32 @@ async fn apply_evidence(
             park_silent_drop_on_pending_cloud_review: false,
             defer_silent_drop_on_unowned_cloud_review: false,
             pending_cloud_id: None,
+            repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+            awaiting_cloud_review_for_l1: false,
+            attribution_id: None,
         };
     }
     let affinity = summary.affinity_group_name.is_some();
+    let cloud_observation_eligible =
+        source_eligible_for_global_cloud_observation(&summary, &topology, node, origin_kind);
+    let attribution_id = state.chain_runtime.alloc_attribution_id();
     let mut awaiting_cloud = false;
     let mut target_owns_cloud_review = false;
     let mut stale_cloud_already_cleared = false;
+    let mut repeat_review_proof = super::chain_runtime::RepeatReviewProof::None;
     if let Some(cloud) = summary.cloud_id.as_deref().filter(|_| !affinity) {
         if state
             .chain_runtime
             .pending_selector(version.core_session_id)
             .is_some()
         {
-            state.chain_runtime.record(
+            let recorded_id = state.chain_runtime.record_with_id(
                 &state.paths.runtime_dir,
                 version,
                 &summary,
                 "reconcile_cloud",
                 None,
+                Some(attribution_id),
             );
             return ActiveRouteEvaluation {
                 gate: Gate::Hold,
@@ -744,10 +960,23 @@ async fn apply_evidence(
                 park_silent_drop_on_pending_cloud_review: false,
                 defer_silent_drop_on_unowned_cloud_review: false,
                 pending_cloud_id: None,
+                repeat_review_proof: super::chain_runtime::RepeatReviewProof::None,
+                awaiting_cloud_review_for_l1: false,
+                attribution_id: recorded_id,
             };
         }
-        let escalation = cloud_incident_escalation(&summary, storm, live, assess_started_at);
-        if let Some((confirmed, allow_repeated_single_exit, stale_suspected_at)) = escalation {
+        let escalation = if cloud_observation_eligible {
+            cloud_incident_escalation_detailed(&summary, storm, live, assess_started_at)
+        } else {
+            None
+        };
+        if let Some(CloudIncidentEscalation {
+            enqueue_immediately,
+            proven_domestic_cloud,
+            allow_repeated_single_exit,
+            stale_suspected_at,
+        }) = escalation
+        {
             if stale_suspected_at.is_some()
                 && state
                     .chain_runtime
@@ -757,30 +986,80 @@ async fn apply_evidence(
                 // without switching clouds; break the infinite Hold loop and let the watchdog
                 // fail over away from the broken exit.
                 stale_cloud_already_cleared = true;
-            } else if state.chain_runtime.observe_cloud_incident(
-                version,
-                cloud,
-                node,
-                confirmed,
-                allow_repeated_single_exit,
-                stale_suspected_at,
-            ) {
-                state.watchdog_wake_notify.notify_one();
+            } else {
+                let mut effective_allow_repeat = allow_repeated_single_exit;
+                if allow_repeated_single_exit
+                    && !enqueue_immediately
+                    && !proven_domestic_cloud
+                    && stale_suspected_at.is_none()
+                {
+                    let ticket = state
+                        .chain_runtime
+                        .active_repeat_review_proof(version, cloud, node);
+                    match ticket {
+                        super::chain_runtime::RepeatReviewProof::ControlHealthy => {
+                            if !state.has_local_network_suppression()
+                                && summary.local_network.status == SegmentStatus::Healthy
+                                && summary.domestic_cloud.status == SegmentStatus::Healthy
+                            {
+                                repeat_review_proof = ticket;
+                                effective_allow_repeat = false;
+                            } else {
+                                state.chain_runtime.revoke_repeat_reviews_for_cloud(cloud);
+                            }
+                        }
+                        super::chain_runtime::RepeatReviewProof::AllComparedFailed => {
+                            // `AllComparedFailed` only proves another cloud did not rescue this
+                            // exit; require live local + domestic cloud health and zero local
+                            // interface suppression before letting it skip re-entering repeat Hold.
+                            if !state.has_local_network_suppression()
+                                && summary.local_network.status == SegmentStatus::Healthy
+                                && summary.domestic_cloud.status == SegmentStatus::Healthy
+                                && summary.cloud_selection_rechecked
+                            {
+                                repeat_review_proof = ticket;
+                                effective_allow_repeat = false;
+                            } else {
+                                state.chain_runtime.revoke_repeat_reviews_for_cloud(cloud);
+                            }
+                        }
+                        super::chain_runtime::RepeatReviewProof::None => {}
+                    }
+                }
+                if state.chain_runtime.observe_cloud_incident_with_evidence(
+                    version,
+                    cloud,
+                    node,
+                    enqueue_immediately,
+                    proven_domestic_cloud,
+                    effective_allow_repeat,
+                    stale_suspected_at,
+                    Some(&attribution_id),
+                ) {
+                    state.watchdog_wake_notify.notify_one();
+                }
             }
-        } else if summary.outcome == Outcome::TransientSelfHealed
+        } else if cloud_observation_eligible
+            && summary.outcome == Outcome::TransientSelfHealed
             && storm
             && live.is_some()
             && !matches!(live, Some(DualProbeHealth::TotalFailure))
         {
             // Shared-cloud protection against fake-green single-hop 204 + multiplexed storm:
-            // record a weak observation (`confirmed=false, allow_repeated_single_exit=false`).
+            // record a weak observation (`enqueue=false, proven=false, allow_repeat=false`).
             // The first exit can still recover, but if a SECOND distinct exit on the same cloud
             // storms within 90s (`shared == true`), escalate cross-cloud review immediately and
             // hold further exit switches so innocent exits are spared.
-            if state
-                .chain_runtime
-                .observe_cloud_incident(version, cloud, node, false, false, None)
-            {
+            if state.chain_runtime.observe_cloud_incident_with_evidence(
+                version,
+                cloud,
+                node,
+                false,
+                false,
+                false,
+                None,
+                Some(&attribution_id),
+            ) {
                 state.watchdog_wake_notify.notify_one();
             }
         }
@@ -791,6 +1070,7 @@ async fn apply_evidence(
             stale_cloud_already_cleared,
         ) {
             awaiting_cloud = true;
+            repeat_review_proof = super::chain_runtime::RepeatReviewProof::None;
             target_owns_cloud_review = state
                 .chain_runtime
                 .cloud_review_pending_for_target(version, cloud, node);
@@ -833,12 +1113,14 @@ async fn apply_evidence(
     let defer_silent_drop_on_unowned_cloud_review =
         raw_park_silent_drop && !target_owns_cloud_review;
     let mut preserve_strikes_on_pending_front_switch = false;
-    let mut action = match decision {
-        Gate::ConfirmedLanding => "verified_exit_fault",
-        Gate::RecoverOnly => "verify_backup",
-        _ if awaiting_cloud || summary.outcome == Outcome::DomesticCloud => "check_cloud",
-        _ => "hold",
-    };
+    let has_backup_capability =
+        can_switch_business_backup && summary.has_business_backup_candidates;
+    let mut action = resolve_attribution_action_label(
+        decision,
+        summary.outcome,
+        awaiting_cloud,
+        has_backup_capability,
+    );
     let mut recovered = None;
     if affinity && summary.outcome == Outcome::DomesticCloud {
         let refreshed = tokio::time::timeout(
@@ -990,7 +1272,12 @@ async fn apply_evidence(
                         clear_storm_strikes_on_hold = false;
                         if chain_front_deadlock_escaped && live.is_some() {
                             decision = Gate::RecoverOnly;
-                            action = "verify_backup";
+                            action = resolve_attribution_action_label(
+                                decision,
+                                summary.outcome,
+                                false,
+                                has_backup_capability,
+                            );
                         } else {
                             decision = Gate::Hold;
                             action = "front_switch_skipped";
@@ -1005,13 +1292,16 @@ async fn apply_evidence(
     } else {
         Vec::new()
     };
-    state.chain_runtime.record(
+    let recorded_id = state.chain_runtime.record_with_id(
         &state.paths.runtime_dir,
         version,
         &summary,
         action,
         recovered,
+        Some(attribution_id),
     );
+    let awaiting_cloud_review_for_l1 = awaiting_cloud
+        && !matches!(summary.outcome, Outcome::DomesticCloud | Outcome::LocalNetwork);
     ActiveRouteEvaluation {
         gate: decision,
         upstream_verified_single_path: upstream_single_ok,
@@ -1021,9 +1311,12 @@ async fn apply_evidence(
         preserve_strikes_on_pending_front_switch,
         park_silent_drop_on_pending_cloud_review,
         defer_silent_drop_on_unowned_cloud_review,
-        pending_cloud_id: park_silent_drop_on_pending_cloud_review
+        pending_cloud_id: (park_silent_drop_on_pending_cloud_review || awaiting_cloud_review_for_l1)
             .then(|| summary.cloud_id.clone())
             .flatten(),
+        repeat_review_proof,
+        awaiting_cloud_review_for_l1,
+        attribution_id: recorded_id,
     }
 }
 
@@ -1237,6 +1530,9 @@ mod tests {
                 alternate_cloud_id: None,
                 business_group_id: None,
                 business_backup_id: None,
+                origin_group_id: None,
+                origin_kind: None,
+                origin_route_unconfirmed: false,
                 evidence_note: String::new(),
                 suggested_action: Action::KeepCurrent,
                 local_network: sample(local, (local == SegmentStatus::Healthy).then_some(15)),
@@ -1250,6 +1546,8 @@ mod tests {
                 observed_upstream_selections: Vec::new(),
                 uncomposable_topology: false,
                 fallback_internal_drifted: false,
+                has_business_backup_candidates: false,
+                cloud_signal_ineligible: false,
             }
         };
 
@@ -1390,6 +1688,9 @@ mod tests {
             alternate_cloud_id: None,
             business_group_id: Some("grp-tw".into()),
             business_backup_id: None,
+            origin_group_id: None,
+            origin_kind: None,
+            origin_route_unconfirmed: false,
             evidence_note: String::new(),
             suggested_action: Action::KeepCurrent,
             local_network: sample(SegmentStatus::Healthy, Some(18)),
@@ -1403,6 +1704,8 @@ mod tests {
             observed_upstream_selections: vec![("⚡ 国内预加速入口".into(), "云-HZ".into())],
             uncomposable_topology: false,
             fallback_internal_drifted: false,
+            has_business_backup_candidates: false,
+            cloud_signal_ineligible: false,
         };
         let mut topology = CompiledRoutingTopology::default();
         topology.select_group_ids.insert("grp-front-select".into());
@@ -1775,6 +2078,9 @@ mod tests {
             alternate_cloud_id: None,
             business_group_id: Some("grp-tw".into()),
             business_backup_id: None,
+            origin_group_id: None,
+            origin_kind: None,
+            origin_route_unconfirmed: false,
             evidence_note: String::new(),
             suggested_action: Action::KeepCurrent,
             local_network: sample(SegmentStatus::Healthy, Some(16)),
@@ -1788,6 +2094,8 @@ mod tests {
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
             fallback_internal_drifted: false,
+            has_business_backup_candidates: false,
+            cloud_signal_ineligible: false,
         };
 
         let mut topology = CompiledRoutingTopology::default();
@@ -1929,5 +2237,147 @@ mod tests {
             classify_hold_strike_policy(Outcome::TransientSelfHealed, false, true),
             (false, false)
         );
+    }
+
+    #[test]
+    fn f2_f5_f6_single_node_action_ineligible_cloud_and_proven_vs_suspicion_guards() {
+        use super::super::chain_attribution::ProbeSample;
+        let started = std::time::Instant::now();
+        let sample = |status: SegmentStatus, delay_ms: Option<u64>| {
+            let mut s = ProbeSample::default();
+            s.status = status;
+            s.delay_ms = delay_ms;
+            s
+        };
+
+        // F2: single-node / non-switchable groups never produce `verify_backup` on RecoverOnly.
+        assert_eq!(
+            resolve_attribution_action_label(Gate::RecoverOnly, Outcome::Inconclusive, false, false),
+            "observe_only"
+        );
+        assert_eq!(
+            resolve_attribution_action_label(Gate::RecoverOnly, Outcome::Inconclusive, false, true),
+            "verify_backup"
+        );
+        assert_eq!(
+            resolve_attribution_action_label(Gate::Hold, Outcome::Inconclusive, false, true),
+            "hold"
+        );
+
+        // F6: Inconclusive + domestic_cloud=Incomplete sets enqueue_immediately=true,
+        // proven_domestic_cloud=false; true Outcome::DomesticCloud sets proven_domestic_cloud=true.
+        let mut incomplete_summary = ChainAttributionSummary {
+            outcome: Outcome::Inconclusive,
+            blame_allowed: false,
+            node_id: "exit-1".into(),
+            relay_group_id: None,
+            from_relay_id: None,
+            to_relay_id: None,
+            cloud_id: Some("cloud-sh".into()),
+            cloud_scope: Some(ChainCloudScope::Global),
+            affinity_group_name: None,
+            cloud_selection_rechecked: true,
+            alternate_cloud_id: None,
+            business_group_id: Some("grp-main".into()),
+            business_backup_id: None,
+            origin_group_id: Some("grp-main".into()),
+            origin_kind: Some(AttributionOriginKind::PrimaryFailover),
+            origin_route_unconfirmed: false,
+            evidence_note: String::new(),
+            suggested_action: Action::KeepCurrent,
+            local_network: sample(SegmentStatus::Healthy, Some(12)),
+            domestic_cloud: sample(SegmentStatus::Incomplete, None),
+            front_path: ProbeSample::default(),
+            control_path: sample(SegmentStatus::Failed, None),
+            alternate_path: ProbeSample::default(),
+            business_backup_path: ProbeSample::default(),
+            landing_segment: ProbeSample::default(),
+            alternate_cloud_healthy: false,
+            observed_upstream_selections: Vec::new(),
+            uncomposable_topology: false,
+            fallback_internal_drifted: false,
+            has_business_backup_candidates: true,
+            cloud_signal_ineligible: false,
+        };
+        let esc_susp = cloud_incident_escalation_detailed(
+            &incomplete_summary,
+            true,
+            Some(DualProbeHealth::TotalFailure),
+            started,
+        )
+        .expect("strong suspicion must still enqueue verification");
+        assert!(esc_susp.enqueue_immediately);
+        assert!(
+            !esc_susp.proven_domestic_cloud,
+            "domestic_cloud=Incomplete must NEVER set proven_domestic_cloud"
+        );
+
+        // True Outcome::DomesticCloud still sets proven_domestic_cloud = true.
+        let mut proven_summary = incomplete_summary.clone();
+        proven_summary.outcome = Outcome::DomesticCloud;
+        let esc_proven = cloud_incident_escalation_detailed(
+            &proven_summary,
+            true,
+            Some(DualProbeHealth::TotalFailure),
+            started,
+        )
+        .expect("proven DomesticCloud must enqueue");
+        assert!(esc_proven.enqueue_immediately);
+        assert!(esc_proven.proven_domestic_cloud);
+
+        // F5: identity-only timeout snapshot with no valid measurements OR ineligible subscription
+        // must NEVER escalate into shared cloud queue.
+        let mut no_measurement_snapshot = incomplete_summary.clone();
+        no_measurement_snapshot.local_network = ProbeSample::default();
+        no_measurement_snapshot.domestic_cloud = ProbeSample::default();
+        no_measurement_snapshot.control_path = ProbeSample::default();
+        assert!(
+            cloud_incident_escalation_detailed(
+                &no_measurement_snapshot,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started,
+            )
+            .is_none(),
+            "identity-only snapshot with no valid probe measurements must NOT escalate"
+        );
+
+        incomplete_summary.cloud_signal_ineligible = true;
+        assert!(
+            cloud_incident_escalation_detailed(
+                &incomplete_summary,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started,
+            )
+            .is_none(),
+            "exhausted-subscription / ineligible summary must NOT escalate"
+        );
+
+        // F5: source eligibility rejects IndependentReadonly, Direct, and AffinityPreAccel bindings.
+        incomplete_summary.cloud_signal_ineligible = false;
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings
+            .insert("exit-1".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("exit-direct".into(), CompiledDialerBinding::Direct);
+        assert!(source_eligible_for_global_cloud_observation(
+            &incomplete_summary,
+            &topo,
+            "exit-1",
+            Some(AttributionOriginKind::PrimaryFailover),
+        ));
+        assert!(!source_eligible_for_global_cloud_observation(
+            &incomplete_summary,
+            &topo,
+            "exit-1",
+            Some(AttributionOriginKind::IndependentReadonly),
+        ));
+        assert!(!source_eligible_for_global_cloud_observation(
+            &incomplete_summary,
+            &topo,
+            "exit-direct",
+            Some(AttributionOriginKind::PrimaryFailover),
+        ));
     }
 }

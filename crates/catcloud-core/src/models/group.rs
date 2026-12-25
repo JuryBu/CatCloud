@@ -44,6 +44,7 @@ pub enum MultiGroupMode {
     ConditionalPool,
     LoadBalanceConsistentHash,
     LoadBalanceRoundRobin,
+    Manual,
 }
 
 impl MultiGroupMode {
@@ -53,6 +54,7 @@ impl MultiGroupMode {
             Self::ConditionalPool => "conditional_pool",
             Self::LoadBalanceConsistentHash => "load_balance_consistent_hash",
             Self::LoadBalanceRoundRobin => "load_balance_round_robin",
+            Self::Manual => "manual",
         }
     }
 
@@ -62,6 +64,7 @@ impl MultiGroupMode {
             "conditional_pool" => Self::ConditionalPool,
             "load_balance_consistent_hash" => Self::LoadBalanceConsistentHash,
             "load_balance_round_robin" => Self::LoadBalanceRoundRobin,
+            "manual" => Self::Manual,
             _ => Self::StickyBest,
         }
     }
@@ -391,5 +394,22 @@ mod tests {
         .unwrap();
         assert!(v6_enabled.supports_ipv6);
         assert_eq!(v6_enabled.last_speed_ref_node.as_deref(), Some("TW-Ref-01"));
+    }
+
+    #[test]
+    fn multi_group_mode_manual_roundtrips_db_and_serde() {
+        assert_eq!(MultiGroupMode::Manual.as_str(), "manual");
+        assert_eq!(MultiGroupMode::from_db_str("manual"), MultiGroupMode::Manual);
+        assert_eq!(MultiGroupMode::from_db_str(" MANUAL "), MultiGroupMode::Manual);
+
+        let serialized = serde_json::to_string(&MultiGroupMode::Manual).unwrap();
+        assert_eq!(serialized, "\"manual\"");
+        let parsed: MultiGroupMode = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, MultiGroupMode::Manual);
+
+        let group: MultiGroup =
+            serde_json::from_str(r#"{"id":"grp-manual","name":"Manual Pin","mode":"manual"}"#)
+                .unwrap();
+        assert_eq!(group.mode, MultiGroupMode::Manual);
     }
 }

@@ -5,6 +5,7 @@ import {
   DEFAULT_APP_CONFIG,
   DEFAULT_GLOBAL_PREACCEL_STATUS,
   type ExitIpInfo,
+  type MultiGroup,
   type PendingUpdatePromptDto,
   type ProbeKind,
   type ResolvedTheme,
@@ -16,6 +17,7 @@ import {
   getPreviewQueryParam,
   hasPreviewTunNeedsAdminFlag,
   isTauriEnv,
+  normalizeActiveChainTopology,
 } from "../api/tauri";
 import { detectNavigatorOs } from "../utils/platform";
 import { isTrafficSampleGap } from "../utils/trafficGap";
@@ -39,13 +41,213 @@ import {
   type BgTasksState,
   type MascotState,
   type ToastNotice,
+  buildPendingExitIp,
   createInitialBgTasks,
   createInitialSessionDrafts,
 } from "./types";
 
 /* ============================================================================
- * Pure Config Reconciliation Helpers
+ * Pure Config & Route Identity Reconciliation Helpers
  * ============================================================================ */
+
+export type StoreDomain = "runtime" | "groups" | "subscriptions" | "probes";
+
+/**
+ * Strip stale `active_chain_topology` whenever runtime is stopped, in direct mode,
+ * or the topology's `node_id` no longer matches the current `active_node_id`.
+ */
+export function sanitizeRuntimeTopology(runtime: CoreRuntimeInfo): CoreRuntimeInfo {
+  const rawTopo = runtime.active_chain_topology;
+  if (!rawTopo) return runtime;
+  if (!runtime.running || runtime.proxy_mode === "direct") {
+    return { ...runtime, active_chain_topology: null };
+  }
+  const topo = normalizeActiveChainTopology(rawTopo);
+  if (!topo) {
+    return { ...runtime, active_chain_topology: null };
+  }
+  const activeNodeId = runtime.active_node_id?.trim() ?? "";
+  const topoNodeId = topo.node_id?.trim() ?? "";
+  if (activeNodeId && topoNodeId && activeNodeId !== topoNodeId) {
+    return { ...runtime, active_chain_topology: null };
+  }
+  if (
+    !Array.isArray(rawTopo.front_candidates) ||
+    !Array.isArray(rawTopo.front_member_ids) ||
+    !rawTopo.version ||
+    typeof rawTopo.version !== "object"
+  ) {
+    return { ...runtime, active_chain_topology: topo };
+  }
+  return runtime;
+}
+
+/**
+ * Detect whether an incoming `CoreRuntimeInfo` carries a strictly older monotonic
+ * topology/route selection version than the current store runtime, preventing stale
+ * async readbacks from rolling back newer runtime state.
+ */
+export function isRuntimeVersionRegressed(
+  prev: CoreRuntimeInfo,
+  next: CoreRuntimeInfo
+): boolean {
+  const prevVer = prev.active_chain_topology?.version;
+  const nextVer = next.active_chain_topology?.version;
+  if (!prevVer || !nextVer) return false;
+  if (nextVer.core_session_id !== prevVer.core_session_id) {
+    return nextVer.core_session_id < prevVer.core_session_id;
+  }
+  if (nextVer.route_selection_gen !== prevVer.route_selection_gen) {
+    return nextVer.route_selection_gen < prevVer.route_selection_gen;
+  }
+  return nextVer.topology_gen < prevVer.topology_gen;
+}
+
+function areMultiGroupsEquivalent(a: MultiGroup, b: MultiGroup): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reconcile a full `listGroups()` snapshot against concurrent local group edits:
+ * - Untouched groups (e.g. group B renamed in another window) adopt the incoming snapshot.
+ * - Locally modified/added/deleted groups (e.g. group A edited locally while read was in flight)
+ *   are preserved instead of rolled back or resurrected.
+ */
+export function mergeGroupsPreservingLocalEdits(
+  baselineGroups: readonly MultiGroup[],
+  currentGroups: readonly MultiGroup[],
+  incomingGroups: readonly MultiGroup[]
+): { merged: MultiGroup[]; hadLocalConflict: boolean } {
+  const baselineById = new Map<string, MultiGroup>(baselineGroups.map((g) => [g.id, g]));
+  const currentById = new Map<string, MultiGroup>(currentGroups.map((g) => [g.id, g]));
+
+  const locallyModifiedIds = new Set<string>();
+  const locallyDeletedIds = new Set<string>();
+  const locallyAddedGroups: MultiGroup[] = [];
+
+  for (const [id, baseGroup] of baselineById.entries()) {
+    const curGroup = currentById.get(id);
+    if (!curGroup) {
+      locallyDeletedIds.add(id);
+    } else if (!areMultiGroupsEquivalent(curGroup, baseGroup)) {
+      locallyModifiedIds.add(id);
+    }
+  }
+  for (const curGroup of currentGroups) {
+    if (!baselineById.has(curGroup.id)) {
+      locallyAddedGroups.push(curGroup);
+    }
+  }
+
+  const hadLocalConflict =
+    locallyModifiedIds.size > 0 ||
+    locallyDeletedIds.size > 0 ||
+    locallyAddedGroups.length > 0;
+
+  const merged: MultiGroup[] = [];
+  const seenIds = new Set<string>();
+
+  for (const incGroup of incomingGroups) {
+    if (seenIds.has(incGroup.id)) continue;
+    if (locallyDeletedIds.has(incGroup.id)) {
+      continue;
+    }
+    if (locallyModifiedIds.has(incGroup.id)) {
+      const curGroup = currentById.get(incGroup.id);
+      if (curGroup) {
+        merged.push(curGroup);
+        seenIds.add(incGroup.id);
+      }
+      continue;
+    }
+    const curGroup = currentById.get(incGroup.id);
+    if (curGroup && !baselineById.has(incGroup.id)) {
+      merged.push(curGroup);
+      seenIds.add(incGroup.id);
+      continue;
+    }
+    merged.push(incGroup);
+    seenIds.add(incGroup.id);
+  }
+
+  for (const added of locallyAddedGroups) {
+    if (!seenIds.has(added.id)) {
+      merged.push(added);
+      seenIds.add(added.id);
+    }
+  }
+
+  return { merged, hadLocalConflict };
+}
+
+/**
+ * Stable identity fingerprint for the active primary route.
+ * Changes whenever running state, proxy mode, primary route mode, primary group,
+ * primary exit node, or core session changes — stays unchanged when only a
+ * secondary independent group or front relay pool changes.
+ */
+export function getPrimaryRouteFingerprint(
+  runtime: Pick<
+    CoreRuntimeInfo,
+    | "running"
+    | "proxy_mode"
+    | "route_mode"
+    | "active_group_id"
+    | "active_node_id"
+    | "active_chain_topology"
+  >
+): string {
+  const mode = runtime.route_mode ?? "group";
+  const groupPart = mode === "single" ? "__single__" : (runtime.active_group_id?.trim() ?? "");
+  const nodePart = runtime.active_node_id?.trim() ?? "";
+  const sessionId = runtime.active_chain_topology?.version?.core_session_id;
+  const sessionPart = typeof sessionId === "number" ? String(sessionId) : "";
+  return `${runtime.running ? "1" : "0"}|${runtime.proxy_mode}|${mode}|${groupPart}|${nodePart}|${sessionPart}`;
+}
+
+/**
+ * Returns `true` when the primary route identity has changed between `prev` and `next`,
+ * meaning any cached primary `exitIp` or in-flight exit-IP probe must be invalidated.
+ */
+export function hasPrimaryRouteIdentityChanged(
+  prev: CoreRuntimeInfo,
+  next: CoreRuntimeInfo
+): boolean {
+  if (prev.running !== next.running) return true;
+  if (prev.proxy_mode !== next.proxy_mode) return true;
+  const prevMode = prev.route_mode ?? "group";
+  const nextMode = next.route_mode ?? "group";
+  if (prevMode !== nextMode) return true;
+  if (
+    nextMode !== "single" &&
+    (prev.active_group_id?.trim() ?? "") !== (next.active_group_id?.trim() ?? "")
+  ) {
+    return true;
+  }
+  const prevNodeId = prev.active_node_id?.trim() ?? "";
+  const nextNodeId = next.active_node_id?.trim() ?? "";
+  if (prevNodeId !== nextNodeId) {
+    return true;
+  }
+  if (
+    !prevNodeId &&
+    !nextNodeId &&
+    (prev.active_node_name?.trim() ?? "") !== (next.active_node_name?.trim() ?? "")
+  ) {
+    return true;
+  }
+  const prevSess = prev.active_chain_topology?.version?.core_session_id;
+  const nextSess = next.active_chain_topology?.version?.core_session_id;
+  if (prevSess !== undefined && nextSess !== undefined && prevSess !== nextSess) {
+    return true;
+  }
+  return false;
+}
 
 export function mergeIncomingAppConfig(
   incoming: AppConfig,
@@ -321,6 +523,7 @@ const initialAccountGuard: AccountGuardStatusDto = runningInTauri
       last_switched_from: null,
       last_switched_to: null,
       closed_connections: 0,
+      l1_stale_hours: 24,
       targets: [],
       recent_events: [],
     }
@@ -342,6 +545,7 @@ const initialAccountGuard: AccountGuardStatusDto = runningInTauri
         last_switched_from: null,
         last_switched_to: null,
         closed_connections: 0,
+        l1_stale_hours: 24,
         targets: [],
         recent_events: [],
       }
@@ -362,6 +566,7 @@ const initialAccountGuard: AccountGuardStatusDto = runningInTauri
         last_switched_from: null,
         last_switched_to: null,
         closed_connections: 0,
+        l1_stale_hours: 24,
         targets: [],
         recent_events: [],
       };
@@ -453,6 +658,20 @@ let startupPageApplied = false;
 let userNavigatedManually = false;
 let personalizationReqSeq = 0;
 
+// Monotonic per-domain version gates & request epochs to prevent stale async rollbacks
+const domainVersions: Record<StoreDomain, number> = {
+  runtime: 0,
+  groups: 0,
+  subscriptions: 0,
+  probes: 0,
+};
+let exitIpRouteEpoch = 0;
+let exitIpReqSeq = 0;
+let exitIpBusySeq = 0;
+let exitIpBusyToken: number | null = null;
+let primaryRouteOpSeq = 0;
+const groupRouteOpSeqs = new Map<string, number>();
+
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && document.hidden === true;
 }
@@ -465,9 +684,58 @@ function emitTraffic(): void {
   for (const fn of trafficListeners) fn();
 }
 
+function reconcileStateTransition(prev: AppState, rawNext: AppState): AppState {
+  if (rawNext === prev) return prev;
+  let next = rawNext;
+
+  if (next.runtime !== prev.runtime) {
+    const sanitizedRuntime = sanitizeRuntimeTopology(next.runtime);
+    if (sanitizedRuntime !== next.runtime) {
+      next = { ...next, runtime: sanitizedRuntime };
+    }
+    if (hasPrimaryRouteIdentityChanged(prev.runtime, next.runtime)) {
+      exitIpRouteEpoch += 1;
+      exitIpReqSeq += 1;
+      exitIpBusyToken = null;
+      const hadRealExitIp = Boolean(
+        prev.exitIp.ip_masked &&
+          !prev.exitIp.ip_masked.includes("--") &&
+          prev.exitIp.location !== "未连接" &&
+          prev.exitIp.location !== "待检测"
+      );
+      if (next.exitIp === prev.exitIp && (prev.initialized || hadRealExitIp)) {
+        next = {
+          ...next,
+          exitIp: buildPendingExitIp(next.runtime.running),
+        };
+      }
+      if (next.bgTasks.home.refreshingExitIp) {
+        next = {
+          ...next,
+          bgTasks: {
+            ...next.bgTasks,
+            home: {
+              ...next.bgTasks.home,
+              refreshingExitIp: false,
+            },
+          },
+        };
+      }
+    }
+  }
+
+  if (next.runtime !== prev.runtime) domainVersions.runtime += 1;
+  if (next.groups !== prev.groups) domainVersions.groups += 1;
+  if (next.subscriptions !== prev.subscriptions) domainVersions.subscriptions += 1;
+  if (next.probes !== prev.probes) domainVersions.probes += 1;
+
+  return next;
+}
+
 function setState(updater: (prev: AppState) => AppState): void {
-  const next = updater(state);
-  if (next === state) return;
+  const prev = state;
+  const next = reconcileStateTransition(prev, updater(prev));
+  if (next === prev) return;
   state = next;
   stateDirtyWhileHidden = false;
   emitState();
@@ -479,8 +747,9 @@ function setState(updater: (prev: AppState) => AppState): void {
  * on visibility restore via `flushHiddenPending()`.
  */
 function setStateDeferredIfHidden(updater: (prev: AppState) => AppState): void {
-  const next = updater(state);
-  if (next === state) return;
+  const prev = state;
+  const next = reconcileStateTransition(prev, updater(prev));
+  if (next === prev) return;
   state = next;
   if (isDocumentHidden()) {
     stateDirtyWhileHidden = true;
@@ -908,6 +1177,29 @@ function resetCoreRuntimeOnDispose(): void {
   trafficGapDetectedWhileHidden = false;
   trafficSessionEpoch += 1;
   stateDirtyWhileHidden = false;
+  // Advance domain versions & request epochs on dispose so any lingering async promises
+  // started before dispose can never clobber a freshly booted session.
+  domainVersions.runtime += 1;
+  domainVersions.groups += 1;
+  domainVersions.subscriptions += 1;
+  domainVersions.probes += 1;
+  exitIpRouteEpoch += 1;
+  exitIpReqSeq += 1;
+  exitIpBusyToken = null;
+  if (state.bgTasks.home.refreshingExitIp) {
+    state = {
+      ...state,
+      bgTasks: {
+        ...state.bgTasks,
+        home: {
+          ...state.bgTasks.home,
+          refreshingExitIp: false,
+        },
+      },
+    };
+  }
+  primaryRouteOpSeq += 1;
+  groupRouteOpSeqs.clear();
   disposeWallpaperCache();
 }
 
@@ -1009,6 +1301,75 @@ export const storeCore = {
   },
   getPersonalizationReqSeq(): number {
     return personalizationReqSeq;
+  },
+  getDomainVersion(domain: StoreDomain): number {
+    return domainVersions[domain];
+  },
+  bumpDomainVersion(domain: StoreDomain): number {
+    domainVersions[domain] += 1;
+    return domainVersions[domain];
+  },
+  getExitIpRouteEpoch(): number {
+    return exitIpRouteEpoch;
+  },
+  nextExitIpReqSeq(): number {
+    exitIpReqSeq += 1;
+    return exitIpReqSeq;
+  },
+  getExitIpReqSeq(): number {
+    return exitIpReqSeq;
+  },
+  beginExitIpBusy(): number {
+    exitIpBusySeq += 1;
+    const token = exitIpBusySeq;
+    exitIpBusyToken = token;
+    updateBgTasks((bg) =>
+      bg.home.refreshingExitIp ? bg : { ...bg, home: { ...bg.home, refreshingExitIp: true } }
+    );
+    return token;
+  },
+  endExitIpBusy(token: number): void {
+    if (exitIpBusyToken !== token) return;
+    exitIpBusyToken = null;
+    updateBgTasks((bg) =>
+      bg.home.refreshingExitIp ? { ...bg, home: { ...bg.home, refreshingExitIp: false } } : bg
+    );
+  },
+  getExitIpBusyToken(): number | null {
+    return exitIpBusyToken;
+  },
+  invalidateExitIpRequests(): number {
+    exitIpRouteEpoch += 1;
+    exitIpReqSeq += 1;
+    exitIpBusyToken = null;
+    if (state.bgTasks.home.refreshingExitIp) {
+      updateBgTasks((bg) =>
+        bg.home.refreshingExitIp ? { ...bg, home: { ...bg.home, refreshingExitIp: false } } : bg
+      );
+    }
+    return exitIpReqSeq;
+  },
+  nextPrimaryRouteOpSeq(): number {
+    primaryRouteOpSeq += 1;
+    return primaryRouteOpSeq;
+  },
+  getPrimaryRouteOpSeq(): number {
+    return primaryRouteOpSeq;
+  },
+  nextGroupRouteOpSeq(groupId: string): number {
+    const next = (groupRouteOpSeqs.get(groupId) ?? 0) + 1;
+    groupRouteOpSeqs.set(groupId, next);
+    return next;
+  },
+  getGroupRouteOpSeq(groupId: string): number {
+    return groupRouteOpSeqs.get(groupId) ?? 0;
+  },
+  nextSwitchNextBestSeq(): number {
+    primaryRouteOpSeq += 1;
+    return primaryRouteOpSeq;
+  },
+  getSwitchNextBestSeq(): number {
+    return primaryRouteOpSeq;
   },
   syncWallpaperForConfig,
   persistOnboardingCompletedLight,

@@ -5,7 +5,10 @@ use super::types::{
     CompileInput, insert_bool, insert_str, insert_u64, is_preaccel_dialer_target, push_unique,
     str_val, string_seq,
 };
-use super::rules::{expand_group_match_rule, extract_mihomo_rule_target};
+use super::rules::{
+    collect_valid_rule_target_names, expand_group_match_rule_with_known_targets,
+    extract_mihomo_rule_target,
+};
 use crate::core_adapter::format_host_port;
 use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::error::{CatError, CatResult};
@@ -93,8 +96,10 @@ pub(super) fn strip_dangling_dialer_proxies(
 ///
 /// When `!compile_all_nodes`, `proxy_mode != ProxyMode::Global`, and `input.nodes.len() > 32`,
 /// runs a joint `group <-> node` worklist fixed-point expansion to retain:
-/// - `RouteTargetMode::Single`: `active_single_node_id` (if enabled), plus any user multi-groups
-///   or nodes referenced by global/extra/inline rules and their transitive dependencies;
+/// - `RouteTargetMode::Single`: `active_single_node_id` (if enabled), every
+///   `independent_routing == true` group, plus any user multi-groups or nodes referenced by
+///   global/extra/inline rules or emitted independent group `match_rules` and their transitive
+///   dependencies;
 /// - `RouteTargetMode::Group` (or Single fallback): the effective active home group, every
 ///   `independent_routing == true` group, any user multi-groups/nodes referenced by global/extra/
 ///   inline rules or emitted group `match_rules`, their transitive `fallback_pool_id` backup
@@ -186,24 +191,6 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
     }
 
-    let preferred_active_group_id = cfg
-        .active_group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut effective_active_group_id: Option<&'a str> = preferred_active_group_id
-        .and_then(|pref| group_by_id.get_key_value(pref).map(|(&k, _)| k));
-    if effective_active_group_id.is_none() {
-        for group in input.groups {
-            let g_id = group.id.trim();
-            if !group_by_id.contains_key(g_id) || chain_reachable_group_ids.contains(g_id) {
-                continue;
-            }
-            effective_active_group_id = Some(g_id);
-            break;
-        }
-    }
-
     // 1. Determine whether direct single-node mode has a valid enabled single node selected.
     let single_mode_node_id: Option<&'a str> = if cfg.route_mode == RouteTargetMode::Single {
         cfg.active_single_node_id
@@ -215,13 +202,36 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         None
     };
 
+    let preferred_active_group_id = cfg
+        .active_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut effective_active_group_id: Option<&'a str> = if single_mode_node_id.is_some() {
+        None
+    } else {
+        preferred_active_group_id
+            .and_then(|pref| group_by_id.get_key_value(pref).map(|(&k, _)| k))
+    };
+    if single_mode_node_id.is_none() && effective_active_group_id.is_none() {
+        for group in input.groups {
+            let g_id = group.id.trim();
+            if !group_by_id.contains_key(g_id) || chain_reachable_group_ids.contains(g_id) {
+                continue;
+            }
+            effective_active_group_id = Some(g_id);
+            break;
+        }
+    }
+
     let mut active_node_ids: HashSet<&'a str> = HashSet::new();
     let mut node_queue: Vec<&'a str> = Vec::new();
     let mut routing_group_queue: Vec<&'a str> = Vec::new();
 
     if let Some(single_id) = single_mode_node_id {
-        // Direct single-node mode: always keep the selected single node; unrelated groups are
-        // pruned unless referenced by global/extra/inline rules or chain_dialer below.
+        // Direct single-node mode: always keep the selected single node; orthogonal
+        // `independent_routing == true` split-routing groups are still retained below while
+        // unrelated non-independent groups are pruned unless referenced by rules/chain_dialer.
         if active_node_ids.insert(single_id) {
             node_queue.push(single_id);
         }
@@ -230,12 +240,12 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         if let Some(active_gid) = effective_active_group_id {
             routing_group_queue.push(active_gid);
         }
-        for group in input.groups {
-            if group.independent_routing {
-                let g_id = group.id.trim();
-                if group_by_id.contains_key(g_id) {
-                    routing_group_queue.push(g_id);
-                }
+    }
+    for group in input.groups {
+        if group.independent_routing {
+            let g_id = group.id.trim();
+            if group_by_id.contains_key(g_id) {
+                routing_group_queue.push(g_id);
             }
         }
     }
@@ -308,6 +318,11 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
     }
 
+    let mut known_targets = collect_valid_rule_target_names(input.groups, input.nodes);
+    for &g_name in group_ids_by_name.keys() {
+        known_targets.insert(g_name.to_string());
+    }
+
     let should_prune = !cfg.core_runtime.compile_all_nodes
         && cfg.proxy_mode != ProxyMode::Global
         && input.nodes.len() > 32;
@@ -331,9 +346,9 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         routing_group_queue.push(fb_id);
                     }
                 }
-                if single_mode_node_id.is_none()
-                    && !cfg.rules_override.custom_rules_only
-                    && (effective_active_group_id == Some(gid) || group.independent_routing)
+                if !cfg.rules_override.custom_rules_only
+                    && ((single_mode_node_id.is_none() && effective_active_group_id == Some(gid))
+                        || group.independent_routing)
                 {
                     let g_name = if group.name.trim().is_empty() {
                         gid
@@ -341,7 +356,11 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         group.name.trim()
                     };
                     for raw_rule in &group.match_rules {
-                        for expanded in expand_group_match_rule(raw_rule, g_name) {
+                        for expanded in expand_group_match_rule_with_known_targets(
+                            raw_rule,
+                            g_name,
+                            Some(&known_targets),
+                        ) {
                             if let Some(target) = extract_mihomo_rule_target(&expanded) {
                                 if let Some(target_gids) = group_ids_by_name.get(target) {
                                     for &target_gid in target_gids {
@@ -397,9 +416,9 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                     routing_group_queue.push(fb_id);
                 }
             }
-            if single_mode_node_id.is_none()
-                && !cfg.rules_override.custom_rules_only
-                && (effective_active_group_id == Some(gid) || group.independent_routing)
+            if !cfg.rules_override.custom_rules_only
+                && ((single_mode_node_id.is_none() && effective_active_group_id == Some(gid))
+                    || group.independent_routing)
             {
                 let g_name = if group.name.trim().is_empty() {
                     gid
@@ -407,7 +426,11 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                     group.name.trim()
                 };
                 for raw_rule in &group.match_rules {
-                    for expanded in expand_group_match_rule(raw_rule, g_name) {
+                    for expanded in expand_group_match_rule_with_known_targets(
+                        raw_rule,
+                        g_name,
+                        Some(&known_targets),
+                    ) {
                         if let Some(target) = extract_mihomo_rule_target(&expanded) {
                             if let Some(target_gids) = group_ids_by_name.get(target) {
                                 for &target_gid in target_gids {
@@ -453,7 +476,8 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         }
                     }
                 }
-            } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some()
+            } else if group.mode == MultiGroupMode::ConditionalPool
+                || (group.mode != MultiGroupMode::Manual && group.dynamic_filter.is_some())
             {
                 need_all_enabled = true;
             }
@@ -914,6 +938,12 @@ pub(super) fn build_dns_section(
         "+.qcloudimg.com",
         "+.tencentcs.com",
         "+.tencent-cloud.net",
+        "+.todesk.com",
+        "+.nrd.nie.163.com",
+        "+.fp.ps.netease.com",
+        "+.uu.163.com",
+        "+.oray.com",
+        "+.oray.net",
     ];
     for item in DOMESTIC_IM_FAKE_IP_FILTERS {
         push_unique(&mut merged_fake_ip_filter, (*item).to_string());

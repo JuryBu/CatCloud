@@ -1722,6 +1722,13 @@ impl MihomoAdapter {
             u64::from(req.config.core_runtime.memory_tier.resolve_mib(req.node_count, req.rule_count));
         let gogc_u32 = req.config.core_runtime.gogc;
         let gogc = gogc_u32.to_string();
+        tracing::info!(
+            gomemlimit,
+            gogc = gogc_u32,
+            node_count = req.node_count,
+            rule_count = req.rule_count,
+            "launching Mihomo core with Go runtime memory/GC tuning"
+        );
 
         let norm_bin = crate::paths::normalize_os_path(&req.binary_path);
         crate::core_adapter::binary_resolver::ensure_unix_executable(&norm_bin);

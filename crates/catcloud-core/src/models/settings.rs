@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Current configuration schema version.
-pub const CONFIG_SCHEMA_VERSION: u32 = 5;
+pub const CONFIG_SCHEMA_VERSION: u32 = 6;
 
 /// Default Fake-IP IPv4 CIDR pool (shifted inside RFC 2544 `198.18.0.0/15` so Mihomo v1.19.34
 /// derives Wintun interface address `198.19.0.1/30` without colliding with third-party `198.18.0.1/30`).
@@ -690,11 +690,17 @@ pub enum CoreKind {
     Xray,
 }
 
-/// Adaptive `GOMEMLIMIT` budget for Mihomo (`Auto` -> `40|56|88MiB`; explicit `48|64|96MiB`).
+/// Adaptive `GOMEMLIMIT` budget for Mihomo (`Auto` -> `160|192|256MiB`; explicit `48|64|96MiB`).
+///
+/// Modern Mihomo v1.19+ with gVisor/mixed TUN, `Country.mmdb`, and AnyTLS sessions holds ~90-110 MiB
+/// of steady live heap even under active-node YAML pruning (`compile_all_nodes = false`). Setting
+/// `GOMEMLIMIT` below the steady live heap triggers continuous Go GC thrashing (45%-155% single-core
+/// CPU at idle); keeping `Auto` at 160/192/256 MiB gives the Go GC pacer ~1.5x-2.0x headroom while
+/// still capping RSS tightly alongside `GODEBUG=madvdontneed=1`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryLimitTier {
-    /// Auto-select 40 / 56 / 88 MiB based on compiled proxy and rule counts.
+    /// Auto-select 160 / 192 / 256 MiB based on compiled proxy and rule counts.
     #[default]
     Auto,
     #[serde(rename = "48MiB", alias = "mb48")]
@@ -714,25 +720,26 @@ impl MemoryLimitTier {
             Self::Mb96 => 96,
             Self::Auto => {
                 if node_count >= 350 || rule_count >= 5000 {
-                    88
+                    256
                 } else if node_count >= 100 || rule_count >= 1500 {
-                    56
+                    192
                 } else {
-                    40
+                    160
                 }
             }
         }
     }
 
-    /// Format concrete `GOMEMLIMIT` environment string (e.g. `"40MiB"`).
+    /// Format concrete `GOMEMLIMIT` environment string (e.g. `"160MiB"`).
     pub fn resolve_env_value(&self, node_count: usize, rule_count: usize) -> &'static str {
         match self.resolve_mib(node_count, rule_count) {
+            256 => "256MiB",
+            192 => "192MiB",
+            160 => "160MiB",
             96 => "96MiB",
-            88 => "88MiB",
             64 => "64MiB",
-            56 => "56MiB",
             48 => "48MiB",
-            _ => "40MiB",
+            _ => "160MiB",
         }
     }
 }
@@ -780,7 +787,7 @@ impl Default for CoreRuntimeConfig {
             kernel_kind: CoreKind::Mihomo,
             custom_binary_path: None,
             memory_tier: MemoryLimitTier::Auto,
-            gogc: 25,
+            gogc: 100,
             store_selected: false,
             store_fake_ip: false,
             compile_all_nodes: false,
@@ -1604,13 +1611,13 @@ mod tests {
 
         assert!(cfg.rules_override.block_quic_udp_443);
         assert!(cfg.rules_override.domestic_direct_enabled);
-        assert_eq!(cfg.core_runtime.gogc, 25);
+        assert_eq!(cfg.core_runtime.gogc, 100);
         assert!(!cfg.core_runtime.compile_all_nodes);
-        assert_eq!(cfg.resolve_gomemlimit(20, 100), "40MiB");
-        assert_eq!(cfg.resolve_gomemlimit(99, 1499), "40MiB");
-        assert_eq!(cfg.resolve_gomemlimit(100, 100), "56MiB");
-        assert_eq!(cfg.resolve_gomemlimit(349, 100), "56MiB");
-        assert_eq!(cfg.resolve_gomemlimit(350, 100), "88MiB");
+        assert_eq!(cfg.resolve_gomemlimit(20, 100), "160MiB");
+        assert_eq!(cfg.resolve_gomemlimit(99, 1499), "160MiB");
+        assert_eq!(cfg.resolve_gomemlimit(100, 100), "192MiB");
+        assert_eq!(cfg.resolve_gomemlimit(349, 100), "192MiB");
+        assert_eq!(cfg.resolve_gomemlimit(350, 100), "256MiB");
 
         let openai_site = cfg
             .core_runtime
@@ -1627,7 +1634,7 @@ mod tests {
         assert_eq!(legacy.dns.direct_nameserver, expected_encrypted);
         assert!(legacy.rules_override.block_quic_udp_443);
         assert!(legacy.rules_override.domestic_direct_enabled);
-        assert_eq!(legacy.core_runtime.gogc, 25);
+        assert_eq!(legacy.core_runtime.gogc, 100);
         assert!(!legacy.core_runtime.compile_all_nodes);
         assert!(!cfg.personalization.onboarding_completed);
         assert!(!legacy.personalization.onboarding_completed);
@@ -1767,9 +1774,9 @@ mod tests {
             Some("Alt+Shift+C")
         );
 
-        // Schema v5 default vs legacy missing schema_version field deserializing as v1.
-        assert_eq!(CONFIG_SCHEMA_VERSION, 5);
-        assert_eq!(cfg.schema_version, 5);
+        // Schema v6 default vs legacy missing schema_version field deserializing as v1.
+        assert_eq!(CONFIG_SCHEMA_VERSION, 6);
+        assert_eq!(cfg.schema_version, 6);
         assert_eq!(cfg.dns.fake_ip_range, "198.19.0.1/16");
         assert!(cfg.account_guard.enabled);
         assert_eq!(cfg.account_guard.interval_min, 10);

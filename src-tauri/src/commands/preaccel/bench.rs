@@ -283,11 +283,20 @@ fn resolve_homepage_node<'a>(
         }
     }
 
-    let primary_group = active_group_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|gid| groups.iter().find(|g| g.id == gid))
-        .or_else(|| groups.first());
+    let stored_chain_only =
+        catcloud_core::storage::Storage::chain_only_group_ids(groups, nodes, None);
+    let primary_group = if route_mode == RouteTargetMode::Group {
+        active_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|gid| {
+                groups.iter().find(|g| {
+                    g.id == gid && (g.independent_routing || !stored_chain_only.contains(&g.id))
+                })
+            })
+    } else {
+        None
+    };
 
     match primary_group {
         Some(g) => resolve_valid_group_active_node(g, nodes),
@@ -340,7 +349,7 @@ pub(crate) fn select_comparison_overseas_node(
     }
 
     let is_ipv6_incompatible = |n: &ProxyNode| -> bool {
-        !relay_supports_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true)
+        !relay_supports_ipv6 && is_ipv6_only_node(n)
     };
 
     let homepage_node = resolve_homepage_node(
@@ -366,11 +375,20 @@ pub(crate) fn select_comparison_overseas_node(
     let mut seen = std::collections::HashSet::new();
     let mut ordered: Vec<&ProxyNode> = Vec::with_capacity(nodes.len());
 
-    let primary_group = active_group_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|gid| groups.iter().find(|g| g.id == gid))
-        .or_else(|| groups.first());
+    let stored_chain_only =
+        catcloud_core::storage::Storage::chain_only_group_ids(groups, nodes, None);
+    let primary_group = if route_mode == RouteTargetMode::Group {
+        active_group_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|gid| {
+                groups.iter().find(|g| {
+                    g.id == gid && (g.independent_routing || !stored_chain_only.contains(&g.id))
+                })
+            })
+    } else {
+        None
+    };
 
     if let Some(group) = primary_group {
         if let Some(ref aid) = group.active_node_id {
@@ -453,10 +471,27 @@ pub(crate) fn select_comparison_overseas_node(
         .filter(|n| !is_info_placeholder_node(n) && !is_obscure_high_multiplier_node(n))
         .collect();
 
-    let picked = pick_smart_from_refs(&preferred_non443_overseas)
-        .or_else(|| pick_smart_from_refs(&preferred_any_tcp_overseas))
-        .or_else(|| pick_smart_from_refs(&preferred_non443))
-        .or_else(|| pick_smart_from_refs(&preferred_any_tcp))
+    fn pick_preferred_region_first<'a>(bucket: &[&'a ProxyNode]) -> Option<&'a ProxyNode> {
+        let low_latency_regions: Vec<&'a ProxyNode> = bucket
+            .iter()
+            .copied()
+            .filter(|n| is_preferred_comparison_region(&n.region_code))
+            .collect();
+        pick_smart_from_refs(&low_latency_regions).or_else(|| pick_smart_from_refs(bucket))
+    }
+
+    let picked = pick_preferred_region_first(&preferred_non443_overseas)
+        .or_else(|| pick_preferred_region_first(&preferred_any_tcp_overseas))
+        .or_else(|| pick_preferred_region_first(&preferred_non443))
+        .or_else(|| pick_preferred_region_first(&preferred_any_tcp))
+        .or_else(|| {
+            tcp_enabled.iter().copied().find(|n| {
+                !n.is_443_native
+                    && !is_auto_direct_skipped(n)
+                    && !is_info_placeholder_node(n)
+                    && is_preferred_comparison_region(&n.region_code)
+            })
+        })
         .or_else(|| {
             tcp_enabled.iter().copied().find(|n| {
                 !n.is_443_native && !is_auto_direct_skipped(n) && !is_info_placeholder_node(n)
@@ -880,7 +915,24 @@ pub async fn benchmark_preaccel_comparison(
         }
 
         let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
-        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
+        let unavailable_subs =
+            catcloud_core::models::collect_unavailable_subscription_ids(&subs, chrono::Utc::now());
+        if let Some(req_id) = node_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(requested_node) = nodes.iter().find(|n| n.id == req_id)
+            && let Some(reason) = unavailable_subs.get(&requested_node.sub_id)
+        {
+            let label = match reason {
+                catcloud_core::models::SubscriptionUnavailableReason::Expired => "已到期",
+                catcloud_core::models::SubscriptionUnavailableReason::Exhausted => "流量已耗尽",
+            };
+            return Err(format!(
+                "所选海外参考节点「{}」所属订阅{label}，无法用于对比测速，请改选其他可用订阅的节点",
+                requested_node.name
+            ));
+        }
+        crate::pool_maintenance::retain_subscription_eligible_nodes(&mut nodes, &unavailable_subs);
         let (target_node, fallback_reason) = select_comparison_overseas_node(
             &groups,
             &nodes,
@@ -1343,6 +1395,94 @@ pub(crate) fn split_relay_direct_and_chain_latency(
 }
 
 
+/// Resolve the overseas reference node for batch domestic relay throughput benchmarking:
+/// - When `explicit_node_id` is `Some(req_id)`, NEVER silently falls back to a different node on
+///   error — validates existence, subscription availability, enabled status, non-UDP transport,
+///   non-chained exit, and real IPv6 capability, surfacing explicit Chinese errors.
+/// - When `explicit_node_id` is `None`, prioritizes the runtime-aware healthy low-latency reference
+///   selector before falling back to [`select_comparison_overseas_node`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::commands) fn resolve_batch_relay_speed_reference_node(
+    groups: &[MultiGroup],
+    raw_nodes: &[ProxyNode],
+    unavailable_subs: &HashMap<String, catcloud_core::models::SubscriptionUnavailableReason>,
+    snaps: &HashMap<String, catcloud_core::models::ProbeSnapshot>,
+    health_pool: Option<&catcloud_core::strategy::health_pool::NodeHealthPool>,
+    route_mode: RouteTargetMode,
+    active_single_node_id: Option<&str>,
+    active_group_id: Option<&str>,
+    explicit_node_id: Option<&str>,
+    relays_support_ipv6: bool,
+) -> Result<Option<ProxyNode>, String> {
+    let explicit_id = explicit_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(req_id) = explicit_id {
+        let requested_node = raw_nodes
+            .iter()
+            .find(|n| n.id == req_id)
+            .ok_or_else(|| "未找到指定的海外参考节点，请刷新节点列表后重试".to_string())?;
+        if let Some(reason) = unavailable_subs.get(&requested_node.sub_id) {
+            let label = match reason {
+                catcloud_core::models::SubscriptionUnavailableReason::Expired => "已到期",
+                catcloud_core::models::SubscriptionUnavailableReason::Exhausted => "流量已耗尽",
+            };
+            return Err(format!(
+                "所选海外参考节点「{}」所属订阅{label}，无法用于中转测速，请改选其他可用订阅的节点",
+                requested_node.name
+            ));
+        }
+        if !requested_node.enabled {
+            return Err(format!(
+                "所选海外参考节点「{}」已停用，请先启用或改选其他节点",
+                requested_node.name
+            ));
+        }
+        if requested_node.is_udp_only_transport() {
+            return Err(
+                "所选海外节点为纯 UDP 协议（Hysteria2/TUIC/WireGuard），暂不支持走国内 TCP 中转测速，请改选 VLESS/Trojan/SS/VMess 节点"
+                    .to_string(),
+            );
+        }
+        if requested_node.has_effective_chain_dialer() {
+            return Err(
+                "所选节点已配置链式前置接力，不能作为国内中转端到端测速的直接参考节点，请改选未绑前置的海外节点"
+                    .to_string(),
+            );
+        }
+        if !relays_support_ipv6 && is_ipv6_only_node(requested_node) {
+            return Err(format!(
+                "所选海外参考节点「{}」为纯 IPv6 节点，当前待测国内中转未全部开启 IPv6 出口，请改选 IPv4/双栈节点或开启中转 IPv6 开关",
+                requested_node.name
+            ));
+        }
+        return Ok(Some(requested_node.clone()));
+    }
+
+    let mut eligible_nodes = raw_nodes.to_vec();
+    crate::pool_maintenance::retain_subscription_eligible_nodes(&mut eligible_nodes, unavailable_subs);
+    // Strict runtime-health selection for automatic batch benchmarks: NEVER fall back to the
+    // health-unaware `select_comparison_overseas_node`, which would re-select runtime `Failed` or
+    // cooling nodes as reference endpoints and poison relay speed conclusions. When no healthy
+    // reference exists, return `Ok(None)` so batch testing cleanly falls back to single-hop direct
+    // relay measurement (`relay_direct`) without fabricating E2E conclusions.
+    let picked = crate::pool_maintenance::select_healthy_relay_reference_node_with_runtime(
+        groups,
+        &eligible_nodes,
+        snaps,
+        health_pool,
+        route_mode,
+        active_single_node_id,
+        active_group_id,
+        relays_support_ipv6,
+        false,
+        Instant::now(),
+        Utc::now(),
+    );
+    Ok(picked)
+}
+
+
 #[tauri::command]
 pub async fn test_preaccel_relay_speeds(
     app: AppHandle,
@@ -1369,6 +1509,7 @@ pub async fn test_preaccel_relay_speeds(
         return Err("未找到 Mihomo 核心文件，无法执行国内中转上下行测速".to_string());
     };
 
+    let health_pool = state.snapshot_node_health_pool();
     let (target_relays, sampled_relay_meta, reference_node) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let all_relays = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
@@ -1379,6 +1520,9 @@ pub async fn test_preaccel_relay_speeds(
 
         let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
+        let unavailable_subs =
+            catcloud_core::models::collect_unavailable_subscription_ids(&subs, chrono::Utc::now());
         let valid_relays_for_v6: Vec<&PreAccelRelay> = target_relays
             .iter()
             .filter(|r| !r.server.trim().is_empty() && r.port > 0)
@@ -1389,74 +1533,25 @@ pub async fn test_preaccel_relay_speeds(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let reference_node = if let Some(req_id) = explicit_node_id {
-            select_comparison_overseas_node(
-                &groups,
-                &nodes,
-                cfg.route_mode,
-                cfg.active_single_node_id.as_deref(),
-                cfg.active_group_id.as_deref(),
-                Some(req_id),
-                relays_support_ipv6,
-            )
-            .ok()
-            .map(|(node, _)| node)
-            .or_else(|| {
-                let all_node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
-                let snaps = db
-                    .get_probe_snapshots_batch(&all_node_ids, None)
-                    .unwrap_or_default();
-                crate::pool_maintenance::select_healthy_relay_reference_node(
-                    &groups,
-                    &nodes,
-                    &snaps,
-                    cfg.route_mode,
-                    cfg.active_single_node_id.as_deref(),
-                    cfg.active_group_id.as_deref(),
-                    relays_support_ipv6,
-                )
-            })
-            .or_else(|| {
-                select_comparison_overseas_node(
-                    &groups,
-                    &nodes,
-                    cfg.route_mode,
-                    cfg.active_single_node_id.as_deref(),
-                    cfg.active_group_id.as_deref(),
-                    None,
-                    relays_support_ipv6,
-                )
-                .ok()
-                .map(|(node, _)| node)
-            })
+        let snaps = if explicit_node_id.is_some() {
+            HashMap::new()
         } else {
             let all_node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
-            let snaps = db
-                .get_probe_snapshots_batch(&all_node_ids, None)
-                .unwrap_or_default();
-            crate::pool_maintenance::select_healthy_relay_reference_node(
-                &groups,
-                &nodes,
-                &snaps,
-                cfg.route_mode,
-                cfg.active_single_node_id.as_deref(),
-                cfg.active_group_id.as_deref(),
-                relays_support_ipv6,
-            )
-            .or_else(|| {
-                select_comparison_overseas_node(
-                    &groups,
-                    &nodes,
-                    cfg.route_mode,
-                    cfg.active_single_node_id.as_deref(),
-                    cfg.active_group_id.as_deref(),
-                    None,
-                    relays_support_ipv6,
-                )
-                .ok()
-                .map(|(node, _)| node)
-            })
+            db.get_probe_snapshots_batch(&all_node_ids, None)
+                .map_err(|e| format!("读取海外节点测速快照失败：{e}"))?
         };
+        let reference_node = resolve_batch_relay_speed_reference_node(
+            &groups,
+            &nodes,
+            &unavailable_subs,
+            &snaps,
+            Some(&health_pool),
+            cfg.route_mode,
+            cfg.active_single_node_id.as_deref(),
+            cfg.active_group_id.as_deref(),
+            explicit_node_id,
+            relays_support_ipv6,
+        )?;
 
         let sampled_relay_meta: HashMap<
             String,
@@ -1522,7 +1617,7 @@ pub async fn test_preaccel_relay_speeds(
 
     let mode_desc = match reference_node_name.as_deref() {
         Some(name) => format!("单跳理论 + 经海外节点「{name}」实际双口径"),
-        None => "单跳直测中转理论上限".to_string(),
+        None => "单跳直测中转理论上限（暂无健康可信海外参考节点，已跳过端到端对照）".to_string(),
     };
     state.log_app_event(
         "info",
@@ -2241,6 +2336,311 @@ mod bench_failure_tests {
                 false,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn issue9_auto_prefers_low_latency_regions_enforces_ipv6_and_batch_explicit_errors_never_swap() {
+        use catcloud_core::models::SubscriptionUnavailableReason;
+
+        let mut bo_1x = ProxyNode {
+            id: "n-bo".into(),
+            sub_id: "sub-ok".into(),
+            name: "BO 玻利维亚 01".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.1".into(),
+            port: 8443,
+            region_code: "BO".into(),
+            multiplier: 1.0,
+            enabled: true,
+            ..Default::default()
+        };
+        bo_1x.is_443_native = false;
+        let tw_1x = ProxyNode {
+            id: "n-tw".into(),
+            sub_id: "sub-ok".into(),
+            name: "TW 台北 01".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.2".into(),
+            port: 8443,
+            region_code: "TW".into(),
+            multiplier: 1.0,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut v6_forced = ProxyNode {
+            id: "n-v6-override".into(),
+            sub_id: "sub-ok".into(),
+            name: "JP 纯IPv6".into(),
+            protocol: "vless".into(),
+            server: "2001:db8::1".into(),
+            port: 8443,
+            region_code: "JP".into(),
+            multiplier: 1.0,
+            enabled: true,
+            preaccel_override: Some(true),
+            ..Default::default()
+        };
+        v6_forced.is_443_native = false;
+        let disabled_node = ProxyNode {
+            id: "n-disabled".into(),
+            sub_id: "sub-ok".into(),
+            name: "已禁用".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.3".into(),
+            port: 8443,
+            region_code: "HK".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        let udp_node = ProxyNode {
+            id: "n-udp".into(),
+            sub_id: "sub-ok".into(),
+            name: "HY2".into(),
+            protocol: "hysteria2".into(),
+            server: "198.51.100.4".into(),
+            port: 8443,
+            region_code: "HK".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let exhausted_node = ProxyNode {
+            id: "n-exhausted".into(),
+            sub_id: "sub-dead".into(),
+            name: "耗尽订阅节点".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.5".into(),
+            port: 8443,
+            region_code: "SG".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut chained_node = ProxyNode {
+            id: "n-chained".into(),
+            sub_id: "sub-ok".into(),
+            name: "链式落地".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.6".into(),
+            port: 8443,
+            region_code: "TW".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        chained_node.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Node {
+            node_id: "n-tw".into(),
+        });
+
+        let nodes = vec![
+            bo_1x.clone(),
+            tw_1x.clone(),
+            v6_forced.clone(),
+            disabled_node,
+            udp_node,
+            exhausted_node,
+            chained_node,
+        ];
+        let mut unavailable = HashMap::new();
+        unavailable.insert(
+            "sub-dead".to_string(),
+            SubscriptionUnavailableReason::Exhausted,
+        );
+
+        // 1. Auto selection prefers low-latency common region (`TW`) over remote `BO` (even at 1.0x)
+        //    and NEVER lets `preaccel_override = Some(true)` sneak a pure-IPv6 node onto IPv4 relay!
+        let (picked_auto, _) = select_comparison_overseas_node(
+            &[],
+            &[v6_forced.clone(), bo_1x, tw_1x.clone()],
+            RouteTargetMode::Single,
+            Some("n-v6-override"),
+            None,
+            None,
+            false,
+        )
+        .expect("auto selection must skip forced pure-IPv6 and pick TW over BO");
+        assert_eq!(picked_auto.id, "n-tw");
+
+        // 2. Batch endpoint explicit `overseas_node_id`: invalid requests MUST return Err (never silent swap!).
+        for (req_id, expected_substr) in [
+            ("n-missing", "未找到"),
+            ("n-disabled", "已停用"),
+            ("n-udp", "纯 UDP"),
+            ("n-chained", "链式前置"),
+            ("n-exhausted", "流量已耗尽"),
+            ("n-v6-override", "纯 IPv6"),
+        ] {
+            let err = resolve_batch_relay_speed_reference_node(
+                &[],
+                &nodes,
+                &unavailable,
+                &HashMap::new(),
+                None,
+                RouteTargetMode::Single,
+                Some("n-tw"),
+                None,
+                Some(req_id),
+                false,
+            )
+            .expect_err(&format!("explicit {req_id} must return explicit Err"));
+            assert!(
+                err.contains(expected_substr),
+                "explicit {req_id} error should contain {expected_substr}, got: {err}"
+            );
+        }
+
+        // 3. Valid explicit node succeeds; pure-IPv6 explicit node succeeds when all relays support IPv6.
+        let ok_tw = resolve_batch_relay_speed_reference_node(
+            &[],
+            &nodes,
+            &unavailable,
+            &HashMap::new(),
+            None,
+            RouteTargetMode::Single,
+            None,
+            None,
+            Some("n-tw"),
+            false,
+        )
+        .expect("valid explicit TW must succeed")
+        .expect("returns node");
+        assert_eq!(ok_tw.id, "n-tw");
+
+        let ok_v6 = resolve_batch_relay_speed_reference_node(
+            &[],
+            &nodes,
+            &unavailable,
+            &HashMap::new(),
+            None,
+            RouteTargetMode::Single,
+            None,
+            None,
+            Some("n-v6-override"),
+            true,
+        )
+        .expect("explicit IPv6 node succeeds when relays support IPv6")
+        .expect("returns v6 node");
+        assert_eq!(ok_v6.id, "n-v6-override");
+    }
+
+    #[test]
+    fn batch_relay_speed_reference_never_reselects_failed_or_cooling_node_when_auto() {
+        use catcloud_core::strategy::health_pool::{NodeHealthPool, RuntimeDualHealth};
+
+        let mk_node = |id: &str, name: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-ok".into(),
+            name: name.into(),
+            protocol: "vless".into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_failed = mk_node("n-tw-failed", "TW-Node");
+        let n_healthy_same_name = mk_node("n-tw-healthy", "TW-Node");
+        let unavailable = HashMap::new();
+        let snaps = HashMap::new();
+
+        // 1. Sole enabled homepage node is runtime `Failed` -> auto mode MUST return Ok(None)
+        //    instead of falling back to health-unaware selector and picking it back!
+        let now = Instant::now();
+        let mut pool_failed = NodeHealthPool::new();
+        pool_failed.record_probe_result(&n_failed.id, RuntimeDualHealth::Failed, None, now);
+        let auto_sole_failed = resolve_batch_relay_speed_reference_node(
+            &[],
+            std::slice::from_ref(&n_failed),
+            &unavailable,
+            &snaps,
+            Some(&pool_failed),
+            RouteTargetMode::Single,
+            Some(&n_failed.id),
+            None,
+            None,
+            false,
+        )
+        .expect("auto selection returns Ok(None) rather than Err");
+        assert!(
+            auto_sole_failed.is_none(),
+            "sole runtime-Failed homepage node MUST NOT be re-selected in automatic batch mode: {auto_sole_failed:?}"
+        );
+
+        // 2. Explicit manual user choice for that same node is STILL preserved as a diagnostic path.
+        let manual_pick = resolve_batch_relay_speed_reference_node(
+            &[],
+            std::slice::from_ref(&n_failed),
+            &unavailable,
+            &snaps,
+            Some(&pool_failed),
+            RouteTargetMode::Single,
+            Some(&n_failed.id),
+            None,
+            Some(&n_failed.id),
+            false,
+        )
+        .expect("manual explicit node must remain allowed");
+        assert_eq!(manual_pick.as_ref().map(|n| n.id.as_str()), Some("n-tw-failed"));
+
+        // 3. Same raw display name, distinct IDs: `n-tw-failed` is Failed, `n-tw-healthy` is clean ->
+        //    auto mode strictly rejects `n-tw-failed` and selects `n-tw-healthy`.
+        let both_nodes = vec![n_failed.clone(), n_healthy_same_name.clone()];
+        let picked_clean = resolve_batch_relay_speed_reference_node(
+            &[],
+            &both_nodes,
+            &unavailable,
+            &snaps,
+            Some(&pool_failed),
+            RouteTargetMode::Single,
+            Some(&n_failed.id),
+            None,
+            None,
+            false,
+        )
+        .expect("auto selection succeeds");
+        assert_eq!(
+            picked_clean.as_ref().map(|n| n.id.as_str()),
+            Some("n-tw-healthy"),
+            "duplicate raw name must still discriminate strictly by node ID"
+        );
+
+        // 4. Last remaining healthy candidate enters cooldown (both standard cooldown and L1 stall
+        //    cooldown) -> auto mode MUST return Ok(None).
+        let mut pool_all_cooldown = pool_failed.clone();
+        pool_all_cooldown.record_session_storm_failure(&n_healthy_same_name.id, now);
+        let auto_all_cooldown = resolve_batch_relay_speed_reference_node(
+            &[],
+            &both_nodes,
+            &unavailable,
+            &snaps,
+            Some(&pool_all_cooldown),
+            RouteTargetMode::Single,
+            Some(&n_failed.id),
+            None,
+            None,
+            false,
+        )
+        .expect("auto returns Ok(None) when last candidate is in cooldown");
+        assert!(
+            auto_all_cooldown.is_none(),
+            "cooling last candidate MUST NOT be selected as trusted auto reference"
+        );
+
+        let mut pool_all_l1 = pool_failed;
+        pool_all_l1.record_l1_stall_cooldown(&n_healthy_same_name.id, now);
+        let auto_all_l1 = resolve_batch_relay_speed_reference_node(
+            &[],
+            &both_nodes,
+            &unavailable,
+            &snaps,
+            Some(&pool_all_l1),
+            RouteTargetMode::Single,
+            Some(&n_failed.id),
+            None,
+            None,
+            false,
+        )
+        .expect("auto returns Ok(None) when last candidate is in L1 stall cooldown");
+        assert!(
+            auto_all_l1.is_none(),
+            "L1-stall-cooling last candidate MUST NOT be selected as trusted auto reference"
         );
     }
 }

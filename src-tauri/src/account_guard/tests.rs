@@ -1674,17 +1674,26 @@ fn partial_single_service_timeout_does_not_accumulate_l1_stall_or_discard_green_
         None,
         "cross-group standby reports that never tested Claude must NOT suppress a Claude-only group"
     );
-    reports.get_mut("tw-06").unwrap().verdict = AccountGuardVerdict::Clean {
-        exit_country: Some("TW".into()),
-        ip_risk_level: Some("clean".into()),
-        checked_services: vec![
-            "google_clean".into(),
-            "gemini".into(),
-            "claude".into(),
-            "chatgpt".into(),
-        ],
-        checked_at: now_rfc,
-    };
+    {
+        let rep = reports.get_mut("tw-06").unwrap();
+        rep.verdict = AccountGuardVerdict::Clean {
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            checked_services: vec![
+                "google_clean".into(),
+                "gemini".into(),
+                "claude".into(),
+                "chatgpt".into(),
+            ],
+            checked_at: now_rfc.clone(),
+        };
+        rep.records = vec![
+            mk_rec("builtin_google_cn", true, Some(true), None),
+            mk_rec("builtin_unlock_gemini", true, None, None),
+            mk_rec("builtin_unlock_claude", true, None, None),
+            mk_rec("builtin_unlock_chatgpt", true, None, None),
+        ];
+    }
     assert_eq!(
         batch_shows_widespread_group_l1_timeout(&group, "tw-07", &nodes, &reports, &services),
         None
@@ -2290,4 +2299,1044 @@ fn v0327_unsettled_risk_log_dedup_and_corroborated_l1_stall_controls() {
     assert!(batch_has_positive_standby_l1_control(
         &grp, "n-active", &nodes, &reports, &req_svcs
     ));
+}
+
+#[test]
+fn l1_verify_only_gate_and_expedited_sub_refresh_collect_cover_positive_and_negative_cases() {
+    use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_ID;
+    use super::cycle::{
+        collect_expedited_sub_ids_from_l1_batch, should_emit_l1_verify_only_alert,
+    };
+    use super::probe_exec::{L0FailureKind, L0ProbeObservation};
+
+    let req_svcs = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+    let mk_node = |id: &str, sub_id: &str| ProxyNode {
+        id: id.to_string(),
+        sub_id: sub_id.to_string(),
+        name: id.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mk_timeout_rec = |nid: &str, pid: &str, detail: &str| ProbeResultRecord {
+        probe_id: pid.to_string(),
+        node_id: nid.to_string(),
+        tested_at: "2026-12-23T08:05:00Z".to_string(),
+        ok: false,
+        detail: Some(detail.to_string()),
+        ..Default::default()
+    };
+    let mk_timeout_rep = |nid: &str| AccountGuardNodeCheckReport {
+        node_id: nid.to_string(),
+        verdict: AccountGuardVerdict::Inconclusive {
+            checked_services: vec!["google_clean".into(), "gemini".into()],
+            reasons: vec!["timeout".into()],
+            exit_country: None,
+            ip_risk_level: None,
+            checked_at: "2026-12-23T08:05:00Z".to_string(),
+        },
+        records: vec![
+            mk_timeout_rec(nid, "builtin_google_cn", "no_google_ground_truth"),
+            mk_timeout_rec(nid, "builtin_unlock_gemini", "request_failed"),
+        ],
+    };
+    let mk_clean_rep = |nid: &str| AccountGuardNodeCheckReport {
+        node_id: nid.to_string(),
+        verdict: AccountGuardVerdict::Clean {
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            checked_services: vec!["google_clean".into(), "gemini".into()],
+            checked_at: "2026-12-23T08:05:00Z".to_string(),
+        },
+        records: Vec::new(),
+    };
+
+    let nodes = vec![
+        mk_node("n-active", "sub-exhausted"),
+        mk_node("n-standby-ok", "sub-healthy"),
+        mk_node("n-sub-b-1", "sub-dead-2"),
+        mk_node("n-sub-b-2", "sub-dead-2"),
+        mk_node("n-clone-1", LOCAL_CHAIN_CLONES_SUB_ID),
+        mk_node("n-clone-2", LOCAL_CHAIN_CLONES_SUB_ID),
+    ];
+    let grp = MultiGroup {
+        id: "grp-tw".into(),
+        name: "台湾多选组".into(),
+        member_node_ids: vec!["n-active".into(), "n-standby-ok".into()],
+        active_node_id: Some("n-active".into()),
+        ..Default::default()
+    };
+
+    let mut reports = HashMap::new();
+    reports.insert("n-active".into(), mk_timeout_rep("n-active"));
+    reports.insert("n-standby-ok".into(), mk_clean_rep("n-standby-ok"));
+
+    // 1. Positive case: L0 attempted channel Timeout + all required L1 timeouts + positive standby -> true.
+    let mut l0_obs = HashMap::new();
+    l0_obs.insert(
+        "n-active".into(),
+        L0ProbeObservation::AttemptedFailed {
+            kind: L0FailureKind::Timeout,
+        },
+    );
+    l0_obs.insert(
+        "n-standby-ok".into(),
+        L0ProbeObservation::Passed {
+            status: 204,
+            latency_ms: 92,
+        },
+    );
+    assert!(should_emit_l1_verify_only_alert(
+        &grp, "n-active", &nodes, &reports, &l0_obs, &req_svcs
+    ));
+
+    // 2. Negative cases for L0 observation: NotMeasuredOrUnknown, HttpError(403), and Passed MUST reject.
+    for bad_l0 in [
+        L0ProbeObservation::NotMeasuredOrUnknown,
+        L0ProbeObservation::AttemptedFailed {
+            kind: L0FailureKind::HttpError(403),
+        },
+        L0ProbeObservation::Passed {
+            status: 204,
+            latency_ms: 88,
+        },
+    ] {
+        let mut neg_l0 = l0_obs.clone();
+        neg_l0.insert("n-active".into(), bad_l0);
+        assert!(
+            !should_emit_l1_verify_only_alert(
+                &grp, "n-active", &nodes, &reports, &neg_l0, &req_svcs
+            ),
+            "L0={bad_l0:?} must NOT emit L1VerifyOnlyAlert"
+        );
+    }
+
+    // 3. Negative case: missing positive standby control MUST reject.
+    let mut no_control_reports = HashMap::new();
+    no_control_reports.insert("n-active".into(), mk_timeout_rep("n-active"));
+    assert!(!should_emit_l1_verify_only_alert(
+        &grp,
+        "n-active",
+        &nodes,
+        &no_control_reports,
+        &l0_obs,
+        &req_svcs
+    ));
+
+    // 4. Negative case: upstream HTTP 503 on L1 MUST reject.
+    let mut http503_reports = reports.clone();
+    let mut rep_503 = mk_timeout_rep("n-active");
+    rep_503.records[1].detail = Some("gemini=server_error(status=503)".into());
+    http503_reports.insert("n-active".into(), rep_503);
+    assert!(!should_emit_l1_verify_only_alert(
+        &grp,
+        "n-active",
+        &nodes,
+        &http503_reports,
+        &l0_obs,
+        &req_svcs
+    ));
+
+    // 5. `collect_expedited_sub_ids_from_l1_batch`:
+    //    - Case 1 (active failed L0+L1) + Case 2 (>=2 distinct nodes failed in same sub) are both collected
+    //      when another sub positively passed;
+    //    - Local chain clone synthetic subscription is NEVER collected.
+    let target = GuardTargetSpec {
+        target_kind: "primary_group",
+        group: Some(grp.clone()),
+        active_node: nodes[0].clone(),
+        active_node_id_in_db: Some("n-active".into()),
+        required_services: req_svcs.clone(),
+        prewarm_candidates: Vec::new(),
+    };
+    let mut batch_reports = reports.clone();
+    batch_reports.insert("n-sub-b-1".into(), mk_timeout_rep("n-sub-b-1"));
+    batch_reports.insert("n-sub-b-2".into(), mk_timeout_rep("n-sub-b-2"));
+    batch_reports.insert("n-clone-1".into(), mk_timeout_rep("n-clone-1"));
+    batch_reports.insert("n-clone-2".into(), mk_timeout_rep("n-clone-2"));
+    let mut batch_l0 = l0_obs.clone();
+    batch_l0.insert(
+        "n-sub-b-1".into(),
+        L0ProbeObservation::AttemptedFailed {
+            kind: L0FailureKind::TransportError,
+        },
+    );
+    batch_l0.insert(
+        "n-sub-b-2".into(),
+        L0ProbeObservation::AttemptedFailed {
+            kind: L0FailureKind::Timeout,
+        },
+    );
+    let collected = collect_expedited_sub_ids_from_l1_batch(
+        std::slice::from_ref(&target),
+        &[0],
+        &nodes,
+        &batch_reports,
+        &batch_l0,
+    );
+    assert_eq!(collected, vec!["sub-exhausted", "sub-dead-2"]);
+
+    // 6. Negative case: when NO subscription passed in the batch (host/ISP/cloud outage), return empty.
+    let mut all_fail_reports = batch_reports.clone();
+    all_fail_reports.remove("n-standby-ok");
+    assert!(
+        collect_expedited_sub_ids_from_l1_batch(
+            std::slice::from_ref(&target),
+            &[0],
+            &nodes,
+            &all_fail_reports,
+            &batch_l0,
+        )
+        .is_empty(),
+        "must not blame subscriptions when zero peer subscriptions succeeded"
+    );
+
+    // 7. Negative case: if another node in `sub-exhausted` passed in the same batch, do NOT expedite it.
+    let mut same_sub_passed_nodes = nodes.clone();
+    same_sub_passed_nodes.push(mk_node("n-same-sub-ok", "sub-exhausted"));
+    let mut same_sub_reports = reports.clone();
+    same_sub_reports.insert("n-same-sub-ok".into(), mk_clean_rep("n-same-sub-ok"));
+    assert!(
+        collect_expedited_sub_ids_from_l1_batch(
+            std::slice::from_ref(&target),
+            &[0],
+            &same_sub_passed_nodes,
+            &same_sub_reports,
+            &l0_obs,
+        )
+        .is_empty(),
+        "a subscription with a passing sibling in the same batch must not be marked suspect"
+    );
+}
+
+#[test]
+fn shared_node_projected_verdict_isolates_a_only_group_in_both_orders_and_preserves_global_risk() {
+    use catcloud_core::models::FallbackPolicy;
+    use super::cycle::{
+        classify_in_round_backup_report_for_services, evaluate_projected_group_consumption,
+    };
+    use super::policy::project_report_verdict_for_services;
+
+    let ts = "2026-12-24T10:00:00Z".to_string();
+    let shared_node = ProxyNode {
+        id: "n-shared".into(),
+        name: "TW-Shared".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mut main_group = MultiGroup {
+        id: "grp-main".into(),
+        name: "主组".into(),
+        member_node_ids: vec!["n-shared".into()],
+        active_node_id: Some("n-shared".into()),
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        ..Default::default()
+    };
+    main_group.independent_routing = false;
+    let a_only_group = MultiGroup {
+        id: "grp-a-only".into(),
+        name: "A独立组".into(),
+        independent_routing: true,
+        member_node_ids: vec!["n-shared".into()],
+        active_node_id: Some("n-shared".into()),
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        ..Default::default()
+    };
+
+    let target_main = GuardTargetSpec {
+        target_kind: "primary_group",
+        group: Some(main_group),
+        active_node: shared_node.clone(),
+        active_node_id_in_db: Some("n-shared".into()),
+        required_services: vec![AccountGuardService::ChatGpt, AccountGuardService::Claude],
+        prewarm_candidates: Vec::new(),
+    };
+    let target_a_only = GuardTargetSpec {
+        target_kind: "independent_group",
+        group: Some(a_only_group),
+        active_node: shared_node,
+        active_node_id_in_db: Some("n-shared".into()),
+        required_services: vec![AccountGuardService::ChatGpt],
+        prewarm_candidates: Vec::new(),
+    };
+
+    // Shared node probed once for union {ChatGpt (A) = GREEN, Claude (B) = RED}.
+    let union_report = AccountGuardNodeCheckReport {
+        node_id: "n-shared".into(),
+        verdict: AccountGuardVerdict::RiskDetected {
+            reasons: vec!["Claude 服务端明确拒绝访问（地区限制/风控拦截）".into()],
+            failed_services: vec!["claude".into()],
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            checked_services: vec!["chatgpt".into(), "claude".into()],
+            checked_at: ts.clone(),
+        },
+        records: vec![
+            ProbeResultRecord {
+                node_id: "n-shared".into(),
+                probe_id: AccountGuardService::ChatGpt.probe_id().into(),
+                tested_at: ts.clone(),
+                ok: true,
+                ip_risk_level: Some("clean".into()),
+                ..Default::default()
+            },
+            ProbeResultRecord {
+                node_id: "n-shared".into(),
+                probe_id: AccountGuardService::Claude.probe_id().into(),
+                tested_at: ts.clone(),
+                ok: false,
+                ip_risk_level: Some("clean".into()),
+                detail: Some("messages=blocked(status=403)".into()),
+                ..Default::default()
+            },
+        ],
+    };
+    let mut reports = HashMap::new();
+    reports.insert("n-shared".to_string(), union_report.clone());
+
+    // Verify BOTH group enumeration orders produce identical isolation: A-only stays Clean and
+    // NEVER enters failover or StrictCircuitBreak -> REJECT; main (A+B) accurately detects B risk.
+    for ordered_targets in [
+        vec![target_main.clone(), target_a_only.clone()],
+        vec![target_a_only.clone(), target_main.clone()],
+    ] {
+        let decisions = evaluate_projected_group_consumption(&ordered_targets, &reports, true);
+        let a_dec = decisions
+            .iter()
+            .find(|d| d.scope_id == "grp-a-only")
+            .expect("A-only decision present");
+        let main_dec = decisions
+            .iter()
+            .find(|d| d.scope_id == "grp-main")
+            .expect("main decision present");
+
+        assert!(
+            a_dec.verdict.is_clean(),
+            "A-only group must project to Clean when only unrelated service B failed"
+        );
+        assert!(
+            !a_dec.enters_risk_failover_or_reject,
+            "A-only group must NOT fail over or STRICT REJECT when only B failed"
+        );
+        match &main_dec.verdict {
+            AccountGuardVerdict::RiskDetected {
+                failed_services, ..
+            } => {
+                assert_eq!(failed_services, &vec!["claude".to_string()]);
+            }
+            other => panic!("main group must remain RiskDetected for Claude, got {other:?}"),
+        }
+        assert!(main_dec.enters_risk_failover_or_reject);
+    }
+
+    // Standby reuse projection: A-only accepts shared A-green/B-red backup; A+B skips it as Risk.
+    let (a_action, a_proj) =
+        classify_in_round_backup_report_for_services(&union_report, &[AccountGuardService::ChatGpt]);
+    assert_eq!(a_action, InRoundBackupReportAction::AcceptClean);
+    assert!(a_proj.is_clean());
+    let (ab_action, _) = classify_in_round_backup_report_for_services(
+        &union_report,
+        &[AccountGuardService::ChatGpt, AccountGuardService::Claude],
+    );
+    assert_eq!(ab_action, InRoundBackupReportAction::SkipRisk);
+
+    // Missing A record must yield Inconclusive (never false Clean) and trigger backup reprobe.
+    let missing_a_report = AccountGuardNodeCheckReport {
+        node_id: "n-shared".into(),
+        verdict: AccountGuardVerdict::Clean {
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            checked_services: vec!["claude".into()],
+            checked_at: ts.clone(),
+        },
+        records: vec![ProbeResultRecord {
+            node_id: "n-shared".into(),
+            probe_id: AccountGuardService::Claude.probe_id().into(),
+            tested_at: ts.clone(),
+            ok: true,
+            ip_risk_level: Some("clean".into()),
+            ..Default::default()
+        }],
+    };
+    let proj_missing_a =
+        project_report_verdict_for_services(&missing_a_report, &[AccountGuardService::ChatGpt]);
+    assert!(
+        proj_missing_a.is_inconclusive(),
+        "missing required service record must stay Inconclusive, never false Clean"
+    );
+    let (missing_action, _) = classify_in_round_backup_report_for_services(
+        &missing_a_report,
+        &[AccountGuardService::ChatGpt],
+    );
+    assert_eq!(
+        missing_action,
+        InRoundBackupReportAction::NeedReprobeForMissingServices
+    );
+
+    // Node-level global IP risk (`proxy_risk`) MUST still propagate across all groups.
+    let global_risk_report = AccountGuardNodeCheckReport {
+        node_id: "n-shared".into(),
+        verdict: AccountGuardVerdict::RiskDetected {
+            reasons: vec!["多源 IP 风险库判定当前出口为高危代理/滥用 IP".into()],
+            failed_services: Vec::new(),
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("proxy_risk".into()),
+            checked_services: vec!["chatgpt".into()],
+            checked_at: ts.clone(),
+        },
+        records: vec![ProbeResultRecord {
+            node_id: "n-shared".into(),
+            probe_id: AccountGuardService::ChatGpt.probe_id().into(),
+            tested_at: ts,
+            ok: true,
+            ip_risk_level: Some("proxy_risk".into()),
+            ..Default::default()
+        }],
+    };
+    let proj_global =
+        project_report_verdict_for_services(&global_risk_report, &[AccountGuardService::ChatGpt]);
+    assert!(
+        proj_global.is_risk(),
+        "node-level proxy_risk must still trigger RiskDetected for A-only group"
+    );
+}
+
+#[test]
+fn mixed_opaque_rules_fail_closed_in_both_orders_and_domain_rules_match_strict_boundaries() {
+    use super::cycle::resolve_group_required_account_guard_services;
+
+    let global_protected = vec![
+        "google_clean".to_string(),
+        "gemini".to_string(),
+        "claude".to_string(),
+        "chatgpt".to_string(),
+        "windsurf".to_string(),
+    ];
+
+    // 1. Mixed recognizable domain + opaque PROCESS-NAME rules MUST fail closed to the conservative
+    //    union regardless of rule order (#11).
+    let mixed_a = MultiGroup {
+        id: "grp-mixed-a".into(),
+        name: "混合组A".into(),
+        independent_routing: true,
+        match_rules: vec![
+            "DOMAIN-SUFFIX,anthropic.com".into(),
+            "PROCESS-NAME,editor.exe".into(),
+        ],
+        ..Default::default()
+    };
+    let mixed_b = MultiGroup {
+        id: "grp-mixed-b".into(),
+        name: "混合组B".into(),
+        independent_routing: true,
+        match_rules: vec![
+            "PROCESS-NAME,editor.exe".into(),
+            "DOMAIN-SUFFIX,anthropic.com".into(),
+        ],
+        ..Default::default()
+    };
+    let svcs_a = resolve_group_required_account_guard_services(false, &mixed_a, &global_protected);
+    let svcs_b = resolve_group_required_account_guard_services(false, &mixed_b, &global_protected);
+    assert_eq!(svcs_a, svcs_b, "mixed rule order must produce identical guard scope");
+    for expected in [
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+        AccountGuardService::Windsurf,
+    ] {
+        assert!(
+            svcs_a.contains(&expected),
+            "mixed opaque rule group must not drop {expected:?}"
+        );
+    }
+
+    // 2. Domain boundary matching rejects lookalike domains (`notopenai.com`, `mygoogle.com`,
+    //    `fakeanthropic.com`) and non-matching keyword substrings (`notopenai`), while accepting
+    //    real subdomains and exact domains.
+    let lookalike = MultiGroup {
+        id: "grp-lookalike".into(),
+        name: "相似域组".into(),
+        independent_routing: true,
+        hard_gates: vec!["streaming_netflix".into()],
+        match_rules: vec![
+            "DOMAIN,notopenai.com".into(),
+            "DOMAIN-SUFFIX,notopenai.com".into(),
+            "DOMAIN,mygoogle.com".into(),
+            "DOMAIN-SUFFIX,fakeanthropic.com".into(),
+            "DOMAIN-KEYWORD,notopenai".into(),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        resolve_group_required_account_guard_services(false, &lookalike, &global_protected)
+            .is_empty(),
+        "DOMAIN,notopenai.com and similar lookalikes must NEVER false-match openai.com / AI services"
+    );
+
+    let real_subdomain = MultiGroup {
+        id: "grp-sub".into(),
+        name: "真实子域组".into(),
+        independent_routing: true,
+        match_rules: vec![
+            "DOMAIN,api.openai.com".into(),
+            "DOMAIN-WILDCARD,*.claude.ai".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_group_required_account_guard_services(false, &real_subdomain, &global_protected),
+        vec![AccountGuardService::Claude, AccountGuardService::ChatGpt]
+    );
+}
+
+#[test]
+fn single_effective_member_group_suppresses_failover_alert_and_keeps_throttled_hint() {
+    use catcloud_core::models::{MultiGroupMode, MultiGroupState, SubscriptionRecord};
+    use super::cycle::{
+        L1StallAlertEligibility, evaluate_l1_stall_group_alert_eligibility,
+        format_single_member_l1_stall_hint,
+    };
+
+    let now_utc = DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mk_node = |id: &str, sub_id: &str, enabled: bool| ProxyNode {
+        id: id.into(),
+        sub_id: sub_id.into(),
+        name: id.into(),
+        enabled,
+        ..Default::default()
+    };
+
+    // 1. Configured single-member group -> must NEVER emit "已通知安全切离".
+    let single_grp = MultiGroup {
+        id: "grp-single".into(),
+        name: "单成员组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n1".into()],
+        active_node_id: Some("n1".into()),
+        ..Default::default()
+    };
+    let single_nodes = vec![mk_node("n1", "sub-ok", true)];
+    assert_eq!(
+        evaluate_l1_stall_group_alert_eligibility(
+            &single_grp,
+            "n1",
+            &single_nodes,
+            &single_nodes,
+            false,
+            true,
+        ),
+        L1StallAlertEligibility::SingleEffectiveMemberOnly
+    );
+    let hint = format_single_member_l1_stall_hint("分组「单成员组」", "n1", 3);
+    assert!(hint.contains("单成员不可自动切离，保留现状"));
+    assert!(!hint.contains("已通知"));
+
+    // 2. Multi-member group where every peer is disabled or belongs to an exhausted subscription
+    //    -> effective members count is 1, so still suppressed as SingleEffectiveMemberOnly.
+    let multi_only_one_effective = MultiGroup {
+        id: "grp-multi-one".into(),
+        name: "仅一有效组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n1".into(), "n2-disabled".into(), "n3-exhausted".into()],
+        active_node_id: Some("n1".into()),
+        ..Default::default()
+    };
+    let all_nodes = vec![
+        mk_node("n1", "sub-ok", true),
+        mk_node("n2-disabled", "sub-ok", false),
+        mk_node("n3-exhausted", "sub-empty", true),
+    ];
+    let subs = vec![
+        SubscriptionRecord {
+            id: "sub-ok".into(),
+            name: "正常订阅".into(),
+            traffic_used_bytes: 100,
+            traffic_total_bytes: 10_000,
+            enabled: true,
+            ..Default::default()
+        },
+        SubscriptionRecord {
+            id: "sub-empty".into(),
+            name: "耗尽订阅".into(),
+            traffic_used_bytes: 10_000,
+            traffic_total_bytes: 10_000,
+            enabled: true,
+            ..Default::default()
+        },
+    ];
+    let (eff_nodes, excl) = crate::commands::effective_nodes_for_group_selection(
+        &multi_only_one_effective,
+        &all_nodes,
+        &subs,
+        std::slice::from_ref(&multi_only_one_effective),
+        now_utc,
+    );
+    assert_eq!(
+        evaluate_l1_stall_group_alert_eligibility(
+            &multi_only_one_effective,
+            "n1",
+            &eff_nodes,
+            &all_nodes,
+            excl.all_excluded_fallback,
+            true,
+        ),
+        L1StallAlertEligibility::SingleEffectiveMemberOnly
+    );
+
+    // 3. Multi-member group with a distinct healthy effective backup -> eligible when generation matches,
+    //    rejected when routing/network generation drifted.
+    let with_backup_nodes = vec![mk_node("n1", "sub-ok", true), mk_node("n2-ok", "sub-ok", true)];
+    let multi_ok = MultiGroup {
+        id: "grp-two".into(),
+        name: "双成员组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n1".into(), "n2-ok".into()],
+        active_node_id: Some("n1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_l1_stall_group_alert_eligibility(
+            &multi_ok,
+            "n1",
+            &with_backup_nodes,
+            &with_backup_nodes,
+            false,
+            true,
+        ),
+        L1StallAlertEligibility::EligibleFailoverAlert
+    );
+    assert_eq!(
+        evaluate_l1_stall_group_alert_eligibility(
+            &multi_ok,
+            "n1",
+            &with_backup_nodes,
+            &with_backup_nodes,
+            false,
+            false,
+        ),
+        L1StallAlertEligibility::StaleGenerationOrSuppressed
+    );
+}
+
+#[test]
+fn empty_applicable_targets_publish_idle_clearing_stale_state_while_db_error_preserves_history() {
+    use catcloud_core::models::AccountGuardConfig;
+    use crate::commands::{AccountGuardEventDto, AccountGuardStatusDto};
+
+    let guard_cfg = AccountGuardConfig::default();
+    let hist_event = AccountGuardEventDto {
+        timestamp: "2026-12-24T10:00:00Z".into(),
+        kind: "protected".into(),
+        target_label: "分组「主组」".into(),
+        from_node_name: Some("TW-01".into()),
+        to_node_name: None,
+        reasons: Vec::new(),
+        closed_connections: 0,
+        summary: "验净通过".into(),
+    };
+    let stale_protected = AccountGuardStatusDto {
+        enabled: true,
+        running: false,
+        state: "protected".into(),
+        active_node_id: Some("n-old".into()),
+        active_node_name: Some("TW-01".into()),
+        exit_country: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        checked_services: vec!["google_clean".into(), "gemini".into()],
+        failed_services: Vec::new(),
+        reasons: Vec::new(),
+        last_checked_at: Some("2026-12-24T10:00:00Z".into()),
+        next_check_at: Some("2026-12-24T10:10:00Z".into()),
+        last_action_summary: Some("验净通过".into()),
+        last_switched_from: None,
+        last_switched_to: None,
+        closed_connections: 0,
+        l1_stale_hours: crate::commands::ACCOUNT_GUARD_L1_STALE_HOURS,
+        targets: vec![AccountGuardTargetStatusDto {
+            target_kind: "primary_group".into(),
+            group_id: Some("grp-old".into()),
+            group_name: Some("旧主组".into()),
+            node_id: Some("n-old".into()),
+            node_name: Some("TW-01".into()),
+            state: "protected".into(),
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            checked_services: vec!["google_clean".into()],
+            failed_services: Vec::new(),
+            reasons: Vec::new(),
+            checked_at: Some("2026-12-24T10:00:00Z".into()),
+            last_switched_from: None,
+            last_switched_to: None,
+            closed_connections: 0,
+        }],
+        recent_events: vec![hist_event],
+    };
+
+    // 1. Confirmed empty target set -> publishes `idle`, clears stale `active_node` and `targets`,
+    //    and preserves historical `recent_events`.
+    assert!(super::should_publish_empty_target_idle(&stale_protected));
+    let idle = super::build_idle_no_target_status(&stale_protected, &guard_cfg);
+    assert_eq!(idle.state, "idle");
+    assert!(!idle.running);
+    assert!(idle.active_node_id.is_none());
+    assert!(idle.active_node_name.is_none());
+    assert!(idle.targets.is_empty());
+    assert!(idle.next_check_at.is_none());
+    assert_eq!(idle.recent_events.len(), 1);
+    assert_eq!(idle.recent_events[0].summary, "验净通过");
+    assert!(!super::should_publish_empty_target_idle(&idle));
+
+    // 2. Transient DB read error -> must NOT wipe valid active_node/targets, and must NOT keep
+    //    pretending the current state is green (`protected` downgrades to `inconclusive`).
+    let db_err_from_green = super::build_storage_error_status(&stale_protected, "database is locked");
+    assert_eq!(db_err_from_green.state, "inconclusive");
+    assert_eq!(db_err_from_green.active_node_id.as_deref(), Some("n-old"));
+    assert_eq!(db_err_from_green.targets.len(), 1);
+    assert_eq!(db_err_from_green.recent_events.len(), 1);
+
+    // 3. Transient DB read error while already in `risk_alert` retains `risk_alert` (never masks risk).
+    let mut stale_risk = stale_protected;
+    stale_risk.state = "risk_alert".into();
+    let db_err_from_risk = super::build_storage_error_status(&stale_risk, "database is locked");
+    assert_eq!(db_err_from_risk.state, "risk_alert");
+    assert_eq!(db_err_from_risk.targets.len(), 1);
+}
+
+#[test]
+fn focus_target_prefers_primary_on_tie_and_switch_wording_matches_real_closed_connections() {
+    use super::cycle::{
+        format_auto_switch_close_wording, format_circuit_break_close_suffix,
+        select_focus_target_status,
+    };
+
+    let mk_target = |kind: &str, gid: &str, state: &str| AccountGuardTargetStatusDto {
+        target_kind: kind.into(),
+        group_id: Some(gid.into()),
+        group_name: Some(gid.into()),
+        node_id: Some(format!("node-{gid}")),
+        node_name: Some(format!("Node-{gid}")),
+        state: state.into(),
+        exit_country: None,
+        ip_risk_level: None,
+        checked_services: Vec::new(),
+        failed_services: Vec::new(),
+        reasons: Vec::new(),
+        checked_at: None,
+        last_switched_from: None,
+        last_switched_to: None,
+        closed_connections: 0,
+    };
+
+    let primary_ok = mk_target("primary_group", "grp-main", "protected");
+    let indep_ok = mk_target("independent_group", "grp-aux", "protected");
+    // Equal severity in BOTH orderings must always select the actual primary group (#17).
+    assert_eq!(
+        select_focus_target_status(&[primary_ok.clone(), indep_ok.clone()])
+            .and_then(|t| t.group_id.as_deref()),
+        Some("grp-main")
+    );
+    assert_eq!(
+        select_focus_target_status(&[indep_ok.clone(), primary_ok.clone()])
+            .and_then(|t| t.group_id.as_deref()),
+        Some("grp-main")
+    );
+
+    // Equal `risk_alert` severity also prefers primary group.
+    let primary_risk = mk_target("primary_group", "grp-main", "risk_alert");
+    let indep_risk = mk_target("independent_group", "grp-aux", "risk_alert");
+    assert_eq!(
+        select_focus_target_status(&[primary_risk, indep_risk.clone()])
+            .and_then(|t| t.group_id.as_deref()),
+        Some("grp-main")
+    );
+
+    // Higher severity on auxiliary group still surfaces the auxiliary risk target.
+    assert_eq!(
+        select_focus_target_status(&[primary_ok, indep_risk]).and_then(|t| t.group_id.as_deref()),
+        Some("grp-aux")
+    );
+
+    // Accurate connection teardown wording when `force_close_old_on_risk == false` or `closed == 0`.
+    let (sum_keep, ev_keep) = format_auto_switch_close_wording(false, 0);
+    assert!(sum_keep.contains("保留既有连接"));
+    assert!(!sum_keep.contains("强制断开"));
+    assert!(ev_keep.contains("保留既有连接"));
+    assert!(!ev_keep.contains("并断开"));
+
+    let (sum_zero, ev_zero) = format_auto_switch_close_wording(true, 0);
+    assert!(sum_zero.contains("无活跃旧连接需断开"));
+    assert!(!sum_zero.contains("强制断开旧连接 0 条"));
+    assert!(ev_zero.contains("无活跃旧连接需断开"));
+
+    let (sum_closed, ev_closed) = format_auto_switch_close_wording(true, 4);
+    assert!(sum_closed.contains("4 条"));
+    assert!(ev_closed.contains("4 条"));
+
+    assert!(format_circuit_break_close_suffix(0).contains("无活跃旧连接需断开"));
+    assert!(format_circuit_break_close_suffix(3).contains("3 条旧连"));
+}
+
+#[test]
+fn reconcile_compiled_group_reject_guard_and_verified_primary_preaccel_gate() {
+    use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
+    use catcloud_core::models::{AppConfig, MultiGroupMode, MultiGroupState, ProxyMode};
+    use super::cycle::{
+        ReconcileLiveGroupResolution, resolve_compiled_select_group_name_for_reconcile,
+        resolve_reconcile_live_group_member,
+        should_escalate_verified_primary_global_preaccel_timeout,
+    };
+
+    // #13: compiled group name precedence, LB/CircuitOpen skip, REJECT detection, ambiguous raw-name block.
+    let mut topo = CompiledRoutingTopology::default();
+    topo.group_names
+        .insert("grp-1".into(), "台湾组 (2)".into());
+    topo.select_group_ids.insert("grp-1".into());
+    topo.group_members
+        .insert("grp-1".into(), vec!["n1".into(), "n2".into()]);
+    topo.node_names.insert("n1".into(), "TW-Node (1)".into());
+    topo.node_names.insert("n2".into(), "TW-Node (2)".into());
+
+    let grp = MultiGroup {
+        id: "grp-1".into(),
+        name: "台湾组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n1".into(), "n2".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_compiled_select_group_name_for_reconcile(&grp, &topo).as_deref(),
+        Some("台湾组 (2)")
+    );
+    let mut lb_grp = grp.clone();
+    lb_grp.mode = MultiGroupMode::LoadBalanceRoundRobin;
+    assert!(resolve_compiled_select_group_name_for_reconcile(&lb_grp, &topo).is_none());
+    let mut circuit_grp = grp.clone();
+    circuit_grp.state = MultiGroupState::CircuitOpen;
+    assert!(resolve_compiled_select_group_name_for_reconcile(&circuit_grp, &topo).is_none());
+
+    let n1 = ProxyNode {
+        id: "n1".into(),
+        name: "TW-Node".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let n2 = ProxyNode {
+        id: "n2".into(),
+        name: "TW-Node".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let nodes = vec![n1, n2];
+    let empty_map = HashMap::new();
+    assert_eq!(
+        resolve_reconcile_live_group_member(&grp, "REJECT", &nodes, &topo, &empty_map),
+        ReconcileLiveGroupResolution::CircuitReject
+    );
+    assert_eq!(
+        resolve_reconcile_live_group_member(&grp, "TW-Node (2)", &nodes, &topo, &empty_map)
+            .map_or_node_id(),
+        Some("n2")
+    );
+    // Ambiguous raw duplicate display name without compiled map MUST NOT arbitrarily match first node.
+    let empty_topo = CompiledRoutingTopology::default();
+    assert_eq!(
+        resolve_reconcile_live_group_member(&grp, "TW-Node", &nodes, &empty_topo, &empty_map),
+        ReconcileLiveGroupResolution::UnresolvedOrAmbiguous
+    );
+
+    // #4: global preaccel escalation requires verified primary + measured active report +
+    //     same generation + same-domain deduped suspect evidence.
+    let mut cfg = AppConfig::default();
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.auto_failover = true;
+    assert!(should_escalate_verified_primary_global_preaccel_timeout(
+        &cfg, false, 2, true, false, true, true, true, true
+    ));
+    // Independent group (not verified primary) -> blocked.
+    assert!(!should_escalate_verified_primary_global_preaccel_timeout(
+        &cfg, false, 2, true, false, false, true, true, true
+    ));
+    // Missing active report -> blocked (re-probe only, never blindly wake global relays).
+    assert!(!should_escalate_verified_primary_global_preaccel_timeout(
+        &cfg, false, 2, true, false, true, false, true, true
+    ));
+    // Stale generation or local network suppression -> blocked.
+    assert!(!should_escalate_verified_primary_global_preaccel_timeout(
+        &cfg, false, 2, true, false, true, true, false, true
+    ));
+    // Missing same-domain deduped suspect (e.g. Direct/Affinity standbys or duplicate aliases) -> blocked.
+    assert!(!should_escalate_verified_primary_global_preaccel_timeout(
+        &cfg, false, 2, true, false, true, true, true, false
+    ));
+}
+
+trait ReconcileResolutionTestExt {
+    fn map_or_node_id(&self) -> Option<&str>;
+}
+
+impl ReconcileResolutionTestExt for super::cycle::ReconcileLiveGroupResolution<'_> {
+    fn map_or_node_id(&self) -> Option<&str> {
+        match self {
+            super::cycle::ReconcileLiveGroupResolution::Matched(n) => Some(n.id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn manual_mode_forbids_account_guard_auto_failover_and_single_mode_guards_independent_groups() {
+    use super::cycle::{
+        collect_active_guard_targets, group_allows_account_guard_auto_failover,
+        resolve_compiled_select_group_name_for_reconcile,
+    };
+    use catcloud_core::AppPaths;
+    use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
+    use catcloud_core::models::{
+        AppConfig, MultiGroupMode, MultiGroupState, ProxyMode, RouteTargetMode, SubscriptionKind,
+        SubscriptionRecord,
+    };
+    use catcloud_core::process_guard::JobGuard;
+    use catcloud_core::storage::Storage;
+    use std::sync::Arc;
+
+    // 1. Manual group allows select-group read-only reconcile, forbids auto-failover & L1 stall alert switch.
+    let mut topo = CompiledRoutingTopology::default();
+    topo.group_names.insert("grp-manual".into(), "手动固定组".into());
+    topo.select_group_ids.insert("grp-manual".into());
+    let manual_group = MultiGroup {
+        id: "grp-manual".into(),
+        name: "手动固定组".into(),
+        mode: MultiGroupMode::Manual,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n-single".into(), "n-b".into()],
+        active_node_id: Some("n-single".into()),
+        independent_routing: true,
+        hard_gates: vec!["google_clean == 1".into()],
+        ..Default::default()
+    };
+    assert!(!group_allows_account_guard_auto_failover(&manual_group));
+    assert_eq!(
+        resolve_compiled_select_group_name_for_reconcile(&manual_group, &topo).as_deref(),
+        Some("手动固定组")
+    );
+    let sticky_group = MultiGroup {
+        id: "grp-indep-sticky".into(),
+        name: "独立自动分流组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n-indep".into(), "n-b".into()],
+        active_node_id: Some("n-indep".into()),
+        independent_routing: true,
+        hard_gates: vec!["google_clean == 1".into()],
+        ..Default::default()
+    };
+    assert!(group_allows_account_guard_auto_failover(&sticky_group));
+
+    let non_indep_group = MultiGroup {
+        id: "grp-non-indep".into(),
+        name: "非独立普通组".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::Healthy,
+        member_node_ids: vec!["n-b".into()],
+        active_node_id: Some("n-b".into()),
+        independent_routing: false,
+        hard_gates: vec!["google_clean == 1".into()],
+        ..Default::default()
+    };
+
+    // 2. Under `RouteTargetMode::Single`, `collect_active_guard_targets` guards BOTH the active
+    //    single node AND `independent_routing == true` groups (never promoting any group to
+    //    `primary_group`, skipping non-independent groups, and skipping prewarm on `Manual` groups).
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_ag_single_indep_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("create temp AppPaths");
+    let mut db = Storage::open(&paths.db_path).expect("open temp sqlite storage");
+    let job_guard = Arc::new(JobGuard::new().expect("create JobGuard"));
+    let sub = SubscriptionRecord {
+        id: "sub-1".into(),
+        name: "Test Sub".into(),
+        kind: SubscriptionKind::Url,
+        url_or_cmd: "https://example.invalid/sub.yaml".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let mk_node = |id: &str| ProxyNode {
+        id: id.into(),
+        sub_id: "sub-1".into(),
+        name: id.into(),
+        protocol: "vless".into(),
+        server: format!("{id}.example.invalid"),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+    db.seed_builtin_probes().unwrap();
+    db.upsert_subscription(&sub).unwrap();
+    db.upsert_node(&mk_node("n-single")).unwrap();
+    db.upsert_node(&mk_node("n-indep")).unwrap();
+    db.upsert_node(&mk_node("n-b")).unwrap();
+    db.upsert_multi_group(&manual_group).unwrap();
+    db.upsert_multi_group(&sticky_group).unwrap();
+    db.upsert_multi_group(&non_indep_group).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.route_mode = RouteTargetMode::Single;
+    cfg.active_single_node_id = Some("n-single".into());
+    cfg.active_group_id = Some("grp-non-indep".into());
+    cfg.account_guard.enabled = true;
+    cfg.account_guard.protected_services = vec!["google_clean".into()];
+
+    let state = crate::commands::AppState::new(paths, cfg.clone(), db, job_guard);
+    let collected = collect_active_guard_targets(
+        &state,
+        &cfg,
+        Utc::now(),
+        GuardCycleMode::FullPeriodic,
+    )
+    .expect("collect targets in Single mode");
+
+    assert!(
+        collected.targets.iter().any(|t| t.target_kind == "single" && t.active_node.id == "n-single"),
+        "Single mode must keep guarding the single node"
+    );
+    assert!(
+        !collected.targets.iter().any(|t| t.target_kind == "primary_group"),
+        "Single mode must NEVER promote any group to primary_group"
+    );
+    assert!(
+        collected.targets.iter().any(|t| {
+            t.target_kind == "independent_group"
+                && t.group.as_ref().map(|g| g.id.as_str()) == Some("grp-indep-sticky")
+        }),
+        "Single mode must keep guarding independent_routing StickyBest group"
+    );
+    let manual_target = collected
+        .targets
+        .iter()
+        .find(|t| t.group.as_ref().map(|g| g.id.as_str()) == Some("grp-manual"))
+        .expect("Manual independent group remains read-only monitored");
+    assert_eq!(manual_target.target_kind, "independent_group");
+    assert!(
+        manual_target.prewarm_candidates.is_empty(),
+        "Manual group must skip standby prewarm candidates"
+    );
+    assert!(
+        !collected
+            .targets
+            .iter()
+            .any(|t| t.group.as_ref().map(|g| g.id.as_str()) == Some("grp-non-indep")),
+        "Non-independent group must stay excluded under Single mode"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

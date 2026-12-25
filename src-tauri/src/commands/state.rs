@@ -156,15 +156,34 @@ pub struct RelayBatchSoftHoldSlot {
     pub state: Option<RelayBatchSoftHoldState>,
 }
 
+/// Maximum TTL (20 minutes) for a first-round moderate one-way relay dip debounce entry.
+/// Older observations expire back to 0 so an isolated dip 30+ minutes ago never merges with a
+/// subsequent dip into a false "consecutive 2 rounds confirmed" demotion.
+pub const RELAY_MODERATE_DIP_STREAK_TTL: Duration = Duration::from_secs(20 * 60);
+
+/// Direction of a first-round moderate one-way relay throughput dip so opposite-direction
+/// glitches (`upload` vs `download`) are tracked independently instead of merging into a false
+/// consecutive 2-round confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RelayModerateDipStreakDirection {
+    #[default]
+    Any,
+    UpOnly,
+    DownOnly,
+}
+
 /// Per-relay consecutive moderate one-way low-speed debounce streak bound to endpoint fingerprint,
-/// monotonic maintenance batch sequence, and monotonic tombstone generation (eliminating
-/// `0 -> 1 -> 0` ABA even across lightweight same-endpoint saves).
+/// monotonic maintenance batch sequence, monotonic tombstone generation (eliminating
+/// `0 -> 1 -> 0` ABA even across lightweight same-endpoint saves), last-update timestamp (20-min
+/// TTL expiry), and dip direction (`UpOnly` / `DownOnly`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayModerateDipStreakEntry {
     pub streak: u32,
     pub endpoint_fp: String,
     pub batch_seq: u64,
     pub generation: u64,
+    pub updated_at: Instant,
+    pub direction: RelayModerateDipStreakDirection,
 }
 
 /// Outcome of an atomic `(streak-CAS + SQLite write + health-epoch bump)` transaction executed
@@ -236,6 +255,10 @@ pub struct AppState {
     pub probe_cancel_tx: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     pub switching_active: Arc<AtomicBool>,
     pub switching_depth: Arc<AtomicUsize>,
+    /// Short lock serializing `(switching_depth, switching_active)` transitions inside
+    /// `SwitchingActiveGuard` so the last drop and next enter can never interleave and clobber
+    /// `switching_active` to `false` while `switching_depth > 0`.
+    pub switching_state_lock: Arc<Mutex<()>>,
     pub core_session_gen: Arc<AtomicU64>,
     routing: RwLock<RoutingPublication>,
     pub config_generation: Arc<AtomicU64>,
@@ -399,6 +422,14 @@ pub struct AppState {
     /// Pending active-node L1 TLS-stall blackhole alerts (`group_id -> active_node_id`) raised by
     /// `account_guard` for consumption by the multi-group `watchdog`.
     pub l1_stall_alerts: Mutex<HashMap<String, String>>,
+    /// Separate bounded fast-verify queue raised on strict round-1 L0+L1+standby corroboration:
+    /// wakes `watchdog` to run a live dual-204 check on the active node WITHOUT inheriting the
+    /// legacy `l1_stall_alerts` override that can switch even when dual-204 is `FullHealthy`.
+    pub l1_verify_only_alerts: Mutex<HashMap<String, L1VerifyOnlyAlert>>,
+    /// Bounded non-blocking channel (capacity 32) for hot-path expedited single-subscription
+    /// traffic metadata checks (never blocks watchdog/account-guard paths).
+    pub expedited_sub_traffic_tx: tokio::sync::mpsc::Sender<ExpeditedSubTrafficHint>,
+    pub expedited_sub_traffic_rx: Mutex<Option<tokio::sync::mpsc::Receiver<ExpeditedSubTrafficHint>>>,
     /// Event-driven wakeup signal allowing `telemetry_loop` and `account_guard` to alert `watchdog` immediately.
     pub watchdog_wake_notify: Arc<tokio::sync::Notify>,
     /// Coalesced flag signaling `watchdog` that subscription availability or chain-ref state changed
@@ -442,6 +473,29 @@ pub struct AppState {
     /// Updated on core start/restart, explicit user refresh, or L3-permitted config reload so
     /// background cache updates never accidentally escalate routine L2 hot reloads to L3.
     pub active_im_bypass_cidrs: RwLock<Vec<String>>,
+    /// In-memory L2 throughput degradation hints published by background pool maintenance for
+    /// primary active nodes whose upload degraded below healthy comfort levels yet stayed above
+    /// the severe `< 2.5 Mbps` hard threshold. Used strictly as read-only corroboration for
+    /// chronic-degradation watchdog evaluation (zero direct switch authority).
+    pub active_l2_degradation_hints: RwLock<HashMap<String, ActiveL2DegradationHint>>,
+    /// Per-group monotonic fence bumped ONLY when `account_guard` externally reconciles a live
+    /// kernel selector change into SQLite. Consumed by `watchdog`'s silent-drop sampler to drop
+    /// stale pre-reconciliation baselines/tickets strictly for THAT group without suppressing
+    /// unrelated groups globally.
+    pub group_external_reconcile_generations: RwLock<HashMap<String, u64>>,
+    /// Scoped manual close tickets (`close_connection` / `close_group_connections`) used by
+    /// `SilentDropDetector` to discount ONLY explicitly targeted connections or groups without
+    /// triggering a 30-second global grace window that would blind primary-group silent drops.
+    pub targeted_manual_close_tickets: Mutex<Vec<TargetedManualCloseTicket>>,
+    pub targeted_manual_close_next_id: AtomicU64,
+}
+
+/// Read-only in-memory L2 throughput degradation hint for an active exit node.
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveL2DegradationHint {
+    pub up_mbps: Option<f64>,
+    pub down_mbps: Option<f64>,
+    pub measured_at: Instant,
 }
 
 
@@ -503,6 +557,28 @@ pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP3: Duration = Duration::from_secs(180 
 /// Maximum number of `(entry_key, relay_dial_key)` entries retained in memory.
 pub const PREACCEL_EXIT_RELAY_INHIBIT_MAX_ENTRIES: usize = 256;
 
+/// Bounded round-1 fast-verify hint raised by `account_guard` when L0 explicitly failed on the
+/// channel, all required L1 services hit strict channel timeouts, and an independent same-batch
+/// standby passed clean. Unlike legacy `l1_stall_alerts`, this ONLY wakes watchdog to dual-probe
+/// the active node and recovers strictly if live dual-204 is still `TotalFailure`.
+#[derive(Debug, Clone)]
+pub struct L1VerifyOnlyAlert {
+    pub group_id: String,
+    pub active_node_id: String,
+    pub routing_version: TopologyVersion,
+    pub local_network_epoch: u64,
+    pub observed_at: Instant,
+    pub expires_at: Instant,
+}
+
+/// Non-blocking hint telling the dedicated concurrency-1 background worker to check a single
+/// subscription's official traffic metadata via conservative `HEAD`.
+#[derive(Debug, Clone)]
+pub struct ExpeditedSubTrafficHint {
+    pub sub_id: String,
+    pub observed_at: Instant,
+}
+
 /// Canonicalize a physical upstream proxy node's dial target (`host:port`, with IPv6 bracketed
 /// and trailing FQDN dots stripped) used as the exit-side key for per-exit cross-cloud relay return
 /// inhibition.
@@ -518,28 +594,232 @@ pub fn preaccel_exit_entry_host_key(node: &catcloud_core::models::ProxyNode) -> 
     }
 }
 
-/// Resolve the set of currently active physical `GlobalPreAccel` entry `host:port` keys across the
-/// primary active route and all active `independent_routing` multi-groups (following explicit
-/// `ChainNode` and `ChainGroup` bindings down to the bottom physical entry node).
-pub fn resolve_active_preaccel_entry_host_keys(
+/// Resolve the verified primary multi-group ID from explicit `cfg.active_group_id` ONLY:
+/// - Returns `None` when `cfg.route_mode != RouteTargetMode::Group`, or when `cfg.active_group_id`
+///   is absent, deleted, belongs to a `chain_only` group, or is missing from a populated live
+///   `topology.group_names`.
+/// - Explicitly preserves an `independent_routing == true` group when the user intentionally
+///   pinned it as `cfg.active_group_id`.
+/// - NEVER fabricates a primary group from arbitrary DB enumeration order (`groups.first()`),
+///   preventing chain-only pools or auxiliary independent listener groups from hijacking primary
+///   route authority when `active_group_id` is stale or unset.
+pub fn resolve_verified_primary_group_id(
     cfg: &AppConfig,
+    groups: &[MultiGroup],
     nodes: &[catcloud_core::models::ProxyNode],
-    groups: &[catcloud_core::models::MultiGroup],
+    topology: Option<&catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology>,
+) -> Option<String> {
+    if cfg.route_mode != catcloud_core::models::RouteTargetMode::Group {
+        return None;
+    }
+    let active_gid = cfg
+        .active_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let group = groups.iter().find(|g| g.id.trim() == active_gid)?;
+    let stored_chain_only =
+        catcloud_core::storage::Storage::chain_only_group_ids(groups, nodes, Some(cfg));
+    let is_chain_only = !group.independent_routing
+        && (topology.is_some_and(|t| t.chain_only_group_ids.contains(group.id.trim()))
+            || stored_chain_only.contains(group.id.trim()));
+    if is_chain_only {
+        return None;
+    }
+    if let Some(topo) = topology
+        && !topo.group_names.is_empty()
+        && !topo.group_names.contains_key(group.id.trim())
+    {
+        return None;
+    }
+    Some(group.id.clone())
+}
+
+/// Short in-flight TTL for a pre-reserved targeted manual close ticket covering the controller
+/// `.await` race window; automatically revoked if the close fails or closes zero connections.
+pub const TARGETED_MANUAL_CLOSE_INFLIGHT_TTL: Duration = Duration::from_secs(10);
+/// Post-confirmation TTL for a targeted manual close ticket so `SilentDropDetector` discounts
+/// only the explicitly closed connection ID or group proxy name across the next sampling cycle.
+pub const TARGETED_MANUAL_CLOSE_CONFIRMED_TTL: Duration = Duration::from_secs(30);
+/// Hard cap on retained targeted manual close tickets to bound memory under bursts.
+pub const TARGETED_MANUAL_CLOSE_MAX_TICKETS: usize = 256;
+
+/// Target scope of a single manual connection or per-group connection close request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetedManualCloseScope {
+    ConnectionId(String),
+    Group {
+        group_id: Option<String>,
+        proxy_names: Vec<String>,
+    },
+}
+
+/// Time-bounded ticket tracking an in-flight or confirmed targeted manual connection close.
+#[derive(Debug, Clone)]
+pub struct TargetedManualCloseTicket {
+    pub id: u64,
+    pub scope: TargetedManualCloseScope,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+    pub confirmed: bool,
+}
+
+/// Active snapshot of targeted manual close scopes consumed by `SilentDropDetector`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveTargetedManualCloses {
+    pub connection_ids: HashSet<String>,
+    pub group_ids: HashSet<String>,
+    pub group_proxy_names: HashSet<String>,
+}
+
+impl ActiveTargetedManualCloses {
+    pub fn is_empty(&self) -> bool {
+        self.connection_ids.is_empty()
+            && self.group_ids.is_empty()
+            && self.group_proxy_names.is_empty()
+    }
+
+    pub fn matches_group(&self, group_id: &str, group_proxy_name: &str) -> bool {
+        self.group_ids.contains(group_id) || self.group_proxy_names.contains(group_proxy_name)
+    }
+}
+
+/// RAII guard for a pre-reserved targeted manual close ticket: revokes the ticket automatically
+/// on drop unless [`Self::confirm`] is explicitly called after the controller confirms closure.
+pub struct TargetedManualCloseGuard<'a> {
+    state: &'a AppState,
+    ticket_id: u64,
+    confirmed: bool,
+}
+
+impl<'a> TargetedManualCloseGuard<'a> {
+    pub fn confirm(self) {
+        self.confirm_at(Instant::now());
+    }
+
+    pub fn confirm_at(mut self, now: Instant) {
+        self.confirmed = true;
+        self.state.confirm_targeted_manual_close_at(self.ticket_id, now);
+    }
+
+    pub fn cancel(mut self) {
+        self.confirmed = true;
+        self.state.cancel_targeted_manual_close(self.ticket_id);
+    }
+}
+
+impl Drop for TargetedManualCloseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.state.cancel_targeted_manual_close(self.ticket_id);
+        }
+    }
+}
+
+/// Return `true` when `group` is a compiled pure chain-front selector pool serving at least one
+/// downstream dependent node (shared definition with `watchdog::route_guard::pure_front`).
+pub fn is_pure_front_group(
     topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
-) -> HashSet<String> {
+    group: &MultiGroup,
+) -> bool {
+    let gid = group.id.trim();
+    topology.chain_only_group_ids.contains(gid)
+        && topology.select_group_ids.contains(gid)
+        && topology
+            .chain_group_dependents
+            .get(gid)
+            .is_some_and(|ids| !ids.is_empty())
+}
+
+/// Canonical predicate deciding whether `group` may consume or wake the shared global domestic
+/// pre-acceleration fast-check path (shared between `watchdog::runner` and `AppState` log
+/// observation):
+/// - Verified primary group (`is_primary`) is always eligible;
+/// - Pure chain-front selector pools (`is_pure_front_group`) are always eligible;
+/// - Non-primary `independent_routing` groups are eligible ONLY when they support active failover
+///   (`StickyBest` / `ConditionalPool` with `>= 2` enabled/compiled members).
+/// Single-node or non-failover independent groups return `false`.
+pub fn is_group_eligible_for_global_preaccel_fast_check(
+    group: &MultiGroup,
+    is_primary: bool,
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    enabled_member_count: usize,
+) -> bool {
+    if is_primary || is_pure_front_group(topology, group) {
+        return true;
+    }
+    if !group.independent_routing {
+        return false;
+    }
+    matches!(
+        group.mode,
+        catcloud_core::models::MultiGroupMode::StickyBest
+            | catcloud_core::models::MultiGroupMode::ConditionalPool
+    ) && enabled_member_count >= 2
+}
+
+/// Partitioned physical `GlobalPreAccel` entry `host:port` keys separating the verified primary
+/// route from eligible non-primary `independent_routing` groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionedPreAccelEntryHostKeys {
+    /// Physical `GlobalPreAccel` entry `host:port` keys actively traversed by the primary route
+    /// (Single active node or verified primary multi-group, including an independent group
+    /// explicitly pinned as `cfg.active_group_id`).
+    pub primary_entry_keys: HashSet<String>,
+    /// Physical `GlobalPreAccel` entry `host:port` keys actively traversed by eligible non-primary
+    /// `independent_routing` groups (rule-bearing or `>= 2` enabled members). Keys shared with
+    /// the primary route also appear in `primary_entry_keys`.
+    pub independent_entry_keys: HashSet<String>,
+}
+
+/// Three-way classification of active domestic relay return inhibitions separating confirmed
+/// relay-wide (`"*"`) inhibitions, primary-route per-exit inhibitions, and independent-only
+/// per-exit inhibitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionedPreAccelRelayInhibitions {
+    /// Relay dial keys under confirmed relay-wide (`"*"`) inhibition.
+    pub relay_wide: HashSet<String>,
+    /// Relay dial keys inhibited for at least one physical entry traversed by the primary route
+    /// (including entries physically shared between primary and independent groups).
+    pub primary_per_exit: HashSet<String>,
+    /// Relay dial keys inhibited ONLY for non-primary independent-group physical entries (neither
+    /// `relay_wide` nor hitting any primary physical entry).
+    pub independent_only_per_exit: HashSet<String>,
+}
+
+impl PartitionedPreAccelRelayInhibitions {
+    /// Effective relay dial keys that constrain primary-route automatic return / backup ranking:
+    /// strictly `relay_wide ∪ primary_per_exit`, never `independent_only_per_exit`.
+    pub fn effective_for_primary_return(&self) -> HashSet<String> {
+        self.relay_wide
+            .union(&self.primary_per_exit)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Resolve physical `GlobalPreAccel` entry `host:port` keys partitioned strictly between the
+/// verified primary route and eligible non-primary `independent_routing` groups (following
+/// explicit `ChainNode` and `ChainGroup` bindings down to the bottom physical entry node).
+pub fn resolve_partitioned_preaccel_entry_host_keys<'a>(
+    cfg: &'a AppConfig,
+    nodes: &'a [catcloud_core::models::ProxyNode],
+    groups: &'a [catcloud_core::models::MultiGroup],
+    topology: &'a catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+) -> PartitionedPreAccelEntryHostKeys {
     use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
     use catcloud_core::models::{MAX_EXPLICIT_CHAIN_DIALER_HOPS, RouteTargetMode};
 
-    let mut out = HashSet::new();
+    let mut result = PartitionedPreAccelEntryHostKeys::default();
     if topology.bindings.is_empty() {
-        return out;
+        return result;
     }
-    let node_by_id: HashMap<&str, &catcloud_core::models::ProxyNode> =
+    let node_by_id: HashMap<&'a str, &'a catcloud_core::models::ProxyNode> =
         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let group_by_id: HashMap<&str, &catcloud_core::models::MultiGroup> =
+    let group_by_id: HashMap<&'a str, &'a catcloud_core::models::MultiGroup> =
         groups.iter().map(|g| (g.id.as_str(), g)).collect();
 
-    let effective_group_members = |group: &catcloud_core::models::MultiGroup| -> Vec<&str> {
+    let effective_group_members = |group: &'a catcloud_core::models::MultiGroup| -> Vec<&'a str> {
         let Some(members) = topology.group_members.get(&group.id) else {
             return Vec::new();
         };
@@ -561,22 +841,62 @@ pub fn resolve_active_preaccel_entry_host_keys(
         }
     };
 
-    let active_group = cfg
-        .active_group_id
-        .as_deref()
-        .and_then(|gid| group_by_id.get(gid).copied())
-        .filter(|g| {
-            !topology.chain_only_group_ids.contains(&g.id)
-                && topology.group_names.contains_key(&g.id)
-        })
-        .or_else(|| {
-            groups.iter().find(|g| {
-                !topology.chain_only_group_ids.contains(&g.id)
-                    && topology.group_names.contains_key(&g.id)
-            })
-        });
+    let collect_entry_keys = |mut frontier: Vec<(&'a str, usize)>| -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        while let Some((nid, depth)) = frontier.pop() {
+            if !visited.insert(nid) || depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+                continue;
+            }
+            let Some(node) = node_by_id.get(nid).copied() else {
+                continue;
+            };
+            if !node.enabled {
+                continue;
+            }
+            match topology.bindings.get(nid) {
+                Some(CompiledDialerBinding::GlobalPreAccel) => {
+                    if let Some(key) = preaccel_exit_entry_host_key(node) {
+                        out.insert(key);
+                    }
+                }
+                Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
+                    frontier.push((node_id.as_str(), depth + 1));
+                }
+                Some(CompiledDialerBinding::ChainGroup {
+                    group_id,
+                    is_select_group,
+                    ..
+                }) => {
+                    if let Some(members) = topology.group_members.get(group_id) {
+                        if *is_select_group {
+                            let chosen = group_by_id
+                                .get(group_id.as_str())
+                                .and_then(|g| g.active_node_id.as_deref())
+                                .filter(|aid| members.iter().any(|m| m == aid))
+                                .or_else(|| members.first().map(String::as_str));
+                            if let Some(mid) = chosen {
+                                frontier.push((mid, depth + 1));
+                            }
+                        } else {
+                            for mid in members {
+                                frontier.push((mid.as_str(), depth + 1));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
 
-    let mut frontier: Vec<(&str, usize)> = Vec::new();
+    let verified_primary_gid = resolve_verified_primary_group_id(cfg, groups, nodes, Some(topology));
+    let active_group = verified_primary_gid
+        .as_deref()
+        .and_then(|gid| group_by_id.get(gid).copied());
+
+    let mut primary_frontier: Vec<(&str, usize)> = Vec::new();
     match cfg.route_mode {
         RouteTargetMode::Single => {
             if let Some(pid) = cfg
@@ -584,71 +904,73 @@ pub fn resolve_active_preaccel_entry_host_keys(
                 .as_deref()
                 .filter(|id| topology.node_names.contains_key(*id))
             {
-                frontier.push((pid, 0));
+                primary_frontier.push((pid, 0));
             }
         }
         RouteTargetMode::Group => {
             if let Some(g) = active_group {
                 for mid in effective_group_members(g) {
-                    frontier.push((mid, 0));
+                    primary_frontier.push((mid, 0));
                 }
             }
         }
     }
-    for g in groups {
-        if g.independent_routing && topology.group_names.contains_key(&g.id) {
-            for mid in effective_group_members(g) {
-                frontier.push((mid, 0));
-            }
-        }
-    }
+    result.primary_entry_keys = collect_entry_keys(primary_frontier);
 
-    let mut visited: HashSet<&str> = HashSet::new();
-    while let Some((nid, depth)) = frontier.pop() {
-        if !visited.insert(nid) || depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS {
-            continue;
-        }
-        let Some(node) = node_by_id.get(nid).copied() else {
-            continue;
-        };
-        if !node.enabled {
-            continue;
-        }
-        match topology.bindings.get(nid) {
-            Some(CompiledDialerBinding::GlobalPreAccel) => {
-                if let Some(key) = preaccel_exit_entry_host_key(node) {
-                    out.insert(key);
-                }
+    let mut indep_frontier: Vec<(&str, usize)> = Vec::new();
+    for g in groups {
+        let is_primary = verified_primary_gid.as_deref() == Some(g.id.as_str());
+        if g.independent_routing && !is_primary && topology.group_names.contains_key(&g.id) {
+            let has_match_rules = g.match_rules.iter().any(|r| !r.trim().is_empty());
+            let enabled_member_count = topology
+                .group_members
+                .get(&g.id)
+                .map(|mids| {
+                    mids.iter()
+                        .filter(|mid| node_by_id.get(mid.as_str()).is_some_and(|n| n.enabled))
+                        .count()
+                })
+                .unwrap_or(0);
+            if !has_match_rules && enabled_member_count < 2 {
+                continue;
             }
-            Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
-                frontier.push((node_id.as_str(), depth + 1));
+            for mid in effective_group_members(g) {
+                indep_frontier.push((mid, 0));
             }
-            Some(CompiledDialerBinding::ChainGroup {
-                group_id,
-                is_select_group,
-                ..
-            }) => {
-                if let Some(members) = topology.group_members.get(group_id) {
-                    if *is_select_group {
-                        let chosen = group_by_id
-                            .get(group_id.as_str())
-                            .and_then(|g| g.active_node_id.as_deref())
-                            .filter(|aid| members.iter().any(|m| m == aid))
-                            .or_else(|| members.first().map(String::as_str));
-                        if let Some(mid) = chosen {
-                            frontier.push((mid, depth + 1));
-                        }
-                    } else {
-                        for mid in members {
-                            frontier.push((mid.as_str(), depth + 1));
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    out
+    result.independent_entry_keys = collect_entry_keys(indep_frontier);
+    result
+}
+
+/// Resolve physical `GlobalPreAccel` entry `host:port` keys actively traversed by the verified
+/// primary route ONLY (excluding non-primary independent groups unless they share a physical entry).
+pub fn resolve_primary_preaccel_entry_host_keys(
+    cfg: &AppConfig,
+    nodes: &[catcloud_core::models::ProxyNode],
+    groups: &[catcloud_core::models::MultiGroup],
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+) -> HashSet<String> {
+    resolve_partitioned_preaccel_entry_host_keys(cfg, nodes, groups, topology).primary_entry_keys
+}
+
+/// Resolve the combined set of currently active physical `GlobalPreAccel` entry `host:port` keys
+/// across the primary active route and eligible rule-bearing or multi-member `independent_routing`
+/// multi-groups (excluding rule-less single-node auxiliary independent groups).
+/// Note: primary-route return inhibition MUST use [`resolve_partitioned_preaccel_entry_host_keys`]
+/// so independent-only per-exit inhibitions never block primary-route relay return.
+pub fn resolve_active_preaccel_entry_host_keys(
+    cfg: &AppConfig,
+    nodes: &[catcloud_core::models::ProxyNode],
+    groups: &[catcloud_core::models::MultiGroup],
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+) -> HashSet<String> {
+    let partitioned = resolve_partitioned_preaccel_entry_host_keys(cfg, nodes, groups, topology);
+    partitioned
+        .primary_entry_keys
+        .union(&partitioned.independent_entry_keys)
+        .cloned()
+        .collect()
 }
 
 /// Linearized `(epoch, pending_epoch)` coordinator for domestic relay health rechecks.
@@ -658,12 +980,17 @@ pub struct PreAccelHealthRecheckState {
     pub pending_epoch: Option<u64>,
 }
 
-/// TTL-bounded pending expedited domestic-relay E2E verification request with retry backoff.
+/// TTL-bounded pending expedited domestic-relay E2E verification request with retry backoff,
+/// originating group/entry identity, primary-route priority, and routing topology generation.
 #[derive(Debug, Clone)]
 pub struct PendingPreAccelSuspectE2e {
     pub requested_at: Instant,
     pub not_before: Instant,
     pub route_hint: Option<String>,
+    pub group_id: Option<String>,
+    pub entry_host_key: Option<String>,
+    pub is_primary: bool,
+    pub routing_version: TopologyVersion,
 }
 
 /// Maximum validity window for consecutive full-health relay streaks (90 minutes).
@@ -805,6 +1132,14 @@ pub struct AccountGuardEventDto {
 }
 
 
+/// Authoritative L1 cleanliness freshness window (hours) shared between backend clean-node
+/// selection (`is_l1_green_stale_24h`) and frontend stale-record UI badges (`l1_stale_hours`).
+pub const ACCOUNT_GUARD_L1_STALE_HOURS: u32 = 24;
+
+fn default_account_guard_l1_stale_hours() -> u32 {
+    ACCOUNT_GUARD_L1_STALE_HOURS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountGuardStatusDto {
     pub enabled: bool,
@@ -827,6 +1162,8 @@ pub struct AccountGuardStatusDto {
     pub last_switched_to: Option<String>,
     #[serde(default)]
     pub closed_connections: usize,
+    #[serde(default = "default_account_guard_l1_stale_hours")]
+    pub l1_stale_hours: u32,
     #[serde(default)]
     pub targets: Vec<AccountGuardTargetStatusDto>,
     #[serde(default)]
@@ -857,6 +1194,7 @@ impl AccountGuardStatusDto {
             last_switched_from: None,
             last_switched_to: None,
             closed_connections: 0,
+            l1_stale_hours: ACCOUNT_GUARD_L1_STALE_HOURS,
             targets: Vec::new(),
             recent_events: Vec::new(),
         }
@@ -909,6 +1247,8 @@ impl AppState {
         let initial_log_level = cfg.log_level.clone();
         let initial_guard_status = AccountGuardStatusDto::initial_for_config(&cfg.account_guard);
         let (account_guard_round_tx, _account_guard_round_rx) = tokio::sync::watch::channel(0u64);
+        let (expedited_sub_traffic_tx, expedited_sub_traffic_rx) =
+            tokio::sync::mpsc::channel(32);
         let initial_watchdog_snapshot = read_watchdog_state_snapshot(&paths.root_data_dir);
         let initial_selection_origins = initial_watchdog_snapshot
             .as_ref()
@@ -944,6 +1284,7 @@ impl AppState {
             probe_cancel_tx: Arc::new(Mutex::new(None)),
             switching_active: Arc::new(AtomicBool::new(false)),
             switching_depth: Arc::new(AtomicUsize::new(0)),
+            switching_state_lock: Arc::new(Mutex::new(())),
             core_session_gen: Arc::new(AtomicU64::new(0)),
             routing: RwLock::new(RoutingPublication::default()),
             config_generation: Arc::new(AtomicU64::new(0)),
@@ -1012,6 +1353,9 @@ impl AppState {
             active_relay_audit_request: Mutex::new(None),
             active_relay_audit_seq: AtomicU64::new(0),
             l1_stall_alerts: Mutex::new(HashMap::new()),
+            l1_verify_only_alerts: Mutex::new(HashMap::new()),
+            expedited_sub_traffic_tx,
+            expedited_sub_traffic_rx: Mutex::new(Some(expedited_sub_traffic_rx)),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
             watchdog_sub_reconcile_pending: AtomicBool::new(false),
             entry_geo_refreshing: Arc::new(AtomicBool::new(false)),
@@ -1031,6 +1375,10 @@ impl AppState {
             recent_failover_departures_until: RwLock::new(HashMap::new()),
             recent_silent_drop_first_strikes: RwLock::new(HashMap::new()),
             active_im_bypass_cidrs: RwLock::new(Vec::new()),
+            active_l2_degradation_hints: RwLock::new(HashMap::new()),
+            group_external_reconcile_generations: RwLock::new(HashMap::new()),
+            targeted_manual_close_tickets: Mutex::new(Vec::new()),
+            targeted_manual_close_next_id: AtomicU64::new(1),
         }
     }
 
@@ -1175,13 +1523,21 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| now < entry.until);
-        guard.insert(
-            (sid.to_string(), trimmed_url.to_string()),
-            SubTrafficBackoffEntry {
-                until: now + duration,
+        let new_until = now + duration;
+        guard
+            .entry((sid.to_string(), trimmed_url.to_string()))
+            .and_modify(|existing| {
+                if new_until > existing.until {
+                    existing.until = new_until;
+                }
+                // Never downgrade a non-direct-only backoff (e.g. 403/429/12h) into a
+                // direct-only transient that proxy startup could prematurely clear.
+                existing.direct_only_transient &= direct_only_transient;
+            })
+            .or_insert(SubTrafficBackoffEntry {
+                until: new_until,
                 direct_only_transient,
-            },
-        );
+            });
     }
 
     pub fn clear_sub_traffic_backoff_for_sub(&self, sub_id: &str) {
@@ -1194,6 +1550,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|(id, _), _| id != sid);
+    }
+
+    /// Clear direct-only transient traffic-sync backoffs ONLY for `sub_id` (preserving 403/401/12h
+    /// non-direct backoffs) after a cross-subscription failover lands on a healthy sibling sub.
+    pub fn clear_direct_only_sub_traffic_backoff_for_sub(&self, sub_id: &str) {
+        let sid = sub_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .sub_traffic_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _), entry| !(id == sid && entry.direct_only_transient));
     }
 
     /// Clear all direct-only transient traffic-sync backoffs after the proxy core becomes active
@@ -1500,12 +1870,140 @@ impl AppState {
         write_watchdog_state_snapshot(&self.paths.root_data_dir, snap).map_err(|e| e.to_string())
     }
 
+    /// Resolve the active `ProxyNode` attributed to a Mihomo log `group_name` when scoping early
+    /// suspect-E2E wakeups (BUG-07a):
+    /// Match a Mihomo log group token against `groups` with strict global precedence:
+    /// 1. Full-table exact match against compiled `topology.group_names` first;
+    /// 2. Full-table UNIQUE exact match against raw `g.name.trim()` (ambiguous duplicate raw names
+    ///    return `None` instead of guessing the first row);
+    /// 3. Full-table exact match against `g.id.trim()`.
+    pub(in crate::commands) fn resolve_storm_log_named_group<'a>(
+        trimmed_group: &str,
+        groups: &'a [MultiGroup],
+        topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    ) -> Option<&'a MultiGroup> {
+        if trimmed_group.is_empty() {
+            return None;
+        }
+        // Pass 1: full-table exact compiled topology name match.
+        if let Some(g) = groups.iter().find(|g| {
+            topology
+                .group_names
+                .get(g.id.trim())
+                .is_some_and(|cn| cn.trim() == trimmed_group)
+        }) {
+            return Some(g);
+        }
+        // Pass 2: full-table unique raw group name match.
+        let mut raw_matches = groups.iter().filter(|g| g.name.trim() == trimmed_group);
+        if let Some(first) = raw_matches.next() {
+            return if raw_matches.next().is_none() {
+                Some(first)
+            } else {
+                None
+            };
+        }
+        // Pass 3: exact group ID match.
+        groups.iter().find(|g| g.id.trim() == trimmed_group)
+    }
+
+    /// Resolve a Mihomo dial-error group name to its active node, originating group identity,
+    /// primary-route status, and global pre-acceleration fast-check eligibility:
+    /// 1. Match named multi-groups by full-table compiled name first, then unique raw name, then ID.
+    /// 2. Once a named group matches (`Some(g)`), return `None` for `CircuitOpen` or otherwise
+    ///    `resolve_valid_group_active_node(g, nodes)` — NEVER falling back to the primary single
+    ///    node even when the matched group has no valid active node.
+    /// 3. In `RouteTargetMode::Single`, map to `cfg.active_single_node_id` ONLY when no named
+    ///    group matched AND `group_name == SINGLE_NODE_GROUP_NAME || is_primary_alias`.
+    /// 4. In `RouteTargetMode::Group`, `is_primary_alias` resolves STRICTLY via
+    ///    [`resolve_verified_primary_group_id`] — NEVER falling back to DB enumeration order.
+    pub(in crate::commands) fn resolve_storm_log_target<'a>(
+        group_name: &str,
+        cfg: &AppConfig,
+        nodes: &'a [catcloud_core::models::ProxyNode],
+        groups: &[MultiGroup],
+        topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    ) -> Option<(
+        &'a catcloud_core::models::ProxyNode,
+        Option<String>,
+        bool,
+        bool,
+    )> {
+        let trimmed_group = group_name.trim();
+        if trimmed_group.is_empty() {
+            return None;
+        }
+        let matched_group = Self::resolve_storm_log_named_group(trimmed_group, groups, topology);
+        let is_primary_alias = trimmed_group == "🚀 节点选择"
+            || trimmed_group.eq_ignore_ascii_case("PROXY")
+            || trimmed_group.eq_ignore_ascii_case("GLOBAL");
+        if let Some(g) = matched_group {
+            if g.state == catcloud_core::models::MultiGroupState::CircuitOpen {
+                return None;
+            }
+            let active = crate::commands::resolve_valid_group_active_node(g, nodes)?;
+            let primary_gid = resolve_verified_primary_group_id(cfg, groups, nodes, Some(topology));
+            let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+            let enabled_member_count = if is_pure_front_group(topology, g) {
+                topology
+                    .group_members
+                    .get(&g.id)
+                    .map_or(0, Vec::len)
+            } else {
+                crate::commands::count_enabled_group_members(g, nodes)
+            };
+            let eligible = is_group_eligible_for_global_preaccel_fast_check(
+                g,
+                is_primary,
+                topology,
+                enabled_member_count,
+            );
+            Some((active, Some(g.id.clone()), is_primary, eligible))
+        } else if cfg.route_mode == catcloud_core::models::RouteTargetMode::Single {
+            (trimmed_group == catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME
+                || is_primary_alias)
+                .then(|| {
+                    cfg.active_single_node_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                        .map(|n| (n, None, true, true))
+                })
+                .flatten()
+        } else if is_primary_alias {
+            let verified_primary_gid =
+                resolve_verified_primary_group_id(cfg, groups, nodes, Some(topology))?;
+            let g = groups.iter().find(|g| g.id == verified_primary_gid)?;
+            if g.state == catcloud_core::models::MultiGroupState::CircuitOpen {
+                return None;
+            }
+            let active = crate::commands::resolve_valid_group_active_node(g, nodes)?;
+            Some((active, Some(g.id.clone()), true, true))
+        } else {
+            None
+        }
+    }
+
+    /// Thin compatibility wrapper returning only the resolved active node from
+    /// [`Self::resolve_storm_log_target`].
+    #[cfg(test)]
+    pub(in crate::commands) fn resolve_storm_log_active_node<'a>(
+        group_name: &str,
+        cfg: &AppConfig,
+        nodes: &'a [catcloud_core::models::ProxyNode],
+        groups: &[MultiGroup],
+        topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    ) -> Option<&'a catcloud_core::models::ProxyNode> {
+        Self::resolve_storm_log_target(group_name, cfg, nodes, groups, topology).map(|t| t.0)
+    }
+
     /// Feed a live Mihomo log line into the session-storm & relay-dial tracker and wake the
     /// multi-group watchdog immediately when a proxy group hits a sustained dial-failure burst
     /// OR a configured enabled domestic pre-acceleration relay emits a direct dial timeout/error.
     pub fn observe_mihomo_log_for_storm(&self, level: &str, payload: &str) {
         let planned_closes = self.routing.read().is_ok_and(|routing| routing.planned_closes);
-        let (should_wake, early_suspect_group) = self
+        let (should_wake, early_suspect_group, observed_epoch) = self
             .session_storm_tracker
             .lock()
             .ok()
@@ -1516,22 +2014,30 @@ impl AppState {
                 }
                 let (storm, relay, early_group) =
                     tracker.observe_log_with_signals(level, payload, now);
-                (storm.is_some() || relay.is_some(), early_group)
+                (
+                    storm.is_some() || relay.is_some(),
+                    early_group,
+                    tracker.local_network_epoch(),
+                )
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, 0));
         if should_wake {
-            self.watchdog_wake_notify.notify_one();
+            if self.local_network_epoch() == observed_epoch && !self.has_local_network_suppression()
+            {
+                self.watchdog_wake_notify.notify_one();
+            }
         } else if let Some(group_name) = early_suspect_group {
-            // Strictly scope early suspect-E2E wakeups to groups whose active route actually
-            // traverses the global domestic pre-acceleration domain (`GlobalPreAccel`), keeping
-            // direct and affinity-preaccel groups completely isolated.
+            // Strictly scope early suspect-E2E wakeups to eligible business/primary/pure-front
+            // groups whose active route actually traverses the global domestic pre-acceleration
+            // domain (`GlobalPreAccel`), keeping direct, affinity-preaccel, and non-failover
+            // single-node independent groups completely isolated.
             let cfg = self.snapshot_config();
             if cfg.preaccel.enabled
                 && cfg.preaccel.auto_failover
                 && cfg.proxy_mode != catcloud_core::models::ProxyMode::Direct
                 && !self.chain_runtime.last_known_degraded_direct()
             {
-                let (_, topology) = self.routing_snapshot();
+                let (routing_version, topology) = self.routing_snapshot();
                 let db_snapshot = self.storage.try_lock().ok().map(|db| {
                     (
                         db.list_nodes().unwrap_or_default(),
@@ -1541,44 +2047,32 @@ impl AppState {
                 if let Some((nodes, groups)) = db_snapshot {
                     let node_by_id: HashMap<&str, &catcloud_core::models::ProxyNode> =
                         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-                    let active_node = groups
-                        .iter()
-                        .find(|g| {
-                            g.name.trim() == group_name || g.id.trim() == group_name
-                        })
-                        .and_then(|g| crate::commands::resolve_valid_group_active_node(g, &nodes))
-                        .or_else(|| {
-                            if cfg.route_mode == catcloud_core::models::RouteTargetMode::Single {
-                                cfg.active_single_node_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|id| !id.is_empty())
-                                    .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
-                            } else if group_name == "🚀 节点选择"
-                                || group_name.eq_ignore_ascii_case("PROXY")
-                                || group_name.eq_ignore_ascii_case("GLOBAL")
-                            {
-                                cfg.active_group_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|id| !id.is_empty())
-                                    .and_then(|id| groups.iter().find(|g| g.id == id))
-                                    .and_then(|g| {
-                                        crate::commands::resolve_valid_group_active_node(g, &nodes)
-                                    })
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(active) = active_node
+                    let target = Self::resolve_storm_log_target(
+                        &group_name,
+                        &cfg,
+                        &nodes,
+                        &groups,
+                        &topology,
+                    );
+                    if let Some((active, group_id, is_primary, eligible)) = target
+                        && eligible
                         && crate::watchdog::node_uses_global_domestic_preaccel(
                             active,
                             &node_by_id,
                             &topology,
                             &groups,
                         )
+                        && self.local_network_epoch() == observed_epoch
+                        && !self.has_local_network_suppression()
                     {
-                        self.request_preaccel_suspect_e2e_check_for_route(Some(group_name));
+                        let entry_host_key = preaccel_exit_entry_host_key(active);
+                        self.request_preaccel_suspect_e2e_check_with_context(
+                            Some(group_name),
+                            group_id,
+                            entry_host_key,
+                            is_primary,
+                            routing_version,
+                        );
                     }
                 }
             }
@@ -1593,11 +2087,40 @@ impl AppState {
         }
     }
 
-    /// Drain unexpired per-endpoint domestic relay dial-failure alerts for preaccel guard consumption.
-    pub fn drain_relay_dial_alerts(&self) -> HashMap<String, crate::watchdog::RelayDialAlert> {
+    /// Drain unexpired per-endpoint domestic relay dial-failure alerts along with the monotonic
+    /// `local_network_epoch` captured under the same lock, so consumers drop stale signals if a
+    /// local interface transition or `DIRECT` outage occurs after draining.
+    pub fn drain_relay_dial_alerts_with_epoch(
+        &self,
+    ) -> (HashMap<String, crate::watchdog::RelayDialAlert>, u64) {
         self.session_storm_tracker
             .lock()
-            .map(|mut tracker| tracker.drain_pending_relay_dial_alerts(Instant::now()))
+            .map(|mut tracker| {
+                let now = Instant::now();
+                let alerts = tracker.drain_pending_relay_dial_alerts(now);
+                (alerts, tracker.local_network_epoch())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drain unexpired per-endpoint domestic relay dial-failure alerts for preaccel guard consumption.
+    pub fn drain_relay_dial_alerts(&self) -> HashMap<String, crate::watchdog::RelayDialAlert> {
+        self.drain_relay_dial_alerts_with_epoch().0
+    }
+
+    /// Drain unexpired per-group session-storm alerts along with the monotonic `local_network_epoch`
+    /// captured under the same lock, preventing post-drain local interface switches from blaming
+    /// healthy overseas exits.
+    pub fn drain_session_storm_alerts_with_epoch(
+        &self,
+    ) -> (HashMap<String, crate::watchdog::SessionStormAlert>, u64) {
+        self.session_storm_tracker
+            .lock()
+            .map(|mut tracker| {
+                let now = Instant::now();
+                let alerts = tracker.drain_pending_alerts(now);
+                (alerts, tracker.local_network_epoch())
+            })
             .unwrap_or_default()
     }
 
@@ -1605,10 +2128,7 @@ impl AppState {
     pub fn drain_session_storm_alerts(
         &self,
     ) -> HashMap<String, crate::watchdog::SessionStormAlert> {
-        self.session_storm_tracker
-            .lock()
-            .map(|mut tracker| tracker.drain_pending_alerts(Instant::now()))
-            .unwrap_or_default()
+        self.drain_session_storm_alerts_with_epoch().0
     }
 
     /// Clear residual session-storm logs and enter a short post-switch grace window for
@@ -1629,6 +2149,117 @@ impl AppState {
         if let Ok(mut tracker) = self.session_storm_tracker.lock() {
             tracker.suppress_planned_closes(Instant::now());
         }
+    }
+
+    /// Pre-reserve a short-lived targeted manual close ticket for a specific connection ID or
+    /// proxy group before awaiting the core adapter, avoiding a 30-second global grace window.
+    pub(crate) fn begin_targeted_manual_close_at(
+        &self,
+        scope: TargetedManualCloseScope,
+        now: Instant,
+    ) -> u64 {
+        let id = self
+            .targeted_manual_close_next_id
+            .fetch_add(1, Ordering::SeqCst);
+        let mut guard = self
+            .targeted_manual_close_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| now < t.expires_at);
+        if guard.len() >= TARGETED_MANUAL_CLOSE_MAX_TICKETS {
+            guard.remove(0);
+        }
+        guard.push(TargetedManualCloseTicket {
+            id,
+            scope,
+            created_at: now,
+            expires_at: now + TARGETED_MANUAL_CLOSE_INFLIGHT_TTL,
+            confirmed: false,
+        });
+        id
+    }
+
+    /// Pre-reserve a targeted manual close ticket backed by an RAII guard that automatically
+    /// cancels the ticket if dropped before [`TargetedManualCloseGuard::confirm`] is called.
+    pub(crate) fn guard_targeted_manual_close(
+        &self,
+        scope: TargetedManualCloseScope,
+    ) -> TargetedManualCloseGuard<'_> {
+        self.guard_targeted_manual_close_at(scope, Instant::now())
+    }
+
+    pub(crate) fn guard_targeted_manual_close_at(
+        &self,
+        scope: TargetedManualCloseScope,
+        now: Instant,
+    ) -> TargetedManualCloseGuard<'_> {
+        let ticket_id = self.begin_targeted_manual_close_at(scope, now);
+        TargetedManualCloseGuard {
+            state: self,
+            ticket_id,
+            confirmed: false,
+        }
+    }
+
+    /// Promote an in-flight targeted manual close ticket to confirmed with its bounded post-close
+    /// deduction window so `SilentDropDetector` discounts only that connection or group.
+    pub(crate) fn confirm_targeted_manual_close_at(&self, ticket_id: u64, now: Instant) {
+        let mut guard = self
+            .targeted_manual_close_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| t.id == ticket_id || now < t.expires_at);
+        if let Some(ticket) = guard.iter_mut().find(|t| t.id == ticket_id) {
+            ticket.confirmed = true;
+            ticket.expires_at = now + TARGETED_MANUAL_CLOSE_CONFIRMED_TTL;
+        }
+    }
+
+    /// Revoke an unconfirmed/failed/zero-close targeted manual close ticket immediately.
+    pub(crate) fn cancel_targeted_manual_close(&self, ticket_id: u64) {
+        let mut guard = self
+            .targeted_manual_close_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| t.id != ticket_id);
+    }
+
+    /// Snapshot all unexpired targeted manual close connection IDs and group scopes at `now`.
+    pub(crate) fn snapshot_active_targeted_manual_closes(
+        &self,
+        now: Instant,
+    ) -> ActiveTargetedManualCloses {
+        let mut guard = self
+            .targeted_manual_close_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| now < t.expires_at);
+        let mut active = ActiveTargetedManualCloses::default();
+        for ticket in guard.iter() {
+            match &ticket.scope {
+                TargetedManualCloseScope::ConnectionId(cid) => {
+                    let trimmed = cid.trim();
+                    if !trimmed.is_empty() {
+                        active.connection_ids.insert(trimmed.to_string());
+                    }
+                }
+                TargetedManualCloseScope::Group {
+                    group_id,
+                    proxy_names,
+                } => {
+                    if let Some(gid) = group_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        active.group_ids.insert(gid.to_string());
+                    }
+                    for name in proxy_names {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            active.group_proxy_names.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        active
     }
 
     /// Clear buffered storm logs across all proxy groups and enter a short global grace window
@@ -1661,12 +2292,114 @@ impl AppState {
             .is_some_and(|tracker| tracker.is_in_planned_close_window(Instant::now(), window))
     }
 
+    /// Monotonic epoch bumped on trusted local TUN interface transitions or `DIRECT` outage
+    /// threshold crossings.
+    pub fn local_network_epoch(&self) -> u64 {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .map(|tracker| tracker.local_network_epoch())
+            .unwrap_or(0)
+    }
+
+    /// Return `true` while the 15-second TUN default-interface transition grace window is active.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_in_local_interface_grace(&self) -> bool {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .is_some_and(|tracker| tracker.is_in_local_interface_grace(Instant::now()))
+    }
+
+    /// Return `true` when either a local TUN interface transition grace window OR the `DIRECT`
+    /// local-outage threshold is active (suppressing proxy/relay blame).
+    pub fn has_local_network_suppression(&self) -> bool {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .is_some_and(|mut tracker| tracker.local_transition_or_direct_outage(Instant::now()))
+    }
+
     /// Return `true` when recent local `DIRECT` network failures indicate a host/ISP outage.
     pub fn has_recent_direct_outage(&self) -> bool {
         self.session_storm_tracker
             .lock()
             .ok()
             .is_some_and(|mut tracker| tracker.has_recent_direct_outage(Instant::now()))
+    }
+
+    /// Read-only count of sub-storm proxy-group transport error drips within `window` (never alters
+    /// storm thresholds or triggers alerts; used solely as corroboration for chronic degradation).
+    pub fn recent_substorm_error_count(&self, group_name: &str, window: Duration) -> usize {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .map(|tracker| tracker.recent_substorm_error_count(group_name, window, Instant::now()))
+            .unwrap_or(0)
+    }
+
+    /// Record a read-only L2 throughput degradation hint for `node_id` (bounded to 64 entries).
+    pub fn record_active_l2_degradation_hint(
+        &self,
+        node_id: &str,
+        up_mbps: Option<f64>,
+        down_mbps: Option<f64>,
+    ) {
+        let key = node_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let max_age = Duration::from_secs(35 * 60);
+        if let Ok(mut guard) = self.active_l2_degradation_hints.write() {
+            guard.retain(|_, v| now.saturating_duration_since(v.measured_at) <= max_age);
+            if guard.len() >= 64 && !guard.contains_key(key) {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.measured_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(
+                key.to_string(),
+                ActiveL2DegradationHint {
+                    up_mbps,
+                    down_mbps,
+                    measured_at: now,
+                },
+            );
+        }
+    }
+
+    /// Clear any cached L2 throughput degradation hint for `node_id`.
+    pub fn clear_active_l2_degradation_hint(&self, node_id: &str) {
+        let key = node_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.active_l2_degradation_hints.write() {
+            guard.remove(key);
+        }
+    }
+
+    /// Read a fresh L2 throughput degradation hint for `node_id` within `max_age`.
+    pub fn active_l2_degradation_hint(
+        &self,
+        node_id: &str,
+        max_age: Duration,
+    ) -> Option<ActiveL2DegradationHint> {
+        let key = node_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        self.active_l2_degradation_hints
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+            .filter(|hint| now.saturating_duration_since(hint.measured_at) <= max_age)
     }
 
     /// Record the monotonic timestamp of an automatic domestic pre-accel switch or smooth return.
@@ -1803,6 +2536,44 @@ impl AppState {
             },
         );
         (next_strikes, duration)
+    }
+
+    /// Snapshot active return inhibitions partitioned strictly into three disjoint buckets:
+    /// - `relay_wide`: confirmed exit-independent (`"*"`) inhibitions;
+    /// - `primary_per_exit`: per-exit inhibitions hitting any physical entry traversed by the
+    ///   primary route (including entries physically shared with independent groups);
+    /// - `independent_only_per_exit`: per-exit inhibitions hitting ONLY non-primary independent
+    ///   groups (excluded from `effective_for_primary_return()`).
+    pub fn snapshot_partitioned_inhibited_relay_dial_keys(
+        &self,
+        entries: &PartitionedPreAccelEntryHostKeys,
+        now: Instant,
+    ) -> PartitionedPreAccelRelayInhibitions {
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            now < entry.inhibit_until
+                || now.saturating_duration_since(entry.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+        });
+        let mut out = PartitionedPreAccelRelayInhibitions::default();
+        for ((entry_key, relay_dial_key), entry) in guard.iter() {
+            if now >= entry.inhibit_until {
+                continue;
+            }
+            if entry_key.as_str() == PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY {
+                out.relay_wide.insert(relay_dial_key.clone());
+            } else if entries.primary_entry_keys.contains(entry_key) {
+                out.primary_per_exit.insert(relay_dial_key.clone());
+            } else if entries.independent_entry_keys.contains(entry_key) {
+                out.independent_only_per_exit.insert(relay_dial_key.clone());
+            }
+        }
+        out.independent_only_per_exit
+            .retain(|dk| !out.relay_wide.contains(dk) && !out.primary_per_exit.contains(dk));
+        out
     }
 
     /// Snapshot all `relay_dial_key` values currently under return inhibition for any physical exit
@@ -2492,6 +3263,48 @@ impl AppState {
             .collect()
     }
 
+    /// Returns `true` when BOTH distinct domestic relays passed the exact same background
+    /// bidirectional throughput check batch (`last_batch_seq > 0`, equal `last_batch_seq`, zero
+    /// reference-fault skips) within `max_age` of `now`, with matching endpoint fingerprints and
+    /// live persisted bidirectional throughput `>= min_mbps` in both directions.
+    pub fn has_recent_same_batch_full_health_pair(
+        &self,
+        relay_a: &catcloud_core::models::PreAccelRelay,
+        relay_b: &catcloud_core::models::PreAccelRelay,
+        max_age: Duration,
+        min_mbps: f64,
+        now: Instant,
+    ) -> bool {
+        if relay_a.id == relay_b.id {
+            return false;
+        }
+        let speed_ok = |r: &catcloud_core::models::PreAccelRelay| {
+            r.last_up_mbps.is_some_and(|v| v.is_finite() && v >= min_mbps)
+                && r.last_down_mbps
+                    .is_some_and(|v| v.is_finite() && v >= min_mbps)
+        };
+        if !speed_ok(relay_a) || !speed_ok(relay_b) {
+            return false;
+        }
+        let fp_a = preaccel_relay_endpoint_fingerprint(relay_a);
+        let fp_b = preaccel_relay_endpoint_fingerprint(relay_b);
+        let guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (Some(ea), Some(eb)) = (guard.get(&relay_a.id), guard.get(&relay_b.id)) else {
+            return false;
+        };
+        ea.last_batch_seq > 0
+            && ea.last_batch_seq == eb.last_batch_seq
+            && ea.skipped_ref_fault_batches == 0
+            && eb.skipped_ref_fault_batches == 0
+            && now.saturating_duration_since(ea.last_updated_at) <= max_age
+            && now.saturating_duration_since(eb.last_updated_at) <= max_age
+            && (ea.endpoint_fingerprint.is_empty() || ea.endpoint_fingerprint == fp_a)
+            && (eb.endpoint_fingerprint.is_empty() || eb.endpoint_fingerprint == fp_b)
+    }
+
     /// Snapshot fresh per-relay consecutive bidirectional healthy streaks.
     #[allow(dead_code)]
     pub fn snapshot_preaccel_high_priority_healthy_streaks(&self) -> HashMap<String, u32> {
@@ -2510,20 +3323,102 @@ impl AppState {
             .collect()
     }
 
-    /// Read `(streak, endpoint_fp, batch_seq, generation)` for `relay_id` without mutating state.
-    pub fn peek_relay_low_down_streak_entry(&self, relay_id: &str) -> (u32, String, u64, u64) {
+    fn effective_streak_view(
+        entry: Option<&RelayModerateDipStreakEntry>,
+        now: Instant,
+    ) -> (
+        u32,
+        &str,
+        u64,
+        u64,
+        RelayModerateDipStreakDirection,
+        Option<Duration>,
+    ) {
+        let Some(e) = entry else {
+            return (0, "", 0, 0, RelayModerateDipStreakDirection::Any, None);
+        };
+        let elapsed = now.saturating_duration_since(e.updated_at);
+        if e.streak == 0 || elapsed > RELAY_MODERATE_DIP_STREAK_TTL {
+            return (
+                0,
+                "",
+                0,
+                e.generation,
+                RelayModerateDipStreakDirection::Any,
+                None,
+            );
+        }
+        (
+            e.streak,
+            e.endpoint_fp.as_str(),
+            e.batch_seq,
+            e.generation,
+            e.direction,
+            Some(elapsed),
+        )
+    }
+
+    /// Evaluate a previously captured raw [`RelayModerateDipStreakEntry`] snapshot at a shared
+    /// `now` instant, returning `(streak, endpoint_fp, batch_seq, generation, direction, elapsed)`
+    /// using the exact same 20-minute TTL rule enforced by
+    /// [`Self::try_commit_relay_streak_transaction_with_dir`].
+    pub fn effective_relay_low_down_streak_from_raw(
+        entry: Option<&RelayModerateDipStreakEntry>,
+        now: Instant,
+    ) -> (
+        u32,
+        String,
+        u64,
+        u64,
+        RelayModerateDipStreakDirection,
+        Option<Duration>,
+    ) {
+        let (s, fp, seq, generation, dir, elapsed) = Self::effective_streak_view(entry, now);
+        (s, fp.to_string(), seq, generation, dir, elapsed)
+    }
+
+    /// Snapshot the raw stored [`RelayModerateDipStreakEntry`] for `relay_id` without mutating
+    /// shared state or prematurely truncating TTL before a shared planning/commit timestamp `now`.
+    pub fn peek_relay_low_down_streak_raw(
+        &self,
+        relay_id: &str,
+    ) -> Option<RelayModerateDipStreakEntry> {
         let rid = relay_id.trim();
         if rid.is_empty() {
-            return (0, String::new(), 0, 0);
+            return None;
         }
         let guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(rid)
-            .map(|e| (e.streak, e.endpoint_fp.clone(), e.batch_seq, e.generation))
-            .unwrap_or((0, String::new(), 0, 0))
+        guard.get(rid).cloned()
+    }
+
+    /// Read `(streak, endpoint_fp, batch_seq, generation, direction)` for `relay_id` at `now`
+    /// without mutating state. Entries older than [`RELAY_MODERATE_DIP_STREAK_TTL`] (20 minutes)
+    /// automatically report effective `streak = 0` while preserving their monotonic tombstone `generation`.
+    pub fn peek_relay_low_down_streak_entry_at(
+        &self,
+        relay_id: &str,
+        now: Instant,
+    ) -> (u32, String, u64, u64, RelayModerateDipStreakDirection) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return (0, String::new(), 0, 0, RelayModerateDipStreakDirection::Any);
+        }
+        let guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (s, fp, seq, generation, dir, _) = Self::effective_streak_view(guard.get(rid), now);
+        (s, fp.to_string(), seq, generation, dir)
+    }
+
+    /// Read `(streak, endpoint_fp, batch_seq, generation)` for `relay_id` without mutating state.
+    pub fn peek_relay_low_down_streak_entry(&self, relay_id: &str) -> (u32, String, u64, u64) {
+        let (s, fp, seq, generation, _) =
+            self.peek_relay_low_down_streak_entry_at(relay_id, Instant::now());
+        (s, fp, seq, generation)
     }
 
     /// Read the current consecutive moderate one-way low-speed streak for `relay_id` without
@@ -2562,6 +3457,42 @@ impl AppState {
     where
         F: FnOnce() -> Result<bool, E>,
     {
+        self.try_commit_relay_streak_transaction_with_dir(
+            relay_id,
+            expected_prev,
+            expected_fp,
+            expected_batch_seq,
+            expected_gen,
+            RelayModerateDipStreakDirection::Any,
+            next_streak,
+            new_fp,
+            new_batch_seq,
+            RelayModerateDipStreakDirection::Any,
+            Instant::now(),
+            db_op,
+        )
+    }
+
+    /// Direction- and TTL-aware variant of [`Self::try_commit_relay_streak_transaction`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_commit_relay_streak_transaction_with_dir<F, E>(
+        &self,
+        relay_id: &str,
+        expected_prev: u32,
+        expected_fp: &str,
+        expected_batch_seq: u64,
+        expected_gen: u64,
+        expected_dir: RelayModerateDipStreakDirection,
+        next_streak: u32,
+        new_fp: &str,
+        new_batch_seq: u64,
+        next_dir: RelayModerateDipStreakDirection,
+        now: Instant,
+        db_op: F,
+    ) -> Result<RelayStreakTxOutcome, E>
+    where
+        F: FnOnce() -> Result<bool, E>,
+    {
         let rid = relay_id.trim();
         if rid.is_empty() {
             return Ok(RelayStreakTxOutcome::EndpointRejected);
@@ -2570,14 +3501,13 @@ impl AppState {
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (cur_streak, cur_fp, cur_seq, cur_gen) = guard
-            .get(rid)
-            .map(|e| (e.streak, e.endpoint_fp.as_str(), e.batch_seq, e.generation))
-            .unwrap_or((0, "", 0, 0));
+        let (cur_streak, cur_fp, cur_seq, cur_gen, cur_dir, _) =
+            Self::effective_streak_view(guard.get(rid), now);
         if cur_streak != expected_prev
             || cur_fp != expected_fp
             || cur_seq != expected_batch_seq
             || cur_gen != expected_gen
+            || cur_dir != expected_dir
         {
             return Ok(RelayStreakTxOutcome::StreakConflict);
         }
@@ -2596,6 +3526,12 @@ impl AppState {
                 },
                 batch_seq: if next_streak == 0 { 0 } else { new_batch_seq },
                 generation: next_gen,
+                updated_at: now,
+                direction: if next_streak == 0 {
+                    RelayModerateDipStreakDirection::Any
+                } else {
+                    next_dir
+                },
             },
         );
         self.bump_preaccel_health_publish_epoch();
@@ -2621,14 +3557,13 @@ impl AppState {
         if rid.is_empty() {
             return false;
         }
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (cur_streak, cur_fp, cur_seq, cur_gen) = guard
-            .get(rid)
-            .map(|e| (e.streak, e.endpoint_fp.as_str(), e.batch_seq, e.generation))
-            .unwrap_or((0, "", 0, 0));
+        let (cur_streak, cur_fp, cur_seq, cur_gen, _, _) =
+            Self::effective_streak_view(guard.get(rid), now);
         if cur_streak != expected_prev
             || cur_fp != expected_fp
             || cur_seq != expected_batch_seq
@@ -2648,6 +3583,8 @@ impl AppState {
                 },
                 batch_seq: if next_streak == 0 { 0 } else { new_batch_seq },
                 generation: next_gen,
+                updated_at: now,
+                direction: RelayModerateDipStreakDirection::Any,
             },
         );
         self.bump_preaccel_health_publish_epoch();
@@ -2667,11 +3604,12 @@ impl AppState {
         if rid.is_empty() {
             return;
         }
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let cur = guard.get(rid).map(|e| e.streak).unwrap_or(0);
+        let cur = Self::effective_streak_view(guard.get(rid), now).0;
         if cur != expected_prev {
             return;
         }
@@ -2682,14 +3620,18 @@ impl AppState {
                 endpoint_fp: String::new(),
                 batch_seq: 0,
                 generation: 0,
+                updated_at: now,
+                direction: RelayModerateDipStreakDirection::Any,
             }
         });
         entry.streak = next_streak;
         if next_streak == 0 {
             entry.endpoint_fp.clear();
             entry.batch_seq = 0;
+            entry.direction = RelayModerateDipStreakDirection::Any;
         }
         entry.generation = next_gen;
+        entry.updated_at = now;
         self.bump_preaccel_health_publish_epoch();
     }
 
@@ -2701,21 +3643,26 @@ impl AppState {
         if rid.is_empty() {
             return 0;
         }
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let next_gen = self.next_relay_low_down_streak_gen();
+        let effective_prev = Self::effective_streak_view(guard.get(rid), now).0;
         let entry = guard.entry(rid.to_string()).or_insert_with(|| {
             RelayModerateDipStreakEntry {
                 streak: 0,
                 endpoint_fp: String::new(),
                 batch_seq: 0,
                 generation: 0,
+                updated_at: now,
+                direction: RelayModerateDipStreakDirection::Any,
             }
         });
-        entry.streak = entry.streak.saturating_add(1);
+        entry.streak = effective_prev.saturating_add(1);
         entry.generation = next_gen;
+        entry.updated_at = now;
         self.bump_preaccel_health_publish_epoch();
         entry.streak
     }
@@ -2728,6 +3675,7 @@ impl AppState {
         if rid.is_empty() {
             return;
         }
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
@@ -2740,6 +3688,8 @@ impl AppState {
                 endpoint_fp: String::new(),
                 batch_seq: 0,
                 generation: next_gen,
+                updated_at: now,
+                direction: RelayModerateDipStreakDirection::Any,
             },
         );
         self.bump_preaccel_health_publish_epoch();
@@ -2757,6 +3707,7 @@ impl AppState {
         if rid.is_empty() {
             return;
         }
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
@@ -2773,6 +3724,8 @@ impl AppState {
                     endpoint_fp: String::new(),
                     batch_seq: 0,
                     generation: next_gen,
+                    updated_at: now,
+                    direction: RelayModerateDipStreakDirection::Any,
                 },
             );
             self.bump_preaccel_health_publish_epoch();
@@ -2782,6 +3735,7 @@ impl AppState {
     /// Clear all per-relay moderate download-only low-speed streaks (advancing tombstones).
     #[allow(dead_code)]
     pub fn clear_all_relay_low_down_streaks(&self) {
+        let now = Instant::now();
         let mut guard = self
             .relay_low_down_streaks
             .lock()
@@ -2791,23 +3745,32 @@ impl AppState {
                 entry.streak = 0;
                 entry.endpoint_fp.clear();
                 entry.batch_seq = 0;
+                entry.direction = RelayModerateDipStreakDirection::Any;
+                entry.updated_at = now;
                 entry.generation = self.next_relay_low_down_streak_gen();
             }
         }
         self.bump_preaccel_health_publish_epoch();
     }
 
-    /// Snapshot relay IDs currently held under first-round moderate one-way low-speed debounce
-    /// (`streak > 0`, either upload-only or download-only), so failover selectors never promote a
-    /// debounced backup using its stale pre-dip DB baseline to preempt an actively running relay.
+    /// Snapshot relay IDs currently held under fresh first-round moderate one-way low-speed
+    /// debounce (`streak > 0` within [`RELAY_MODERATE_DIP_STREAK_TTL`]), so failover selectors
+    /// never promote a debounced backup using its stale pre-dip DB baseline to preempt an actively
+    /// running relay, while automatically expiring stale >20m entries.
     pub fn snapshot_active_low_down_debounce_relay_ids(&self) -> HashSet<String> {
+        let now = Instant::now();
         let guard = self
             .relay_low_down_streaks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .filter_map(|(id, entry)| (entry.streak > 0).then(|| id.clone()))
+            .filter_map(|(id, entry)| {
+                (entry.streak > 0
+                    && now.saturating_duration_since(entry.updated_at)
+                        <= RELAY_MODERATE_DIP_STREAK_TTL)
+                    .then(|| id.clone())
+            })
             .collect()
     }
 
@@ -3129,29 +4092,74 @@ impl AppState {
     /// Signal `preaccel_guard` with an optional affected route hint (stored with a 240s TTL so
     /// transient high-throughput or rate-limit deferrals do not silently drop the request).
     pub fn request_preaccel_suspect_e2e_check_for_route(&self, route_hint: Option<String>) {
+        let routing_version = self.routing_snapshot().0;
+        self.request_preaccel_suspect_e2e_check_with_context(
+            route_hint,
+            None,
+            None,
+            true,
+            routing_version,
+        );
+    }
+
+    /// Enqueue an expedited suspect-E2E check carrying group/entry identity, primary-route
+    /// priority, and routing topology generation. A non-primary independent group hint NEVER
+    /// overwrites an unexpired, same-generation pending primary-route hint.
+    pub fn request_preaccel_suspect_e2e_check_with_context(
+        &self,
+        route_hint: Option<String>,
+        group_id: Option<String>,
+        entry_host_key: Option<String>,
+        is_primary: bool,
+        routing_version: TopologyVersion,
+    ) {
         let now = Instant::now();
-        {
+        let should_notify = {
             let mut guard = self
                 .preaccel_suspect_e2e_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some(PendingPreAccelSuspectE2e {
-                requested_at: now,
-                not_before: now,
-                route_hint,
+            let preserve_existing_primary = guard.as_ref().is_some_and(|existing| {
+                let unexpired = now.saturating_duration_since(existing.requested_at)
+                    <= PREACCEL_SUSPECT_E2E_PENDING_TTL;
+                let same_gen = existing.routing_version.core_session_id
+                    == routing_version.core_session_id
+                    && existing.routing_version.topology_gen == routing_version.topology_gen;
+                unexpired && same_gen && existing.is_primary && !is_primary
             });
+            if preserve_existing_primary {
+                false
+            } else {
+                *guard = Some(PendingPreAccelSuspectE2e {
+                    requested_at: now,
+                    not_before: now,
+                    route_hint,
+                    group_id,
+                    entry_host_key,
+                    is_primary,
+                    routing_version,
+                });
+                true
+            }
+        };
+        if should_notify {
+            self.watchdog_wake_notify.notify_one();
         }
-        self.watchdog_wake_notify.notify_one();
     }
 
     /// Re-arm a pending suspect-E2E verification request silently with a short backoff.
     pub fn requeue_preaccel_suspect_e2e_silent(&self) {
         let now = Instant::now();
+        let routing_version = self.routing_snapshot().0;
         self.requeue_preaccel_suspect_e2e_entry_with_backoff(
             PendingPreAccelSuspectE2e {
                 requested_at: now,
                 not_before: now,
                 route_hint: None,
+                group_id: None,
+                entry_host_key: None,
+                is_primary: true,
+                routing_version,
             },
             Duration::from_secs(10),
         );
@@ -3182,15 +4190,20 @@ impl AppState {
         }
     }
 
-    /// Take a still-valid (within TTL) pending suspect-E2E request whose backoff has elapsed.
+    /// Take a still-valid (within TTL and matching active core session) pending suspect-E2E
+    /// request whose backoff has elapsed.
     pub fn take_preaccel_suspect_e2e_entry(&self) -> Option<PendingPreAccelSuspectE2e> {
         let now = Instant::now();
+        let cur_session = self.routing_snapshot().0.core_session_id;
         let mut guard = self
             .preaccel_suspect_e2e_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref e) = *guard {
-            if e.requested_at.elapsed() > PREACCEL_SUSPECT_E2E_PENDING_TTL {
+            let session_stale = e.routing_version.core_session_id != 0
+                && cur_session != 0
+                && e.routing_version.core_session_id != cur_session;
+            if session_stale || e.requested_at.elapsed() > PREACCEL_SUSPECT_E2E_PENDING_TTL {
                 *guard = None;
                 return None;
             }
@@ -3401,6 +4414,85 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    /// Queue a bounded round-1 `L1VerifyOnlyAlert` unless this group already has a pending legacy
+    /// `l1_stall_alerts` entry (legacy always takes precedence).
+    pub fn push_l1_verify_only_alert(&self, alert: L1VerifyOnlyAlert) -> bool {
+        let gid = alert.group_id.trim().to_string();
+        let nid = alert.active_node_id.trim().to_string();
+        if gid.is_empty() || nid.is_empty() || Instant::now() > alert.expires_at {
+            return false;
+        }
+        {
+            let legacy = self
+                .l1_stall_alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if legacy.contains_key(&gid) {
+                return false;
+            }
+        }
+        {
+            let mut guard = self
+                .l1_verify_only_alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            guard.retain(|_, existing| now <= existing.expires_at);
+            if guard.len() >= 64 && !guard.contains_key(&gid) {
+                return false;
+            }
+            guard.insert(
+                gid,
+                L1VerifyOnlyAlert {
+                    active_node_id: nid,
+                    ..alert
+                },
+            );
+        }
+        self.watchdog_wake_notify.notify_one();
+        true
+    }
+
+    /// Drain unexpired `L1VerifyOnlyAlert` items for watchdog consumption.
+    pub fn drain_l1_verify_only_alerts(&self) -> HashMap<String, L1VerifyOnlyAlert> {
+        let now = Instant::now();
+        let mut guard = self
+            .l1_verify_only_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut drained = std::mem::take(&mut *guard);
+        drained.retain(|_, alert| now <= alert.expires_at);
+        drained
+    }
+
+    /// Non-blocking hot-path trigger for single-subscription traffic metadata verification.
+    /// Drops immediately when shutting down, invalid/local-clone ID, or bounded channel is full.
+    pub fn try_queue_expedited_sub_traffic_refresh(&self, sub_id: &str) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let sid = sub_id.trim();
+        if sid.is_empty() || crate::commands::is_local_chain_clones_sub(sid) {
+            return false;
+        }
+        self.expedited_sub_traffic_tx
+            .try_send(ExpeditedSubTrafficHint {
+                sub_id: sid.to_string(),
+                observed_at: Instant::now(),
+            })
+            .is_ok()
+    }
+
+    /// Claim the single background receiver for expedited single-subscription traffic refreshes.
+    pub fn take_expedited_sub_traffic_rx(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<ExpeditedSubTrafficHint>> {
+        self.expedited_sub_traffic_rx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Signal any in-flight update package download to abort immediately.
@@ -3655,6 +4747,35 @@ impl AppState {
         self.persist_group_selection_origins(rev, snapshot);
     }
 
+    /// Increment the per-group external reconciliation generation after a verified live-kernel
+    /// selector mismatch has been persisted via CAS into SQLite.
+    pub fn bump_group_external_reconcile_gen(&self, group_id: &str) -> u64 {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .group_external_reconcile_generations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(gid.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    pub fn group_external_reconcile_gen(&self, group_id: &str) -> u64 {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return 0;
+        }
+        self.group_external_reconcile_generations
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(gid)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn clear_group_selection_origin(&self, group_id: &str) {
         let gid = group_id.trim();
         if gid.is_empty() {
@@ -3803,7 +4924,8 @@ impl AppState {
     }
 
     pub fn is_switching_active(&self) -> bool {
-        self.switching_active.load(Ordering::SeqCst)
+        self.switching_depth.load(Ordering::SeqCst) > 0
+            || self.switching_active.load(Ordering::SeqCst)
     }
 
     pub fn set_group_backoff_until(&self, group_id: &str, until: Option<Instant>) {
@@ -4253,6 +5375,20 @@ impl AppState {
     pub fn cached_tun_service_snapshot(&self) -> TunServiceSnapshot {
         if let Some(fresh) = self.fresh_cached_tun_service_snapshot() {
             return fresh;
+        }
+        self.refresh_tun_service_snapshot(false)
+    }
+
+    /// Return a cached `TunServiceSnapshot` within a relaxed `max_age` window for steady-state
+    /// high-frequency telemetry / tray refreshes, avoiding 2-second SCM + Named Pipe RPC churn
+    /// while explicit lifecycle actions continue to call `refresh_tun_service_snapshot_async(true)`.
+    pub fn cached_tun_service_snapshot_relaxed(&self, max_age: Duration) -> TunServiceSnapshot {
+        if let Ok(guard) = self.tun_service_snapshot_cache.lock() {
+            if let Some((snap, ts)) = guard.as_ref() {
+                if ts.elapsed() < max_age {
+                    return snap.clone();
+                }
+            }
         }
         self.refresh_tun_service_snapshot(false)
     }
@@ -4879,6 +6015,14 @@ pub struct SiteCheckItemDto {
     pub url: String,
     pub latency_ms: Option<u64>,
     pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_stage: Option<String>,
 }
 
 
@@ -6163,6 +7307,764 @@ mod tests {
             ),
             "evicting an out-of-batch relay while a hold is active must bump version so stale rollback cannot resurrect it"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolve_verified_primary_group_and_preaccel_inhibit_entry_isolation() {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::{ChainDialerTarget, ProxyNode, RouteTargetMode};
+
+        let mk_node = |id: &str, server: &str, port: u16| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: id.into(),
+            server: server.into(),
+            port,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_front = mk_node("n-front", "hk.example.invalid", 443);
+        let mut n_tw = mk_node("n-tw", "tw.example.invalid", 8443);
+        n_tw.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "grp-front".into(),
+        });
+        let n_bo = mk_node("n-bo", "bo.example.invalid", 443);
+        let n_ai1 = mk_node("n-ai1", "ai1.example.invalid", 443);
+        let n_ai2 = mk_node("n-ai2", "ai2.example.invalid", 443);
+        let nodes = vec![n_front, n_tw, n_bo, n_ai1, n_ai2];
+
+        let grp_front = MultiGroup {
+            id: "grp-front".into(),
+            name: "Front-Only".into(),
+            member_node_ids: vec!["n-front".into()],
+            active_node_id: Some("n-front".into()),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let grp_bolivia = MultiGroup {
+            id: "grp-bolivia".into(),
+            name: "Bolivia-Listener".into(),
+            member_node_ids: vec!["n-bo".into()],
+            active_node_id: Some("n-bo".into()),
+            independent_routing: true,
+            match_rules: Vec::new(),
+            ..Default::default()
+        };
+        let grp_tw = MultiGroup {
+            id: "grp-tw".into(),
+            name: "TW-Main".into(),
+            member_node_ids: vec!["n-tw".into()],
+            active_node_id: Some("n-tw".into()),
+            independent_routing: false,
+            ..Default::default()
+        };
+        let grp_ai_ruled = MultiGroup {
+            id: "grp-ai".into(),
+            name: "AI-Ruled".into(),
+            member_node_ids: vec!["n-ai1".into()],
+            active_node_id: Some("n-ai1".into()),
+            independent_routing: true,
+            match_rules: vec!["DOMAIN-SUFFIX,anthropic.com".into()],
+            ..Default::default()
+        };
+        let grp_multi_indep = MultiGroup {
+            id: "grp-multi".into(),
+            name: "Multi-Indep".into(),
+            member_node_ids: vec!["n-ai1".into(), "n-ai2".into()],
+            active_node_id: Some("n-ai2".into()),
+            independent_routing: true,
+            match_rules: Vec::new(),
+            ..Default::default()
+        };
+        let groups = vec![
+            grp_front.clone(),
+            grp_bolivia.clone(),
+            grp_tw.clone(),
+            grp_ai_ruled.clone(),
+            grp_multi_indep.clone(),
+        ];
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.chain_only_group_ids.insert("grp-front".into());
+        for g in &groups {
+            topo.group_names.insert(g.id.clone(), g.name.clone());
+            topo.select_group_ids.insert(g.id.clone());
+            topo.group_members
+                .insert(g.id.clone(), g.member_node_ids.clone());
+        }
+        for n in &nodes {
+            topo.node_names.insert(n.id.clone(), n.name.clone());
+        }
+        topo.bindings.insert(
+            "n-tw".into(),
+            CompiledDialerBinding::ChainGroup {
+                group_id: "grp-front".into(),
+                group_name: "Front-Only".into(),
+                is_select_group: true,
+            },
+        );
+        topo.bindings
+            .insert("n-front".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-bo".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-ai1".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-ai2".into(), CompiledDialerBinding::GlobalPreAccel);
+
+        // 1. Stale/deleted, None, or chain-only active_group_id MUST NOT fabricate a primary group
+        //    from DB order (even with chain-only or auxiliary independent groups listed first).
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-deleted".into());
+        assert_eq!(
+            resolve_verified_primary_group_id(&cfg, &groups, &nodes, Some(&topo)),
+            None
+        );
+        cfg.active_group_id = None;
+        assert_eq!(
+            resolve_verified_primary_group_id(&cfg, &groups, &nodes, Some(&topo)),
+            None
+        );
+        cfg.active_group_id = Some("grp-front".into());
+        assert_eq!(
+            resolve_verified_primary_group_id(&cfg, &groups, &nodes, Some(&topo)),
+            None
+        );
+
+        // 2. Explicitly pinning an `independent_routing == true` group as primary MUST be honored.
+        cfg.active_group_id = Some("grp-bolivia".into());
+        assert_eq!(
+            resolve_verified_primary_group_id(&cfg, &groups, &nodes, Some(&topo)).as_deref(),
+            Some("grp-bolivia")
+        );
+
+        // 3. Normal primary (`grp-tw`): `resolve_active_preaccel_entry_host_keys` includes primary
+        //    entry (`hk.example.invalid:443`), rule-bearing independent group (`ai1`), and
+        //    multi-member independent group (`ai2`), while EXCLUDING single-node rule-less
+        //    `grp-bolivia` (`bo.example.invalid:443`) so it never locks global relay return!
+        cfg.active_group_id = Some("grp-tw".into());
+        let keys = resolve_active_preaccel_entry_host_keys(&cfg, &nodes, &groups, &topo);
+        assert!(keys.contains("hk.example.invalid:443"));
+        assert!(keys.contains("ai1.example.invalid:443"));
+        assert!(keys.contains("ai2.example.invalid:443"));
+        assert!(
+            !keys.contains("bo.example.invalid:443"),
+            "single-node rule-less independent group must NOT lock global return inhibition: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn relay_moderate_dip_streak_expires_after_20m_ttl_and_isolates_directions() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-streak-ttl-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        let t0 = Instant::now();
+        let (s0, fp0, seq0, gen0, dir0) = state.peek_relay_low_down_streak_entry_at("r1", t0);
+        assert_eq!((s0, fp0.as_str(), seq0, gen0, dir0), (0, "", 0, 0, RelayModerateDipStreakDirection::Any));
+
+        // Round 1: UpOnly moderate dip at t0.
+        let r1 = state
+            .try_commit_relay_streak_transaction_with_dir(
+                "r1",
+                s0,
+                &fp0,
+                seq0,
+                gen0,
+                dir0,
+                1,
+                "fp-1",
+                1,
+                RelayModerateDipStreakDirection::UpOnly,
+                t0,
+                || Ok::<bool, ()>(true),
+            )
+            .unwrap();
+        assert_eq!(r1, RelayStreakTxOutcome::Committed);
+
+        // Within 20 min (e.g. +10m): still active with direction = UpOnly.
+        let t_10m = t0 + Duration::from_secs(10 * 60);
+        let (s1, fp1, seq1, gen1, dir1) = state.peek_relay_low_down_streak_entry_at("r1", t_10m);
+        assert_eq!((s1, fp1.as_str(), seq1, dir1), (1, "fp-1", 1, RelayModerateDipStreakDirection::UpOnly));
+        assert!(gen1 > gen0);
+
+        // Past 20 min TTL (+30m): automatically expires to streak = 0 while retaining tombstone gen1!
+        let t_30m = t0 + Duration::from_secs(30 * 60);
+        let (s_exp, fp_exp, seq_exp, gen_exp, dir_exp) =
+            state.peek_relay_low_down_streak_entry_at("r1", t_30m);
+        assert_eq!(
+            (s_exp, fp_exp.as_str(), seq_exp, gen_exp, dir_exp),
+            (0, "", 0, gen1, RelayModerateDipStreakDirection::Any)
+        );
+
+        // Fresh commit at +30m using expired view succeeds and writes streak = 1 (not 2!).
+        let r2 = state
+            .try_commit_relay_streak_transaction_with_dir(
+                "r1",
+                s_exp,
+                &fp_exp,
+                seq_exp,
+                gen_exp,
+                dir_exp,
+                1,
+                "fp-1",
+                2,
+                RelayModerateDipStreakDirection::DownOnly,
+                t_30m,
+                || Ok::<bool, ()>(true),
+            )
+            .unwrap();
+        assert_eq!(r2, RelayStreakTxOutcome::Committed);
+        let (s2, _, _, _, dir2) = state.peek_relay_low_down_streak_entry_at("r1", t_30m);
+        assert_eq!((s2, dir2), (1, RelayModerateDipStreakDirection::DownOnly));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn bug07a_observe_mihomo_log_for_storm_single_mode_isolates_independent_group_logs() {
+        use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
+        use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
+        use catcloud_core::models::{MultiGroupState, ProxyNode, RouteTargetMode};
+
+        let mk_node = |id: &str, name: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: name.into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_single = mk_node("n-single", "台湾主单节点");
+        let n_bo = mk_node("n-bo", "玻利维亚直连节点");
+        let n_front = mk_node("n-front", "香港前置");
+        let n_main = mk_node("n-main", "日本主力节点");
+        let nodes = vec![n_single.clone(), n_bo.clone(), n_front.clone(), n_main.clone()];
+
+        let grp_front = MultiGroup {
+            id: "grp-front".into(),
+            name: "前置组".into(),
+            member_node_ids: vec!["n-front".into()],
+            active_node_id: Some("n-front".into()),
+            ..Default::default()
+        };
+        let grp_bolivia_open = MultiGroup {
+            id: "grp-bolivia-open".into(),
+            name: "玻利维亚熔断组".into(),
+            independent_routing: true,
+            state: MultiGroupState::CircuitOpen,
+            member_node_ids: vec!["n-bo".into()],
+            active_node_id: None,
+            ..Default::default()
+        };
+        let grp_bolivia_empty = MultiGroup {
+            id: "grp-bolivia-empty".into(),
+            name: "玻利维亚空组".into(),
+            independent_routing: true,
+            member_node_ids: Vec::new(),
+            active_node_id: None,
+            ..Default::default()
+        };
+        let grp_bolivia_renamed = MultiGroup {
+            id: "grp-bolivia-renamed".into(),
+            name: " 玻利维亚独立组 ".into(),
+            independent_routing: true,
+            member_node_ids: vec!["n-bo".into()],
+            active_node_id: Some("n-bo".into()),
+            ..Default::default()
+        };
+        let grp_main = MultiGroup {
+            id: "grp-main".into(),
+            name: "主力组".into(),
+            member_node_ids: vec!["n-main".into()],
+            active_node_id: Some("n-main".into()),
+            ..Default::default()
+        };
+        let groups = vec![
+            grp_front,
+            grp_bolivia_open,
+            grp_bolivia_empty,
+            grp_bolivia_renamed,
+            grp_main,
+        ];
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.chain_only_group_ids.insert("grp-front".into());
+        topo.group_names
+            .insert("grp-bolivia-open".into(), "玻利维亚熔断组".into());
+        topo.group_names
+            .insert("grp-bolivia-empty".into(), "玻利维亚空组".into());
+        topo.group_names
+            .insert("grp-bolivia-renamed".into(), "玻利维亚独立组 (2)".into());
+        topo.group_names.insert("grp-main".into(), "主力组".into());
+
+        // 1. Single mode: independent groups (CircuitOpen, empty, compiled-renamed) and unknown
+        //    override groups MUST NEVER bleed / fall back to `active_single_node_id`.
+        let mut single_cfg = AppConfig::default();
+        single_cfg.route_mode = RouteTargetMode::Single;
+        single_cfg.active_single_node_id = Some("n-single".into());
+
+        assert!(
+            AppState::resolve_storm_log_active_node(
+                "玻利维亚熔断组",
+                &single_cfg,
+                &nodes,
+                &groups,
+                &topo,
+            )
+            .is_none(),
+            "CircuitOpen independent group must return None and never fall back to primary single node"
+        );
+        assert!(
+            AppState::resolve_storm_log_active_node(
+                "玻利维亚空组",
+                &single_cfg,
+                &nodes,
+                &groups,
+                &topo,
+            )
+            .is_none(),
+            "empty independent group must return None and never fall back to primary single node"
+        );
+        assert!(
+            AppState::resolve_storm_log_active_node(
+                "CustomOverrideProxyGroup",
+                &single_cfg,
+                &nodes,
+                &groups,
+                &topo,
+            )
+            .is_none(),
+            "unknown override group in Single mode must never fall back to primary single node"
+        );
+        assert_eq!(
+            AppState::resolve_storm_log_active_node(
+                "玻利维亚独立组 (2)",
+                &single_cfg,
+                &nodes,
+                &groups,
+                &topo,
+            )
+            .map(|n| n.id.as_str()),
+            Some("n-bo"),
+            "compiled topology group name must resolve strictly to that group's own active node"
+        );
+
+        // 2. Single mode: ONLY `SINGLE_NODE_GROUP_NAME` and primary aliases map to `active_single_node_id`.
+        for allowed in [SINGLE_NODE_GROUP_NAME, "🚀 节点选择", "PROXY", "GLOBAL"] {
+            assert_eq!(
+                AppState::resolve_storm_log_active_node(
+                    allowed,
+                    &single_cfg,
+                    &nodes,
+                    &groups,
+                    &topo,
+                )
+                .map(|n| n.id.as_str()),
+                Some("n-single"),
+                "expected Single-mode primary alias `{allowed}` to resolve to n-single"
+            );
+        }
+
+        // 3. Group mode: `is_primary_alias` resolves strictly via verified primary group identity
+        //    and NEVER falls back to arbitrary DB order when `active_group_id` is dangling or unset.
+        let mut group_cfg = AppConfig::default();
+        group_cfg.route_mode = RouteTargetMode::Group;
+        group_cfg.active_group_id = Some("grp-deleted".into());
+        let non_circuit_groups: Vec<MultiGroup> = groups
+            .iter()
+            .filter(|g| g.id == "grp-front" || g.id == "grp-main")
+            .cloned()
+            .collect();
+        assert!(
+            AppState::resolve_storm_log_active_node(
+                "PROXY",
+                &group_cfg,
+                &nodes,
+                &non_circuit_groups,
+                &topo,
+            )
+            .is_none(),
+            "dangling active_group_id under primary alias MUST return None rather than grabbing first DB row"
+        );
+        group_cfg.active_group_id = Some("grp-main".into());
+        assert_eq!(
+            AppState::resolve_storm_log_active_node(
+                "PROXY",
+                &group_cfg,
+                &nodes,
+                &non_circuit_groups,
+                &topo,
+            )
+            .map(|n| n.id.as_str()),
+            Some("n-main"),
+            "verified explicit active_group_id under primary alias must resolve to primary group active node"
+        );
+
+        // 4. End-to-end `AppState::observe_mihomo_log_for_storm` check in Single mode:
+        //    repeated warnings on an independent or unknown override group MUST NOT wake global
+        //    preaccel suspect-E2E checks.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-bug07a-storm-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = Storage::open_in_memory().expect("open mem db");
+        storage
+            .upsert_subscription(&catcloud_core::models::SubscriptionRecord {
+                id: "sub-1".into(),
+                name: "Sub-1".into(),
+                ..Default::default()
+            })
+            .expect("insert sub");
+        storage.upsert_node(&n_single).expect("insert single node");
+        storage.upsert_node(&n_bo).expect("insert bo node");
+        storage
+            .upsert_multi_group(&groups[1])
+            .expect("insert circuit-open independent group");
+        let mut live_cfg = AppConfig::default();
+        live_cfg.route_mode = RouteTargetMode::Single;
+        live_cfg.active_single_node_id = Some("n-single".into());
+        live_cfg.preaccel.enabled = true;
+        live_cfg.preaccel.auto_failover = true;
+        let job_guard = Arc::new(JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, live_cfg, storage, job_guard);
+        for port in 50001..=50004 {
+            state.observe_mihomo_log_for_storm(
+                "warning",
+                &format!(
+                    "[TCP] dial 玻利维亚熔断组 (match RuleSet/test) 127.0.0.1:{port} --> example.com:443 error: dial tcp: i/o timeout"
+                ),
+            );
+            state.observe_mihomo_log_for_storm(
+                "warning",
+                &format!(
+                    "[TCP] dial CustomOverrideGroup (match RuleSet/test) 127.0.0.1:{port} --> example.com:443 error: dial tcp: i/o timeout"
+                ),
+            );
+        }
+        assert!(
+            !state.has_pending_preaccel_suspect_e2e(),
+            "independent/override group errors in Single mode must never trigger global preaccel suspect-E2E"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_12_early_suspect_filters_single_node_independent_prefers_compiled_name_and_protects_primary_slot()
+    {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::{MultiGroupMode, ProxyNode, RouteTargetMode};
+
+        let mk_node = |id: &str, name: &str, ip: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: name.into(),
+            server: ip.into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_main_1 = mk_node("n-main-1", "TW-1", "198.51.100.1");
+        let n_main_2 = mk_node("n-main-2", "TW-2", "198.51.100.2");
+        let n_indep_single = mk_node("n-indep-single", "BO-1", "198.51.100.3");
+        let n_indep_failover_1 = mk_node("n-indep-f1", "JP-1", "198.51.100.4");
+        let n_indep_failover_2 = mk_node("n-indep-f2", "JP-2", "198.51.100.5");
+        let nodes = vec![
+            n_main_1.clone(),
+            n_main_2.clone(),
+            n_indep_single.clone(),
+            n_indep_failover_1.clone(),
+            n_indep_failover_2.clone(),
+        ];
+
+        // Two groups with colliding raw name "同名组":
+        // - first row `grp-raw-first` has compiled name "同名组 (2)";
+        // - second row `grp-compiled-exact` has compiled name "同名组".
+        // Full-table compiled-name precedence MUST match `grp-compiled-exact`, NEVER `grp-raw-first`!
+        let grp_raw_first = MultiGroup {
+            id: "grp-raw-first".into(),
+            name: "同名组".into(),
+            mode: MultiGroupMode::StickyBest,
+            independent_routing: true,
+            member_node_ids: vec!["n-indep-single".into()],
+            active_node_id: Some("n-indep-single".into()),
+            ..Default::default()
+        };
+        let grp_compiled_exact = MultiGroup {
+            id: "grp-compiled-exact".into(),
+            name: "同名组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-main-1".into(), "n-main-2".into()],
+            active_node_id: Some("n-main-1".into()),
+            ..Default::default()
+        };
+        let grp_indep_failover = MultiGroup {
+            id: "grp-indep-failover".into(),
+            name: "独立双节点组".into(),
+            mode: MultiGroupMode::StickyBest,
+            independent_routing: true,
+            member_node_ids: vec!["n-indep-f1".into(), "n-indep-f2".into()],
+            active_node_id: Some("n-indep-f1".into()),
+            ..Default::default()
+        };
+        let groups = vec![
+            grp_raw_first.clone(),
+            grp_compiled_exact.clone(),
+            grp_indep_failover.clone(),
+        ];
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.group_names
+            .insert("grp-raw-first".into(), "同名组 (2)".into());
+        topo.group_names
+            .insert("grp-compiled-exact".into(), "同名组".into());
+        topo.group_names
+            .insert("grp-indep-failover".into(), "独立双节点组".into());
+        topo.select_group_ids.insert("grp-raw-first".into());
+        topo.select_group_ids.insert("grp-compiled-exact".into());
+        topo.select_group_ids.insert("grp-indep-failover".into());
+        topo.group_members
+            .insert("grp-raw-first".into(), vec!["n-indep-single".into()]);
+        topo.group_members.insert(
+            "grp-compiled-exact".into(),
+            vec!["n-main-1".into(), "n-main-2".into()],
+        );
+        topo.group_members.insert(
+            "grp-indep-failover".into(),
+            vec!["n-indep-f1".into(), "n-indep-f2".into()],
+        );
+        for nid in [
+            "n-main-1",
+            "n-main-2",
+            "n-indep-single",
+            "n-indep-f1",
+            "n-indep-f2",
+        ] {
+            topo.bindings
+                .insert(nid.into(), CompiledDialerBinding::GlobalPreAccel);
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-compiled-exact".into());
+        cfg.preaccel.enabled = true;
+        cfg.preaccel.auto_failover = true;
+
+        // 1. Full-table compiled-name precedence beats an earlier row's raw name.
+        let resolved_exact =
+            AppState::resolve_storm_log_target("同名组", &cfg, &nodes, &groups, &topo)
+                .expect("compiled exact match");
+        assert_eq!(resolved_exact.0.id, "n-main-1");
+        assert_eq!(resolved_exact.1.as_deref(), Some("grp-compiled-exact"));
+        assert!(resolved_exact.2, "expected primary flag true");
+        assert!(resolved_exact.3, "primary group must be eligible");
+
+        // 2. Single-node non-failover independent group (`同名组 (2)`) MUST be marked ineligible!
+        let resolved_single_indep =
+            AppState::resolve_storm_log_target("同名组 (2)", &cfg, &nodes, &groups, &topo)
+                .expect("compiled single indep match");
+        assert_eq!(resolved_single_indep.0.id, "n-indep-single");
+        assert!(!resolved_single_indep.2);
+        assert!(
+            !resolved_single_indep.3,
+            "single-node non-failover independent group must NOT be eligible for global preaccel fast-check"
+        );
+
+        // 3. Duplicate raw names with NO compiled exact match MUST return None (no ambiguous guess).
+        let empty_topo = CompiledRoutingTopology::default();
+        assert!(
+            AppState::resolve_storm_log_named_group("同名组", &groups, &empty_topo).is_none(),
+            "ambiguous duplicate raw group names without compiled exact match must return None"
+        );
+
+        // 4. End-to-end `observe_mihomo_log_for_storm` + pending slot protection:
+        //    - Single-node independent group early-suspect logs MUST NOT enqueue suspect-E2E;
+        //    - An eligible non-primary independent group MUST NOT overwrite a pending primary hint.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-p112-slot-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = Storage::open_in_memory().expect("open mem db");
+        storage
+            .upsert_subscription(&catcloud_core::models::SubscriptionRecord {
+                id: "sub-1".into(),
+                name: "Sub-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for n in &nodes {
+            storage.upsert_node(n).unwrap();
+        }
+        for g in &groups {
+            storage.upsert_multi_group(g).unwrap();
+        }
+        let state = AppState::new(paths, cfg, storage, Arc::new(JobGuard::new().unwrap()));
+        state.publish_test_topology(topo);
+        let ver = state.routing_snapshot().0;
+
+        // Feed early-suspect logs on single-node independent group `同名组 (2)` (2 distinct ports).
+        for port in 40001..=40002 {
+            state.observe_mihomo_log_for_storm(
+                "warning",
+                &format!(
+                    "[TCP] dial 同名组 (2) (match RuleSet/test) 127.0.0.1:{port} --> example.invalid:443 error: dial tcp: i/o timeout"
+                ),
+            );
+        }
+        assert!(
+            !state.has_pending_preaccel_suspect_e2e(),
+            "single-node independent group early-suspect logs must NOT enqueue suspect-E2E"
+        );
+
+        // Enqueue a primary-route hint, then attempt to enqueue a non-primary independent hint:
+        // primary hint MUST remain intact.
+        state.request_preaccel_suspect_e2e_check_with_context(
+            Some("同名组".into()),
+            Some("grp-compiled-exact".into()),
+            Some("198.51.100.1:443".into()),
+            true,
+            ver,
+        );
+        state.request_preaccel_suspect_e2e_check_with_context(
+            Some("独立双节点组".into()),
+            Some("grp-indep-failover".into()),
+            Some("198.51.100.4:443".into()),
+            false,
+            ver,
+        );
+        let taken = state
+            .take_preaccel_suspect_e2e_entry()
+            .expect("primary hint must be preserved");
+        assert!(taken.is_primary);
+        assert_eq!(taken.group_id.as_deref(), Some("grp-compiled-exact"));
+        assert_eq!(taken.route_hint.as_deref(), Some("同名组"));
+        assert_eq!(taken.entry_host_key.as_deref(), Some("198.51.100.1:443"));
+
+        // Conversely, a primary hint MAY supersede a pending non-primary independent hint.
+        state.request_preaccel_suspect_e2e_check_with_context(
+            Some("独立双节点组".into()),
+            Some("grp-indep-failover".into()),
+            Some("198.51.100.4:443".into()),
+            false,
+            ver,
+        );
+        state.request_preaccel_suspect_e2e_check_with_context(
+            Some("同名组".into()),
+            Some("grp-compiled-exact".into()),
+            Some("198.51.100.1:443".into()),
+            true,
+            ver,
+        );
+        let taken2 = state
+            .take_preaccel_suspect_e2e_entry()
+            .expect("primary hint supersedes non-primary");
+        assert!(taken2.is_primary);
+        assert_eq!(taken2.group_id.as_deref(), Some("grp-compiled-exact"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_04_partitioned_entry_keys_and_inhibit_buckets_separate_primary_independent_and_global() {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::{ProxyNode, RouteTargetMode};
+
+        let mk_node = |id: &str, ip: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: id.into(),
+            server: ip.into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let n_p = mk_node("n-p", "198.51.100.10");
+        let n_i = mk_node("n-i", "198.51.100.20");
+        let nodes = vec![n_p, n_i];
+        let g_p = MultiGroup {
+            id: "grp-p".into(),
+            name: "Primary".into(),
+            member_node_ids: vec!["n-p".into()],
+            active_node_id: Some("n-p".into()),
+            ..Default::default()
+        };
+        let g_i = MultiGroup {
+            id: "grp-i".into(),
+            name: "IndepRule".into(),
+            independent_routing: true,
+            match_rules: vec!["DOMAIN-SUFFIX,indep.example.invalid".into()],
+            member_node_ids: vec!["n-i".into()],
+            active_node_id: Some("n-i".into()),
+            ..Default::default()
+        };
+        let groups = vec![g_p, g_i];
+
+        let mut topo = CompiledRoutingTopology::default();
+        topo.group_names.insert("grp-p".into(), "Primary".into());
+        topo.group_names.insert("grp-i".into(), "IndepRule".into());
+        topo.select_group_ids.insert("grp-p".into());
+        topo.select_group_ids.insert("grp-i".into());
+        topo.group_members.insert("grp-p".into(), vec!["n-p".into()]);
+        topo.group_members.insert("grp-i".into(), vec!["n-i".into()]);
+        topo.bindings
+            .insert("n-p".into(), CompiledDialerBinding::GlobalPreAccel);
+        topo.bindings
+            .insert("n-i".into(), CompiledDialerBinding::GlobalPreAccel);
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-p".into());
+
+        let part = resolve_partitioned_preaccel_entry_host_keys(&cfg, &nodes, &groups, &topo);
+        assert!(part.primary_entry_keys.contains("198.51.100.10:443"));
+        assert!(!part.primary_entry_keys.contains("198.51.100.20:443"));
+        assert!(part.independent_entry_keys.contains("198.51.100.20:443"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-p104-state-part-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(paths, cfg, storage, Arc::new(JobGuard::new().unwrap()));
+        let t0 = Instant::now();
+        let _ = state.record_preaccel_exit_relay_inhibit("198.51.100.20:443", "r-indep@fp", t0);
+        let _ = state.record_preaccel_exit_relay_inhibit("198.51.100.10:443", "r-primary@fp", t0);
+        let _ = state.record_preaccel_exit_relay_inhibit(
+            PREACCEL_RELAY_GLOBAL_INHIBIT_ENTRY_KEY,
+            "r-wide@fp",
+            t0,
+        );
+
+        let snap =
+            state.snapshot_partitioned_inhibited_relay_dial_keys(&part, t0 + Duration::from_secs(5));
+        assert!(snap.relay_wide.contains("r-wide@fp"));
+        assert!(snap.primary_per_exit.contains("r-primary@fp"));
+        assert!(snap.independent_only_per_exit.contains("r-indep@fp"));
+        let eff = snap.effective_for_primary_return();
+        assert!(eff.contains("r-wide@fp"));
+        assert!(eff.contains("r-primary@fp"));
+        assert!(!eff.contains("r-indep@fp"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -472,13 +472,20 @@ function nodeBelongsToGroup(
   node: ProxyNode,
   memberSet: Set<string> | undefined,
   compiledFilter: CompiledDynamicFilter | null,
-  probes: Record<string, ProbeSnapshot>
+  probes: Record<string, ProbeSnapshot>,
+  groupMode?: MultiGroup["mode"]
 ): boolean {
+  if (!node.enabled) {
+    return false;
+  }
   if (memberSet && memberSet.size > 0) {
     return memberSet.has(node.id);
   }
+  if (groupMode === "manual") {
+    return false;
+  }
   if (!compiledFilter) {
-    return node.enabled;
+    return groupMode === "conditional_pool";
   }
   if (compiledFilter.subIdSet && !compiledFilter.subIdSet.has(node.sub_id)) {
     return false;
@@ -507,7 +514,7 @@ function nodeBelongsToGroup(
   if (compiledFilter.require443Native && !node.is_443_native) {
     return false;
   }
-  return node.enabled;
+  return true;
 }
 
 function hasAnyAiUnlocked(snap: ProbeSnapshot | undefined, nowMs: number): boolean {
@@ -1292,7 +1299,7 @@ export function SpeedTestPage({
   const groupDynamicFilterById = useMemo(() => {
     const map = new Map<string, CompiledDynamicFilter | null>();
     for (const g of groups) {
-      map.set(g.id, compileDynamicFilter(g.dynamic_filter));
+      map.set(g.id, g.mode === "manual" ? null : compileDynamicFilter(g.dynamic_filter));
     }
     return map;
   }, [groups]);
@@ -1318,7 +1325,8 @@ export function SpeedTestPage({
           node,
           selectedGroupMemberSet,
           selectedGroupDynamicFilter,
-          probes
+          probes,
+          selectedGroupObj.mode
         )
       ) {
         return false;
@@ -1415,7 +1423,8 @@ export function SpeedTestPage({
             row.node,
             selectedGroupMemberSet,
             selectedGroupDynamicFilter,
-            probes
+            probes,
+            selectedGroupObj.mode
           )
         ) {
           return false;

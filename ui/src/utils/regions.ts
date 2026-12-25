@@ -313,6 +313,226 @@ export function extractFlagRegionCode(name: string): string | null {
   return null;
 }
 
+function isRegionalIndicator(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+function isVariationSelector16(cp: number): boolean {
+  return cp === 0xfe0f;
+}
+
+function decodeRegionalSingle(cp: number): string {
+  return String.fromCharCode(65 + (cp - 0x1f1e6));
+}
+
+function decodeRegionalPair(a: number, b: number): string {
+  const code = decodeRegionalSingle(a) + decodeRegionalSingle(b);
+  return code === "GB" ? "UK" : code;
+}
+
+const CN_SUBREGION_CORRECTION_SET = new Set(["TW", "HK", "MO"]);
+
+function reconcileFlagCodeWithContext(code: string, contextText: string): string {
+  if (code !== "CN") return code;
+  const inferred = inferSpecificRegionFromName(contextText);
+  if (inferred && CN_SUBREGION_CORRECTION_SET.has(inferred)) {
+    return inferred;
+  }
+  return code;
+}
+
+function extractLocalFlagContext(chars: readonly string[], startIdx: number): string {
+  let out = "";
+  let count = 0;
+  for (let i = startIdx; i < chars.length && count < 18; i++) {
+    const ch = chars[i];
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isRegionalIndicator(cp)) break;
+    if (ch === "\n" || ch === "\r" || ch === "，" || ch === "," || ch === "。" || ch === "；" || ch === ";" || ch === "→") {
+      break;
+    }
+    out += ch;
+    count += 1;
+  }
+  return out;
+}
+
+export interface FormatNodeDisplayNameOptions {
+  /**
+   * When a dedicated region badge (e.g. `TW`, `BO`, `HK`) is already rendered
+   * next to the node name, strip leading Unicode regional-indicator flag emoji
+   * pairs instead of duplicating `[BO]` right beside the badge.
+   */
+  hideLeadingFlagCode?: boolean;
+  /**
+   * Optional already-resolved region code (e.g. from `resolveNodeRegionCode`)
+   * shown in an adjacent badge. When `hideLeadingFlagCode` is true and the name
+   * has a prefix tag before a flag (e.g. `[VIP] 🇧🇴玻利维亚`), the matching flag
+   * pair is stripped cleanly instead of duplicating `[BO]`.
+   */
+  regionCode?: string | null;
+}
+
+/**
+ * Normalize raw proxy node names purely for UI display so Windows fonts/WebView
+ * (which lack color flag emoji ligatures) never glue degraded regional-indicator
+ * letters onto CJK text (e.g. `🇧🇴玻利维亚` -> `[BO] 玻利维亚` or `玻利维亚` when
+ * an adjacent region badge is already shown).
+ *
+ * Also corrects airport-mislabelled CN flags paired with TW/HK/MO text
+ * (e.g. `🇨🇳 台湾 07` -> `[TW] 台湾 07`), swallows trailing `\uFE0F` variation
+ * selectors, and turns lone regional-indicator code points into spaced ASCII letters.
+ *
+ * Never modifies plain ASCII region prefixes (e.g. `TW-01`, `BO专线`) and must
+ * never be used to mutate persisted node names or lookup keys.
+ */
+export function formatNodeDisplayName(
+  rawName: string | null | undefined,
+  options?: FormatNodeDisplayNameOptions
+): string {
+  const input = typeof rawName === "string" ? rawName : "";
+  if (!input) return "";
+
+  const chars = Array.from(input);
+  let hasAnyRegionalIndicator = false;
+  for (let i = 0; i < chars.length; i++) {
+    if (isRegionalIndicator(chars[i].codePointAt(0) ?? 0)) {
+      hasAnyRegionalIndicator = true;
+      break;
+    }
+  }
+  if (!hasAnyRegionalIndicator) {
+    return input;
+  }
+
+  let start = 0;
+  while (start < chars.length && /\s/.test(chars[start])) {
+    start += 1;
+  }
+
+  let leadingCode: string | null = null;
+  if (start + 1 < chars.length) {
+    const a = chars[start].codePointAt(0) ?? 0;
+    const b = chars[start + 1].codePointAt(0) ?? 0;
+    if (isRegionalIndicator(a) && isRegionalIndicator(b)) {
+      const rawLeadingCode = decodeRegionalPair(a, b);
+      start += 2;
+      while (start < chars.length && isVariationSelector16(chars[start].codePointAt(0) ?? 0)) {
+        start += 1;
+      }
+      while (start < chars.length && /[ \t]/.test(chars[start])) {
+        start += 1;
+      }
+      const leadingContext = extractLocalFlagContext(chars, start);
+      leadingCode = reconcileFlagCodeWithContext(rawLeadingCode, leadingContext);
+    }
+  }
+
+  const normalizedBadgeRegion = options?.regionCode
+    ? normalizeRegionCode(options.regionCode)
+    : null;
+  const dedupInlineBadgeRegion =
+    options?.hideLeadingFlagCode &&
+    !leadingCode &&
+    normalizedBadgeRegion &&
+    normalizedBadgeRegion !== "UNK"
+      ? normalizedBadgeRegion
+      : null;
+  let strippedInlineBadgeFlag = false;
+
+  // Convert remaining inline Unicode flag pairs into spaced `[XX]`, swallow trailing `\uFE0F`,
+  // and render stray single regional indicators as spaced ASCII letters.
+  let body = "";
+  for (let i = start; i < chars.length; i++) {
+    const a = chars[i].codePointAt(0) ?? 0;
+    if (isRegionalIndicator(a)) {
+      const b = i + 1 < chars.length ? (chars[i + 1].codePointAt(0) ?? 0) : 0;
+      if (isRegionalIndicator(b)) {
+        const rawCode = decodeRegionalPair(a, b);
+        i += 1;
+        while (
+          i + 1 < chars.length &&
+          isVariationSelector16(chars[i + 1].codePointAt(0) ?? 0)
+        ) {
+          i += 1;
+        }
+        const localContext = extractLocalFlagContext(chars, i + 1);
+        const code = reconcileFlagCodeWithContext(rawCode, localContext);
+
+        if (
+          dedupInlineBadgeRegion &&
+          !strippedInlineBadgeFlag &&
+          code === dedupInlineBadgeRegion
+        ) {
+          strippedInlineBadgeFlag = true;
+          // Consume redundant spaces immediately after the stripped flag while keeping a single space between prefix and body
+          while (i + 1 < chars.length && /[ \t]/.test(chars[i + 1])) {
+            i += 1;
+          }
+          const nextChar = i + 1 < chars.length ? chars[i + 1] : "";
+          if (body.length > 0 && nextChar && !/\s$/.test(body) && !/\s/.test(nextChar)) {
+            body += " ";
+          }
+          continue;
+        }
+
+        const needsSpaceBefore = body.length > 0 && !/\s$/.test(body);
+        body += `${needsSpaceBefore ? " " : ""}[${code}]`;
+        const nextChar = i + 1 < chars.length ? chars[i + 1] : "";
+        if (nextChar && !/\s/.test(nextChar)) {
+          body += " ";
+        }
+      } else {
+        const letter = decodeRegionalSingle(a);
+        while (
+          i + 1 < chars.length &&
+          isVariationSelector16(chars[i + 1].codePointAt(0) ?? 0)
+        ) {
+          i += 1;
+        }
+        const needsSpaceBefore = body.length > 0 && !/\s$/.test(body);
+        body += `${needsSpaceBefore ? " " : ""}${letter}`;
+        const nextChar = i + 1 < chars.length ? chars[i + 1] : "";
+        if (nextChar && !/\s/.test(nextChar)) {
+          body += " ";
+        }
+      }
+    } else {
+      body += chars[i];
+    }
+  }
+
+  const trimmedBody = body.trim();
+  if (!leadingCode) {
+    return trimmedBody || input;
+  }
+
+  if (options?.hideLeadingFlagCode) {
+    return trimmedBody || `[${leadingCode}]`;
+  }
+
+  if (!trimmedBody) {
+    return `[${leadingCode}]`;
+  }
+  const upperBody = trimmedBody.toUpperCase();
+  if (upperBody.startsWith(`[${leadingCode}]`)) {
+    return trimmedBody;
+  }
+  // Deduplicate a leading standalone ASCII region-code token immediately following a
+  // decoded flag emoji (e.g. `🇹🇼 TW 01` -> `[TW] 01`, `🇬🇧 GB-02` -> `[UK] 02`),
+  // while only matching complete tokens so words like `TWO 01` or `TW01` stay intact.
+  const codePattern = leadingCode === "UK" ? "UK|GB" : leadingCode;
+  const dupTokenMatch = new RegExp(
+    `^(?:${codePattern})(?:$|([\\s\\-_|:·/]+)(.*))$`,
+    "i"
+  ).exec(trimmedBody);
+  if (dupTokenMatch) {
+    const rest = (dupTokenMatch[2] ?? "").trim();
+    return rest ? `[${leadingCode}] ${rest}` : `[${leadingCode}]`;
+  }
+  return `[${leadingCode}] ${trimmedBody}`;
+}
+
 export function normalizeRegionCode(code: string | null | undefined): string {
   const clean = (code ?? "").trim().toUpperCase();
   if (!clean) return "UNK";
@@ -443,14 +663,21 @@ export function resolveNodeRegionCode(node: {
   return "UNK";
 }
 
+function lookupRegionMeta(code: string): RegionMeta | undefined {
+  const norm = normalizeRegionCode(code);
+  return Object.prototype.hasOwnProperty.call(REGION_META, norm)
+    ? REGION_META[norm]
+    : undefined;
+}
+
 export function getRegionLabel(code: string): string {
   const norm = normalizeRegionCode(code);
-  return REGION_META[norm]?.label ?? norm;
+  return lookupRegionMeta(norm)?.label ?? norm;
 }
 
 export function getRegionDisplay(code: string): string {
   const norm = normalizeRegionCode(code);
-  const label = REGION_META[norm]?.label;
+  const label = lookupRegionMeta(norm)?.label;
   if (!label) return norm;
   if (norm === "UNK") return label;
   return `${label} (${norm})`;
@@ -458,7 +685,7 @@ export function getRegionDisplay(code: string): string {
 
 export function getRegionContinent(code: string): PhysicalContinentId {
   const norm = normalizeRegionCode(code);
-  return REGION_META[norm]?.continent ?? "other";
+  return lookupRegionMeta(norm)?.continent ?? "other";
 }
 
 export function isCommonRegion(code: string): boolean {
