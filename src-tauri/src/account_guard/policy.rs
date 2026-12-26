@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
-    classify_account_guard_records,
+    GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH, classify_account_guard_records,
 };
 use catcloud_core::strategy::{
     NodeHealthPool, RuntimeDualHealth, evaluate_group_candidates_with_runtime,
@@ -492,7 +492,7 @@ pub(crate) fn count_fresh_clean_standby_skipped(
         if evaluate_fresh_snapshot_risk(snap, required_services).is_some() {
             continue;
         }
-        if !has_positive_evidence_for_all_services(snap, required_services) {
+        if !has_positive_evidence_for_all_services_inner(snap, required_services, false) {
             continue;
         }
         if is_l1_snapshot_stale(Some(snap), required_services, stale_snapshot_min, now_utc) {
@@ -503,9 +503,92 @@ pub(crate) fn count_fresh_clean_standby_skipped(
     fresh_clean
 }
 
-fn has_positive_evidence_for_all_services(
+/// Count valid enabled standby members in `group` that were excluded from the current sweep batch
+/// (`probed_ids`), are fresh & healthy (`snap.ok == true`, zero hard risk, all non-Gemini required
+/// services green), and currently carry ONLY a Gemini web `/sorry` CAPTCHA advisory. Kept separate
+/// from `count_fresh_clean_standby_skipped` so audit logs never conflate web-CAPTCHA standbys with
+/// fully clean standbys.
+pub(crate) fn count_fresh_web_captcha_standby_skipped(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    active_node_id: &str,
+    probed_ids: &HashSet<&str>,
+    cooldowns: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    stale_snapshot_min: u32,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> usize {
+    if !required_services.contains(&AccountGuardService::Gemini) {
+        return 0;
+    }
+    let gate_passed_ids: Option<HashSet<String>> = if !group.hard_gates.is_empty() {
+        evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now_inst)
+            .ok()
+            .map(|report| {
+                report
+                    .healthy_candidates
+                    .into_iter()
+                    .chain(report.gate_passed)
+                    .map(|c| c.node_id)
+                    .collect()
+            })
+    } else {
+        None
+    };
+
+    let mut fresh_captcha = 0usize;
+    for node in nodes {
+        if !node.enabled || node.id == active_node_id || probed_ids.contains(node.id.as_str()) {
+            continue;
+        }
+        if cooldowns.contains(&node.id) {
+            continue;
+        }
+        if let Some(pool) = health_pool {
+            if let Some(rt) = pool.get(&node.id) {
+                if rt.is_in_cooldown(now_inst)
+                    || rt.is_in_l1_stall_cooldown(now_inst)
+                    || rt.last_health == Some(RuntimeDualHealth::Failed)
+                {
+                    continue;
+                }
+            }
+        }
+        if !commands::is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        if let Some(ref allowed_ids) = gate_passed_ids {
+            if !allowed_ids.contains(&node.id) {
+                continue;
+            }
+        }
+        let Some(snap) = snaps.get(&node.id) else {
+            continue;
+        };
+        if !snap.ok || !snap.is_gemini_web_sorry_captcha_only() {
+            continue;
+        }
+        if evaluate_fresh_snapshot_risk(snap, required_services).is_some() {
+            continue;
+        }
+        if !has_positive_evidence_for_all_services_inner(snap, required_services, true) {
+            continue;
+        }
+        if is_l1_snapshot_stale(Some(snap), required_services, stale_snapshot_min, now_utc) {
+            continue;
+        }
+        fresh_captcha += 1;
+    }
+    fresh_captcha
+}
+
+fn has_positive_evidence_for_all_services_inner(
     snap: &ProbeSnapshot,
     required_services: &[AccountGuardService],
+    allow_gemini_web_sorry_captcha: bool,
 ) -> bool {
     if required_services.is_empty() || snap.ip_risk_level.as_deref() == Some("proxy_risk") {
         return false;
@@ -513,9 +596,17 @@ fn has_positive_evidence_for_all_services(
     for svc in required_services {
         let ok = match svc {
             AccountGuardService::GoogleClean => {
-                snap.google_clean == Some(true) && snap.recent_google_dirty_count == 0
+                snap.google_clean == Some(true)
+                    && snap.recent_google_dirty_count == 0
+                    && snap
+                        .yt_gl
+                        .as_deref()
+                        .is_none_or(|cc| !catcloud_core::probe::is_blocked_country(cc))
             }
-            AccountGuardService::Gemini => snap.unlocked_sites.get("gemini") == Some(&true),
+            AccountGuardService::Gemini => {
+                snap.unlocked_sites.get("gemini") == Some(&true)
+                    || (allow_gemini_web_sorry_captcha && snap.is_gemini_web_sorry_captcha_only())
+            }
             AccountGuardService::Claude => snap.unlocked_sites.get("claude") == Some(&true),
             AccountGuardService::ChatGpt => snap.unlocked_sites.get("chatgpt") == Some(&true),
             AccountGuardService::Windsurf => snap.unlocked_sites.get("windsurf") == Some(&true),
@@ -560,8 +651,13 @@ pub(super) fn build_target_status_from_cached_snapshot(
             let mut failed_services = Vec::new();
             for svc in &target.required_services {
                 let bad = match svc {
-                    AccountGuardService::GoogleClean => s.google_clean == Some(false),
-                    AccountGuardService::Gemini => s.unlocked_sites.get("gemini") == Some(&false),
+                    AccountGuardService::GoogleClean => {
+                        s.google_clean == Some(false)
+                            || s.yt_gl
+                                .as_deref()
+                                .is_some_and(catcloud_core::probe::is_blocked_country)
+                    }
+                    AccountGuardService::Gemini => s.is_gemini_hard_restricted(),
                     AccountGuardService::Claude => s.unlocked_sites.get("claude") == Some(&false),
                     AccountGuardService::ChatGpt => s.unlocked_sites.get("chatgpt") == Some(&false),
                     AccountGuardService::Windsurf => {
@@ -590,8 +686,12 @@ pub(super) fn build_target_status_from_cached_snapshot(
                 closed_connections: 0,
             };
         }
+        let web_captcha_only = target
+            .required_services
+            .contains(&AccountGuardService::Gemini)
+            && s.is_gemini_web_sorry_captcha_only();
         if s.ok
-            && has_positive_evidence_for_all_services(s, &target.required_services)
+            && has_positive_evidence_for_all_services_inner(s, &target.required_services, true)
             && !is_l1_snapshot_stale(Some(s), &target.required_services, stale_snapshot_min, now_utc)
         {
             return AccountGuardTargetStatusDto {
@@ -605,7 +705,11 @@ pub(super) fn build_target_status_from_cached_snapshot(
                 ip_risk_level,
                 checked_services,
                 failed_services: Vec::new(),
-                reasons: Vec::new(),
+                reasons: if web_captcha_only {
+                    vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()]
+                } else {
+                    Vec::new()
+                },
                 checked_at,
                 last_switched_from: None,
                 last_switched_to: None,
@@ -677,6 +781,16 @@ pub(crate) fn evaluate_fresh_snapshot_risk(
     if snap.ip_risk_level.as_deref() == Some("proxy_risk") {
         reasons.push("多源 IP 风险库判定为高危代理/滥用 IP".to_string());
     }
+    if let Some(gl) = snap
+        .yt_gl
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if catcloud_core::probe::is_blocked_country(gl) {
+            reasons.push(format!("YouTube 地区定位落入受限国家/地区（{gl}）"));
+        }
+    }
     for svc in required_services {
         match svc {
             AccountGuardService::GoogleClean => {
@@ -685,7 +799,7 @@ pub(crate) fn evaluate_fresh_snapshot_risk(
                 }
             }
             AccountGuardService::Gemini => {
-                if snap.unlocked_sites.get("gemini") == Some(&false) {
+                if snap.is_gemini_hard_restricted() {
                     reasons.push("Gemini 地区访问受限".to_string());
                 }
             }
@@ -1014,6 +1128,24 @@ pub(crate) fn project_report_verdict_for_services(
                 .filter(|fs| required_services.iter().any(|rs| rs.as_str() == fs.as_str()))
                 .cloned()
                 .collect();
+            let covered = !required_services.is_empty()
+                && required_services
+                    .iter()
+                    .all(|s| checked_services.iter().any(|cs| cs == s.as_str()));
+            // P1-3 guard: a soft web-only Gemini `/sorry` verdict whose original probe only tested
+            // a subset of `required_services` MUST NOT masquerade as covering missing services
+            // (e.g. Claude) on another group; surface `Inconclusive` so the caller reprobes.
+            if catcloud_core::probe::is_verdict_gemini_web_sorry_captcha_only(&report.verdict)
+                && !covered
+            {
+                return AccountGuardVerdict::Inconclusive {
+                    reasons: vec!["缺少本组必需服务的本轮验净记录".to_string()],
+                    exit_country,
+                    ip_risk_level,
+                    checked_services: req_tokens,
+                    checked_at: orig_checked_at,
+                };
+            }
             let global_risk_applies =
                 has_global_ip_risk || has_blocked_exit || failed_services.is_empty();
             if global_risk_applies || !matched_failed.is_empty() {
@@ -1026,10 +1158,6 @@ pub(crate) fn project_report_verdict_for_services(
                     checked_at: orig_checked_at,
                 };
             }
-            let covered = !required_services.is_empty()
-                && required_services
-                    .iter()
-                    .all(|s| checked_services.iter().any(|cs| cs == s.as_str()));
             if covered {
                 AccountGuardVerdict::Clean {
                     exit_country,
@@ -1089,10 +1217,14 @@ pub(super) fn report_indicates_channel_l1_stall(
             .iter()
             .filter(|&&svc| {
                 svc != AccountGuardService::GoogleClean
-                    && report
-                        .records
-                        .iter()
-                        .any(|r| r.probe_id == svc.probe_id() && r.ok)
+                    && report.records.iter().any(|r| {
+                        r.probe_id == svc.probe_id()
+                            && (r.ok
+                                || (svc == AccountGuardService::Gemini
+                                    && r.detail.as_deref().is_some_and(
+                                        catcloud_core::probe::is_gemini_web_sorry_captcha_only,
+                                    )))
+                    })
             })
             .count();
         if ai_passed_count == 0 {
@@ -1109,6 +1241,9 @@ const ACCOUNT_GUARD_UNSETTLED_RISK_LOG_DEDUP_SECS: u64 = 1800;
 #[derive(Default)]
 pub(super) struct GuardBackoffTracker {
     standby_warnings: HashMap<String, Vec<(String, String)>>,
+    /// Per-(group_id, node_id) cooldown timestamps for soft Gemini web `/sorry` standby notices,
+    /// immune to rolling sweep subset drift and cross-group stagger ping-pong.
+    standby_captcha_logs: HashMap<(String, String), Instant>,
     pub(super) inconclusive_counts: HashMap<String, usize>,
     pub(super) scope_inconclusive_counts: HashMap<(String, String), usize>,
     pub(super) l1_stall_counts: HashMap<(String, String), usize>,
@@ -1160,8 +1295,42 @@ impl GuardBackoffTracker {
         true
     }
 
+    pub(super) fn should_log_standby_captcha(
+        &mut self,
+        group: &str,
+        node_ids: &[String],
+        manual: bool,
+        now: Instant,
+    ) -> bool {
+        if node_ids.is_empty() {
+            return false;
+        }
+        let ttl = Duration::from_secs(ACCOUNT_GUARD_UNSETTLED_RISK_LOG_DEDUP_SECS);
+        self.standby_captcha_logs
+            .retain(|_, prev_at| now.saturating_duration_since(*prev_at) < ttl);
+
+        let has_uncooled = manual
+            || node_ids.iter().any(|nid| {
+                !self
+                    .standby_captcha_logs
+                    .contains_key(&(group.to_owned(), nid.clone()))
+            });
+        if !has_uncooled {
+            return false;
+        }
+        if self.standby_captcha_logs.len() >= 512 {
+            self.standby_captcha_logs.clear();
+        }
+        for nid in node_ids {
+            self.standby_captcha_logs
+                .insert((group.to_owned(), nid.clone()), now);
+        }
+        true
+    }
+
     pub(super) fn clear_backoffs_only(&mut self) {
         self.standby_warnings.clear();
+        self.standby_captcha_logs.clear();
         self.inconclusive_counts.clear();
         self.scope_inconclusive_counts.clear();
         self.l1_stall_counts.clear();
@@ -1843,8 +2012,13 @@ pub(crate) fn evaluate_pre_switch_fresh_snapshot(
         if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
             return Some(PreSwitchVerifyOutcome::RiskDetected { reasons });
         }
-        if required_services.contains(&AccountGuardService::GoogleClean)
-            && snap.recent_google_dirty_count > 0
+        if required_services.contains(&AccountGuardService::GoogleClean) {
+            if snap.recent_google_dirty_count > 0 || snap.google_clean != Some(true) {
+                return None;
+            }
+        }
+        if !snap.per_probe_ok.is_empty()
+            && !has_positive_evidence_for_all_services_inner(snap, required_services, true)
         {
             return None;
         }

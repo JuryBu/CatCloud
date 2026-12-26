@@ -848,7 +848,10 @@ pub(crate) fn existing_snapshot_has_explicit_l1_risk(snap: Option<&ProbeSnapshot
     };
     s.ip_risk_level.as_deref() == Some("proxy_risk")
         || s.google_clean == Some(false)
-        || s.unlocked_sites.values().any(|&v| !v)
+        || is_blocked_country_code(s.yt_gl.as_deref())
+        || s.unlocked_sites
+            .iter()
+            .any(|(site, &v)| !v && !(site == "gemini" && s.is_gemini_web_sorry_captcha_only()))
 }
 
 /// Decide whether an individual record inside an `AccountGuardVerdict::Inconclusive` report
@@ -973,10 +976,13 @@ pub(super) fn persist_confirmed_reports(
             let _ = db.prune_old_probe_results(ACCOUNT_GUARD_PRUNE_KEEP_PER_PROBE);
         }
     }
-    // Any node that just completed a real live L1 `Clean` verification immediately clears its
-    // independent L1 TLS-stall cooldown (never while holding `st.storage` lock).
+    // Any node that just completed a real live L1 `Clean` (or web-only Gemini `/sorry` CAPTCHA
+    // with all other services & CloudCode verified clean) immediately clears its independent L1
+    // TLS-stall cooldown (never while holding `st.storage` lock).
     for (nid, report) in reports {
-        if matches!(report.verdict, AccountGuardVerdict::Clean { .. }) {
+        if matches!(report.verdict, AccountGuardVerdict::Clean { .. })
+            || catcloud_core::probe::is_verdict_gemini_web_sorry_captcha_only(&report.verdict)
+        {
             st.clear_node_l1_stall_cooldown(nid);
         }
     }
@@ -1291,8 +1297,14 @@ async fn verify_candidate_clean_before_switch_inner(
                 .map(|r| project_report_verdict_for_services(r, &required_services));
             match projected {
                 Some(AccountGuardVerdict::Clean { .. }) => PreSwitchVerifyOutcome::Clean,
-                Some(AccountGuardVerdict::RiskDetected { reasons, .. }) => {
-                    PreSwitchVerifyOutcome::RiskDetected { reasons }
+                Some(verdict @ AccountGuardVerdict::RiskDetected { .. }) => {
+                    if catcloud_core::probe::is_verdict_gemini_web_sorry_captcha_only(&verdict) {
+                        PreSwitchVerifyOutcome::Clean
+                    } else if let AccountGuardVerdict::RiskDetected { reasons, .. } = verdict {
+                        PreSwitchVerifyOutcome::RiskDetected { reasons }
+                    } else {
+                        unreachable!()
+                    }
                 }
                 _ => {
                     st.wake_account_guard();

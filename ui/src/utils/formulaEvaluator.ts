@@ -11,6 +11,7 @@ import type { ProbeSnapshot, ProxyNode } from "../api/types.ts";
 import {
   getGooglePurityState,
   getNodeAiBadgeDisplays,
+  isSnapshotGeminiWebSorryCaptchaOnly,
   resolveWindsurfUnlockDisplay,
 } from "./aiUnlockDisplay.ts";
 import { MISSING_LATENCY_PENALTY_MS } from "./latencyDisplay.ts";
@@ -563,7 +564,12 @@ export function buildEvalContextForNode(
   snap: ProbeSnapshot | undefined
 ): EvalContext {
   const realSnap = snap && hasRealProbeData(snap) ? snap : undefined;
-  const unlockedEntries = realSnap ? Object.values(realSnap.unlocked_sites) : [];
+  const effectiveUnlockedSites: Record<string, boolean> = realSnap
+    ? isSnapshotGeminiWebSorryCaptchaOnly(realSnap)
+      ? { ...realSnap.unlocked_sites, gemini: true }
+      : realSnap.unlocked_sites
+    : {};
+  const unlockedEntries = Object.values(effectiveUnlockedSites);
   const allUnlocked = unlockedEntries.length > 0 && unlockedEntries.every(Boolean);
   const ok = realSnap?.ok ?? false;
   const validLatencyMs =
@@ -594,7 +600,7 @@ export function buildEvalContextForNode(
     probeDown: realSnap?.per_probe_down_mbps ?? {},
     probePing: realSnap?.per_probe_ping_ms ?? {},
     probeOk: realSnap?.per_probe_ok ?? {},
-    unlockedSites: realSnap?.unlocked_sites ?? {},
+    unlockedSites: effectiveUnlockedSites,
   };
 }
 
@@ -670,9 +676,15 @@ export function assessNodeAgainstGates(
       const measured = lookupSiteUnlockedRaw(snap.unlocked_sites ?? {}, siteKey);
       const canonicalAiKey =
         lowerKey === "google_ai" || lowerKey === "gemini_aistudio" ? "gemini" : lowerKey;
-      if (measured === null) {
+      const effectiveMeasured =
+        measured === false &&
+        canonicalAiKey === "gemini" &&
+        isSnapshotGeminiWebSorryCaptchaOnly(snap)
+          ? true
+          : measured;
+      if (effectiveMeasured === null) {
         untestedCount += 1;
-      } else if (measured === false) {
+      } else if (effectiveMeasured === false) {
         const label = SITE_FRIENDLY_NAMES[canonicalAiKey] ?? SITE_FRIENDLY_NAMES[lowerKey] ?? siteKey;
         failedReasons.push(`${label} 未解锁`);
       } else if (

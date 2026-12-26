@@ -168,6 +168,472 @@ fn evaluate_fresh_snapshot_risk_catches_ai_and_proxy_risk_flags() {
 }
 
 #[test]
+fn cached_snapshot_treats_gemini_web_sorry_captcha_only_as_protected_not_region_blocked() {
+    let now = Utc::now();
+    let fresh_ts = (now - chrono::Duration::minutes(2)).to_rfc3339();
+    let req = vec![
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+        AccountGuardService::Windsurf,
+    ];
+    let sorry_detail = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462";
+
+    let mut snap = ProbeSnapshot {
+        node_id: "hinet-1".to_string(),
+        ok: true,
+        google_clean: Some(true),
+        yt_gl: Some("TW".to_string()),
+        cf_loc: Some("TW".to_string()),
+        ip_risk_level: Some("clean".to_string()),
+        tested_at: fresh_ts.clone(),
+        ..Default::default()
+    };
+    snap.unlocked_sites.insert("gemini".to_string(), false);
+    snap.unlocked_sites.insert("claude".to_string(), true);
+    snap.unlocked_sites.insert("chatgpt".to_string(), true);
+    snap.unlocked_sites.insert("windsurf".to_string(), true);
+    snap.per_probe_detail.insert(
+        AccountGuardService::Gemini.probe_id().to_string(),
+        sorry_detail.to_string(),
+    );
+    for svc in &req {
+        snap.per_probe_tested_at
+            .insert(svc.probe_id().to_string(), fresh_ts.clone());
+        snap.per_probe_ok.insert(
+            svc.probe_id().to_string(),
+            *svc != AccountGuardService::Gemini,
+        );
+    }
+    snap.per_probe_ok
+        .insert("builtin_latency".to_string(), true);
+
+    assert!(
+        evaluate_fresh_snapshot_risk(&snap, &req).is_none(),
+        "web-only /sorry CAPTCHA must not emit regional risk alert"
+    );
+    assert_eq!(
+        evaluate_pre_switch_fresh_snapshot(Some(&snap), &req, 15, now),
+        Some(PreSwitchVerifyOutcome::Clean),
+        "fresh web-only /sorry CAPTCHA with all other L1 green must pass pre-switch fast path"
+    );
+    assert!(
+        !super::probe_exec::existing_snapshot_has_explicit_l1_risk(Some(&snap)),
+        "web-only /sorry CAPTCHA snapshot must not block partial L1 persistence on sibling timeout"
+    );
+
+    let target = super::policy::GuardTargetSpec {
+        target_kind: "primary_group",
+        group: None,
+        active_node: ProxyNode {
+            id: "hinet-1".to_string(),
+            name: "HiNet".to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+        active_node_id_in_db: Some("hinet-1".to_string()),
+        required_services: req.clone(),
+        prewarm_candidates: Vec::new(),
+    };
+    let dto = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&snap),
+        "HiNet",
+        15,
+        now,
+    );
+    assert_eq!(dto.state, "protected");
+    assert!(dto.failed_services.is_empty());
+    assert!(
+        dto.reasons.iter().any(|r| r.contains("人机验证") && !r.contains("地区访问受限")),
+        "expected web CAPTCHA advisory, got {:?}",
+        dto.reasons
+    );
+
+    // P1-2 regression: L0-down snapshot (`ok: false`, e.g. failed custom latency probe) MUST NOT
+    // be whitewashed into cached `protected` by web-only /sorry CAPTCHA!
+    let mut l0_down = snap.clone();
+    l0_down.ok = false;
+    let l0_down_dto = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&l0_down),
+        "HiNet",
+        15,
+        now,
+    );
+    assert_eq!(
+        l0_down_dto.state, "inconclusive",
+        "L0-down node must never get false-green protected via sorry_captcha"
+    );
+
+    // P1-2 regression: fresh snapshot missing positive L1 evidence for a required service MUST
+    // bypass the 0ms pre-switch fast path (return None -> require live verification).
+    let mut missing_claude_pos = snap.clone();
+    missing_claude_pos.unlocked_sites.remove("claude");
+    assert!(
+        evaluate_pre_switch_fresh_snapshot(Some(&missing_claude_pos), &req, 15, now).is_none(),
+        "fresh snapshot missing positive Claude unlock evidence must not pass 0ms pre-switch fast path"
+    );
+
+    // P1-2 regression: blocked yt_gl (HK) MUST fail risk & pre-switch even if google_clean=true.
+    let mut blocked_yt = snap.clone();
+    blocked_yt.yt_gl = Some("HK".to_string());
+    assert!(
+        evaluate_fresh_snapshot_risk(&blocked_yt, &req).is_some(),
+        "blocked yt_gl=HK must be caught by evaluate_fresh_snapshot_risk"
+    );
+    assert!(matches!(
+        evaluate_pre_switch_fresh_snapshot(Some(&blocked_yt), &req, 15, now),
+        Some(PreSwitchVerifyOutcome::RiskDetected { .. })
+    ));
+
+    // P0-2 end-to-end regression: persisted sorry_captcha snapshot passes `site_unlocked("gemini") == 1`,
+    // is NOT explicitly restricted, stays Tier 0, ranks behind fully-clean peers yet still beats
+    // nothing (preventing StrictCircuitBreak -> REJECT), and sticky-reconcile keeps active selection.
+    let mut clean_snap = snap.clone();
+    clean_snap.node_id = "clean-1".to_string();
+    clean_snap.up_mbps = Some(10.0);
+    clean_snap.down_mbps = Some(20.0);
+    clean_snap.latency_ms = Some(120.0);
+    clean_snap.unlocked_sites.insert("gemini".to_string(), true);
+    clean_snap.per_probe_ok.insert(AccountGuardService::Gemini.probe_id().to_string(), true);
+    clean_snap.per_probe_detail.insert(
+        AccountGuardService::Gemini.probe_id().to_string(),
+        "semantic_gemini: unlocked=true, reason=ok_clean".to_string(),
+    );
+    let mut hinet_fast = snap.clone();
+    hinet_fast.up_mbps = Some(30.0);
+    hinet_fast.down_mbps = Some(40.0);
+    hinet_fast.latency_ms = Some(80.0);
+
+    let node_hinet = ProxyNode {
+        id: "hinet-1".to_string(),
+        name: "HiNet".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let node_clean = ProxyNode {
+        id: "clean-1".to_string(),
+        name: "Clean".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let mut group = MultiGroup {
+        id: "g-tw".to_string(),
+        name: "台湾多选组".to_string(),
+        member_node_ids: vec!["hinet-1".to_string(), "clean-1".to_string()],
+        active_node_id: Some("hinet-1".to_string()),
+        hard_gates: vec![
+            "google_clean == 1".to_string(),
+            "site_unlocked(\"gemini\") == 1".to_string(),
+        ],
+        fallback_policy: catcloud_core::models::FallbackPolicy::StrictCircuitBreak,
+        ..Default::default()
+    };
+    let mut snaps_map = HashMap::new();
+    snaps_map.insert("hinet-1".to_string(), hinet_fast.clone());
+    snaps_map.insert("clean-1".to_string(), clean_snap.clone());
+    let nodes_vec = vec![node_hinet.clone(), node_clean.clone()];
+
+    let eval_rep = catcloud_core::strategy::evaluate_group_candidates(&group, &nodes_vec, &snaps_map)
+        .expect("group eval must succeed");
+    assert!(
+        eval_rep.gate_passed.iter().any(|c| c.node_id == "hinet-1"),
+        "web-only /sorry CAPTCHA must pass `site_unlocked(\"gemini\") == 1` hard gate"
+    );
+    assert!(
+        !crate::commands::is_explicitly_google_or_gemini_restricted(&group, Some(&hinet_fast)),
+        "web-only /sorry CAPTCHA must NOT be flagged explicitly restricted"
+    );
+    assert_eq!(crate::commands::google_purity_tier(Some(&hinet_fast)), 0);
+
+    // Clean node strictly ranks ahead of web-CAPTCHA node despite lower score.
+    let ranked = crate::commands::pick_strictly_clean_group_candidates_with_runtime(
+        &group,
+        &nodes_vec,
+        &snaps_map,
+        None,
+        &HashSet::new(),
+        None,
+        Instant::now(),
+        4,
+    );
+    assert_eq!(ranked, vec!["clean-1".to_string(), "hinet-1".to_string()]);
+
+    // Sticky reconcile must NOT evict user's active web-CAPTCHA node when it is healthy & passes gates.
+    let reconcile_dec = crate::commands::reconcile_group_best_node_in_memory_with_runtime(
+        &mut group,
+        &nodes_vec,
+        &snaps_map,
+        None,
+        Instant::now(),
+    );
+    assert!(
+        reconcile_dec.is_none(),
+        "reconcile must preserve healthy active web-CAPTCHA node without kicking user selection: {reconcile_dec:?}"
+    );
+
+    // In-round backup classification returns `AcceptSoftWebCaptcha` (usable fallback, not SkipRisk).
+    let sorry_report = AccountGuardNodeCheckReport {
+        node_id: "hinet-1".to_string(),
+        verdict: catcloud_core::probe::classify_account_guard_records(
+            &[
+                ProbeResultRecord {
+                    node_id: "hinet-1".to_string(),
+                    probe_id: "builtin_google_cn".to_string(),
+                    tested_at: fresh_ts.clone(),
+                    ok: true,
+                    google_clean: Some(true),
+                    yt_gl: Some("TW".to_string()),
+                    cf_loc: Some("TW".to_string()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "hinet-1".to_string(),
+                    probe_id: "builtin_unlock_gemini".to_string(),
+                    tested_at: fresh_ts.clone(),
+                    ok: false,
+                    detail: Some(sorry_detail.to_string()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "hinet-1".to_string(),
+                    probe_id: "builtin_unlock_claude".to_string(),
+                    tested_at: fresh_ts.clone(),
+                    ok: true,
+                    detail: Some("semantic_claude: unlocked=true, reason=ok_clean".to_string()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "hinet-1".to_string(),
+                    probe_id: "builtin_unlock_chatgpt".to_string(),
+                    tested_at: fresh_ts.clone(),
+                    ok: true,
+                    detail: Some("semantic_chatgpt: unlocked=true, reason=ok_clean".to_string()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "hinet-1".to_string(),
+                    probe_id: "builtin_unlock_windsurf".to_string(),
+                    tested_at: fresh_ts.clone(),
+                    ok: true,
+                    detail: Some("semantic_windsurf: unlocked=true, reason=ok_clean".to_string()),
+                    ..Default::default()
+                },
+            ],
+            &req,
+            Some("TW"),
+            Some("clean"),
+        ),
+        records: Vec::new(),
+    };
+    let (action, _) =
+        super::cycle::classify_in_round_backup_report_for_services(&sorry_report, &req);
+    assert_eq!(action, InRoundBackupReportAction::AcceptSoftWebCaptcha);
+
+    // P1-3 regression: cross-group shared standby probed ONLY for [GoogleClean, Gemini] with
+    // sorry_captcha MUST trigger `NeedReprobeForMissingServices` when a stricter group also
+    // requires Claude — in BOTH the real-records path and synthetic empty-records path!
+    let partial_req = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+    let partial_records = vec![
+        ProbeResultRecord {
+            node_id: "hinet-1".to_string(),
+            probe_id: "builtin_google_cn".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            google_clean: Some(true),
+            yt_gl: Some("TW".to_string()),
+            cf_loc: Some("TW".to_string()),
+            ..Default::default()
+        },
+        ProbeResultRecord {
+            node_id: "hinet-1".to_string(),
+            probe_id: "builtin_unlock_gemini".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: false,
+            detail: Some(sorry_detail.to_string()),
+            ..Default::default()
+        },
+    ];
+    let partial_verdict = catcloud_core::probe::classify_account_guard_records(
+        &partial_records,
+        &partial_req,
+        Some("TW"),
+        Some("clean"),
+    );
+    let shared_real_report = AccountGuardNodeCheckReport {
+        node_id: "hinet-1".to_string(),
+        verdict: partial_verdict.clone(),
+        records: partial_records,
+    };
+    let (shared_real_action, _) =
+        super::cycle::classify_in_round_backup_report_for_services(&shared_real_report, &req);
+    assert_eq!(
+        shared_real_action,
+        InRoundBackupReportAction::NeedReprobeForMissingServices,
+        "shared sorry_captcha standby missing Claude in real records must trigger reprobe"
+    );
+    let shared_synth_report = AccountGuardNodeCheckReport {
+        node_id: "hinet-1".to_string(),
+        verdict: partial_verdict,
+        records: Vec::new(),
+    };
+    let (shared_synth_action, _) =
+        super::cycle::classify_in_round_backup_report_for_services(&shared_synth_report, &req);
+    assert_eq!(
+        shared_synth_action,
+        InRoundBackupReportAction::NeedReprobeForMissingServices,
+        "shared sorry_captcha standby missing Claude in synthetic verdict must trigger reprobe"
+    );
+
+    // P1-4 regression: per-(group, node) standby CAPTCHA dedup resists rolling subset ping-pong
+    // ([A] -> [B] -> [A] -> [B] logs once for A and once for B, then stays silent within 1800s).
+    let mut tracker = GuardBackoffTracker::default();
+    let t0 = Instant::now();
+    assert!(!tracker.is_same_unsettled_risk_log_cooling("g-tw", "hinet-1|gemini_web_sorry_captcha", false, t0));
+    tracker.record_unsettled_risk_log("g-tw", "hinet-1|gemini_web_sorry_captcha".to_string(), t0);
+    assert!(tracker.is_same_unsettled_risk_log_cooling(
+        "g-tw",
+        "hinet-1|gemini_web_sorry_captcha",
+        false,
+        t0 + Duration::from_secs(60)
+    ));
+    assert!(tracker.should_log_standby_captcha("g-tw", &["hinet-1".to_string()], false, t0));
+    assert!(!tracker.should_log_standby_captcha(
+        "g-tw",
+        &["hinet-1".to_string()],
+        false,
+        t0 + Duration::from_secs(60)
+    ));
+    // Rolling second standby B arrives -> logged once, then A/B alternating stays silent!
+    assert!(tracker.should_log_standby_captcha(
+        "g-tw",
+        &["hinet-2".to_string()],
+        false,
+        t0 + Duration::from_secs(120)
+    ));
+    assert!(!tracker.should_log_standby_captcha(
+        "g-tw",
+        &["hinet-1".to_string()],
+        false,
+        t0 + Duration::from_secs(180)
+    ));
+    assert!(!tracker.should_log_standby_captcha(
+        "g-tw",
+        &["hinet-2".to_string()],
+        false,
+        t0 + Duration::from_secs(240)
+    ));
+
+    // P1-5 regression: `count_fresh_clean_standby_skipped` strictly excludes web-CAPTCHA standbys,
+    // while `count_fresh_web_captcha_standby_skipped` counts them separately.
+    let empty_probed: HashSet<&str> = HashSet::new();
+    let skipped_clean = super::policy::count_fresh_clean_standby_skipped(
+        &group,
+        &nodes_vec,
+        &snaps_map,
+        &req,
+        "other-active",
+        &empty_probed,
+        &HashSet::new(),
+        None,
+        15,
+        t0,
+        now,
+    );
+    let skipped_captcha = super::policy::count_fresh_web_captcha_standby_skipped(
+        &group,
+        &nodes_vec,
+        &snaps_map,
+        &req,
+        "other-active",
+        &empty_probed,
+        &HashSet::new(),
+        None,
+        15,
+        t0,
+        now,
+    );
+    assert_eq!(skipped_clean, 1, "only clean-1 counts as fresh clean standby");
+    assert_eq!(skipped_captcha, 1, "only hinet-1 counts as fresh web-CAPTCHA standby");
+
+    // P1-1 regression: groups_strategy one-click clean / next-node strictly rank full-clean ahead
+    // of faster web-CAPTCHA, while keeping web-CAPTCHA ahead of stale/untested nodes.
+    let mut stale_clean_snap = clean_snap.clone();
+    stale_clean_snap.node_id = "stale-1".to_string();
+    let old_ts = (now - chrono::Duration::hours(30)).to_rfc3339();
+    for v in stale_clean_snap.per_probe_tested_at.values_mut() {
+        *v = old_ts.clone();
+    }
+    let node_stale = ProxyNode {
+        id: "stale-1".to_string(),
+        name: "Stale".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let mut snaps_3 = snaps_map.clone();
+    snaps_3.insert("stale-1".to_string(), stale_clean_snap);
+    let nodes_3 = vec![node_hinet.clone(), node_stale, node_clean.clone()];
+    let empty_pool = NodeHealthPool::new();
+    let clean_single_order: Vec<&str> = crate::commands::rank_switch_to_clean_single_candidates(
+        &nodes_3,
+        &snaps_3,
+        None,
+        &empty_pool,
+        t0,
+    )
+    .into_iter()
+    .map(|n| n.id.as_str())
+    .collect();
+    assert_eq!(
+        clean_single_order,
+        vec!["clean-1", "hinet-1", "stale-1"],
+        "one-click clean must rank fresh clean > fresh web-CAPTCHA > stale clean"
+    );
+    let next_single_order: Vec<&str> = crate::commands::rank_switch_next_single_candidates(
+        &nodes_vec,
+        &snaps_map,
+        &empty_pool,
+        t0,
+    )
+    .into_iter()
+    .map(|n| n.id.as_str())
+    .collect();
+    assert_eq!(
+        next_single_order,
+        vec!["clean-1", "hinet-1"],
+        "next-node single must rank full-clean ahead of lower-latency web-CAPTCHA"
+    );
+
+    // Genuine region_unsupported MUST still emit risk_alert with "Gemini 地区访问受限".
+    let mut region_snap = snap.clone();
+    region_snap.per_probe_detail.insert(
+        AccountGuardService::Gemini.probe_id().to_string(),
+        "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401), google_clean=true".to_string(),
+    );
+    let reasons = evaluate_fresh_snapshot_risk(&region_snap, &req)
+        .expect("genuine region_unsupported must still fail");
+    assert!(reasons.iter().any(|r| r.contains("Gemini 地区访问受限")));
+    let region_dto = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&region_snap),
+        "HiNet",
+        15,
+        now,
+    );
+    assert_eq!(region_dto.state, "risk_alert");
+    assert_eq!(region_dto.failed_services, vec!["gemini".to_string()]);
+    assert!(crate::commands::is_explicitly_google_or_gemini_restricted(
+        &group,
+        Some(&region_snap)
+    ));
+}
+
+#[test]
 fn pick_stale_dirty_recheck_prioritizes_fast_stale_nodes_and_skips_fresh_dirty() {
     let now = Utc::now();
     let old_ts = (now - chrono::Duration::minutes(45)).to_rfc3339();

@@ -1835,6 +1835,7 @@ const WATCHDOG_TOP_SCORE_ANCHOR_SLOTS: usize = 2;
 struct OuterSafetyStratum {
     gate_stratum: u8,
     purity_tier: u8,
+    web_captcha: bool,
     udp_only: bool,
     instability_tier: u8,
 }
@@ -1926,6 +1927,7 @@ fn evaluate_same_fault_domain(
 struct CandidatePriorityKey {
     gate_stratum: u8,
     purity_tier: u8,
+    web_captcha: bool,
     udp_only: bool,
     instability_tier: u8,
     soft_observation: bool,
@@ -1969,6 +1971,7 @@ impl CandidatePriorityKey {
         OuterSafetyStratum {
             gate_stratum: self.gate_stratum,
             purity_tier: self.purity_tier,
+            web_captcha: self.web_captcha,
             udp_only: self.udp_only,
             instability_tier: self.instability_tier,
         }
@@ -2040,6 +2043,8 @@ fn compute_outer_safety_stratum(
 ) -> OuterSafetyStratum {
     let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
     let purity_tier = commands::google_purity_tier(snap);
+    let web_captcha =
+        purity_tier == 0 && snap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only);
     let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
     let runtime_instability =
         health_pool.map_or(0, |pool| pool.runtime_instability_tier(cid, now));
@@ -2047,6 +2052,7 @@ fn compute_outer_safety_stratum(
     OuterSafetyStratum {
         gate_stratum,
         purity_tier,
+        web_captcha,
         udp_only,
         instability_tier,
     }
@@ -2373,6 +2379,7 @@ fn compute_candidate_priority_key_with_detail(
         key: CandidatePriorityKey {
             gate_stratum: stratum.gate_stratum,
             purity_tier: stratum.purity_tier,
+            web_captcha: stratum.web_captcha,
             udp_only: stratum.udp_only,
             instability_tier: stratum.instability_tier,
             soft_observation,

@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.29] - 2026-12-27
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.29-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.29-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.29-windows-arm64-setup.exe` 或 `CatCloud-0.3.29-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.29-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.29-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 精准区分 Gemini 网页 `/sorry` 人机验证与真实地区封禁，杜绝保号误强切与前端红标矛盾
+- **区分共享出口网页人机验证与真实地区封禁/送中（全链路唯一语义真源）**：
+  - 针对台湾家宽等纯净出口在 `google_clean=true`、`CloudCode 401`（Antigravity 接口正常）、出口地区与 IP 纯净度均正常的前提下，仅因共享出口在 Gemini 网页端偶发触发 `/sorry` 人机验证而被误报「Gemini 地区访问受限」甚至强行踢离现役并断开全部连接的问题，在核心与前端建立严格结构化判定（白名单校验 `unlocked=false`、`reason=gemini_or_antigravity_blocked`、3xx/429 无封禁正文、`app_redirect_kind=sorry_captcha`、`cloudcode=ok(status=401)`、`google_clean=true`、非高危代理 IP 与非受限出口国家码，并截断不可信 `flags=`/`asn=` 尾部防注入与字节安全防 UTF-8 越界）。
+  - **严格保留硬风控与混合失败底线**：真实地区不支持（`/faq`/`region_unsupported`）、CN/HK 送中重定向、HTTP 403/451 或封禁正文、`CloudCode` 被拒、高危代理 IP 或受限 YouTube 地区码均继续作为高危风控立即拦截；若同时存在兄弟 AI 服务超时、缺失或登录墙，严格降级为 `Inconclusive` 复核，绝不借 `/sorry` 放行假绿或绕过切前验净。
+- **现役保护、分层选路、熔断防误杀与日志去重全面对齐**：
+  - 现役节点仅命中 Gemini 网页 `/sorry` 人机验证时，保号守卫保持 `protected` 稳态不断流，并同步清理 L1 黑洞冷却、首击静默骤降与脏组退避，仅在首次或手动核验时记录温和提示，彻底消除重复日志刷屏。
+  - 策略硬门禁（`site_unlocked("gemini") == 1`）、多选组选路、一键切净/切下一节点、看门狗外层安全分层及存储筛选统一对齐该口径：全绿免验证节点始终严格排在网页人机验证节点之前（后台省流/慢速主动换优不主动切往网页验证节点）；同时不踢走用户手选的网页验证现役节点，且全组仅剩此类纯净节点时作为安全兜底避免误触发 `StrictCircuitBreak -> REJECT` 断网熔断。
+  - 候选池后台巡检按「分组 × 节点」独立冷却去重（抗滚动子集与跨组错峰刷屏），并在无硬风险轮次清理旧硬风险槽位防止复发被吞；巡检统计严格区分「缓存已验绿备用」与「网页人机验证备用」。
+- **前端界面一致展示（消除「谷歌正常」与红框「Gemini 地区访问受限」自相矛盾）**：
+  - 节点 AI 徽标对纯网页 `/sorry` 人机验证改显温和琥珀色「Gemini·验证」并附详细悬浮说明；多选组硬门禁与快捷推荐排序同步对齐；总览保号条在绿盾 `protected` 下提供克制的次级软提示，不再亮红框打断使用。
+
 ## [0.3.28] - 2026-12-25
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

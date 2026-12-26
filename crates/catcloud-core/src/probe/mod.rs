@@ -6,8 +6,9 @@ pub mod registry;
 
 pub use account_guard::{
     AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
-    AccountGuardVerdict, classify_account_guard_records, run_account_guard_probe_for_node,
-    run_account_guard_probe_for_node_with_config,
+    AccountGuardVerdict, GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH, classify_account_guard_records,
+    is_blocked_country, is_gemini_web_sorry_captcha_only, is_verdict_gemini_web_sorry_captcha_only,
+    run_account_guard_probe_for_node, run_account_guard_probe_for_node_with_config,
 };
 pub use builtins::{
     DEFAULT_AI_STUDIO_URL, DEFAULT_CF_TRACE_URL, DEFAULT_GOOGLE_204_URL, DEFAULT_GOOGLE_HOME_URL,

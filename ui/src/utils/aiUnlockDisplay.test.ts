@@ -334,4 +334,54 @@ describe("aiUnlockDisplay - 4-state real software badges", () => {
       "stale"
     );
   });
+
+  it("renders Gemini web-only /sorry CAPTCHA as soft amber advisory while rejecting hard blocks and asn injection", () => {
+    const nowMs = Date.parse("2026-12-27T01:00:00Z");
+    const freshTs = "2026-12-27T00:55:00Z";
+    const sorryDetail =
+      "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462";
+
+    const sorrySnap = makeSnap({
+      google_clean: true,
+      yt_gl: "TW",
+      cf_loc: "TW",
+      ip_risk_level: "clean",
+      unlocked_sites: { gemini: false, chatgpt: true, claude: true, windsurf: true },
+      per_probe_detail: { builtin_unlock_gemini: sorryDetail },
+      per_probe_tested_at: {
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+      },
+    });
+    const badge = getNodeAiBadgeDisplays(sorrySnap, nowMs).find((b) => b.id === "gemini");
+    assert.equal(badge?.tone, "amber");
+    assert.equal(badge?.label, "Gemini·验证");
+    assert.equal(badge?.unlocked, true);
+
+    // Hard region_unsupported / body=true / HTTP 403 / untrusted asn injection / missing unlocked MUST remain red blocked.
+    for (const hardDetail of [
+      "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401), google_clean=true",
+      "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=403,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+      "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=true), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+      "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=ok(status=200,eligible), cloudcode=blocked(status=403), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS9999, app_redirect_kind=sorry_captcha, cloudcode=ok(status=401)",
+      "semantic_gemini: reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+      "代理连接超时，无法完成检测",
+    ]) {
+      const hardSnap = makeSnap({
+        google_clean: true,
+        yt_gl: "TW",
+        cf_loc: "TW",
+        ip_risk_level: "clean",
+        unlocked_sites: { gemini: false },
+        per_probe_detail: { builtin_unlock_gemini: hardDetail },
+        per_probe_tested_at: {
+          builtin_google_cn: freshTs,
+          builtin_unlock_gemini: freshTs,
+        },
+      });
+      const hardBadge = getNodeAiBadgeDisplays(hardSnap, nowMs).find((b) => b.id === "gemini");
+      assert.equal(hardBadge?.tone, "red", `must stay red for ${hardDetail}`);
+      assert.equal(hardBadge?.unlocked, false, `must stay locked for ${hardDetail}`);
+    }
+  });
 });

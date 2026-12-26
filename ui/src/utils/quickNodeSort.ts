@@ -3,6 +3,7 @@ import {
   countVerifiedAiUnlocks,
   getGooglePurityState,
   isProxyRiskSnapshot,
+  isSnapshotGeminiWebSorryCaptchaOnly,
 } from "./aiUnlockDisplay.ts";
 import {
   hasValidDownMbps,
@@ -153,6 +154,7 @@ export function sortQuickPickerNodes({
       googleTier: number;
       instabilityTier: number;
       aiCount: number;
+      webCaptcha: boolean;
     }
   >();
 
@@ -169,6 +171,7 @@ export function sortQuickPickerNodes({
       googleTier: googleCleanTier(snap, nowMs),
       instabilityTier: instabilityObservationTier(snap),
       aiCount: aiUnlockCount(snap, nowMs),
+      webCaptcha: isSnapshotGeminiWebSorryCaptchaOnly(snap),
     });
   }
 
@@ -185,6 +188,7 @@ export function sortQuickPickerNodes({
       return ma.instabilityTier - mb.instabilityTier;
     }
     if (ma.aiCount !== mb.aiCount) return mb.aiCount - ma.aiCount;
+    if (ma.webCaptcha !== mb.webCaptcha) return ma.webCaptcha ? 1 : -1;
     if (ma.latency !== null && mb.latency !== null && ma.latency !== mb.latency) {
       return ma.latency - mb.latency;
     }

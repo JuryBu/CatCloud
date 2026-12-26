@@ -1076,7 +1076,7 @@ impl Storage {
                 let snaps = self.get_probe_snapshots_batch(&ids, None)?;
                 nodes.retain(|node| {
                     snaps.get(&node.id).is_some_and(|snap| {
-                        snap.unlocked_sites
+                        snap.effective_unlocked_sites()
                             .iter()
                             .any(|(k, v)| *v && k.eq_ignore_ascii_case(&target))
                     })

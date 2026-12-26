@@ -182,7 +182,9 @@ pub fn build_eval_context_for_probe(
     let keepalive_ok = snap.keepalive_60s_ok.unwrap_or(false);
     let google_clean = snap.google_clean.unwrap_or(false);
     let ip_clean = snap.ip_clean.unwrap_or(false);
-    let unlocked = !snap.unlocked_sites.is_empty() && snap.unlocked_sites.values().all(|&v| v);
+    let effective_unlocked_sites = snap.effective_unlocked_sites();
+    let unlocked =
+        !effective_unlocked_sites.is_empty() && effective_unlocked_sites.values().all(|&v| v);
 
     EvalContext {
         up_mbps,
@@ -201,7 +203,7 @@ pub fn build_eval_context_for_probe(
         per_probe_down_mbps,
         per_probe_ping_ms: snap.per_probe_ping_ms.clone(),
         per_probe_ok: snap.per_probe_ok.clone(),
-        unlocked_sites: snap.unlocked_sites.clone(),
+        unlocked_sites: effective_unlocked_sites,
     }
 }
 

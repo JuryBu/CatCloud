@@ -509,6 +509,55 @@ describe("formulaEvaluator - hard gates & neutral untested semantics", () => {
       buildEvalContextForNode(node, undefined)
     );
   });
+
+  it("passes site_unlocked(\"gemini\") == 1 for web-only /sorry CAPTCHA while failing genuine region blocks", () => {
+    const nowMs = Date.parse("2026-12-27T01:00:00Z");
+    const freshTs = "2026-12-27T00:55:00Z";
+    const node = makeNode();
+    const sorrySnap = makeSnap({
+      tested_at: freshTs,
+      google_clean: true,
+      yt_gl: "TW",
+      cf_loc: "TW",
+      ip_risk_level: "clean",
+      unlocked_sites: { gemini: false, chatgpt: true, claude: true },
+      per_probe_detail: {
+        builtin_unlock_gemini:
+          "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462",
+      },
+      per_probe_tested_at: {
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+        builtin_unlock_claude: freshTs,
+      },
+    });
+
+    const sorryGate = assessNodeAgainstGates(
+      node,
+      sorrySnap,
+      ["google_clean == 1", 'site_unlocked("gemini") == 1', '(site_unlocked("gemini") == 1) && ok == 1'],
+      nowMs
+    );
+    assert.equal(sorryGate.hasMeasuredFailure, false);
+    assert.equal(sorryGate.allMeasuredAndPassed, true);
+
+    const regionSnap = makeSnap({
+      ...sorrySnap,
+      per_probe_detail: {
+        builtin_unlock_gemini:
+          "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+      },
+    });
+    const regionGate = assessNodeAgainstGates(
+      node,
+      regionSnap,
+      ['site_unlocked("gemini") == 1'],
+      nowMs
+    );
+    assert.equal(regionGate.hasMeasuredFailure, true);
+    assert.equal(regionGate.allMeasuredAndPassed, false);
+  });
 });
 
 describe("formulaEvaluator - cheap_first preset alignment", () => {

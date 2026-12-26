@@ -2203,6 +2203,59 @@ impl ProbeSnapshot {
             ..Self::default()
         }
     }
+
+    /// Single source of truth: return `true` when this snapshot's `gemini` unlock failure was
+    /// strictly a transient Gemini web-shell `/sorry` CAPTCHA while Google cleanliness, CloudCode
+    /// (`401`), IP purity, and exit country are all confirmed healthy (not CN/HK-redirected and
+    /// not geo-blocked).
+    pub fn is_gemini_web_sorry_captcha_only(&self) -> bool {
+        if self.unlocked_sites.get("gemini") != Some(&false) {
+            return false;
+        }
+        if self.google_clean == Some(false) {
+            return false;
+        }
+        if self.ip_risk_level.as_deref() == Some("proxy_risk") {
+            return false;
+        }
+        if self
+            .yt_gl
+            .as_deref()
+            .is_some_and(crate::probe::is_blocked_country)
+        {
+            return false;
+        }
+        if self.yt_gl.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.google_clean != Some(true)
+            && self
+                .cf_loc
+                .as_deref()
+                .is_some_and(crate::probe::is_blocked_country)
+        {
+            return false;
+        }
+        self.per_probe_detail
+            .get("builtin_unlock_gemini")
+            .is_some_and(|detail| crate::probe::is_gemini_web_sorry_captcha_only(detail))
+    }
+
+    /// Single source of truth: return `true` when `gemini` failed due to a genuine regional block,
+    /// CN/HK redirect, CloudCode denial, or proxy-risk IP (excluding web-only `/sorry` CAPTCHAs).
+    pub fn is_gemini_hard_restricted(&self) -> bool {
+        self.unlocked_sites.get("gemini") == Some(&false) && !self.is_gemini_web_sorry_captcha_only()
+    }
+
+    /// Return `unlocked_sites` adjusted for strategy/hard-gate evaluation: preserves raw persisted
+    /// `unlocked_sites` while treating verified web-only Gemini `/sorry` CAPTCHAs as gate-passing
+    /// so `site_unlocked("gemini") == 1` never falsely evicts or circuit-breaks an otherwise clean
+    /// node.
+    pub fn effective_unlocked_sites(&self) -> HashMap<String, bool> {
+        let mut map = self.unlocked_sites.clone();
+        if self.is_gemini_web_sorry_captcha_only() {
+            map.insert("gemini".to_string(), true);
+        }
+        map
+    }
 }
 
 /// Infer the canonical [`ProbeKind`] for well-known built-in probe IDs.

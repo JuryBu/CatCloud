@@ -416,7 +416,7 @@ pub(crate) fn is_explicitly_google_or_gemini_restricted(
         return false;
     };
     let google_bad = snap.google_clean == Some(false);
-    let gemini_bad = snap.unlocked_sites.get("gemini") == Some(&false);
+    let gemini_bad = snap.is_gemini_hard_restricted();
     let claude_bad = snap.unlocked_sites.get("claude") == Some(&false);
     let chatgpt_bad = snap.unlocked_sites.get("chatgpt") == Some(&false);
     let windsurf_bad = snap.unlocked_sites.get("windsurf") == Some(&false);
@@ -475,7 +475,7 @@ pub(crate) fn is_explicitly_google_or_gemini_restricted(
 pub(in crate::commands) fn is_softly_google_or_gemini_restricted(snap: Option<&ProbeSnapshot>) -> bool {
     snap.is_some_and(|s| {
         s.google_clean == Some(false)
-            || s.unlocked_sites.get("gemini") == Some(&false)
+            || s.is_gemini_hard_restricted()
             || s.unlocked_sites.get("claude") == Some(&false)
             || s.unlocked_sites.get("chatgpt") == Some(&false)
             || s.ip_risk_level.as_deref() == Some("proxy_risk")
@@ -511,7 +511,7 @@ fn is_l1_green_stale_24h_with_windsurf(snap: Option<&ProbeSnapshot>, include_win
     if s.google_clean == Some(true) {
         keys.push("builtin_google_cn");
     }
-    if s.unlocked_sites.get("gemini") == Some(&true) {
+    if s.unlocked_sites.get("gemini") == Some(&true) || s.is_gemini_web_sorry_captcha_only() {
         keys.push("builtin_unlock_gemini");
     }
     if s.unlocked_sites.get("claude") == Some(&true) {
@@ -572,6 +572,7 @@ pub(crate) fn l1_freshness_tier_for_group(snap: Option<&ProbeSnapshot>, group: &
     let include_windsurf = group_requires_windsurf_gate(group);
     let has_positive_l1 = s.google_clean == Some(true)
         || s.unlocked_sites.get("gemini") == Some(&true)
+        || s.is_gemini_web_sorry_captcha_only()
         || s.unlocked_sites.get("claude") == Some(&true)
         || s.unlocked_sites.get("chatgpt") == Some(&true)
         || (include_windsurf && s.unlocked_sites.get("windsurf") == Some(&true));
@@ -676,32 +677,54 @@ pub fn pick_best_group_candidate_with_runtime(
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    let captcha_passes: &[bool] =
+                        if target_tier == 0 { &[false, true] } else { &[false] };
                     for &want_freshness in freshness_passes {
-                        if let Some(best) = report.healthy_candidates.iter().find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            c.ok && fallback_allowed(&c.node_id)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    == target_instability
-                                && (target_tier != 0
-                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
-                        }) {
-                            return Some(best.node_id.clone());
+                        for &want_web_captcha in captcha_passes {
+                            if let Some(best) = report.healthy_candidates.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.ok && fallback_allowed(&c.node_id)
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
+                                    && (target_tier != 0
+                                        || (l1_freshness_tier_for_group(snap, group)
+                                            == want_freshness
+                                            && snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) == want_web_captcha))
+                            }) {
+                                return Some(best.node_id.clone());
+                            }
                         }
                     }
                     for &want_freshness in freshness_passes {
-                        if let Some(best) = report.gate_passed.iter().find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            c.ok && fallback_allowed(&c.node_id)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    == target_instability
-                                && (target_tier != 0
-                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
-                        }) {
-                            return Some(best.node_id.clone());
+                        for &want_web_captcha in captcha_passes {
+                            if let Some(best) = report.gate_passed.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.ok && fallback_allowed(&c.node_id)
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
+                                    && (target_tier != 0
+                                        || (l1_freshness_tier_for_group(snap, group)
+                                            == want_freshness
+                                            && snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) == want_web_captcha))
+                            }) {
+                                return Some(best.node_id.clone());
+                            }
                         }
                     }
                 }
@@ -709,21 +732,29 @@ pub fn pick_best_group_candidate_with_runtime(
         }
         if !group.hard_gates.is_empty() || health_pool.is_some() {
             for target_tier in [0u8, 1u8, 2u8] {
-                for want_udp_only in [false, true] {
-                    for target_instability in [0u8, 1u8] {
-                        if let Some(best) = report.gate_passed.iter().find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            fallback_allowed(&c.node_id)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(
-                                    snap,
-                                    health_pool,
-                                    &c.node_id,
-                                    now,
-                                ) == target_instability
-                        }) {
-                            return Some(best.node_id.clone());
+                let captcha_passes: &[bool] =
+                    if target_tier == 0 { &[false, true] } else { &[false] };
+                for &want_web_captcha in captcha_passes {
+                    for want_udp_only in [false, true] {
+                        for target_instability in [0u8, 1u8] {
+                            if let Some(best) = report.gate_passed.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                fallback_allowed(&c.node_id)
+                                    && google_purity_tier(snap) == target_tier
+                                    && (target_tier != 0
+                                        || snap.is_some_and(
+                                            ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                        ) == want_web_captcha)
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
+                            }) {
+                                return Some(best.node_id.clone());
+                            }
                         }
                     }
                 }
@@ -737,18 +768,30 @@ pub fn pick_best_group_candidate_with_runtime(
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    let captcha_passes: &[bool] =
+                        if target_tier == 0 { &[false, true] } else { &[false] };
                     for &want_freshness in freshness_passes {
-                        if let Some(best) = report.gate_rejected.iter().find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            c.ok && fallback_allowed(&c.node_id)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    == target_instability
-                                && (target_tier != 0
-                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
-                        }) {
-                            return Some(best.node_id.clone());
+                        for &want_web_captcha in captcha_passes {
+                            if let Some(best) = report.gate_rejected.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.ok && fallback_allowed(&c.node_id)
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
+                                    && (target_tier != 0
+                                        || (l1_freshness_tier_for_group(snap, group)
+                                            == want_freshness
+                                            && snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) == want_web_captcha))
+                            }) {
+                                return Some(best.node_id.clone());
+                            }
                         }
                     }
                 }
@@ -949,37 +992,59 @@ fn collect_ranked_group_candidates_with_buckets(
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    let captcha_passes: &[bool] =
+                        if target_tier == 0 { &[false, true] } else { &[false] };
                     for &want_freshness in freshness_passes {
-                        for c in report.healthy_candidates.iter().filter(|c| c.ok) {
-                            let snap = snaps.get(&c.node_id);
-                            if google_purity_tier(snap) != target_tier
-                                || is_udp_only(&c.node_id) != want_udp_only
-                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    != target_instability
-                                || (target_tier == 0
-                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
-                            {
-                                continue;
-                            }
-                            if push_candidate(&c.node_id, true, 0) {
-                                return out;
+                        for &want_web_captcha in captcha_passes {
+                            for c in report.healthy_candidates.iter().filter(|c| c.ok) {
+                                let snap = snaps.get(&c.node_id);
+                                if google_purity_tier(snap) != target_tier
+                                    || is_udp_only(&c.node_id) != want_udp_only
+                                    || effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) != target_instability
+                                    || (target_tier == 0
+                                        && (l1_freshness_tier_for_group(snap, group)
+                                            != want_freshness
+                                            || snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) != want_web_captcha))
+                                {
+                                    continue;
+                                }
+                                if push_candidate(&c.node_id, true, 0) {
+                                    return out;
+                                }
                             }
                         }
                     }
                     for &want_freshness in freshness_passes {
-                        for c in report.gate_passed.iter().filter(|c| c.ok) {
-                            let snap = snaps.get(&c.node_id);
-                            if google_purity_tier(snap) != target_tier
-                                || is_udp_only(&c.node_id) != want_udp_only
-                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    != target_instability
-                                || (target_tier == 0
-                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
-                            {
-                                continue;
-                            }
-                            if push_candidate(&c.node_id, true, 1) {
-                                return out;
+                        for &want_web_captcha in captcha_passes {
+                            for c in report.gate_passed.iter().filter(|c| c.ok) {
+                                let snap = snaps.get(&c.node_id);
+                                if google_purity_tier(snap) != target_tier
+                                    || is_udp_only(&c.node_id) != want_udp_only
+                                    || effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) != target_instability
+                                    || (target_tier == 0
+                                        && (l1_freshness_tier_for_group(snap, group)
+                                            != want_freshness
+                                            || snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) != want_web_captcha))
+                                {
+                                    continue;
+                                }
+                                if push_candidate(&c.node_id, true, 1) {
+                                    return out;
+                                }
                             }
                         }
                     }
@@ -990,23 +1055,31 @@ fn collect_ranked_group_candidates_with_buckets(
         // or a runtime health pool is active (preserving shortest-cooldown fallback order).
         if !group.hard_gates.is_empty() || health_pool.is_some() {
             for target_tier in [0u8, 1u8, 2u8] {
-                for want_udp_only in [false, true] {
-                    for target_instability in [0u8, 1u8] {
-                        for c in &report.gate_passed {
-                            let snap = snaps.get(&c.node_id);
-                            if google_purity_tier(snap) != target_tier
-                                || is_udp_only(&c.node_id) != want_udp_only
-                                || effective_node_instability_tier(
-                                    snap,
-                                    health_pool,
-                                    &c.node_id,
-                                    now,
-                                ) != target_instability
-                            {
-                                continue;
-                            }
-                            if push_candidate(&c.node_id, true, 2) {
-                                return out;
+                let captcha_passes: &[bool] =
+                    if target_tier == 0 { &[false, true] } else { &[false] };
+                for &want_web_captcha in captcha_passes {
+                    for want_udp_only in [false, true] {
+                        for target_instability in [0u8, 1u8] {
+                            for c in &report.gate_passed {
+                                let snap = snaps.get(&c.node_id);
+                                if google_purity_tier(snap) != target_tier
+                                    || (target_tier == 0
+                                        && snap.is_some_and(
+                                            ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                        ) != want_web_captcha)
+                                    || is_udp_only(&c.node_id) != want_udp_only
+                                    || effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) != target_instability
+                                {
+                                    continue;
+                                }
+                                if push_candidate(&c.node_id, true, 2) {
+                                    return out;
+                                }
                             }
                         }
                     }
@@ -1020,20 +1093,32 @@ fn collect_ranked_group_candidates_with_buckets(
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    let captcha_passes: &[bool] =
+                        if target_tier == 0 { &[false, true] } else { &[false] };
                     for &want_freshness in freshness_passes {
-                        for c in report.gate_rejected.iter().filter(|c| c.ok) {
-                            let snap = snaps.get(&c.node_id);
-                            if google_purity_tier(snap) != target_tier
-                                || is_udp_only(&c.node_id) != want_udp_only
-                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                    != target_instability
-                                || (target_tier == 0
-                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
-                            {
-                                continue;
-                            }
-                            if push_candidate(&c.node_id, true, 3) {
-                                return out;
+                        for &want_web_captcha in captcha_passes {
+                            for c in report.gate_rejected.iter().filter(|c| c.ok) {
+                                let snap = snaps.get(&c.node_id);
+                                if google_purity_tier(snap) != target_tier
+                                    || is_udp_only(&c.node_id) != want_udp_only
+                                    || effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) != target_instability
+                                    || (target_tier == 0
+                                        && (l1_freshness_tier_for_group(snap, group)
+                                            != want_freshness
+                                            || snap.is_some_and(
+                                                ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                            ) != want_web_captcha))
+                                {
+                                    continue;
+                                }
+                                if push_candidate(&c.node_id, true, 3) {
+                                    return out;
+                                }
                             }
                         }
                     }
@@ -1515,7 +1600,7 @@ pub fn sanitize_group_active_node_with_runtime(
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::commands) struct ReconcileSwitchDecision {
+pub(crate) struct ReconcileSwitchDecision {
     pub(in crate::commands) from_node_id: Option<String>,
     pub(in crate::commands) from_node_name: String,
     pub(in crate::commands) to_node_id: String,
@@ -1541,7 +1626,7 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory(
 }
 
 
-pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
+pub(crate) fn reconcile_group_best_node_in_memory_with_runtime(
     group: &mut MultiGroup,
     nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
@@ -1607,32 +1692,14 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
             [false, true].into_iter().find_map(|want_udp_only| {
                 [0u8, 1u8].into_iter().find_map(|target_instability| {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    let captcha_passes: &[bool] =
+                        if target_tier == 0 { &[false, true] } else { &[false] };
                     freshness_passes
                         .iter()
                         .copied()
                         .find_map(|want_freshness| {
-                            report.healthy_candidates.iter().find(|c| {
-                                let snap = snaps.get(&c.node_id);
-                                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                    && !health_pool
-                                        .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
-                                    && !is_explicitly_google_or_gemini_restricted(group, snap)
-                                    && google_purity_tier(snap) == target_tier
-                                    && is_udp_only(&c.node_id) == want_udp_only
-                                    && effective_node_instability_tier(
-                                        snap,
-                                        health_pool,
-                                        &c.node_id,
-                                        now,
-                                    ) == target_instability
-                                    && (target_tier != 0
-                                        || l1_freshness_tier_for_group(snap, group)
-                                            == want_freshness)
-                            })
-                        })
-                        .or_else(|| {
-                            freshness_passes.iter().copied().find_map(|want_freshness| {
-                                report.gate_passed.iter().find(|c| {
+                            captcha_passes.iter().copied().find_map(|want_web_captcha| {
+                                report.healthy_candidates.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     c.ok && is_valid_group_member(group, &c.node_id, nodes)
                                         && !health_pool.is_some_and(|p| {
@@ -1648,8 +1715,41 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                                             now,
                                         ) == target_instability
                                         && (target_tier != 0
-                                            || l1_freshness_tier_for_group(snap, group)
-                                                == want_freshness)
+                                            || (l1_freshness_tier_for_group(snap, group)
+                                                == want_freshness
+                                                && snap.is_some_and(
+                                                    ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                                ) == want_web_captcha))
+                                })
+                            })
+                        })
+                        .or_else(|| {
+                            freshness_passes.iter().copied().find_map(|want_freshness| {
+                                captcha_passes.iter().copied().find_map(|want_web_captcha| {
+                                    report.gate_passed.iter().find(|c| {
+                                        let snap = snaps.get(&c.node_id);
+                                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                            && !health_pool.is_some_and(|p| {
+                                                p.is_in_l1_stall_cooldown(&c.node_id, now)
+                                            })
+                                            && !is_explicitly_google_or_gemini_restricted(
+                                                group, snap,
+                                            )
+                                            && google_purity_tier(snap) == target_tier
+                                            && is_udp_only(&c.node_id) == want_udp_only
+                                            && effective_node_instability_tier(
+                                                snap,
+                                                health_pool,
+                                                &c.node_id,
+                                                now,
+                                            ) == target_instability
+                                            && (target_tier != 0
+                                                || (l1_freshness_tier_for_group(snap, group)
+                                                    == want_freshness
+                                                    && snap.is_some_and(
+                                                        ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                                    ) == want_web_captcha))
+                                    })
                                 })
                             })
                         })
@@ -1662,24 +1762,32 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                     [0u8, 1u8].into_iter().find_map(|target_instability| {
                         let freshness_passes: &[u8] =
                             if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                        let captcha_passes: &[bool] =
+                            if target_tier == 0 { &[false, true] } else { &[false] };
                         freshness_passes.iter().copied().find_map(|want_freshness| {
-                            report.gate_rejected.iter().find(|c| {
-                                let snap = snaps.get(&c.node_id);
-                                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                    && !health_pool
-                                        .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
-                                    && !is_explicitly_google_or_gemini_restricted(group, snap)
-                                    && google_purity_tier(snap) == target_tier
-                                    && is_udp_only(&c.node_id) == want_udp_only
-                                    && effective_node_instability_tier(
-                                        snap,
-                                        health_pool,
-                                        &c.node_id,
-                                        now,
-                                    ) == target_instability
-                                    && (target_tier != 0
-                                        || l1_freshness_tier_for_group(snap, group)
-                                            == want_freshness)
+                            captcha_passes.iter().copied().find_map(|want_web_captcha| {
+                                report.gate_rejected.iter().find(|c| {
+                                    let snap = snaps.get(&c.node_id);
+                                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                        && !health_pool.is_some_and(|p| {
+                                            p.is_in_l1_stall_cooldown(&c.node_id, now)
+                                        })
+                                        && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                        && google_purity_tier(snap) == target_tier
+                                        && is_udp_only(&c.node_id) == want_udp_only
+                                        && effective_node_instability_tier(
+                                            snap,
+                                            health_pool,
+                                            &c.node_id,
+                                            now,
+                                        ) == target_instability
+                                        && (target_tier != 0
+                                            || (l1_freshness_tier_for_group(snap, group)
+                                                == want_freshness
+                                                && snap.is_some_and(
+                                                    ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                                ) == want_web_captcha))
+                                })
                             })
                         })
                     })

@@ -323,7 +323,7 @@ pub async fn switch_next_best_internal(
 /// snapshots (`has_real_probe_data()`) from pure instability synthetic snapshots while keeping
 /// `node_instability_tier(snap)` in the priority tuple so unprobed clean nodes strictly beat
 /// unprobed storm nodes.
-pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
+pub(crate) fn rank_switch_next_single_candidates<'a>(
     nodes: &'a [ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
     health_pool: &NodeHealthPool,
@@ -335,10 +335,14 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
         .filter(|(_, n)| n.enabled)
         .collect();
     enabled_nodes.sort_by(|(idx_a, a), (idx_b, b)| {
-        let rank = |n: &ProxyNode| -> (u8, u8, u8, u8, f64, f64) {
+        let rank = |n: &ProxyNode| -> (u8, u8, u8, u8, u8, f64, f64) {
             let snap = snaps.get(&n.id);
             let real_snap = snap.filter(|s| s.has_real_probe_data());
             let purity_tier = google_purity_tier(snap);
+            let web_captcha_tier = u8::from(
+                purity_tier == 0
+                    && snap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only),
+            );
             let udp_tier = u8::from(n.is_udp_only_transport());
             let instability_tier = super::strategy_rank::effective_node_instability_tier(
                 snap,
@@ -351,7 +355,15 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
                     || rt.is_in_l1_stall_cooldown(now)
                     || rt.last_health == Some(RuntimeDualHealth::Failed)
                 {
-                    return (2, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0);
+                    return (
+                        2,
+                        purity_tier,
+                        web_captcha_tier,
+                        udp_tier,
+                        instability_tier,
+                        f64::INFINITY,
+                        0.0,
+                    );
                 }
                 if let Some(live_ms) = health_pool.live_latency_ms_at(&n.id, now) {
                     let up = real_snap
@@ -361,6 +373,7 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
                     return (
                         0,
                         purity_tier,
+                        web_captcha_tier,
                         udp_tier,
                         instability_tier,
                         live_ms + rt.effective_penalty_score(now),
@@ -372,13 +385,30 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
                 Some(s) if s.ok => (
                     0,
                     purity_tier,
+                    web_captcha_tier,
                     udp_tier,
                     instability_tier,
                     s.latency_ms.filter(|v| v.is_finite()).unwrap_or(f64::INFINITY),
                     -s.up_mbps.filter(|v| v.is_finite()).unwrap_or(0.0),
                 ),
-                None => (1, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0),
-                Some(_) => (2, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0),
+                None => (
+                    1,
+                    purity_tier,
+                    web_captcha_tier,
+                    udp_tier,
+                    instability_tier,
+                    f64::INFINITY,
+                    0.0,
+                ),
+                Some(_) => (
+                    2,
+                    purity_tier,
+                    web_captcha_tier,
+                    udp_tier,
+                    instability_tier,
+                    f64::INFINITY,
+                    0.0,
+                ),
             }
         };
         let ra = rank(a);
@@ -387,8 +417,9 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
             .then_with(|| ra.1.cmp(&rb.1))
             .then_with(|| ra.2.cmp(&rb.2))
             .then_with(|| ra.3.cmp(&rb.3))
-            .then_with(|| ra.4.total_cmp(&rb.4))
+            .then_with(|| ra.4.cmp(&rb.4))
             .then_with(|| ra.5.total_cmp(&rb.5))
+            .then_with(|| ra.6.total_cmp(&rb.6))
             .then_with(|| idx_a.cmp(idx_b))
     });
     enabled_nodes.into_iter().map(|(_, n)| n).collect()
@@ -421,32 +452,41 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
                 let pick_ordered = |buckets: &[Vec<String>]| -> Vec<String> {
                     let mut out = Vec::new();
                     for target_tier in [0u8, 1u8, 2u8] {
-                        for want_udp_only in [false, true] {
-                            for target_instability in [0u8, 1u8] {
-                                for ids in buckets {
-                                    for id in ids {
-                                        let snap = snaps.get(id);
-                                        if is_explicitly_google_or_gemini_restricted(group, snap) {
-                                            continue;
-                                        }
-                                        if google_purity_tier(snap) != target_tier
-                                            || is_udp_only(id) != want_udp_only
-                                            || super::strategy_rank::effective_node_instability_tier(
-                                                snap,
-                                                health_pool,
-                                                id,
-                                                now,
-                                            ) != target_instability
-                                        {
-                                            continue;
-                                        }
-                                        if target_tier < 2
-                                            && is_softly_google_or_gemini_restricted(snap)
-                                        {
-                                            continue;
-                                        }
-                                        if !out.contains(id) {
-                                            out.push(id.clone());
+                        let captcha_passes: &[bool] =
+                            if target_tier == 0 { &[false, true] } else { &[false] };
+                        for &want_web_captcha in captcha_passes {
+                            for want_udp_only in [false, true] {
+                                for target_instability in [0u8, 1u8] {
+                                    for ids in buckets {
+                                        for id in ids {
+                                            let snap = snaps.get(id);
+                                            if is_explicitly_google_or_gemini_restricted(group, snap)
+                                            {
+                                                continue;
+                                            }
+                                            if google_purity_tier(snap) != target_tier
+                                                || (target_tier == 0
+                                                    && snap.is_some_and(
+                                                        ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                                    ) != want_web_captcha)
+                                                || is_udp_only(id) != want_udp_only
+                                                || super::strategy_rank::effective_node_instability_tier(
+                                                    snap,
+                                                    health_pool,
+                                                    id,
+                                                    now,
+                                                ) != target_instability
+                                            {
+                                                continue;
+                                            }
+                                            if target_tier < 2
+                                                && is_softly_google_or_gemini_restricted(snap)
+                                            {
+                                                continue;
+                                            }
+                                            if !out.contains(id) {
+                                                out.push(id.clone());
+                                            }
                                         }
                                     }
                                 }
@@ -515,29 +555,36 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
     };
     let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
     for target_tier in [0u8, 1u8, 2u8] {
-        for want_udp_only in [false, true] {
-            for target_instability in [0u8, 1u8] {
-                for n in &base_pool {
-                    let snap = snaps.get(&n.id);
-                    if is_explicitly_google_or_gemini_restricted(group, snap) {
-                        continue;
-                    }
-                    if google_purity_tier(snap) != target_tier
-                        || n.is_udp_only_transport() != want_udp_only
-                        || super::strategy_rank::effective_node_instability_tier(
-                            snap,
-                            health_pool,
-                            &n.id,
-                            now,
-                        ) != target_instability
-                    {
-                        continue;
-                    }
-                    if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
-                        continue;
-                    }
-                    if !out.iter().any(|existing| existing.id == n.id) {
-                        out.push(*n);
+        let captcha_passes: &[bool] = if target_tier == 0 { &[false, true] } else { &[false] };
+        for &want_web_captcha in captcha_passes {
+            for want_udp_only in [false, true] {
+                for target_instability in [0u8, 1u8] {
+                    for n in &base_pool {
+                        let snap = snaps.get(&n.id);
+                        if is_explicitly_google_or_gemini_restricted(group, snap) {
+                            continue;
+                        }
+                        if google_purity_tier(snap) != target_tier
+                            || (target_tier == 0
+                                && snap.is_some_and(
+                                    ProbeSnapshot::is_gemini_web_sorry_captcha_only,
+                                ) != want_web_captcha)
+                            || n.is_udp_only_transport() != want_udp_only
+                            || super::strategy_rank::effective_node_instability_tier(
+                                snap,
+                                health_pool,
+                                &n.id,
+                                now,
+                            ) != target_instability
+                        {
+                            continue;
+                        }
+                        if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
+                            continue;
+                        }
+                        if !out.iter().any(|existing| existing.id == n.id) {
+                            out.push(*n);
+                        }
                     }
                 }
             }
@@ -1873,7 +1920,7 @@ fn mark_account_guard_status_switched_clean(
 /// measurements (`has_real_probe_data()`) from pure instability synthetic snapshots while keeping
 /// `node_instability_tier(snap)` in the priority tuple so unprobed clean nodes strictly beat
 /// unprobed storm nodes and real-failed nodes stay last.
-pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
+pub(crate) fn rank_switch_to_clean_single_candidates<'a>(
     nodes: &'a [ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
     prev_id: Option<&str>,
@@ -1922,26 +1969,32 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
             );
             let verified_clean = real_snap.is_some_and(|s| {
                 s.google_clean == Some(true)
-                    && s.unlocked_sites.get("gemini") != Some(&false)
+                    && !s.is_gemini_hard_restricted()
                     && s.unlocked_sites.get("claude") != Some(&false)
                     && s.unlocked_sites.get("chatgpt") != Some(&false)
                     && s.unlocked_sites.get("windsurf") != Some(&false)
                     && s.ip_risk_level.as_deref() != Some("proxy_risk")
             });
+            let is_web_captcha =
+                real_snap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only);
             // Freshness threshold aligns with `ACCOUNT_GUARD_L1_STALE_HOURS` (24h) exposed via
             // `AccountGuardStatusDto.l1_stale_hours` so backend selection and UI badges agree.
+            // Stratify cleanly: fresh full-clean (0) > fresh web-CAPTCHA only (1) > stale clean (2)
+            // > L0-ok unverified (3) > unprobed (4) > other (5).
             let verified_l1_stale = super::strategy_rank::is_l1_green_stale_24h(real_snap);
             let is_l0_ok = real_snap.is_some_and(|s| s.ok);
-            let tier = if verified_clean && !verified_l1_stale && is_l0_ok {
+            let tier = if verified_clean && !verified_l1_stale && is_l0_ok && !is_web_captcha {
                 0u8
-            } else if verified_clean && is_l0_ok {
+            } else if verified_clean && !verified_l1_stale && is_l0_ok {
                 1u8
-            } else if is_l0_ok {
+            } else if verified_clean && is_l0_ok {
                 2u8
-            } else if real_snap.is_none() {
+            } else if is_l0_ok {
                 3u8
-            } else {
+            } else if real_snap.is_none() {
                 4u8
+            } else {
+                5u8
             };
             let latency = resolve_node_latency_ms_with_pool(health_pool, &n.id, real_snap, now)
                 .filter(|v| v.is_finite())

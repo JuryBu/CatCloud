@@ -141,6 +141,119 @@ function formatRiskFlagsHuman(flags: string | null | undefined): string {
     .join(" / ");
 }
 
+const BLOCKED_AI_COUNTRIES_SET = new Set(["CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"]);
+
+function isBlockedAiCountryCode(raw: string | null | undefined): boolean {
+  const code = raw?.trim().toUpperCase();
+  return Boolean(code && BLOCKED_AI_COUNTRIES_SET.has(code));
+}
+
+const VALID_GEMINI_SORRY_APP_REASONS = new Set([
+  "blocked(status=301,url=true,body=false)",
+  "blocked(status=302,url=true,body=false)",
+  "blocked(status=303,url=true,body=false)",
+  "blocked(status=307,url=true,body=false)",
+  "blocked(status=308,url=true,body=false)",
+  "blocked(status=429,url=true,body=false)",
+]);
+
+/**
+ * Strictly identify a Gemini semantic-unlock detail where ONLY the Gemini web shell hit a
+ * transient `/sorry` CAPTCHA while CloudCode (`401`), Google cleanliness, region, and IP purity
+ * are all confirmed healthy. Mirrors Rust `is_gemini_web_sorry_captcha_only` (stops before
+ * untrusted `flags=` / `asn=` tails).
+ */
+export function isGeminiWebSorryCaptchaOnlyDetail(detail: string | null | undefined): boolean {
+  const trimmed = detail?.trim();
+  if (!trimmed || !trimmed.toLowerCase().startsWith("semantic_gemini:")) {
+    return false;
+  }
+  const rest = trimmed.slice("semantic_gemini:".length).trim();
+  let seenUnlocked = false;
+  let reason: string | null = null;
+  let app: string | null = null;
+  let appRedirectKind: string | null = null;
+  let cloudcode: string | null = null;
+  let googleClean: string | null = null;
+  let ytGl: string | null = null;
+  let cfLoc: string | null = null;
+  let ipRisk: string | null = null;
+
+  for (const rawPart of rest.split(", ")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim().toLowerCase();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key === "flags" || key === "asn") {
+      break;
+    }
+    if (key === "unlocked") {
+      if (seenUnlocked || val.toLowerCase() !== "false") return false;
+      seenUnlocked = true;
+    } else if (key === "reason") {
+      if (reason !== null) return false;
+      reason = val.toLowerCase();
+    } else if (key === "app") {
+      if (app !== null) return false;
+      app = val.toLowerCase();
+    } else if (key === "app_redirect_kind") {
+      if (appRedirectKind !== null) return false;
+      appRedirectKind = val.toLowerCase();
+    } else if (key === "cloudcode") {
+      if (cloudcode !== null) return false;
+      cloudcode = val.toLowerCase();
+    } else if (key === "google_clean") {
+      if (googleClean !== null) return false;
+      googleClean = val.toLowerCase();
+    } else if (key === "yt_gl") {
+      if (ytGl !== null) return false;
+      ytGl = val;
+    } else if (key === "cf_loc") {
+      if (cfLoc !== null) return false;
+      cfLoc = val;
+    } else if (key === "ip_risk") {
+      if (ipRisk !== null) return false;
+      ipRisk = val.toLowerCase();
+    }
+  }
+
+  if (!seenUnlocked) return false;
+  if (reason !== "gemini_or_antigravity_blocked") return false;
+  if (!app || !VALID_GEMINI_SORRY_APP_REASONS.has(app)) return false;
+  if (appRedirectKind !== "sorry_captcha") return false;
+  if (cloudcode !== "ok(status=401)") return false;
+  if (googleClean !== "true") return false;
+  if (ipRisk === "proxy_risk") return false;
+  const normYt = ytGl && ytGl.trim() && ytGl.trim().toLowerCase() !== "none" ? ytGl.trim() : null;
+  if (normYt && isBlockedAiCountryCode(normYt)) return false;
+  if (
+    !normYt &&
+    cfLoc &&
+    cfLoc.trim() &&
+    cfLoc.trim().toLowerCase() !== "none" &&
+    isBlockedAiCountryCode(cfLoc)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isSnapshotGeminiWebSorryCaptchaOnly(
+  snap: ProbeSnapshot | undefined | null
+): boolean {
+  if (!snap) return false;
+  if (snap.unlocked_sites?.gemini !== false) return false;
+  if (snap.google_clean === false) return false;
+  if (normalizeRiskLevel(snap.ip_risk_level) === "proxy_risk") return false;
+  if (isBlockedAiCountryCode(snap.yt_gl)) return false;
+  if (!snap.yt_gl?.trim() && snap.google_clean !== true && isBlockedAiCountryCode(snap.cf_loc)) {
+    return false;
+  }
+  return isGeminiWebSorryCaptchaOnlyDetail(snap.per_probe_detail?.builtin_unlock_gemini);
+}
+
 export function isProxyRiskSnapshot(
   snap: Pick<ProbeSnapshot, "ip_risk_level"> | Pick<ExitIpInfo, "ip_risk_level"> | undefined | null
 ): boolean {
@@ -517,22 +630,26 @@ export function getNodeAiBadgeDisplays(
       ? `近 24 小时已检出 ${recentGoogleDirtyCount} 次谷歌送中，动态出口池随时可能触发 Gemini / 反重力 API LOCATION (HTTP 400) 地区拦截，已压制绿灯并建议勿加入主力多选组。`
       : null;
 
+  const geminiWebSorryCaptchaOnly = isSnapshotGeminiWebSorryCaptchaOnly(snap);
   const geminiProbeIds: string[] = [];
-  if (geminiVal === true) geminiProbeIds.push("builtin_unlock_gemini");
+  if (geminiVal === true || geminiWebSorryCaptchaOnly) {
+    geminiProbeIds.push("builtin_unlock_gemini");
+  }
   if (snap?.google_clean === true) geminiProbeIds.push("builtin_google_cn");
   const geminiStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, geminiProbeIds, nowMs);
   const chatgptStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_unlock_chatgpt"], nowMs);
   const claudeStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_unlock_claude"], nowMs);
 
-  return [
-    resolveStandardAiBadge({
+  const geminiDetail = details.builtin_unlock_gemini ?? details.builtin_google_cn;
+  const geminiBadge: AiSiteBadgeDisplay = (() => {
+    const base = resolveStandardAiBadge({
       id: "gemini",
       name: "Gemini",
       appLabel: "Gemini / 反重力 (Antigravity)",
       shortPrefix: "Gemini",
       dotPrefix: "G",
-      val: geminiVal,
-      detail: details.builtin_unlock_gemini ?? details.builtin_google_cn,
+      val: geminiWebSorryCaptchaOnly ? true : geminiVal,
+      detail: geminiDetail,
       snap,
       extraLines: geminiExtras,
       forceBlockedReason: geminiForceBlocked,
@@ -542,7 +659,31 @@ export function getNodeAiBadgeDisplays(
         "Gemini 与反重力接口可达，但出口为数据中心/机房段，高峰期可能触发验证码或地区漂移，优先选纯净住宅节点。",
       proxyRiskHint:
         "出口被三源情报识别为高危代理/滥用 IP，使用 Gemini / 反重力易遇风控拦截，已拦截不亮绿灯。",
-    }),
+    });
+    if (
+      geminiWebSorryCaptchaOnly &&
+      !geminiForceBlocked &&
+      !geminiFlakyReason &&
+      geminiStaleAgeMs === null &&
+      base.unlocked
+    ) {
+      const metaSuffix = buildMetaSuffix(snap, geminiDetail, geminiExtras);
+      return {
+        ...base,
+        tone: "amber",
+        state: "datacenter",
+        label: "Gemini·验证",
+        shortLabel: "Gemini·验证",
+        dotLabel: "G",
+        unlocked: true,
+        tooltip: `Gemini / 反重力可用（网页偶发人机验证）：Antigravity / 谷歌地区与出口 IP 均正常（非送中），仅 Gemini 网页端偶发 /sorry 验证码。${metaSuffix}`,
+      };
+    }
+    return base;
+  })();
+
+  return [
+    geminiBadge,
     resolveStandardAiBadge({
       id: "chatgpt",
       name: "ChatGPT",

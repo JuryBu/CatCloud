@@ -2757,7 +2757,9 @@ pub(crate) fn decide_slow_active_smooth_switch(
             {
                 continue;
             }
-            if commands::google_purity_tier(csnap) != 0 {
+            if commands::google_purity_tier(csnap) != 0
+                || csnap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only)
+            {
                 continue;
             }
             if !matches!(
@@ -3012,7 +3014,9 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
         {
             continue;
         }
-        if commands::google_purity_tier(csnap) != 0 {
+        if commands::google_purity_tier(csnap) != 0
+            || csnap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only)
+        {
             continue;
         }
         if !matches!(
@@ -3252,7 +3256,9 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
         if node_instability_tier(csnap) > 0 {
             continue;
         }
-        if commands::google_purity_tier(csnap) != 0 {
+        if commands::google_purity_tier(csnap) != 0
+            || csnap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only)
+        {
             continue;
         }
         if !matches!(

@@ -213,7 +213,7 @@ impl AccountGuardVerdict {
 
 const BLOCKED_AI_COUNTRIES: &[&str] = &["CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"];
 
-fn is_blocked_country(cc: &str) -> bool {
+pub fn is_blocked_country(cc: &str) -> bool {
     let trimmed = cc.trim();
     BLOCKED_AI_COUNTRIES
         .iter()
@@ -239,6 +239,175 @@ fn detail_has_confirmed_google_denial(detail: &str) -> Option<&'static str> {
         Some("Google AI Studio 判定当前地区不支持")
     } else {
         None
+    }
+}
+
+/// Canonical Chinese advisory message for a Gemini web-only `/sorry` CAPTCHA where
+/// Antigravity / CloudCode (`401 UNAUTHENTICATED`), Google cleanliness (`google_clean=true`),
+/// and exit IP purity are all confirmed healthy (not CN-redirected and not geo-blocked).
+pub const GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH: &str =
+    "Gemini 网页端触发人机验证（/sorry 验证码，Antigravity/地区正常，非送中）";
+
+/// Strictly identify a Gemini semantic-unlock detail record where ONLY the Gemini web shell
+/// encountered a transient `/sorry` CAPTCHA redirect while CloudCode API (`401`), Google
+/// cleanliness (`google_clean=true`), exit region, and IP purity are all confirmed healthy.
+///
+/// Parses structured `key=value` segments after `semantic_gemini:` and stops BEFORE untrusted
+/// `flags=` / `asn=` tails so third-party IP-API strings can NEVER inject fake tokens.
+/// Any genuine CN/HK redirect, region block (`/faq` / `region_unsupported`), HTTP 403/451 or
+/// `body=true` denial, CloudCode failure, `google_clean=false`, `proxy_risk` IP, blocked
+/// `yt_gl`, or legacy detail lacking `app_redirect_kind=sorry_captcha` strictly returns `false`.
+pub fn is_gemini_web_sorry_captcha_only(detail: &str) -> bool {
+    const PREFIX: &str = "semantic_gemini:";
+    let trimmed = detail.trim();
+    // Byte-safe ASCII prefix check: NEVER slice `&trimmed[..PREFIX.len()]` directly before
+    // confirming ASCII bytes, or multi-byte UTF-8 details (e.g. Chinese error text) will panic.
+    let Some(prefix_bytes) = trimmed.as_bytes().get(..PREFIX.len()) else {
+        return false;
+    };
+    if !prefix_bytes.eq_ignore_ascii_case(PREFIX.as_bytes()) {
+        return false;
+    }
+    let rest = trimmed[PREFIX.len()..].trim();
+
+    let mut seen_unlocked = false;
+    let mut reason: Option<&str> = None;
+    let mut app: Option<&str> = None;
+    let mut app_redirect_kind: Option<&str> = None;
+    let mut cloudcode: Option<&str> = None;
+    let mut google_clean: Option<&str> = None;
+    let mut yt_gl: Option<&str> = None;
+    let mut cf_loc: Option<&str> = None;
+    let mut ip_risk: Option<&str> = None;
+
+    for raw_part in rest.split(", ") {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        // Stop parsing before untrusted third-party metadata (`flags=[...]`, `asn=...`) so
+        // external API text can never spoof earlier structured fields.
+        if key.eq_ignore_ascii_case("flags") || key.eq_ignore_ascii_case("asn") {
+            break;
+        }
+        if key.eq_ignore_ascii_case("unlocked") {
+            if seen_unlocked || !val.eq_ignore_ascii_case("false") {
+                return false;
+            }
+            seen_unlocked = true;
+        } else if key.eq_ignore_ascii_case("reason") {
+            if reason.is_some() {
+                return false;
+            }
+            reason = Some(val);
+        } else if key.eq_ignore_ascii_case("app") {
+            if app.is_some() {
+                return false;
+            }
+            app = Some(val);
+        } else if key.eq_ignore_ascii_case("app_redirect_kind") {
+            if app_redirect_kind.is_some() {
+                return false;
+            }
+            app_redirect_kind = Some(val);
+        } else if key.eq_ignore_ascii_case("cloudcode") {
+            if cloudcode.is_some() {
+                return false;
+            }
+            cloudcode = Some(val);
+        } else if key.eq_ignore_ascii_case("google_clean") {
+            if google_clean.is_some() {
+                return false;
+            }
+            google_clean = Some(val);
+        } else if key.eq_ignore_ascii_case("yt_gl") {
+            if yt_gl.is_some() {
+                return false;
+            }
+            yt_gl = Some(val);
+        } else if key.eq_ignore_ascii_case("cf_loc") {
+            if cf_loc.is_some() {
+                return false;
+            }
+            cf_loc = Some(val);
+        } else if key.eq_ignore_ascii_case("ip_risk") {
+            if ip_risk.is_some() {
+                return false;
+            }
+            ip_risk = Some(val);
+        }
+    }
+
+    if !seen_unlocked {
+        return false;
+    }
+    if !reason.is_some_and(|v| v.eq_ignore_ascii_case("gemini_or_antigravity_blocked")) {
+        return false;
+    }
+    let valid_app = app.is_some_and(|v| {
+        v.eq_ignore_ascii_case("blocked(status=301,url=true,body=false)")
+            || v.eq_ignore_ascii_case("blocked(status=302,url=true,body=false)")
+            || v.eq_ignore_ascii_case("blocked(status=303,url=true,body=false)")
+            || v.eq_ignore_ascii_case("blocked(status=307,url=true,body=false)")
+            || v.eq_ignore_ascii_case("blocked(status=308,url=true,body=false)")
+            || v.eq_ignore_ascii_case("blocked(status=429,url=true,body=false)")
+    });
+    if !valid_app {
+        return false;
+    }
+    if !app_redirect_kind.is_some_and(|v| v.eq_ignore_ascii_case("sorry_captcha")) {
+        return false;
+    }
+    if !cloudcode.is_some_and(|v| v.eq_ignore_ascii_case("ok(status=401)")) {
+        return false;
+    }
+    if !google_clean.is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        return false;
+    }
+    if ip_risk.is_some_and(|v| v.eq_ignore_ascii_case("proxy_risk")) {
+        return false;
+    }
+    let norm_yt = yt_gl.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+    if norm_yt.is_some_and(is_blocked_country) {
+        return false;
+    }
+    if norm_yt.is_none()
+        && cf_loc
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
+            .is_some_and(is_blocked_country)
+    {
+        return false;
+    }
+    true
+}
+
+/// Return `true` when an `AccountGuardVerdict::RiskDetected` was triggered *exclusively* by a
+/// Gemini web-only `/sorry` CAPTCHA with zero Google-CN, geo-block, proxy-risk, CloudCode, or
+/// other-AI failures (nor any inconclusive sibling services).
+pub fn is_verdict_gemini_web_sorry_captcha_only(verdict: &AccountGuardVerdict) -> bool {
+    match verdict {
+        AccountGuardVerdict::RiskDetected {
+            reasons,
+            failed_services,
+            exit_country,
+            ip_risk_level,
+            ..
+        } => {
+            failed_services.len() == 1
+                && failed_services[0] == AccountGuardService::Gemini.as_str()
+                && reasons.len() == 1
+                && reasons[0] == GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH
+                && ip_risk_level.as_deref() != Some("proxy_risk")
+                && exit_country
+                    .as_deref()
+                    .is_none_or(|cc| !is_blocked_country(cc))
+        }
+        _ => false,
     }
 }
 
@@ -334,6 +503,7 @@ pub fn classify_account_guard_records(
     let mut risk_reasons: Vec<String> = Vec::new();
     let mut failed_services: Vec<String> = Vec::new();
     let mut inconclusive_reasons: Vec<String> = Vec::new();
+    let mut gemini_web_sorry_captcha = false;
 
     let push_unique = |vec: &mut Vec<String>, item: String| {
         if !vec.iter().any(|existing| existing == &item) {
@@ -422,6 +592,11 @@ pub fn classify_account_guard_records(
                     &mut inconclusive_reasons,
                     format!("{} 遇到登录/隐私同意页，暂按未明处理", svc.display_label_zh()),
                 );
+            } else if svc == AccountGuardService::Gemini && is_gemini_web_sorry_captcha_only(detail) {
+                // Keep web-only `/sorry` CAPTCHA strictly separate from hard risks so sibling
+                // timeouts/missing probes/login walls ALWAYS surface as `Inconclusive` instead of
+                // being whitewashed into a soft-protected verdict.
+                gemini_web_sorry_captcha = true;
             } else if let Some(reason) = detail_has_confirmed_ai_denial(svc, detail) {
                 push_unique(&mut risk_reasons, reason);
                 push_unique(&mut failed_services, svc.as_str().to_string());
@@ -448,6 +623,17 @@ pub fn classify_account_guard_records(
     if !inconclusive_reasons.is_empty() {
         return AccountGuardVerdict::Inconclusive {
             reasons: inconclusive_reasons,
+            exit_country,
+            ip_risk_level,
+            checked_services,
+            checked_at,
+        };
+    }
+
+    if gemini_web_sorry_captcha {
+        return AccountGuardVerdict::RiskDetected {
+            reasons: vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()],
+            failed_services: vec![AccountGuardService::Gemini.as_str().to_string()],
             exit_country,
             ip_risk_level,
             checked_services,
@@ -1037,5 +1223,167 @@ mod tests {
             v_wall.is_inconclusive(),
             "Gemini login/consent wall must classify as Inconclusive, got {v_wall:?}"
         );
+    }
+
+    #[test]
+    fn gemini_web_sorry_captcha_only_distinguished_from_genuine_geo_and_cloudcode_blocks() {
+        let services = vec![
+            AccountGuardService::GoogleClean,
+            AccountGuardService::Gemini,
+            AccountGuardService::Claude,
+            AccountGuardService::ChatGpt,
+            AccountGuardService::Windsurf,
+        ];
+        let mut g_ok = mk_rec("builtin_google_cn", true, Some(true), "google_clean=true, cf_loc=TW, yt_gl=TW");
+        g_ok.cf_loc = Some("TW".to_string());
+        g_ok.yt_gl = Some("TW".to_string());
+
+        let sorry_detail = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462";
+        assert!(is_gemini_web_sorry_captcha_only(sorry_detail));
+
+        // Positive case: ONLY Gemini web /sorry CAPTCHA while CloudCode/Google/other AIs are clean.
+        let recs_web_captcha = vec![
+            g_ok.clone(),
+            mk_rec("builtin_unlock_gemini", false, None, sorry_detail),
+            mk_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_windsurf", true, None, "semantic_windsurf: unlocked=true, reason=ok_clean"),
+        ];
+        let v_captcha = classify_account_guard_records(&recs_web_captcha, &services, Some("TW"), Some("clean"));
+        assert!(
+            is_verdict_gemini_web_sorry_captcha_only(&v_captcha),
+            "web-only /sorry CAPTCHA must be recognized as soft advisory: {v_captcha:?}"
+        );
+        match &v_captcha {
+            AccountGuardVerdict::RiskDetected { reasons, .. } => {
+                assert_eq!(reasons, &vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()]);
+                assert!(!reasons[0].contains("地区限制"), "must not mislabel as regional block");
+            }
+            other => panic!("unexpected verdict: {other:?}"),
+        }
+
+        // Negative cases: MUST NEVER be classified as web-only CAPTCHA.
+        for hard_detail in [
+            // Genuine region unsupported (/faq)
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401), google_clean=true",
+            // CN/HK redirect
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=cn_hk_redirect, cloudcode=ok(status=401), google_clean=true",
+            // CloudCode itself blocked (403/location_not_supported)
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=blocked(status=403), google_clean=true",
+            // Google dirty
+            "semantic_gemini: unlocked=false, reason=google_cn_restricted, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=false",
+            // High-risk proxy IP
+            "semantic_gemini: unlocked=false, reason=high_risk_proxy_ip, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, ip_risk=proxy_risk",
+            // Legacy detail without explicit app_redirect_kind
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), cloudcode=ok(status=401), google_clean=true",
+            // HTTP 403 / 451 or body_restricted=true MUST NEVER match web-only CAPTCHA
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=403,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=451,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=true), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+            // Blocked yt_gl country
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=HK, cf_loc=TW, ip_risk=clean",
+            // Untrusted third-party `asn=` substring injection trying to spoof sorry_captcha + cloudcode=ok
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=ok(status=200,eligible), cloudcode=blocked(status=403), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS9999, app_redirect_kind=sorry_captcha, cloudcode=ok(status=401)",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=403,url=false,body=true), cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=evil, app_redirect_kind=sorry_captcha, app=blocked(status=302,url=true,body=false)",
+            // P0-1 regression: multi-byte UTF-8 Chinese detail whose byte 16 splits a character MUST NOT panic!
+            "代理连接超时，无法完成检测",
+            "无法连接到远程节点服务，请检查网络状态",
+            // P2-1 regression: truncated detail missing `unlocked=false` MUST be rejected
+            "semantic_gemini: reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true",
+        ] {
+            assert!(
+                !is_gemini_web_sorry_captcha_only(hard_detail),
+                "hard block must NEVER match web-only CAPTCHA: {hard_detail}"
+            );
+        }
+
+        // Mixed failure #1: Gemini web /sorry + Claude blocked => hard risk (NOT web-captcha-only)
+        let recs_mixed = vec![
+            g_ok.clone(),
+            mk_rec("builtin_unlock_gemini", false, None, sorry_detail),
+            mk_rec(
+                "builtin_unlock_claude",
+                false,
+                None,
+                "semantic_claude: unlocked=false, reason=api_blocked_or_unreachable, api=blocked(status=403)",
+            ),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_windsurf", true, None, "semantic_windsurf: unlocked=true, reason=ok_clean"),
+        ];
+        let v_mixed = classify_account_guard_records(&recs_mixed, &services, Some("TW"), Some("clean"));
+        assert!(v_mixed.is_risk());
+        assert!(
+            !is_verdict_gemini_web_sorry_captcha_only(&v_mixed),
+            "mixed Gemini /sorry + Claude blocked must remain hard risk: {v_mixed:?}"
+        );
+
+        // Mixed failure #2 (P0-1 regression): Gemini web /sorry + Claude timeout / missing service /
+        // login wall MUST classify as `Inconclusive`, NEVER whitewashed as sorry_captcha_only!
+        let recs_sorry_plus_timeout = vec![
+            g_ok.clone(),
+            mk_rec("builtin_unlock_gemini", false, None, sorry_detail),
+            mk_rec(
+                "builtin_unlock_claude",
+                false,
+                None,
+                "semantic_claude: unlocked=false, reason=request_failed",
+            ),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_windsurf", true, None, "semantic_windsurf: unlocked=true, reason=ok_clean"),
+        ];
+        let v_timeout =
+            classify_account_guard_records(&recs_sorry_plus_timeout, &services, Some("TW"), Some("clean"));
+        assert!(
+            v_timeout.is_inconclusive(),
+            "Gemini /sorry + Claude timeout MUST be Inconclusive, got {v_timeout:?}"
+        );
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&v_timeout));
+
+        // Missing ChatGPT/Windsurf records (stage2_budget cutoff) MUST also be Inconclusive.
+        let recs_sorry_plus_missing = vec![
+            g_ok.clone(),
+            mk_rec("builtin_unlock_gemini", false, None, sorry_detail),
+            mk_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+        ];
+        let v_missing =
+            classify_account_guard_records(&recs_sorry_plus_missing, &services, Some("TW"), Some("clean"));
+        assert!(
+            v_missing.is_inconclusive(),
+            "Gemini /sorry + missing required services MUST be Inconclusive, got {v_missing:?}"
+        );
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&v_missing));
+
+        // Login wall on Claude + Gemini /sorry MUST also be Inconclusive.
+        let recs_sorry_plus_wall = vec![
+            g_ok,
+            mk_rec("builtin_unlock_gemini", false, None, sorry_detail),
+            mk_rec(
+                "builtin_unlock_claude",
+                false,
+                None,
+                "semantic_claude: unlocked=false, reason=auth_or_consent_wall(status=302)",
+            ),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_windsurf", true, None, "semantic_windsurf: unlocked=true, reason=ok_clean"),
+        ];
+        let v_wall =
+            classify_account_guard_records(&recs_sorry_plus_wall, &services, Some("TW"), Some("clean"));
+        assert!(
+            v_wall.is_inconclusive(),
+            "Gemini /sorry + Claude login wall MUST be Inconclusive, got {v_wall:?}"
+        );
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&v_wall));
+
+        // Defense in depth: blocked exit_country or proxy_risk in verdict fails helper even if
+        // constructed directly.
+        let forged_hk = AccountGuardVerdict::RiskDetected {
+            reasons: vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()],
+            failed_services: vec!["gemini".to_string()],
+            exit_country: Some("HK".to_string()),
+            ip_risk_level: Some("clean".to_string()),
+            checked_services: vec!["gemini".to_string()],
+            checked_at: Utc::now().to_rfc3339(),
+        };
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&forged_hk));
     }
 }

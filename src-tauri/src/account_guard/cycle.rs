@@ -9,6 +9,7 @@ use catcloud_core::models::{
 use catcloud_core::preaccel::DEFAULT_DOMESTIC_204_FALLBACK;
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+    GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH, is_verdict_gemini_web_sorry_captcha_only,
 };
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent,
@@ -1974,6 +1975,7 @@ pub(super) async fn reconcile_live_group_active_nodes(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InRoundBackupReportAction {
     AcceptClean,
+    AcceptSoftWebCaptcha,
     NeedReprobeForMissingServices,
     SkipRisk,
     SkipInconclusive,
@@ -2002,7 +2004,22 @@ pub(super) fn classify_in_round_backup_report(
                 InRoundBackupReportAction::NeedReprobeForMissingServices
             }
         }
-        AccountGuardVerdict::RiskDetected { .. } => InRoundBackupReportAction::SkipRisk,
+        AccountGuardVerdict::RiskDetected {
+            checked_services, ..
+        } => {
+            if is_verdict_gemini_web_sorry_captcha_only(verdict) {
+                let covered_all_required = required_services
+                    .iter()
+                    .all(|svc| checked_services.iter().any(|cs| cs == svc.as_str()));
+                if covered_all_required {
+                    InRoundBackupReportAction::AcceptSoftWebCaptcha
+                } else {
+                    InRoundBackupReportAction::NeedReprobeForMissingServices
+                }
+            } else {
+                InRoundBackupReportAction::SkipRisk
+            }
+        }
         AccountGuardVerdict::Inconclusive { .. } => InRoundBackupReportAction::SkipInconclusive,
     }
 }
@@ -2026,7 +2043,17 @@ pub(super) fn classify_in_round_backup_report_for_services(
                 InRoundBackupReportAction::AcceptClean
             }
         }
-        AccountGuardVerdict::RiskDetected { .. } => InRoundBackupReportAction::SkipRisk,
+        AccountGuardVerdict::RiskDetected { .. } => {
+            if is_verdict_gemini_web_sorry_captcha_only(&projected) {
+                if required_services.is_empty() {
+                    InRoundBackupReportAction::SkipInconclusive
+                } else {
+                    InRoundBackupReportAction::AcceptSoftWebCaptcha
+                }
+            } else {
+                InRoundBackupReportAction::SkipRisk
+            }
+        }
         AccountGuardVerdict::Inconclusive { .. } => {
             let has_l1_records = report.records.iter().any(|r| {
                 r.probe_id == "builtin_google_cn" || r.probe_id.starts_with("builtin_unlock_")
@@ -2046,6 +2073,13 @@ pub(super) fn classify_in_round_backup_report_for_services(
                         .iter()
                         .find(|r| r.probe_id == svc.probe_id())
                         .is_some_and(|r| {
+                            if *svc == AccountGuardService::Gemini
+                                && r.detail.as_deref().is_some_and(
+                                    catcloud_core::probe::is_gemini_web_sorry_captcha_only,
+                                )
+                            {
+                                return false;
+                            }
                             !r.ok
                                 || (*svc == AccountGuardService::GoogleClean
                                     && r.google_clean != Some(true))
@@ -2947,8 +2981,11 @@ pub(super) async fn run_guard_cycle(
             }
             let mut clean_n = 0usize;
             let mut risk_n = 0usize;
+            let mut captcha_n = 0usize;
             let mut inc_n = 0usize;
             let mut risk_names: Vec<String> = Vec::new();
+            let mut captcha_names: Vec<String> = Vec::new();
+            let mut captcha_node_ids: Vec<String> = Vec::new();
             let mut single_service = Vec::new();
             let mut always_report = manual;
             for cand in &actually_probed_cands {
@@ -2957,19 +2994,34 @@ pub(super) async fn run_guard_cycle(
                     .map(|r| project_report_verdict_for_services(r, &target.required_services))
                 {
                     Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
-                    Some(AccountGuardVerdict::RiskDetected { failed_services, reasons, .. }) => {
-                        risk_n += 1;
-                        risk_names.push(crate::watchdog::disambiguate_node_display_name_with_map(
-                            &cand.id,
-                            &all_nodes,
-                            Some(&compiled_name_map_for_log),
-                        ));
-                        if failed_services.len() == 1 && reasons.len() == 1
-                            && !targets.iter().any(|active| active.active_node.id == cand.id)
+                    Some(verdict @ AccountGuardVerdict::RiskDetected { .. }) => {
+                        let cand_display =
+                            crate::watchdog::disambiguate_node_display_name_with_map(
+                                &cand.id,
+                                &all_nodes,
+                                Some(&compiled_name_map_for_log),
+                            );
+                        if is_verdict_gemini_web_sorry_captcha_only(&verdict) {
+                            captcha_n += 1;
+                            captcha_names.push(cand_display);
+                            captcha_node_ids.push(cand.id.clone());
+                        } else if let AccountGuardVerdict::RiskDetected {
+                            failed_services,
+                            reasons,
+                            ..
+                        } = verdict
                         {
-                            single_service.push((cand.id.clone(), failed_services[0].clone()));
-                        } else {
-                            always_report = true;
+                            risk_n += 1;
+                            risk_names.push(cand_display);
+                            if failed_services.len() == 1
+                                && reasons.len() == 1
+                                && !targets.iter().any(|active| active.active_node.id == cand.id)
+                            {
+                                single_service
+                                    .push((cand.id.clone(), failed_services[0].clone()));
+                            } else {
+                                always_report = true;
+                            }
                         }
                     }
                     _ => inc_n += 1,
@@ -2985,42 +3037,98 @@ pub(super) async fn run_guard_cycle(
             );
             let group_cooldowns =
                 st.active_recently_switched_out_for_group(&group.id, summary_now_inst);
-            let skipped_clean = if summary_excl.all_excluded_fallback {
-                0
+            let (skipped_clean, skipped_captcha) = if summary_excl.all_excluded_fallback {
+                (0, 0)
             } else {
-                super::policy::count_fresh_clean_standby_skipped(
-                    group,
-                    &eff_nodes_now,
-                    &all_snaps,
-                    &target.required_services,
-                    &target.active_node.id,
-                    &batch_probed_ids,
-                    &group_cooldowns,
-                    Some(&summary_health_pool),
-                    guard_cfg.stale_snapshot_min,
-                    summary_now_inst,
-                    summary_now_utc,
+                (
+                    super::policy::count_fresh_clean_standby_skipped(
+                        group,
+                        &eff_nodes_now,
+                        &all_snaps,
+                        &target.required_services,
+                        &target.active_node.id,
+                        &batch_probed_ids,
+                        &group_cooldowns,
+                        Some(&summary_health_pool),
+                        guard_cfg.stale_snapshot_min,
+                        summary_now_inst,
+                        summary_now_utc,
+                    ),
+                    super::policy::count_fresh_web_captcha_standby_skipped(
+                        group,
+                        &eff_nodes_now,
+                        &all_snaps,
+                        &target.required_services,
+                        &target.active_node.id,
+                        &batch_probed_ids,
+                        &group_cooldowns,
+                        Some(&summary_health_pool),
+                        guard_cfg.stale_snapshot_min,
+                        summary_now_inst,
+                        summary_now_utc,
+                    ),
                 )
             };
-            let scope_label = if skipped_clean > 0 {
-                format!("本轮复检 {total} 个，另有 {skipped_clean} 个缓存近期已验绿备用未入本轮")
-            } else {
-                format!("{total} 个备用")
+            let scope_label = match (skipped_clean > 0, skipped_captcha > 0) {
+                (true, true) => format!(
+                    "本轮复检 {total} 个，另有 {skipped_clean} 个缓存近期已验绿备用、{skipped_captcha} 个网页人机验证备用未入本轮"
+                ),
+                (true, false) => {
+                    format!("本轮复检 {total} 个，另有 {skipped_clean} 个缓存近期已验绿备用未入本轮")
+                }
+                (false, true) => format!(
+                    "本轮复检 {total} 个，另有 {skipped_captcha} 个网页人机验证备用未入本轮"
+                ),
+                (false, false) => format!("{total} 个备用"),
             };
-            if !backoffs.changed_standby_warning(&group.id, single_service, always_report || inc_n > 0) {
-                continue;
-            }
             if risk_n > 0 {
+                if !backoffs.changed_standby_warning(
+                    &group.id,
+                    single_service,
+                    always_report || inc_n > 0,
+                ) {
+                    continue;
+                }
+                let captcha_suffix = if captcha_n > 0 {
+                    format!("、网页人机验证 {captcha_n}（{}）", captcha_names.join("、"))
+                } else {
+                    String::new()
+                };
                 st.log_app_event(
                     "warning",
                     "保号守卫",
                     &format!(
-                        "分组「{}」后台候选池巡检完成（{scope_label}）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
+                        "分组「{}」后台候选池巡检完成（{scope_label}）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）{captcha_suffix}、待复核 {inc_n}",
                         group.name,
                         risk_names.join("、")
                     ),
                 );
+            } else if captcha_n > 0 {
+                // Clear stale hard-risk standby dedup slot so a later recurrence of a genuine
+                // hard standby risk is never swallowed after a zero-risk web-CAPTCHA round.
+                let _ = backoffs.changed_standby_warning(&group.id, Vec::new(), true);
+                // Keep soft web-CAPTCHA dedup completely isolated from hard standby risk warnings
+                // and stay quiet on incremental targeted cycles unless manually triggered.
+                if matches!(mode, GuardCycleMode::FullPeriodic | GuardCycleMode::Manual)
+                    && backoffs.should_log_standby_captcha(
+                        &group.id,
+                        &captcha_node_ids,
+                        manual,
+                        summary_now_inst,
+                    )
+                {
+                    st.log_app_event(
+                        "info",
+                        "保号守卫",
+                        &format!(
+                            "分组「{}」后台候选池巡检完成（{scope_label}）：纯净热备 {clean_n}、网页人机验证 {captcha_n}（{}，非送中）、待复核 {inc_n}",
+                            group.name,
+                            captcha_names.join("、")
+                        ),
+                    );
+                }
             } else if matches!(mode, GuardCycleMode::FullPeriodic | GuardCycleMode::Manual) {
+                let _ = backoffs.changed_standby_warning(&group.id, Vec::new(), true);
                 st.log_app_event(
                     "info",
                     "保号守卫",
@@ -3468,6 +3576,100 @@ pub(super) async fn run_guard_cycle(
                 ..
             } => {
                 backoffs.clear_scope_node(scope_id, &target.active_node.id);
+                // Soft advisory guard: when ONLY Gemini web shell hit a shared-IP `/sorry`
+                // CAPTCHA while CloudCode (`401`), Google cleanliness (`google_clean=true`),
+                // IP purity, and all other AI services are confirmed clean, NEVER forcibly tear
+                // down active connections or kick the user's selected node as a geo/account risk.
+                if is_verdict_gemini_web_sorry_captcha_only(&projected_verdict) {
+                    if st.is_routing_version(cycle_start_version) {
+                        st.clear_silent_drop_first_strike(scope_id, &target.active_node.id);
+                    }
+                    if let Some(ref g) = target.group {
+                        backoffs.clear_group_all_dirty(&g.id);
+                    }
+                    let advisory_fp = format!(
+                        "{}|gemini_web_sorry_captcha",
+                        target.active_node.id
+                    );
+                    let advisory_now = Instant::now();
+                    if !backoffs.is_same_unsettled_risk_log_cooling(
+                        scope_id,
+                        &advisory_fp,
+                        manual,
+                        advisory_now,
+                    ) {
+                        backoffs.record_unsettled_risk_log(
+                            scope_id,
+                            advisory_fp,
+                            advisory_now,
+                        );
+                        st.log_app_event(
+                            "info",
+                            "保号守卫",
+                            &format!(
+                                "{target_label}当前节点「{active_display_name}」仅 Gemini 网页端触发 /sorry 人机验证（Antigravity/地区纯净度及其他 AI 均正常，非送中），保持现役不断流"
+                            ),
+                        );
+                    }
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    final_active_scopes
+                        .push((scope_id.to_string(), target.active_node.id.clone()));
+                    let mut t_dto = build_target_status_from_verdict(
+                        target,
+                        &projected_verdict,
+                        Some("protected"),
+                        None,
+                        None,
+                        0,
+                    );
+                    t_dto.node_name = Some(active_display_name.clone());
+                    t_dto.failed_services.clear();
+                    t_dto.reasons = vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()];
+                    target_statuses.push(t_dto);
+                    let loc = projected_verdict.exit_country().unwrap_or("--");
+                    let risk = projected_verdict.ip_risk_level().unwrap_or("clean");
+                    if manual {
+                        let summary = format!(
+                            "{target_label}当前节点「{active_display_name}」验净通过（出口 {loc}，IP 评级 {risk}；仅 Gemini 网页端偶发人机验证，Antigravity 正常）"
+                        );
+                        last_action_summary = Some(summary.clone());
+                        push_recent_event(
+                            &mut prev_status.recent_events,
+                            AccountGuardEventDto {
+                                timestamp: Utc::now().to_rfc3339(),
+                                kind: "protected".to_string(),
+                                target_label,
+                                from_node_name: Some(active_display_name.clone()),
+                                to_node_name: None,
+                                reasons: vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()],
+                                closed_connections: 0,
+                                summary,
+                            },
+                        );
+                    } else if recovered_from_inconclusive
+                        .contains(&(scope_id.to_string(), target.active_node.id.clone()))
+                    {
+                        let summary = format!(
+                            "{target_label}节点「{active_display_name}」退避复核已复绿通过（出口 {loc}，IP 评级 {risk}；仅 Gemini 网页端偶发人机验证，Antigravity 正常）"
+                        );
+                        last_action_summary = Some(summary.clone());
+                        st.log_app_event("info", "保号守卫", &summary);
+                        push_recent_event(
+                            &mut prev_status.recent_events,
+                            AccountGuardEventDto {
+                                timestamp: Utc::now().to_rfc3339(),
+                                kind: "protected".to_string(),
+                                target_label,
+                                from_node_name: Some(active_display_name.clone()),
+                                to_node_name: None,
+                                reasons: vec![GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH.to_string()],
+                                closed_connections: 0,
+                                summary,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 let reasons_joined = reasons.join("；");
                 let risk_log_fp = format!("{}|{}|{reasons_joined}", target.active_node.id, failed_services.join(","));
                 let risk_log_now = Instant::now();
@@ -3787,9 +3989,16 @@ pub(super) async fn run_guard_cycle(
                 candidate_ids.truncate(ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL);
 
                 // First see if any candidate was ALREADY verified Clean in this round's prewarm
-                // or holds a fresh clean snapshot.
+                // or holds a fresh clean snapshot. Fully clean candidates ALWAYS beat web-only
+                // `/sorry` CAPTCHA candidates, while web-only CAPTCHA candidates are retained as
+                // safe last-resort failover backups so a group with clean CloudCode/Google nodes
+                // never falsely trips `StrictCircuitBreak -> REJECT`.
                 let mut verified_clean_candidate: Option<(ProxyNode, Option<AccountGuardVerdict>)> =
                     None;
+                let mut fallback_web_captcha_candidate: Option<(
+                    ProxyNode,
+                    Option<AccountGuardVerdict>,
+                )> = None;
                 let mut candidates_to_probe: Vec<(ProxyNode, Vec<AccountGuardService>, usize)> =
                     Vec::new();
                 let mut probed_or_seen_ids: HashSet<String> = HashSet::new();
@@ -3829,6 +4038,13 @@ pub(super) async fn run_guard_cycle(
                                     Some((cnode.clone(), Some(projected_backup)));
                                 break;
                             }
+                            InRoundBackupReportAction::AcceptSoftWebCaptcha => {
+                                if fallback_web_captcha_candidate.is_none() {
+                                    fallback_web_captcha_candidate =
+                                        Some((cnode.clone(), Some(projected_backup)));
+                                }
+                                continue;
+                            }
                             InRoundBackupReportAction::NeedReprobeForMissingServices => {
                                 // Shared node was only probed for a subset of services in another
                                 // group -> fall through to probe all required services for this group.
@@ -3852,6 +4068,16 @@ pub(super) async fn run_guard_cycle(
                         Utc::now(),
                     ) {
                         Some(PreSwitchVerifyOutcome::Clean) => {
+                            if target
+                                .required_services
+                                .contains(&AccountGuardService::Gemini)
+                                && csnap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only)
+                            {
+                                if fallback_web_captcha_candidate.is_none() {
+                                    fallback_web_captcha_candidate = Some((cnode.clone(), None));
+                                }
+                                continue;
+                            }
                             verified_clean_candidate = Some((cnode.clone(), None));
                             break;
                         }
@@ -3898,6 +4124,13 @@ pub(super) async fn run_guard_cycle(
                                     verified_clean_candidate =
                                         Some((rescue_node.clone(), Some(projected_backup)));
                                     break;
+                                }
+                                InRoundBackupReportAction::AcceptSoftWebCaptcha => {
+                                    if fallback_web_captcha_candidate.is_none() {
+                                        fallback_web_captcha_candidate =
+                                            Some((rescue_node.clone(), Some(projected_backup)));
+                                    }
+                                    continue;
                                 }
                                 InRoundBackupReportAction::NeedReprobeForMissingServices => {
                                     // Shared node was only probed for a subset of services in another
@@ -3999,7 +4232,14 @@ pub(super) async fn run_guard_cycle(
                                                 Some((cnode.clone(), Some(v)));
                                             break;
                                         }
-                                        Some(AccountGuardVerdict::RiskDetected { .. }) => {}
+                                        Some(v @ AccountGuardVerdict::RiskDetected { .. }) => {
+                                            if is_verdict_gemini_web_sorry_captcha_only(&v)
+                                                && fallback_web_captcha_candidate.is_none()
+                                            {
+                                                fallback_web_captcha_candidate =
+                                                    Some((cnode.clone(), Some(v)));
+                                            }
+                                        }
                                         _ => {
                                             backup_inconclusive_or_aborted = true;
                                         }
@@ -4033,7 +4273,9 @@ pub(super) async fn run_guard_cycle(
                     }
                 }
 
-                if let Some((clean_node, clean_verdict)) = verified_clean_candidate {
+                if let Some((clean_node, clean_verdict)) =
+                    verified_clean_candidate.or(fallback_web_captcha_candidate)
+                {
                     let clean_display_name =
                         crate::watchdog::disambiguate_node_display_name_with_map(
                             &clean_node.id,
@@ -4140,6 +4382,7 @@ pub(super) async fn run_guard_cycle(
                             );
                             t_dto.node_id = Some(clean_node.id.clone());
                             t_dto.node_name = Some(clean_display_name.clone());
+                            t_dto.failed_services.clear();
                             t_dto.reasons = reasons.clone();
                             target_statuses.push(t_dto);
 

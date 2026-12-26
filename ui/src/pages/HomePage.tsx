@@ -3902,6 +3902,13 @@ export function HomePage() {
                       : isRisk && canUseTopLevelGuardFallback && accountGuard.last_action_summary
                         ? accountGuard.last_action_summary
                         : null;
+                  const protectedAdvisoryText =
+                    isProtected &&
+                    !waitingVerify &&
+                    !isRoutingInactive &&
+                    scopedReasons.length > 0
+                      ? scopedReasons.join("；")
+                      : null;
 
                   // Preserve verified `independent_group` risk alerts even in single-node mode
                   // (e.g. a 0-rule custom-listener independent group like `grp-bolivia`).
@@ -4021,6 +4028,14 @@ export function HomePage() {
                       {riskReasonsText && (
                         <div className="mt-1 line-clamp-2 break-words text-[10.5px] leading-snug text-[var(--red)]">
                           {riskReasonsText}
+                        </div>
+                      )}
+                      {protectedAdvisoryText && (
+                        <div
+                          data-testid="home-account-guard-advisory"
+                          className="mt-1 line-clamp-2 break-words text-[10.5px] leading-snug text-[var(--text-secondary)]"
+                        >
+                          {protectedAdvisoryText}
                         </div>
                       )}
                       {showIndepAlertRow &&

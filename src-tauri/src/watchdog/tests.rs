@@ -6949,3 +6949,103 @@ fn v0328_task4_storm_75m_long_window_triggers_on_third_19m_spaced_wave_while_pre
     );
     assert_eq!(exp_strikes.len(), 2);
 }
+
+#[test]
+fn web_captcha_candidate_never_outranks_fully_clean_peer_under_watchdog_prioritization() {
+    let active = ProxyNode {
+        id: "active-tw".to_string(),
+        sub_id: "sub-a".to_string(),
+        name: "TW Active".to_string(),
+        server: "a.example.com".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    // Same subscription as active (higher provider_penalty = 1) & lower upload, yet fully clean.
+    let clean_peer = ProxyNode {
+        id: "clean-same-sub".to_string(),
+        sub_id: "sub-a".to_string(),
+        name: "TW Clean".to_string(),
+        server: "b.example.com".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    // Cross-subscription (provider_penalty = 0) & much higher upload, but hitting Gemini web /sorry CAPTCHA.
+    let captcha_cross_sub = ProxyNode {
+        id: "captcha-cross-sub".to_string(),
+        sub_id: "sub-b".to_string(),
+        name: "TW HiNet".to_string(),
+        server: "c.example.com".to_string(),
+        port: 443,
+        protocol: "ss".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let nodes = vec![active.clone(), clean_peer.clone(), captcha_cross_sub.clone()];
+    let mut snaps = HashMap::new();
+    let fresh_ts = chrono::Utc::now().to_rfc3339();
+    let mut clean_snap = ProbeSnapshot {
+        node_id: clean_peer.id.clone(),
+        ok: true,
+        up_mbps: Some(8.0),
+        down_mbps: Some(12.0),
+        latency_ms: Some(120.0),
+        google_clean: Some(true),
+        yt_gl: Some("TW".to_string()),
+        ip_risk_level: Some("clean".to_string()),
+        tested_at: fresh_ts.clone(),
+        ..Default::default()
+    };
+    clean_snap.unlocked_sites.insert("gemini".to_string(), true);
+    snaps.insert(clean_peer.id.clone(), clean_snap);
+
+    let mut captcha_snap = ProbeSnapshot {
+        node_id: captcha_cross_sub.id.clone(),
+        ok: true,
+        up_mbps: Some(40.0),
+        down_mbps: Some(60.0),
+        latency_ms: Some(60.0),
+        google_clean: Some(true),
+        yt_gl: Some("TW".to_string()),
+        ip_risk_level: Some("clean".to_string()),
+        tested_at: fresh_ts,
+        ..Default::default()
+    };
+    captcha_snap.unlocked_sites.insert("gemini".to_string(), false);
+    captcha_snap.per_probe_detail.insert(
+        "builtin_unlock_gemini".to_string(),
+        "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462".to_string(),
+    );
+    snaps.insert(captcha_cross_sub.id.clone(), captcha_snap);
+
+    // Even under RepeatedSessionStorm (which strongly favors cross-provider & high upload),
+    // `web_captcha` sits in the outer safety stratum so fully clean ALWAYS beats web-CAPTCHA.
+    let topo = catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology::default();
+    let prioritized = super::policy::prioritize_with_topology(
+        vec![
+            (captcha_cross_sub.id.clone(), 0),
+            (clean_peer.id.clone(), 0),
+        ],
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 8,
+            window_secs: 10,
+            strikes_in_window: 2,
+        },
+        false,
+        4,
+        &topo,
+        &[],
+    );
+    assert_eq!(
+        prioritized,
+        vec![clean_peer.id.clone(), captcha_cross_sub.id.clone()],
+        "fully clean candidate MUST outrank cross-sub high-upload web-CAPTCHA peer"
+    );
+}

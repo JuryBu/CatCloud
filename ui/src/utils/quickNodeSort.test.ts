@@ -353,3 +353,61 @@ test("sortQuickPickerNodes never rewards 13-day-old stale AI green badges over f
   }).map((n) => n.id);
   assert.deepEqual(ordered, ["fresh-one", "stale-four"]);
 });
+
+test("recommended sort ranks fully clean nodes ahead of lower-latency Gemini web /sorry CAPTCHA nodes", () => {
+  const nowMs = Date.parse("2026-12-27T01:00:00Z");
+  const freshTs = "2026-12-27T00:55:00Z";
+  const nodes = [
+    makeNode("captcha-fast", "HiNet 低延迟验证"),
+    makeNode("clean-slower", "全绿直连"),
+  ];
+  const probes: Record<string, ProbeSnapshot> = {
+    "captcha-fast": makeSnap({
+      node_id: "captcha-fast",
+      latency_ms: 40,
+      google_clean: true,
+      yt_gl: "TW",
+      cf_loc: "TW",
+      ip_risk_level: "clean",
+      unlocked_sites: { gemini: false, chatgpt: true, claude: true, windsurf: true },
+      per_probe_detail: {
+        builtin_unlock_gemini:
+          "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462",
+      },
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+        builtin_unlock_claude: freshTs,
+        builtin_unlock_windsurf: freshTs,
+      },
+    }),
+    "clean-slower": makeSnap({
+      node_id: "clean-slower",
+      latency_ms: 120,
+      google_clean: true,
+      yt_gl: "TW",
+      cf_loc: "TW",
+      ip_risk_level: "clean",
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+        builtin_unlock_claude: freshTs,
+        builtin_unlock_windsurf: freshTs,
+      },
+    }),
+  };
+  const ordered = sortQuickPickerNodes({
+    nodes,
+    probes,
+    currentNodeId: "",
+    sortKey: "recommended",
+    sortDir: "desc",
+    nowMs,
+  }).map((n) => n.id);
+  assert.deepEqual(ordered, ["clean-slower", "captcha-fast"]);
+});
