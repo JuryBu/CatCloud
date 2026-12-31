@@ -16,14 +16,15 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::CatError;
 use catcloud_core::core_adapter::ActiveConnection;
+use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
 use catcloud_core::models::{AppConfig, PreAccelRelay};
 use catcloud_core::preaccel::expected_probe_status_for_url;
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
-    format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
-    is_preaccel_dialer_target, is_relay_throughput_collapsed, is_relay_throughput_degraded,
-    validate_domestic_probe_url,
+    format_preaccel_drain_target_label, is_affinity_group_degraded_direct_chain,
+    is_preaccel_degraded_direct_chain, is_preaccel_dialer_target, is_relay_throughput_collapsed,
+    is_relay_throughput_degraded, validate_domestic_probe_url,
 };
 use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
 
@@ -288,6 +289,10 @@ pub(crate) struct PreAccelGuardState {
     /// Round-robin cursor rotating across eligible cross-entry independent witness exits during
     /// single-cloud E2E blackhole corroboration.
     pub relay_witness_cursor: usize,
+    /// Last observed concrete relay selected by each compiled per-host affinity fallback group
+    /// (`🎯 预加速亲和 · <head>` -> concrete relay proxy name), used to detect `A -> B` failover
+    /// transitions inside an affinity group and clear transient storm counters for `(G, A)`.
+    pub last_observed_affinity_group_relays: HashMap<String, String>,
 }
 
 impl PreAccelGuardState {
@@ -325,6 +330,7 @@ impl PreAccelGuardState {
         // consumed manual selection, permanently starving automatic failover/recovery!
         self.grace_high_latency_streaks.clear();
         self.relay_witness_cursor = 0;
+        self.last_observed_affinity_group_relays.clear();
     }
 
     pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
@@ -4162,6 +4168,413 @@ fn fallback_pool_coverage_incomplete(
     false
 }
 
+/// Maximum stale affinity-group `DIRECT` fallback connections closed in a single guard tick.
+pub(crate) const AFFINITY_DEGRADED_DIRECT_DRAIN_CAP: usize = 64;
+/// Minimum age (seconds) prior to `observed_at_utc` required for an affinity-group `DIRECT`
+/// connection to qualify for zombie teardown, guarding against TOCTOU / ABA kills of fresh flows.
+pub(crate) const AFFINITY_DEGRADED_DIRECT_MIN_AGE_SECS: i64 = 2;
+
+/// Extract sorted, deduplicated compiled per-host affinity group names
+/// (`PREACCEL_AFFINITY_GROUP_PREFIX`) from a `CompiledRoutingTopology`.
+pub(crate) fn collect_compiled_affinity_group_names(
+    topo: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+) -> Vec<String> {
+    let mut affinity_groups: Vec<String> = topo
+        .bindings
+        .values()
+        .filter_map(|binding| match binding {
+            CompiledDialerBinding::AffinityPreAccel(group_name) => {
+                let trimmed = group_name.trim();
+                if trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX) {
+                    Some(trimmed.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    affinity_groups.sort();
+    affinity_groups.dedup();
+    affinity_groups
+}
+
+/// Append a guaranteed concrete relay (active, LB, grace-departed, or affinity-group relay) into
+/// `relay_names` even when `all_concrete_relays.len() > MAX_RELAYS_PROBED_PER_TICK`, deduplicating
+/// and strictly filtering to known non-control concrete relays.
+pub(crate) fn append_guaranteed_probe_relay(
+    relay_names: &mut Vec<String>,
+    all_concrete_relays: &[String],
+    candidate: &str,
+) {
+    let trimmed = candidate.trim();
+    if !is_control_proxy_entry(trimmed)
+        && all_concrete_relays.iter().any(|n| n == trimmed)
+        && !relay_names.iter().any(|n| n == trimmed)
+    {
+        relay_names.push(trimmed.to_string());
+    }
+}
+
+/// Record the observed concrete relay for a compiled per-host affinity fallback group without
+/// erasing the last concrete relay when the group transiently degrades to `DIRECT` (or another
+/// control entry). Returns `Some(prev_relay)` ONLY when transitioning between two distinct concrete
+/// relays (`A -> B` or `A -> DIRECT -> B`), allowing callers to reset transient path storms on
+/// `(group_name, prev_relay)`.
+pub(crate) fn record_affinity_group_observed_relay(
+    last_observed: &mut HashMap<String, String>,
+    group_name: &str,
+    current_now: Option<&str>,
+) -> Option<String> {
+    let curr_relay = current_now
+        .map(str::trim)
+        .filter(|s| !is_control_proxy_entry(s))?;
+    let departed = last_observed
+        .get(group_name)
+        .map(String::as_str)
+        .filter(|prev| !is_control_proxy_entry(prev) && *prev != curr_relay)
+        .map(ToString::to_string);
+    last_observed.insert(group_name.to_string(), curr_relay.to_string());
+    departed
+}
+
+/// Determine **fail-closed** whether a concrete relay currently selected by an affinity fallback
+/// group is enabled, NOT collapsed/blackholed, AND explicitly verified live in the current tick's
+/// `samples` (`live_delay_ms.is_some() && !throughput_collapsed && !e2e_blackhole`) so lingering
+/// `DIRECT` fallback tunnels on that exact group can safely be drained.
+///
+/// Missing from `samples` (e.g. a relay beyond the 8-slot probe window not yet sampled this tick)
+/// strictly returns `false` fail-closed rather than risking a false teardown of fallback `DIRECT`.
+pub(crate) fn is_affinity_relay_enabled_and_not_dead(
+    relay_name: &str,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    samples: &[RelayLiveSample],
+    guard_state: &PreAccelGuardState,
+    now: Instant,
+) -> bool {
+    let trimmed = relay_name.trim();
+    if is_control_proxy_entry(trimmed) {
+        return false;
+    }
+    let Some(&relay) = relay_lookup.get(trimmed) else {
+        return false;
+    };
+    if !relay.enabled || is_relay_throughput_collapsed(relay) {
+        return false;
+    }
+    if relay
+        .last_probe_ms
+        .is_some_and(|ms| !ms.is_finite() || ms <= 0.0)
+    {
+        return false;
+    }
+    if guard_state.is_relay_e2e_blackholed(trimmed, now) {
+        return false;
+    }
+    let Some(sample) = samples.iter().find(|s| s.proxy_name == trimmed) else {
+        return false;
+    };
+    sample.live_delay_ms.is_some() && !sample.throughput_collapsed && !sample.e2e_blackhole
+}
+
+/// Precisely select lingering `DIRECT` fallback connections trapped on specific recovered per-host
+/// affinity groups (`recovered_groups_observed_at: group_name -> observed_at_utc`).
+///
+/// Safety invariants:
+/// - Matches ONLY connections where `is_affinity_group_degraded_direct_chain(&conn.chains, G)` is
+///   true (never bare domestic `DIRECT`, never global `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP`,
+///   never another affinity group still degraded on `DIRECT`, and never live flows already running
+///   over a healthy cross-cloud backup relay).
+/// - Requires a valid RFC3339 `conn.start` timestamp strictly older than `observed_at_utc - 2s`
+///   (fail-closed on missing/malformed timestamps) to prevent TOCTOU/ABA kills of newly opened flows.
+/// - Enforces `max_per_round` cap (default 64).
+pub(crate) fn select_affinity_degraded_direct_zombie_connection_ids(
+    connections: &[ActiveConnection],
+    recovered_groups_observed_at: &HashMap<String, chrono::DateTime<chrono::Utc>>,
+    max_per_round: usize,
+) -> Vec<(String, String)> {
+    if connections.is_empty() || recovered_groups_observed_at.is_empty() || max_per_round == 0 {
+        return Vec::new();
+    }
+    let mut ordered_groups: Vec<(&str, chrono::DateTime<chrono::Utc>)> = recovered_groups_observed_at
+        .iter()
+        .filter(|(group, _)| group.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX))
+        .map(|(group, observed_at)| (group.as_str(), *observed_at))
+        .collect();
+    ordered_groups.sort_by(|a, b| a.0.cmp(b.0));
+    if ordered_groups.is_empty() {
+        return Vec::new();
+    }
+
+    let min_age = chrono::Duration::seconds(AFFINITY_DEGRADED_DIRECT_MIN_AGE_SECS);
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut selected: Vec<(String, String)> = Vec::new();
+    for conn in connections {
+        if selected.len() >= max_per_round {
+            break;
+        }
+        let id = conn.id.trim();
+        if id.is_empty() || seen_ids.contains(id) {
+            continue;
+        }
+        let start_raw = conn.start.trim();
+        if start_raw.is_empty() {
+            continue;
+        }
+        let Ok(parsed_start) = chrono::DateTime::parse_from_rfc3339(start_raw) else {
+            continue;
+        };
+        let conn_start_utc = parsed_start.with_timezone(&chrono::Utc);
+        for (group_name, observed_at_utc) in &ordered_groups {
+            if is_affinity_group_degraded_direct_chain(&conn.chains, group_name)
+                && conn_start_utc < *observed_at_utc - min_age
+            {
+                seen_ids.insert(id);
+                selected.push((id.to_string(), (*group_name).to_string()));
+                break;
+            }
+        }
+    }
+    selected
+}
+
+async fn verify_group_selection(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    group_name: &str,
+    expected_relay: &str,
+) -> bool {
+    let Some(info) = fetch_controller_proxy_group(
+        http_client,
+        ctrl_host,
+        controller_port,
+        secret,
+        group_name,
+    )
+    .await
+    else {
+        return false;
+    };
+    group_members_semantically_consistent(&info)
+        && info.now.as_deref().map(str::trim) == Some(expected_relay.trim())
+}
+
+/// Independent per-affinity-group observation & stale `DIRECT` tunnel teardown pass:
+/// 1. Queries every compiled `CompiledDialerBinding::AffinityPreAccel(G)` group via Mihomo Controller;
+/// 2. Whenever `G.now` switches between concrete relays `A -> B`, calls
+///    `st.reset_affinity_group_path_storms(G, A)` so transient failover errors never poison the group;
+/// 3. Whenever `G.now` is a concrete enabled non-dead relay, inspects `/connections` for old
+///    `DIRECT` fallback tunnels (`start < observed_at_utc - 2s`), re-verifies `G.now == expected`
+///    and `st.is_routing_version(version)` right before closing, and tears down up to 64 stale
+///    connections in batches of 8 while NEVER touching bare `DIRECT` or healthy backup-relay flows.
+#[allow(clippy::too_many_arguments)]
+async fn observe_and_drain_affinity_group_degraded_direct_zombies(
+    st: &AppState,
+    version: crate::commands::TopologyVersion,
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    samples: &[RelayLiveSample],
+    guard_state: &mut PreAccelGuardState,
+    eval_now: Instant,
+) -> usize {
+    if st.shutting_down.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let (cur_version, topo) = st.routing_snapshot();
+    if cur_version != version {
+        return 0;
+    }
+    let affinity_groups = collect_compiled_affinity_group_names(&topo);
+    let active_group_set: HashSet<&str> = affinity_groups.iter().map(String::as_str).collect();
+    guard_state
+        .last_observed_affinity_group_relays
+        .retain(|group, _| active_group_set.contains(group.as_str()));
+    if affinity_groups.is_empty() {
+        return 0;
+    }
+
+    let mut recovered_groups: HashMap<String, (String, chrono::DateTime<chrono::Utc>)> =
+        HashMap::new();
+    for group_name in &affinity_groups {
+        if st.shutting_down.load(Ordering::SeqCst) || !st.is_routing_version(version) {
+            return 0;
+        }
+        let Some(info) = fetch_controller_proxy_group(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            group_name,
+        )
+        .await
+        else {
+            continue;
+        };
+        if !group_members_semantically_consistent(&info) {
+            continue;
+        }
+        let curr_concrete = info
+            .now
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !is_control_proxy_entry(s));
+        if let Some(curr_relay) = curr_concrete {
+            if let Some(prev_relay) = record_affinity_group_observed_relay(
+                &mut guard_state.last_observed_affinity_group_relays,
+                group_name,
+                Some(curr_relay),
+            ) {
+                st.reset_affinity_group_path_storms(group_name, &prev_relay);
+            }
+            if is_affinity_relay_enabled_and_not_dead(
+                curr_relay,
+                relay_lookup,
+                samples,
+                guard_state,
+                eval_now,
+            ) {
+                recovered_groups.insert(
+                    group_name.clone(),
+                    (curr_relay.to_string(), chrono::Utc::now()),
+                );
+            }
+        }
+        // Intentionally retain `last_observed_affinity_group_relays[group_name]` when `info.now`
+        // transiently degrades to `"DIRECT"` (or another control entry) so `A -> DIRECT -> B`
+        // recovery still observes `prev_relay == Some(A)` and resets `(group_name, A)` path storms.
+        // Stale affinity groups are pruned exclusively by `.retain(...)` above when removed from
+        // the compiled routing topology.
+    }
+
+    if recovered_groups.is_empty()
+        || st.shutting_down.load(Ordering::SeqCst)
+        || !st.is_routing_version(version)
+    {
+        return 0;
+    }
+
+    let snapshot = match tokio::time::timeout(
+        Duration::from_secs(3),
+        st.adapter.list_connections(),
+    )
+    .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            tracing::debug!(
+                "failed to list Mihomo connections for affinity degraded-DIRECT zombie drain: {err}"
+            );
+            return 0;
+        }
+        Err(_) => {
+            tracing::debug!(
+                "timed out listing Mihomo connections for affinity degraded-DIRECT zombie drain"
+            );
+            return 0;
+        }
+    };
+
+    let observed_at_by_group: HashMap<String, chrono::DateTime<chrono::Utc>> = recovered_groups
+        .iter()
+        .map(|(g, (_, ts))| (g.clone(), *ts))
+        .collect();
+    let candidate_conns = select_affinity_degraded_direct_zombie_connection_ids(
+        &snapshot.connections,
+        &observed_at_by_group,
+        AFFINITY_DEGRADED_DIRECT_DRAIN_CAP,
+    );
+    if candidate_conns.is_empty() {
+        return 0;
+    }
+
+    // Re-verify every affected affinity group's live selection + routing version right before
+    // tearing down connections to prevent TOCTOU/ABA races if a relay flapped back to DIRECT.
+    let mut involved_groups: Vec<String> = candidate_conns
+        .iter()
+        .map(|(_, g)| g.clone())
+        .collect();
+    involved_groups.sort();
+    involved_groups.dedup();
+    let mut verified_groups: HashSet<String> = HashSet::new();
+    for group_name in &involved_groups {
+        if st.shutting_down.load(Ordering::SeqCst) || !st.is_routing_version(version) {
+            return 0;
+        }
+        if let Some((expected_relay, _)) = recovered_groups.get(group_name)
+            && verify_group_selection(
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                group_name,
+                expected_relay,
+            )
+            .await
+        {
+            verified_groups.insert(group_name.clone());
+        }
+    }
+    if verified_groups.is_empty()
+        || st.shutting_down.load(Ordering::SeqCst)
+        || !st.is_routing_version(version)
+    {
+        return 0;
+    }
+
+    let verified_ids: Vec<String> = candidate_conns
+        .into_iter()
+        .filter(|(_, g)| verified_groups.contains(g))
+        .map(|(id, _)| id)
+        .collect();
+    if verified_ids.is_empty() {
+        return 0;
+    }
+
+    st.suppress_planned_closes();
+    let mut closed = 0usize;
+    for chunk in verified_ids.chunks(8) {
+        if st.shutting_down.load(Ordering::SeqCst) || !st.is_routing_version(version) {
+            break;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for id in chunk {
+            let adapter_owned = st.adapter.clone();
+            let conn_id = id.clone();
+            join_set.spawn(async move {
+                let res = adapter_owned
+                    .close_connection_with_timeout(&conn_id, Duration::from_millis(2500))
+                    .await;
+                (conn_id, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((_, Ok(()))) = joined {
+                closed += 1;
+            }
+        }
+    }
+
+    if closed > 0 {
+        let mut drained_group_labels: Vec<String> = verified_groups.into_iter().collect();
+        drained_group_labels.sort();
+        st.log_app_event(
+            "info",
+            "国内提速",
+            &format!(
+                "亲和容灾组（{}）已恢复健康中转，精准清理临时降级直连僵尸长连接 {} 条",
+                drained_group_labels.join("、"),
+                closed
+            ),
+        );
+    }
+    closed
+}
+
 async fn fetch_controller_proxy_group(
     http_client: &reqwest::Client,
     ctrl_host: &str,
@@ -6098,25 +6511,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
         in_direct_recovery_sampling,
         guard_state.direct_recovery_domestic_cursor,
     );
-    // Always include active/LB/previously-observed concrete relays even when the pool has >8
-    // relays so an active relay at position #9+ is never falsely treated as timed out.
-    let mut ensure_probed = |candidate: &str| {
-        if !is_control_proxy_entry(candidate)
-            && all_concrete_relays.iter().any(|n| n == candidate)
-            && !relay_names.iter().any(|n| n == candidate)
-        {
-            relay_names.push(candidate.to_string());
-        }
-    };
-    ensure_probed(&select_target);
+    // Always include active/LB/previously-observed/grace/affinity-group concrete relays even when
+    // the pool has >8 relays so an active relay at position #9+ is never falsely treated as timed
+    // out or missing a live sample for fail-closed affinity degraded-DIRECT recovery.
+    append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, &select_target);
     if let Some(fb_raw) = fallback_now_raw.as_deref() {
-        ensure_probed(fb_raw);
+        append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, fb_raw);
     }
     for lb_member in &lb_members {
-        ensure_probed(lb_member);
+        append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, lb_member);
     }
     if let Some(prev_actual) = guard_state.last_observed_actual_relay.as_deref() {
-        ensure_probed(prev_actual);
+        append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, prev_actual);
     }
     // Always include every active grace-departed relay in the domestic probe set (even beyond
     // `MAX_RELAYS_PROBED_PER_TICK`) so a softly departed relay deteriorating into outage / high
@@ -6124,7 +6530,40 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let pre_probe_graces =
         st.snapshot_active_preaccel_smooth_return_graces(version.core_session_id, Instant::now());
     for grace in &pre_probe_graces {
-        ensure_probed(&grace.departed_relay_name);
+        append_guaranteed_probe_relay(
+            &mut relay_names,
+            &all_concrete_relays,
+            &grace.departed_relay_name,
+        );
+    }
+    // Always include previously observed AND currently active compiled per-host affinity group
+    // relays so pools with >8 relays still obtain a real live domestic sample for fail-closed
+    // affinity degraded-DIRECT zombie draining.
+    for observed_aff_relay in guard_state.last_observed_affinity_group_relays.values() {
+        append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, observed_aff_relay);
+    }
+    let (aff_ver, aff_topo) = st.routing_snapshot();
+    if aff_ver == version {
+        let compiled_aff_groups = collect_compiled_affinity_group_names(&aff_topo);
+        for aff_group in &compiled_aff_groups {
+            if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+                requeue_transient_signals();
+                return PreAccelGuardTickOutcome::Noop;
+            }
+            if let Some(aff_info) = fetch_controller_proxy_group(
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                aff_group,
+            )
+            .await
+                && group_members_semantically_consistent(&aff_info)
+                && let Some(aff_now) = aff_info.now.as_deref()
+            {
+                append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, aff_now);
+            }
+        }
     }
     if relay_names.is_empty() {
         return PreAccelGuardTickOutcome::Noop;
@@ -7083,6 +7522,19 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .collect();
 
     let eval_now = Instant::now();
+    let _ = observe_and_drain_affinity_group_degraded_direct_zombies(
+        st,
+        version,
+        http_client,
+        ctrl_host,
+        controller_port,
+        secret,
+        &relay_lookup,
+        &snapshot.samples,
+        guard_state,
+        eval_now,
+    )
+    .await;
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
     let suppress_subcase_3c_blind_switch = snapshot
@@ -16030,6 +16482,688 @@ mod tests {
         );
 
         drop(app_state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn affinity_degraded_direct_zombie_selector_filters_exact_group_age_and_cap() {
+        let observed_at = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:10Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let old_ts = "2026-06-01T12:00:05Z"; // 5s before observed_at (< observed_at - 2s) -> ELIGIBLE
+        let boundary_ts = "2026-06-01T12:00:08Z"; // exactly observed_at - 2s -> PROTECTED
+        let fresh_ts = "2026-06-01T12:00:09Z"; // 1s before observed_at -> PROTECTED
+
+        let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+        let group_b = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-B");
+        let mut recovered = HashMap::new();
+        recovered.insert(group_a.clone(), observed_at);
+
+        let mk_conn = |id: &str, chains: &[&str], start: &str| ActiveConnection {
+            id: id.to_string(),
+            chains: chains.iter().map(|s| s.to_string()).collect(),
+            start: start.to_string(),
+            ..Default::default()
+        };
+
+        let conns = vec![
+            // 1. Stale degraded DIRECT Inner tunnel on recovered affinity group A -> MUST select.
+            mk_conn("c-stale-a", &["DIRECT", &group_a], old_ts),
+            // 2. Ordinary domestic DIRECT connection (no affinity group) -> MUST NOT kill.
+            mk_conn("c-plain-direct", &["DIRECT"], old_ts),
+            // 3. Global preaccel degraded DIRECT -> owned by global drain, NOT this affinity selector.
+            mk_conn(
+                "c-global-direct",
+                &["DIRECT", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+                old_ts,
+            ),
+            // 4. Unrecovered affinity group B still degraded on DIRECT -> MUST NOT kill.
+            mk_conn("c-unrecovered-b", &["DIRECT", &group_b], old_ts),
+            // 5. Healthy cross-cloud backup relay flow on group A -> MUST NOT kill.
+            mk_conn("c-healthy-r2", &["Relay-B", &group_a], old_ts),
+            // 6. Connection at exact `observed_at - 2s` boundary -> MUST NOT kill (TOCTOU guard).
+            mk_conn("c-boundary-a", &["DIRECT", &group_a], boundary_ts),
+            // 7. Brand-new connection `>= observed_at - 2s` -> MUST NOT kill.
+            mk_conn("c-fresh-a", &["DIRECT", &group_a], fresh_ts),
+            // 8. Missing or malformed `start` timestamp -> fail-closed, MUST NOT kill.
+            mk_conn("c-empty-ts", &["DIRECT", &group_a], ""),
+            mk_conn("c-bad-ts", &["DIRECT", &group_a], "not-a-timestamp"),
+        ];
+
+        let selected = select_affinity_degraded_direct_zombie_connection_ids(
+            &conns,
+            &recovered,
+            AFFINITY_DEGRADED_DIRECT_DRAIN_CAP,
+        );
+        assert_eq!(selected, vec![("c-stale-a".to_string(), group_a.clone())]);
+
+        // Verify per-round cap enforcement (max 2).
+        let many: Vec<ActiveConnection> = (0..5)
+            .map(|i| mk_conn(&format!("c-many-{i}"), &["DIRECT", &group_a], old_ts))
+            .collect();
+        let capped = select_affinity_degraded_direct_zombie_connection_ids(&many, &recovered, 2);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].0, "c-many-0");
+        assert_eq!(capped[1].0, "c-many-1");
+    }
+
+    #[test]
+    fn affinity_relay_enabled_and_not_dead_rejects_control_collapsed_dead_and_blackholed() {
+        let now = Instant::now();
+        let r_ok = PreAccelRelay {
+            id: "r-ok".into(),
+            name: "Relay-OK".into(),
+            server: "192.0.2.1".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            last_probe_ms: Some(25.0),
+            last_up_mbps: Some(30.0),
+            last_down_mbps: Some(30.0),
+            ..Default::default()
+        };
+        let r_collapsed = PreAccelRelay {
+            id: "r-col".into(),
+            name: "Relay-Col".into(),
+            server: "192.0.2.2".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            last_probe_ms: Some(25.0),
+            last_up_mbps: Some(0.0),
+            last_down_mbps: Some(0.0),
+            ..Default::default()
+        };
+        let r_bh = PreAccelRelay {
+            id: "r-bh".into(),
+            name: "Relay-BH".into(),
+            server: "192.0.2.3".into(),
+            port: 443,
+            priority: 3,
+            enabled: true,
+            last_probe_ms: Some(20.0),
+            last_up_mbps: Some(20.0),
+            last_down_mbps: Some(20.0),
+            ..Default::default()
+        };
+        let relays = vec![r_ok.clone(), r_collapsed.clone(), r_bh.clone()];
+        let lookup = build_compiled_relay_lookup(&relays);
+        let mut guard_state = PreAccelGuardState::default();
+        guard_state.mark_relay_e2e_blackhole("Relay-BH".to_string(), None, now);
+
+        let samples_healthy = vec![sample("Relay-OK", Some(28), false)];
+        assert!(is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &samples_healthy,
+            &guard_state,
+            now,
+        ));
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "DIRECT",
+            &lookup,
+            &samples_healthy,
+            &guard_state,
+            now,
+        ));
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-Col",
+            &lookup,
+            &samples_healthy,
+            &guard_state,
+            now,
+        ));
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-BH",
+            &lookup,
+            &samples_healthy,
+            &guard_state,
+            now,
+        ));
+
+        let samples_timeout = vec![sample("Relay-OK", None, false)];
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &samples_timeout,
+            &guard_state,
+            now,
+        ));
+
+        // Fail-closed: missing live sample (e.g. >8-relay pool relay not yet sampled this tick)
+        // MUST return false rather than fail-open and falsely tear down fallback DIRECT flows.
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &[],
+            &guard_state,
+            now,
+        ));
+        let samples_other_only = vec![sample("Relay-Other", Some(18), false)];
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &samples_other_only,
+            &guard_state,
+            now,
+        ));
+        let samples_collapsed = vec![RelayLiveSample {
+            proxy_name: "Relay-OK".into(),
+            live_delay_ms: Some(25),
+            throughput_degraded: true,
+            throughput_collapsed: true,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        }];
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &samples_collapsed,
+            &guard_state,
+            now,
+        ));
+        let samples_e2e_bh = vec![RelayLiveSample {
+            proxy_name: "Relay-OK".into(),
+            live_delay_ms: Some(25),
+            throughput_degraded: false,
+            throughput_collapsed: false,
+            low_down_debouncing: false,
+            e2e_blackhole: true,
+        }];
+        assert!(!is_affinity_relay_enabled_and_not_dead(
+            "Relay-OK",
+            &lookup,
+            &samples_e2e_bh,
+            &guard_state,
+            now,
+        ));
+    }
+
+    #[tokio::test]
+    async fn affinity_group_probe_window_includes_gt8_relays_and_fail_closed_on_missing_sample() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::AppConfig;
+        use catcloud_core::paths::AppPaths;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::Storage;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Pool with 10 relays (> MAX_RELAYS_PROBED_PER_TICK=8): guaranteed helper appends
+        //    both active compiled affinity relay #9 and previously observed affinity relay #10.
+        let all_concrete: Vec<String> = (1..=10).map(|i| format!("Relay-{i:02}")).collect();
+        let mut window = select_direct_recovery_domestic_window(&all_concrete, false, 0);
+        assert_eq!(window.len(), MAX_RELAYS_PROBED_PER_TICK);
+        assert!(!window.iter().any(|r| r == "Relay-09"));
+        assert!(!window.iter().any(|r| r == "Relay-10"));
+
+        append_guaranteed_probe_relay(&mut window, &all_concrete, "DIRECT");
+        append_guaranteed_probe_relay(&mut window, &all_concrete, "Relay-09");
+        append_guaranteed_probe_relay(&mut window, &all_concrete, "Relay-10");
+        append_guaranteed_probe_relay(&mut window, &all_concrete, "Relay-09");
+        assert_eq!(window.len(), MAX_RELAYS_PROBED_PER_TICK + 2);
+        assert!(window.iter().any(|r| r == "Relay-09"));
+        assert!(window.iter().any(|r| r == "Relay-10"));
+
+        // 2. End-to-end `observe_and_drain_affinity_group_degraded_direct_zombies`: when group G
+        //    selects Relay-09 while current tick's `samples` only cover Relay-01..08 (missing
+        //    Relay-09), MUST fail-closed (0 closes), record Relay-09 for next tick's guaranteed
+        //    probe set, and only drain stale DIRECT once Relay-09 has a live healthy sample.
+        let group_9 = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-09");
+        let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(15)).to_rfc3339();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let port = listener.local_addr().expect("addr").port();
+        let deleted_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let deleted_srv = Arc::clone(&deleted_paths);
+        let group_9_srv = group_9.clone();
+        let old_ts_srv = old_ts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_ref = Arc::clone(&deleted_srv);
+                let g9 = group_9_srv.clone();
+                let ts = old_ts_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.len() >= 8192 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let first_line = req.lines().next().unwrap_or_default().to_string();
+                    let (status, body) = if first_line.starts_with("GET /proxies/") {
+                        let body = serde_json::json!({
+                            "name": &g9,
+                            "type": "Fallback",
+                            "now": "Relay-09",
+                            "all": ["Relay-09", "DIRECT"],
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", body)
+                    } else if first_line.starts_with("GET /connections") {
+                        let body = serde_json::json!({
+                            "downloadTotal": 0,
+                            "uploadTotal": 0,
+                            "memory": 0,
+                            "connections": [{
+                                "id": "c-stale-aff-9",
+                                "upload": 100,
+                                "download": 100,
+                                "start": &ts,
+                                "chains": ["DIRECT", &g9],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"51000","destinationIP":"198.51.100.9","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                            }]
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", body)
+                    } else if first_line.starts_with("DELETE /connections/") {
+                        let path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        deleted_ref.lock().unwrap().push(path);
+                        ("HTTP/1.1 204 No Content", String::new())
+                    } else {
+                        ("HTTP/1.1 404 Not Found", String::new())
+                    };
+                    let resp = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud_aff_gt8_failclosed_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let job_guard = Arc::new(JobGuard::new().unwrap());
+        let mut st = commands::AppState::new(
+            paths,
+            AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        st.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-gt8",
+            )
+            .unwrap(),
+        );
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings.insert(
+            "n-aff-9".into(),
+            CompiledDialerBinding::AffinityPreAccel(group_9.clone()),
+        );
+        st.publish_test_topology(topo);
+        let version = st.routing_snapshot().0;
+
+        let relays: Vec<PreAccelRelay> = (1_i32..=10)
+            .map(|i| PreAccelRelay {
+                id: format!("r-{i:02}"),
+                name: format!("Relay-{i:02}"),
+                server: format!("192.0.2.{i}"),
+                port: 443,
+                priority: i,
+                enabled: true,
+                last_probe_ms: Some(20.0),
+                last_up_mbps: Some(30.0),
+                last_down_mbps: Some(30.0),
+                ..Default::default()
+            })
+            .collect();
+        let relay_lookup = build_compiled_relay_lookup(&relays);
+        let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut guard_state = PreAccelGuardState::default();
+        let eval_now = Instant::now();
+
+        // Tick 1: Only Relay-01..08 sampled (Relay-09 absent) -> fail-closed, 0 closes!
+        let samples_first_8: Vec<RelayLiveSample> = (1..=8)
+            .map(|i| sample(&format!("Relay-{i:02}"), Some(22), false))
+            .collect();
+        let closed_missing = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-gt8",
+            &relay_lookup,
+            &samples_first_8,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert_eq!(
+            closed_missing, 0,
+            "missing live sample for Relay-09 MUST fail closed and not tear down fallback DIRECT"
+        );
+        assert!(deleted_paths.lock().unwrap().is_empty());
+        assert_eq!(
+            guard_state
+                .last_observed_affinity_group_relays
+                .get(&group_9)
+                .map(String::as_str),
+            Some("Relay-09"),
+            "Relay-09 must still be tracked so the next tick guarantees probing it"
+        );
+
+        // Tick 2: Relay-09 included in live samples with healthy RTT -> stale DIRECT drained.
+        let mut samples_with_9 = samples_first_8;
+        samples_with_9.push(sample("Relay-09", Some(24), false));
+        let closed_sampled = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-gt8",
+            &relay_lookup,
+            &samples_with_9,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert_eq!(closed_sampled, 1);
+        assert_eq!(
+            *deleted_paths.lock().unwrap(),
+            vec!["/connections/c-stale-aff-9".to_string()]
+        );
+
+        server.abort();
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn affinity_group_direct_degradation_preserves_last_relay_for_a_direct_b_storm_reset() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+        use catcloud_core::models::AppConfig;
+        use catcloud_core::paths::AppPaths;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::Storage;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+        // 1. Pure state transition contract: A -> DIRECT keeps A; DIRECT -> B reports Some(A).
+        let mut map: HashMap<String, String> = HashMap::new();
+        assert_eq!(
+            record_affinity_group_observed_relay(&mut map, &group_a, Some("Relay-A")),
+            None
+        );
+        assert_eq!(map.get(&group_a).map(String::as_str), Some("Relay-A"));
+        assert_eq!(
+            record_affinity_group_observed_relay(&mut map, &group_a, Some("DIRECT")),
+            None
+        );
+        assert_eq!(
+            map.get(&group_a).map(String::as_str),
+            Some("Relay-A"),
+            "degrading to DIRECT must NOT erase last concrete relay A"
+        );
+        assert_eq!(
+            record_affinity_group_observed_relay(&mut map, &group_a, Some("Relay-B")),
+            Some("Relay-A".to_string()),
+            "recovering from DIRECT onto distinct relay B must report departed relay A"
+        );
+        assert_eq!(map.get(&group_a).map(String::as_str), Some("Relay-B"));
+        assert_eq!(
+            record_affinity_group_observed_relay(&mut map, &group_a, Some("DIRECT")),
+            None
+        );
+        assert_eq!(
+            record_affinity_group_observed_relay(&mut map, &group_a, Some("Relay-B")),
+            None,
+            "returning to the same relay B after DIRECT must not report a relay change"
+        );
+
+        // 2. End-to-end `observe_and_drain_affinity_group_degraded_direct_zombies`:
+        //    Tick 1 (Relay-A) -> Tick 2 (DIRECT: must keep Relay-A) -> Tick 3 (Relay-B: updates
+        //    to Relay-B after storm reset) -> Tick 4 (group removed from topology: pruned).
+        let current_now: Arc<StdMutex<String>> = Arc::new(StdMutex::new("Relay-A".to_string()));
+        let current_now_srv = Arc::clone(&current_now);
+        let group_srv = group_a.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let now_ref = Arc::clone(&current_now_srv);
+                let g = group_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.len() >= 8192 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let first_line = req.lines().next().unwrap_or_default().to_string();
+                    let (status, body) = if first_line.starts_with("GET /proxies/") {
+                        let now_val = now_ref.lock().unwrap().clone();
+                        let body = serde_json::json!({
+                            "name": &g,
+                            "type": "Fallback",
+                            "now": &now_val,
+                            "all": ["Relay-A", "Relay-B", "DIRECT"],
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", body)
+                    } else if first_line.starts_with("GET /connections") {
+                        let body = serde_json::json!({
+                            "downloadTotal": 0,
+                            "uploadTotal": 0,
+                            "memory": 0,
+                            "connections": []
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", body)
+                    } else {
+                        ("HTTP/1.1 404 Not Found", String::new())
+                    };
+                    let resp = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud_aff_a_direct_b_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let job_guard = Arc::new(JobGuard::new().unwrap());
+        let mut st = commands::AppState::new(
+            paths,
+            AppConfig::default(),
+            storage,
+            Arc::clone(&job_guard),
+        );
+        st.adapter = Arc::new(
+            catcloud_core::core_adapter::MihomoAdapter::with_controller_endpoint(
+                job_guard,
+                "127.0.0.1",
+                port,
+                "secret-adb",
+            )
+            .unwrap(),
+        );
+        let mut topo = CompiledRoutingTopology::default();
+        topo.bindings.insert(
+            "n-aff".into(),
+            CompiledDialerBinding::AffinityPreAccel(group_a.clone()),
+        );
+        st.publish_test_topology(topo);
+        let version = st.routing_snapshot().0;
+
+        let relays = vec![
+            PreAccelRelay {
+                id: "r-a".into(),
+                name: "Relay-A".into(),
+                server: "192.0.2.1".into(),
+                port: 443,
+                priority: 1,
+                enabled: true,
+                last_probe_ms: Some(20.0),
+                last_up_mbps: Some(30.0),
+                last_down_mbps: Some(30.0),
+                ..Default::default()
+            },
+            PreAccelRelay {
+                id: "r-b".into(),
+                name: "Relay-B".into(),
+                server: "192.0.2.2".into(),
+                port: 443,
+                priority: 2,
+                enabled: true,
+                last_probe_ms: Some(22.0),
+                last_up_mbps: Some(30.0),
+                last_down_mbps: Some(30.0),
+                ..Default::default()
+            },
+        ];
+        let relay_lookup = build_compiled_relay_lookup(&relays);
+        let samples = vec![sample("Relay-A", Some(20), false), sample("Relay-B", Some(22), false)];
+        let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut guard_state = PreAccelGuardState::default();
+        let eval_now = Instant::now();
+
+        // Tick 1: G.now == Relay-A
+        let _ = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-adb",
+            &relay_lookup,
+            &samples,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert_eq!(
+            guard_state
+                .last_observed_affinity_group_relays
+                .get(&group_a)
+                .map(String::as_str),
+            Some("Relay-A")
+        );
+
+        // Tick 2: G.now == DIRECT -> MUST keep Relay-A!
+        *current_now.lock().unwrap() = "DIRECT".to_string();
+        let _ = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-adb",
+            &relay_lookup,
+            &samples,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert_eq!(
+            guard_state
+                .last_observed_affinity_group_relays
+                .get(&group_a)
+                .map(String::as_str),
+            Some("Relay-A"),
+            "transient degradation to DIRECT must preserve previous concrete relay A"
+        );
+
+        // Tick 3: G.now == Relay-B -> transitions A -> B and updates map to Relay-B
+        *current_now.lock().unwrap() = "Relay-B".to_string();
+        let _ = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-adb",
+            &relay_lookup,
+            &samples,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert_eq!(
+            guard_state
+                .last_observed_affinity_group_relays
+                .get(&group_a)
+                .map(String::as_str),
+            Some("Relay-B")
+        );
+
+        // Tick 4: Remove group_a from compiled topology -> stale key pruned cleanly.
+        st.publish_test_topology(CompiledRoutingTopology::default());
+        let version2 = st.routing_snapshot().0;
+        let _ = observe_and_drain_affinity_group_degraded_direct_zombies(
+            &st,
+            version2,
+            &http_client,
+            "127.0.0.1",
+            port,
+            "secret-adb",
+            &relay_lookup,
+            &samples,
+            &mut guard_state,
+            eval_now,
+        )
+        .await;
+        assert!(
+            !guard_state
+                .last_observed_affinity_group_relays
+                .contains_key(&group_a),
+            "stale affinity group key must be removed once it leaves the compiled topology"
+        );
+
+        server.abort();
+        drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

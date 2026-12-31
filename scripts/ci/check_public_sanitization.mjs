@@ -90,12 +90,19 @@ const SAFE_DNS_IPS = new Set([
   "180.184.1.1", "180.184.2.2", "1.2.4.8", "210.2.4.8",
   "208.67.222.222", "208.67.220.220",
 ]);
+// Exact network addresses for official Cloudflare Tunnel (`cloudflared`) TUN route-exclude CIDRs.
+// Intentionally exact-match only (never widen to a `198.41.` prefix).
+const SAFE_CLOUDFLARE_TUNNEL_NETWORK_IPS = new Set([
+  "198.41.192.0",
+  "198.41.200.0",
+]);
 
 function isSuspiciousPublicIp(m) {
   const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
   if (parts.some((p) => p > 255)) return false;
   const ip = parts.join(".");
   if (SAFE_DNS_IPS.has(ip)) return false;
+  if (SAFE_CLOUDFLARE_TUNNEL_NETWORK_IPS.has(ip)) return false;
   if (SAFE_IPV4_PREFIXES.some((pref) => ip.startsWith(pref))) return false;
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return false;
   if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return false;

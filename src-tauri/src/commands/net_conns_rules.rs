@@ -10,8 +10,8 @@ use catcloud_core::core_adapter::config_compiler::GatewayExportOptions;
 use catcloud_core::core_adapter::config_compiler::GatewayExportOutput;
 use catcloud_core::core_adapter::config_compiler::GatewayExportProfile;
 use catcloud_core::core_adapter::config_compiler::StaticValidationReport;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
-use catcloud_core::core_adapter::config_compiler::export_gateway_yaml as core_export_gateway_yaml;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes_and_affinities;
+use catcloud_core::core_adapter::config_compiler::export_gateway_yaml_with_affinities as core_export_gateway_yaml_with_affinities;
 use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::config_compiler::parse_bulk_rules_text;
 use catcloud_core::core_adapter::config_compiler::redact_compiled_yaml_for_preview;
@@ -20,6 +20,7 @@ use catcloud_core::core_adapter::ConnectionsSnapshot;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::CoreLogLine;
 use catcloud_core::models::AppConfig;
+use catcloud_core::models::HostRelayAffinity;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::PreAccelRelay;
 use catcloud_core::models::ProxyMode;
@@ -823,12 +824,13 @@ pub fn compile_preview_yaml(state: State<'_, AppState>) -> Result<CompiledYamlPr
     if rt.running && cfg.tun.enabled && rt.tun_active_in_core {
         eff_cfg.tun.enabled = true;
     }
-    let (nodes, groups, relays) = {
+    let (nodes, groups, relays, host_affinities) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         (
             db.list_nodes().map_err(|e| e.to_string())?,
             db.list_multi_groups().map_err(|e| e.to_string())?,
             db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
+            db.list_host_relay_affinities().unwrap_or_default(),
         )
     };
     let (extra_rules, extra_filters) = state
@@ -889,10 +891,11 @@ pub fn compile_preview_yaml(state: State<'_, AppState>) -> Result<CompiledYamlPr
     } else {
         Vec::new()
     };
-    let compiled = compile_mihomo_config_with_tun_excludes(
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &input,
         Some(&state.paths.runtime_dir),
         &im_bypass_cidrs,
+        Some(&host_affinities),
     )
     .map_err(|e| e.to_string())?;
     let redacted_yaml =
@@ -926,12 +929,13 @@ fn load_gateway_export_snapshot(
         Vec<ProxyNode>,
         Vec<MultiGroup>,
         Vec<PreAccelRelay>,
+        HashMap<String, HostRelayAffinity>,
         PathBuf,
     ),
     String,
 > {
     let cfg = state.snapshot_config();
-    let (nodes, groups, relays) = {
+    let (nodes, groups, relays, host_affinities) = {
         let db = state
             .storage
             .lock()
@@ -943,9 +947,17 @@ fn load_gateway_export_snapshot(
                 .map_err(|e| format!("读取智能多选组列表失败：{e}"))?,
             db.list_preaccel_relays(false)
                 .map_err(|e| format!("读取国内中转线路失败：{e}"))?,
+            db.list_host_relay_affinities().unwrap_or_default(),
         )
     };
-    Ok((cfg, nodes, groups, relays, state.paths.runtime_dir.clone()))
+    Ok((
+        cfg,
+        nodes,
+        groups,
+        relays,
+        host_affinities,
+        state.paths.runtime_dir.clone(),
+    ))
 }
 
 
@@ -963,15 +975,17 @@ pub(in crate::commands) async fn export_gateway_yaml_async(
     state: &AppState,
     options: GatewayExportOptions,
 ) -> Result<GatewayExportOutput, String> {
-    let (cfg, nodes, groups, relays, runtime_dir) = load_gateway_export_snapshot(state)?;
+    let (cfg, nodes, groups, relays, host_affinities, runtime_dir) =
+        load_gateway_export_snapshot(state)?;
     tokio::task::spawn_blocking(move || {
-        core_export_gateway_yaml(
+        core_export_gateway_yaml_with_affinities(
             &cfg,
             &nodes,
             &groups,
             &relays,
             Some(&runtime_dir),
             &options,
+            Some(&host_affinities),
         )
     })
     .await

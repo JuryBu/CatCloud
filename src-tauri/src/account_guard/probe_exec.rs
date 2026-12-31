@@ -851,7 +851,7 @@ pub(crate) fn existing_snapshot_has_explicit_l1_risk(snap: Option<&ProbeSnapshot
         || is_blocked_country_code(s.yt_gl.as_deref())
         || s.unlocked_sites
             .iter()
-            .any(|(site, &v)| !v && !(site == "gemini" && s.is_gemini_web_sorry_captcha_only()))
+            .any(|(site, &v)| !v && !(site == "gemini" && !s.is_gemini_hard_restricted()))
 }
 
 /// Decide whether an individual record inside an `AccountGuardVerdict::Inconclusive` report

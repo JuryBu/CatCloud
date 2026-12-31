@@ -151,6 +151,13 @@ pub(crate) struct ChainAttributionSummary {
     /// probing (never populated from `front_trials`, preventing 3-hop false-positive cloud blame).
     #[serde(skip)]
     pub(crate) alternate_cloud_healthy: bool,
+    /// True only when alternate cloud success is backed by strong domestic-cloud fault proof:
+    /// either the active domestic cloud single-hop probe is not healthy, the same-entry business
+    /// reference was not healthy, or >= 2 distinct alternate domestic clouds succeeded end-to-end.
+    /// Prevents a single incidental alternate-cloud hit from forcing immediate cross-cloud queue
+    /// escalation while healthy same-entry peers prove the active cloud is fine.
+    #[serde(skip)]
+    pub(crate) strong_alternate_cloud_proof: bool,
     /// Upstream proxy-group `(group_name, live_now)` selections verified stable across `assess`
     /// readback, reused by the watchdog before applying same-upstream positive-control penalties
     /// to prevent Mihomo `fallback` auto-switch TOCTOU during candidate probing.
@@ -232,6 +239,7 @@ impl ChainAttributionSummary {
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
+            strong_alternate_cloud_proof: false,
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
             fallback_internal_drifted: false,
@@ -800,6 +808,15 @@ async fn collect(
         .cloud_trials
         .iter()
         .any(|trial| trial.full_path.is_healthy());
+    let healthy_alt_cloud_count = observed
+        .cloud_trials
+        .iter()
+        .filter(|trial| trial.full_path.is_healthy())
+        .count();
+    let strong_alternate_cloud_proof = alternate_cloud_healthy
+        && (!observed.cloud.is_healthy()
+            || !observed.reference_on_current_entry
+            || healthy_alt_cloud_count >= 2);
     let alternate_path = if let Some(id) = decision.cloud {
         observed
             .cloud_trials
@@ -875,6 +892,7 @@ async fn collect(
     result.alternate_path = alternate_path;
     result.business_backup_path = observed.reference;
     result.alternate_cloud_healthy = alternate_cloud_healthy;
+    result.strong_alternate_cloud_proof = strong_alternate_cloud_proof;
     result
 }
 

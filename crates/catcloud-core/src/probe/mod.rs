@@ -7,7 +7,8 @@ pub mod registry;
 pub use account_guard::{
     AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
     AccountGuardVerdict, GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH, classify_account_guard_records,
-    is_blocked_country, is_gemini_web_sorry_captcha_only, is_verdict_gemini_web_sorry_captcha_only,
+    is_blocked_country, is_gemini_web_sorry_captcha_only,
+    is_gemini_web_sorry_captcha_with_unknown_google_clean, is_verdict_gemini_web_sorry_captcha_only,
     run_account_guard_probe_for_node, run_account_guard_probe_for_node_with_config,
 };
 pub use builtins::{

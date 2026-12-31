@@ -7,6 +7,7 @@ use catcloud_core::config;
 #[cfg(test)]
 use catcloud_core::core_adapter::ActiveConnection;
 use catcloud_core::core_adapter::MihomoAdapter;
+use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::GlobalPreAccelScope;
 use catcloud_core::models::HostRelayAffinity;
@@ -18,8 +19,9 @@ use catcloud_core::preaccel::generator::{
     PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN, PREACCEL_FALLBACK_GROUP,
     PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
     describe_relay_degradation_reason, format_preaccel_drain_target_label,
-    is_preaccel_degraded_direct_chain, is_preaccel_dialer_target, is_relay_degraded_in_pool,
-    is_relay_hard_degraded_in_pool, is_relay_high_latency_degraded, is_relay_throughput_collapsed,
+    is_affinity_group_degraded_direct_chain, is_preaccel_degraded_direct_chain,
+    is_preaccel_dialer_target, is_relay_degraded_in_pool, is_relay_hard_degraded_in_pool,
+    is_relay_high_latency_degraded, is_relay_throughput_collapsed,
 };
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
 use catcloud_core::preaccel::schema::{PhysicalRelaySelection, select_physical_host_relays};
@@ -1603,6 +1605,19 @@ pub(crate) fn collect_healthy_affinity_relay_names_for_ctrl(
     healthy
 }
 
+/// Minimum age (seconds) prior to `observed_at_utc` required for a recovered per-host affinity
+/// group's `DIRECT` fallback connection to qualify for control-plane zombie teardown, preventing
+/// TOCTOU/ABA kills of newly established fallback flows.
+pub(crate) const CTRL_AFFINITY_DEGRADED_DIRECT_MIN_AGE_SECS: i64 = 2;
+
+/// Fail-closed recovery evidence for a compiled per-host affinity group confirmed to be actively
+/// selecting a healthy live concrete relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveredAffinityGroup {
+    pub(crate) expected_relay: String,
+    pub(crate) observed_at_utc: chrono::DateTime<chrono::Utc>,
+}
+
 /// Deterministically select active Mihomo connection IDs whose `chains` still traverse one of
 /// `faulty_relay_names` while strictly protecting bare `DIRECT`, control/affinity group names,
 /// unrelated nodes, connections already running on `keep_relay_name`, AND any live connection
@@ -1622,62 +1637,39 @@ pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
     keep_relay_name: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
 ) -> Vec<String> {
-    let keep = keep_relay_name
-        .map(str::trim)
-        .filter(|s| !is_preaccel_control_proxy_name(s));
-    let drain_degraded_direct = faulty_relay_names
-        .iter()
-        .any(|name| name.trim() == PREACCEL_DEGRADED_DIRECT_TOKEN);
-    let faulty_set: HashSet<&str> = faulty_relay_names
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|name| {
-            *name != PREACCEL_DEGRADED_DIRECT_TOKEN
-                && !is_preaccel_control_proxy_name(name)
-                && Some(*name) != keep
-        })
-        .collect();
-    if faulty_set.is_empty() && !drain_degraded_direct {
-        return Vec::new();
-    }
+    let empty_recovered: HashMap<String, RecoveredAffinityGroup> = HashMap::new();
+    select_zombie_connection_ids_for_faulty_relays_with_affinity_recovery(
+        connections,
+        faulty_relay_names,
+        keep_relay_name,
+        healthy_affinity_relays,
+        &empty_recovered,
+    )
+}
 
-    let mut seen_ids: HashSet<&str> = HashSet::new();
-    let mut ids: Vec<String> = Vec::new();
-    for conn in connections {
-        let id = conn.id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        if let Some(keep_name) = keep
-            && conn.chains.iter().any(|c| c.trim() == keep_name)
-        {
-            continue;
-        }
-        let uses_affinity_group = conn
-            .chains
-            .iter()
-            .any(|c| c.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX));
-        if uses_affinity_group
-            && conn
-                .chains
-                .iter()
-                .any(|c| healthy_affinity_relays.contains(c.trim()))
-        {
-            continue;
-        }
-        let matches_faulty_relay = !faulty_set.is_empty()
-            && conn
-                .chains
-                .iter()
-                .any(|c| faulty_set.contains(c.trim()));
-        let matches_degraded_direct =
-            drain_degraded_direct && is_preaccel_degraded_direct_chain(&conn.chains);
-        if (matches_faulty_relay || matches_degraded_direct) && seen_ids.insert(id) {
-            ids.push(id.to_string());
-        }
-    }
-    ids
+/// Extended variant that also accepts `recovered_affinity_groups`: when `faulty_relay_names`
+/// includes [`PREACCEL_DEGRADED_DIRECT_TOKEN`], drains lingering `DIRECT` fallback tunnels ONLY
+/// for the exact per-host affinity groups confirmed recovered onto a live healthy relay AND whose
+/// RFC3339 `conn.start` timestamp is strictly older than `observed_at_utc - 2s` (fail-closed on
+/// missing/malformed timestamps; never bare domestic `DIRECT` and never another unrecovered group).
+#[cfg(test)]
+pub(crate) fn select_zombie_connection_ids_for_faulty_relays_with_affinity_recovery(
+    connections: &[ActiveConnection],
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    recovered_affinity_groups: &HashMap<String, RecoveredAffinityGroup>,
+) -> Vec<String> {
+    select_zombie_connection_ids_with_targets(
+        connections,
+        faulty_relay_names,
+        keep_relay_name,
+        healthy_affinity_relays,
+        recovered_affinity_groups,
+    )
+    .into_iter()
+    .map(|entry| entry.id)
+    .collect()
 }
 
 /// Structured per-target settlement result from control-plane zombie draining so callers NEVER
@@ -1692,12 +1684,22 @@ pub(crate) struct CtrlDrainOutcome {
     pub(crate) had_direct_error: bool,
 }
 
+struct SelectedZombieConnection {
+    id: String,
+    matched_targets: Vec<String>,
+    /// When this connection matched degraded `DIRECT` via a specific recovered per-host affinity
+    /// group `G`, carries `Some(G)` so each pass can re-verify
+    /// `adapter.get_group_selected_proxy(G) == Some(expected_relay)` right before closing.
+    affinity_direct_group: Option<String>,
+}
+
 fn select_zombie_connection_ids_with_targets(
     connections: &[catcloud_core::core_adapter::ActiveConnection],
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
-) -> Vec<(String, Vec<String>)> {
+    recovered_affinity_groups: &HashMap<String, RecoveredAffinityGroup>,
+) -> Vec<SelectedZombieConnection> {
     let keep = keep_relay_name
         .map(str::trim)
         .filter(|s| !is_preaccel_control_proxy_name(s));
@@ -1714,8 +1716,17 @@ fn select_zombie_connection_ids_with_targets(
     if faulty_set.is_empty() && !drain_degraded_direct {
         return Vec::new();
     }
+    let mut ordered_recovered_groups: Vec<(&str, &RecoveredAffinityGroup)> =
+        recovered_affinity_groups
+            .iter()
+            .filter(|(group, _)| group.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX))
+            .map(|(group, info)| (group.as_str(), info))
+            .collect();
+    ordered_recovered_groups.sort_by(|a, b| a.0.cmp(b.0));
+    let min_age = chrono::Duration::seconds(CTRL_AFFINITY_DEGRADED_DIRECT_MIN_AGE_SECS);
+
     let mut seen_ids: HashSet<&str> = HashSet::new();
-    let mut results: Vec<(String, Vec<String>)> = Vec::new();
+    let mut results: Vec<SelectedZombieConnection> = Vec::new();
     for conn in connections {
         let id = conn.id.trim();
         if id.is_empty() {
@@ -1747,11 +1758,36 @@ fn select_zombie_connection_ids_with_targets(
                 }
             }
         }
-        if drain_degraded_direct && is_preaccel_degraded_direct_chain(&conn.chains) {
-            matched_targets.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+        let mut affinity_direct_group: Option<String> = None;
+        if drain_degraded_direct {
+            if is_preaccel_degraded_direct_chain(&conn.chains) {
+                matched_targets.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+            } else if !ordered_recovered_groups.is_empty() {
+                // Fail-closed TOCTOU/ABA guard for per-host affinity degraded-DIRECT zombies:
+                // require a valid RFC3339 `conn.start` strictly older than `observed_at_utc - 2s`.
+                let start_raw = conn.start.trim();
+                if !start_raw.is_empty()
+                    && let Ok(parsed_start) = chrono::DateTime::parse_from_rfc3339(start_raw)
+                {
+                    let conn_start_utc = parsed_start.with_timezone(&chrono::Utc);
+                    for (group_name, info) in &ordered_recovered_groups {
+                        if is_affinity_group_degraded_direct_chain(&conn.chains, group_name)
+                            && conn_start_utc < info.observed_at_utc - min_age
+                        {
+                            affinity_direct_group = Some((*group_name).to_string());
+                            matched_targets.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if !matched_targets.is_empty() && seen_ids.insert(id) {
-            results.push((id.to_string(), matched_targets));
+            results.push(SelectedZombieConnection {
+                id: id.to_string(),
+                matched_targets,
+                affinity_direct_group,
+            });
         }
     }
     results
@@ -1762,6 +1798,7 @@ async fn close_matching_zombie_connections_once_detailed(
     effective_faulty: &[String],
     keep: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
+    recovered_affinity_groups: &HashMap<String, RecoveredAffinityGroup>,
     already_closed: &mut HashSet<String>,
 ) -> (usize, HashSet<String>) {
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), adapter.list_connections())
@@ -1778,15 +1815,61 @@ async fn close_matching_zombie_connections_once_detailed(
         }
     };
 
-    let target_entries: Vec<(String, Vec<String>)> = select_zombie_connection_ids_with_targets(
-        &snapshot.connections,
-        effective_faulty,
-        keep,
-        healthy_affinity_relays,
-    )
-    .into_iter()
-    .filter(|(id, _)| !already_closed.contains(id))
-    .collect();
+    let candidate_entries: Vec<SelectedZombieConnection> =
+        select_zombie_connection_ids_with_targets(
+            &snapshot.connections,
+            effective_faulty,
+            keep,
+            healthy_affinity_relays,
+            recovered_affinity_groups,
+        )
+        .into_iter()
+        .filter(|entry| !already_closed.contains(&entry.id))
+        .collect();
+    if candidate_entries.is_empty() {
+        return (0, HashSet::new());
+    }
+
+    // Re-verify every involved recovered affinity group's live selection immediately before
+    // tearing down connections (in BOTH Pass 1 and Pass 2) so a group that flapped back to
+    // `DIRECT` between passes is immediately skipped without killing fresh fallback connections.
+    let mut involved_affinity_groups: Vec<String> = candidate_entries
+        .iter()
+        .filter_map(|entry| entry.affinity_direct_group.clone())
+        .collect();
+    involved_affinity_groups.sort();
+    involved_affinity_groups.dedup();
+    let mut verified_affinity_groups: HashSet<String> = HashSet::new();
+    for group_name in &involved_affinity_groups {
+        let Some(info) = recovered_affinity_groups.get(group_name) else {
+            continue;
+        };
+        if let Ok(Some(live_selected)) = adapter.get_group_selected_proxy(group_name).await
+            && live_selected.trim() == info.expected_relay.trim()
+        {
+            verified_affinity_groups.insert(group_name.clone());
+        }
+    }
+
+    let target_entries: Vec<(String, Vec<String>)> = candidate_entries
+        .into_iter()
+        .filter_map(|entry| {
+            if let Some(ref group_name) = entry.affinity_direct_group
+                && !verified_affinity_groups.contains(group_name)
+            {
+                let remaining: Vec<String> = entry
+                    .matched_targets
+                    .into_iter()
+                    .filter(|t| t != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                    .collect();
+                if remaining.is_empty() {
+                    return None;
+                }
+                return Some((entry.id, remaining));
+            }
+            Some((entry.id, entry.matched_targets))
+        })
+        .collect();
     if target_entries.is_empty() {
         return (0, HashSet::new());
     }
@@ -1852,11 +1935,13 @@ fn build_all_unsettled_ctrl_outcome(effective_faulty: &[String], closed: usize) 
     }
 }
 
-async fn drain_zombie_connections_detailed_with_adapter_and_shutdown(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn drain_zombie_connections_detailed_with_adapter_and_shutdown(
     adapter: &MihomoAdapter,
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
+    recovered_affinity_groups: &HashMap<String, RecoveredAffinityGroup>,
     shutting_down: Option<&std::sync::atomic::AtomicBool>,
     version_check: Option<(&AppState, crate::commands::TopologyVersion)>,
 ) -> (Vec<String>, CtrlDrainOutcome) {
@@ -1889,6 +1974,7 @@ async fn drain_zombie_connections_detailed_with_adapter_and_shutdown(
         &effective_faulty,
         keep,
         healthy_affinity_relays,
+        recovered_affinity_groups,
         &mut already_closed,
     )
     .await;
@@ -1907,6 +1993,7 @@ async fn drain_zombie_connections_detailed_with_adapter_and_shutdown(
                     &effective_faulty,
                     keep,
                     healthy_affinity_relays,
+                    recovered_affinity_groups,
                     &mut already_closed,
                 )
                 .await;
@@ -1974,11 +2061,13 @@ pub(crate) async fn drain_zombie_connections_with_adapter_and_shutdown(
     if shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return (Vec::new(), 0);
     }
+    let empty_recovered: HashMap<String, RecoveredAffinityGroup> = HashMap::new();
     let (effective_faulty, outcome) = drain_zombie_connections_detailed_with_adapter_and_shutdown(
         adapter,
         faulty_relay_names,
         keep_relay_name,
         healthy_affinity_relays,
+        &empty_recovered,
         shutting_down,
         None,
     )
@@ -2051,16 +2140,31 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays_detailed(
         );
         return build_all_unsettled_ctrl_outcome(&effective_targets, 0);
     };
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let id_to_name = if !enabled_relays.is_empty() {
+        build_compiled_preaccel_relay_id_to_name(&enabled_relays)
+    } else {
+        HashMap::new()
+    };
+    let mut ctrl_http_ctx_loaded = false;
+    let mut ctrl_http_ctx: Option<CtrlHistoryHttpCtx> = None;
     let healthy_affinity_relays = if !enabled_relays.is_empty() && !affinity_relay_ids.is_empty() {
-        enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-        let id_to_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
         let aff_proxy_names: Vec<String> = enabled_relays
             .iter()
             .filter(|r| affinity_relay_ids.contains(r.id.as_str()))
             .filter_map(|r| id_to_name.get(&r.id).cloned())
             .collect();
-        let live_faulty_affinity =
-            query_live_faulty_relay_names_from_history(state, &aff_proxy_names).await;
+        let live_faulty_affinity = if aff_proxy_names.is_empty() {
+            HashSet::new()
+        } else {
+            ctrl_http_ctx_loaded = true;
+            ctrl_http_ctx = CtrlHistoryHttpCtx::from_live_adapter(&state.adapter).await;
+            if let Some(ref ctx) = ctrl_http_ctx {
+                query_live_faulty_relay_names_from_history_with_ctx(ctx, &aff_proxy_names).await
+            } else {
+                HashSet::new()
+            }
+        };
         collect_healthy_affinity_relay_names_for_ctrl(
             &enabled_relays,
             &affinity_relay_ids,
@@ -2069,6 +2173,84 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays_detailed(
     } else {
         HashSet::new()
     };
+    let mut recovered_affinity_groups: HashMap<String, RecoveredAffinityGroup> = HashMap::new();
+    let wants_degraded_direct = effective_targets
+        .iter()
+        .any(|t| t == PREACCEL_DEGRADED_DIRECT_TOKEN);
+    if wants_degraded_direct && !enabled_relays.is_empty() {
+        let (_, topo) = state.routing_snapshot();
+        let mut affinity_groups: Vec<String> = topo
+            .bindings
+            .values()
+            .filter_map(|binding| match binding {
+                CompiledDialerBinding::AffinityPreAccel(group_name) => {
+                    let trimmed = group_name.trim();
+                    if trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX) {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        affinity_groups.sort();
+        affinity_groups.dedup();
+        if !affinity_groups.is_empty() {
+            let relay_by_name: HashMap<&str, &PreAccelRelay> = enabled_relays
+                .iter()
+                .filter_map(|r| id_to_name.get(&r.id).map(|name| (name.as_str(), r)))
+                .collect();
+            let mut candidate_group_now: Vec<(String, String)> = Vec::new();
+            for group_name in affinity_groups {
+                if let Ok(Some(selected)) = state.adapter.get_group_selected_proxy(&group_name).await {
+                    let sel = selected.trim();
+                    if !is_preaccel_control_proxy_name(sel)
+                        && let Some(&relay) = relay_by_name.get(sel)
+                        && relay.enabled
+                        && !is_relay_throughput_collapsed(relay)
+                        && !relay
+                            .last_probe_ms
+                            .is_some_and(|ms| !ms.is_finite() || ms <= 0.0)
+                    {
+                        candidate_group_now.push((group_name, sel.to_string()));
+                    }
+                }
+            }
+            if !candidate_group_now.is_empty() {
+                if !ctrl_http_ctx_loaded {
+                    ctrl_http_ctx = CtrlHistoryHttpCtx::from_live_adapter(&state.adapter).await;
+                }
+                // Independent **fail-closed** health confirmation reusing the already-fetched
+                // cached runtime endpoint & `reqwest::Client` (zero duplicate Named Pipe RPC):
+                // require HTTP 200 on `/proxies/{sel}` AND fresh non-faulty non-zero history.
+                if let Some(ref ctx) = ctrl_http_ctx {
+                    let mut live_healthy_cache: HashMap<String, bool> = HashMap::new();
+                    for (group_name, sel_relay) in candidate_group_now {
+                        let is_healthy = if let Some(&cached) = live_healthy_cache.get(&sel_relay) {
+                            cached
+                        } else {
+                            let ok = ctx
+                                .fetch_proxy_json(&sel_relay, true)
+                                .await
+                                .is_some_and(|body| is_controller_proxy_history_healthy(&body));
+                            live_healthy_cache.insert(sel_relay.clone(), ok);
+                            ok
+                        };
+                        if is_healthy {
+                            recovered_affinity_groups.insert(
+                                group_name,
+                                RecoveredAffinityGroup {
+                                    expected_relay: sel_relay,
+                                    observed_at_utc: chrono::Utc::now(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     if expected_version.is_some_and(|ver| !state.is_routing_version(ver)) {
         return build_all_unsettled_ctrl_outcome(&effective_targets, 0);
     }
@@ -2081,6 +2263,7 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays_detailed(
         &effective_targets,
         keep_relay_name,
         &healthy_affinity_relays,
+        &recovered_affinity_groups,
         Some(&state.shutting_down),
         expected_version.map(|v| (state, v)),
     )
@@ -2181,6 +2364,59 @@ pub(crate) fn is_controller_proxy_history_faulty(proxy_json: &serde_json::Value)
         return false;
     };
     last_delay == 0 || last_delay >= PREACCEL_LIVE_FAULTY_DELAY_THRESHOLD_MS
+}
+
+/// Inspect a Mihomo `/proxies/{name}` JSON payload **fail-closed** and return `true` ONLY when:
+/// - `alive` is NOT explicitly `false`,
+/// - `history` has a latest entry with a valid RFC3339 timestamp within `[-60s, +300s]` of
+///   `now_utc`, AND
+/// - its `delay` is a positive non-faulty latency (`0 < delay < PREACCEL_LIVE_FAULTY_DELAY_THRESHOLD_MS`).
+///
+/// Missing/empty `history`, malformed/stale/future timestamps, `delay == 0` (dead/timeout), or
+/// `delay >= 120ms` all return `false` fail-closed.
+pub(crate) fn is_controller_proxy_history_healthy_at(
+    proxy_json: &serde_json::Value,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if proxy_json
+        .get("alive")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    let Some(last_entry) = proxy_json
+        .get("history")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.last())
+    else {
+        return false;
+    };
+    let Some(time_str) = last_entry.get("time").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(time_str.trim()) else {
+        return false;
+    };
+    let age_secs = now_utc
+        .signed_duration_since(ts.with_timezone(&chrono::Utc))
+        .num_seconds();
+    if age_secs > PREACCEL_CONTROLLER_HISTORY_MAX_AGE_SECS
+        || age_secs < -PREACCEL_CONTROLLER_HISTORY_MAX_FUTURE_SKEW_SECS
+    {
+        return false;
+    }
+    let Some(last_delay) = last_entry
+        .get("delay")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return false;
+    };
+    last_delay > 0 && last_delay < PREACCEL_LIVE_FAULTY_DELAY_THRESHOLD_MS
+}
+
+pub(crate) fn is_controller_proxy_history_healthy(proxy_json: &serde_json::Value) -> bool {
+    is_controller_proxy_history_healthy_at(proxy_json, chrono::Utc::now())
 }
 
 /// Collect compiled proxy names of departed domestic relays that are confirmed faulty/degraded
@@ -2495,8 +2731,68 @@ async fn resolve_live_actual_preaccel_relay(state: &AppState) -> Option<String> 
     }
 }
 
-async fn query_live_faulty_relay_names_from_history(
-    state: &AppState,
+struct CtrlHistoryHttpCtx {
+    ctrl_host: String,
+    controller_port: u16,
+    secret: String,
+    client: reqwest::Client,
+}
+
+impl CtrlHistoryHttpCtx {
+    async fn from_live_adapter(adapter: &MihomoAdapter) -> Option<Self> {
+        let rt = adapter.cached_runtime_status(true).await;
+        if !rt.running || rt.controller_port == 0 {
+            return None;
+        }
+        let secret = adapter.controller_secret().await;
+        let ctrl_host = match rt.controller_host.trim() {
+            "" | "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+            "::" | "[::]" => "[::1]".to_string(),
+            h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+            h => h.to_string(),
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(800))
+            .build()
+            .ok()?;
+        Some(Self {
+            ctrl_host,
+            controller_port: rt.controller_port,
+            secret,
+            client,
+        })
+    }
+
+    async fn fetch_proxy_json(
+        &self,
+        proxy_name: &str,
+        require_http_200: bool,
+    ) -> Option<serde_json::Value> {
+        let encoded = percent_encode_path_segment(proxy_name);
+        let url = format!(
+            "http://{}:{}/proxies/{encoded}",
+            self.ctrl_host, self.controller_port
+        );
+        let mut req = self.client.get(&url);
+        if !self.secret.trim().is_empty() {
+            req = req.bearer_auth(self.secret.trim());
+        }
+        let resp = req.send().await.ok()?;
+        if require_http_200 {
+            if resp.status() != reqwest::StatusCode::OK {
+                return None;
+            }
+        } else if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<serde_json::Value>().await.ok()
+    }
+}
+
+async fn query_live_faulty_relay_names_from_history_with_ctx(
+    ctx: &CtrlHistoryHttpCtx,
     candidate_proxy_names: &[String],
 ) -> HashSet<String> {
     let mut faulty: HashSet<String> = HashSet::new();
@@ -2510,45 +2806,27 @@ async fn query_live_faulty_relay_names_from_history(
             .map(ToString::to_string)
             .collect()
     };
-    if unique_candidates.is_empty() || !state.adapter.has_live_controller().await {
-        return faulty;
-    }
-    let rt = state.adapter.runtime_status().await;
-    if !rt.running || rt.controller_port == 0 {
-        return faulty;
-    }
-    let secret = state.adapter.controller_secret().await;
-    let ctrl_host = match rt.controller_host.trim() {
-        "" | "0.0.0.0" | "*" => "127.0.0.1".to_string(),
-        "::" | "[::]" => "[::1]".to_string(),
-        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-        h => h.to_string(),
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_millis(500))
-        .timeout(Duration::from_millis(800))
-        .build()
-    else {
-        return faulty;
-    };
-
     for proxy_name in unique_candidates {
-        let encoded = percent_encode_path_segment(&proxy_name);
-        let url = format!("http://{ctrl_host}:{}/proxies/{encoded}", rt.controller_port);
-        let mut req = client.get(&url);
-        if !secret.trim().is_empty() {
-            req = req.bearer_auth(secret.trim());
-        }
-        if let Ok(resp) = req.send().await
-            && resp.status().is_success()
-            && let Ok(body) = resp.json::<serde_json::Value>().await
+        if let Some(body) = ctx.fetch_proxy_json(&proxy_name, false).await
             && is_controller_proxy_history_faulty(&body)
         {
             faulty.insert(proxy_name);
         }
     }
     faulty
+}
+
+async fn query_live_faulty_relay_names_from_history(
+    state: &AppState,
+    candidate_proxy_names: &[String],
+) -> HashSet<String> {
+    if candidate_proxy_names.is_empty() || !state.adapter.has_live_controller().await {
+        return HashSet::new();
+    }
+    let Some(ctx) = CtrlHistoryHttpCtx::from_live_adapter(&state.adapter).await else {
+        return HashSet::new();
+    };
+    query_live_faulty_relay_names_from_history_with_ctx(&ctx, candidate_proxy_names).await
 }
 
 /// Apply a manual domestic pre-acceleration relay selection without bypassing the automatic

@@ -1659,7 +1659,7 @@ pub(super) fn collect_active_guard_targets(
                 Vec::new()
             } else {
             let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
-            let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
+            let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime_and_subs(
                 g,
                 &effective_nodes,
                 &snaps,
@@ -1668,6 +1668,9 @@ pub(super) fn collect_active_guard_targets(
                 Some(&health_pool),
                 now_inst,
                 ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX.saturating_add(4),
+                Some(&subs),
+                Some(&nodes),
+                now_utc,
             );
             select_pool_sweep_candidates(
                 g,
@@ -2135,7 +2138,8 @@ pub(super) fn evaluate_projected_group_consumption(
             };
             let enters_risk_failover_or_reject = auto_switch_on_risk
                 && target.group.is_some()
-                && matches!(verdict, AccountGuardVerdict::RiskDetected { .. });
+                && matches!(verdict, AccountGuardVerdict::RiskDetected { .. })
+                && !is_verdict_gemini_web_sorry_captcha_only(&verdict);
             ProjectedGroupConsumption {
                 scope_id,
                 verdict,

@@ -2306,3 +2306,156 @@ fn fake_ip_filter_whitelist_mode_override_is_never_inverted_by_mandatory_blackli
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cloudflare_tunnel_cidrs_are_included_in_tun_excludes_without_tripping_lan_bypass_check() {
+    // 1. Default route-exclude list includes both official cloudflared edge CIDRs.
+    let defaults = build_tun_route_exclude_addresses("198.18.0.1/16");
+    assert!(defaults.contains(&"198.41.192.0/24"));
+    assert!(defaults.contains(&"198.41.200.0/24"));
+    for cidr in TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS {
+        assert!(defaults.contains(cidr));
+    }
+
+    // 2. Overlapping fake-ip range cleanly drops conflicting cloudflared CIDR without collision.
+    let overlap_cf = build_tun_route_exclude_addresses("198.41.192.0/24");
+    assert!(!overlap_cf.contains(&"198.41.192.0/24"));
+    assert!(overlap_cf.contains(&"198.41.200.0/24"));
+
+    // 3. Compiled TUN config emits both cloudflared CIDRs in `tun.route-exclude-address`.
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n-cf", "Node-CF", 8443, false)];
+    let empty_filtered = HashMap::new();
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile tun config with cloudflared excludes");
+    let excludes: Vec<&str> = compiled.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .expect("tun.route-exclude-address sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excludes.contains(&"198.41.192.0/24"));
+    assert!(excludes.contains(&"198.41.200.0/24"));
+
+    // 4. `is_effective_tun_lan_bypass_enabled` must inspect ONLY private LAN ranges (not CF CIDRs):
+    //    when a user explicitly removes all private ranges via `route-exclude-address: []`, LAN
+    //    bypass must report false; when private ranges are overridden, it must still accurately
+    //    detect private coverage regardless of whether cloudflared CIDRs are present.
+    let dir = std::env::temp_dir().join(format!(
+        "catcloud-cf-lan-bypass-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch_path = dir.join("lan-override.yaml");
+    std::fs::write(
+        &patch_path,
+        "tun:\n  route-exclude-address:\n    - \"198.41.192.0/24\"\n    - \"198.41.200.0/24\"\n",
+    )
+    .unwrap();
+    let mut cfg_only_cf = AppConfig::default();
+    cfg_only_cf.tun.enabled = true;
+    cfg_only_cf.rules_override.override_mode = crate::models::OverrideMode::MergePatch;
+    cfg_only_cf.rules_override.override_merge_path =
+        Some(patch_path.to_string_lossy().to_string());
+    assert!(
+        !is_effective_tun_lan_bypass_enabled(&cfg_only_cf, true),
+        "having only cloudflared CIDRs without private LAN ranges must NOT report LAN bypass enabled"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compile_with_host_affinities_expands_untested_cross_host_backup_and_preserves_affinity_topology() {
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.skip_443_native = true;
+
+    let mut relay_a = sample_relay("r-a", "Relay-A", "192.0.2.10", 1);
+    relay_a.last_up_mbps = Some(30.0);
+    relay_a.last_down_mbps = Some(30.0);
+    let mut relay_b = sample_relay("r-b", "Relay-B", "192.0.2.20", 2);
+    relay_b.last_up_mbps = Some(30.0);
+    relay_b.last_down_mbps = Some(30.0);
+    let mut relay_c = sample_relay("r-c", "Relay-C", "192.0.2.30", 3);
+    relay_c.last_up_mbps = Some(30.0);
+    relay_c.last_down_mbps = Some(30.0);
+    let relays = vec![relay_a, relay_b, relay_c];
+
+    let mut node_aff = sample_node("n-aff", "Node-Aff", 8443, false);
+    node_aff.server = "aff-host.example.test".to_string();
+    node_aff.entry_direct_verified = true;
+    node_aff.entry_is_cn = Some(true);
+    let nodes = vec![node_aff];
+
+    // Relay-A is the affinity relay; Relay-B (`192.0.2.20`) was explicitly tested and falsified;
+    // Relay-C (`192.0.2.30`) is an untested healthy cross-cloud relay -> MUST enter Tier 2!
+    let mut affinities = HashMap::new();
+    affinities.insert(
+        "aff-host.example.test".to_string(),
+        crate::models::HostRelayAffinity {
+            host_key: "aff-host.example.test".to_string(),
+            relay_ids: vec!["r-a".to_string()],
+            tested_relay_hosts: vec!["192.0.2.10".to_string(), "192.0.2.20".to_string()],
+            updated_at: "2026-06-01T00:00:00Z".to_string(),
+        },
+    );
+
+    let ports = sample_ports();
+    let empty_filtered = HashMap::new();
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
+        &CompileInput {
+            config: &cfg,
+            nodes: &nodes,
+            groups: &[],
+            relays: &relays,
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &[],
+        Some(&affinities),
+    )
+    .expect("compile with host affinities");
+
+    let expected_group = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+    let aff_group = compiled.value["proxy-groups"]
+        .as_sequence()
+        .expect("proxy-groups")
+        .iter()
+        .find(|g| g.get("name").and_then(Value::as_str) == Some(expected_group.as_str()))
+        .expect("compiled affinity fallback group");
+    assert_eq!(aff_group.get("type").and_then(Value::as_str), Some("fallback"));
+    let members: Vec<&str> = aff_group["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        vec!["Relay-A", "Relay-C", "DIRECT"],
+        "Tier 2 must include untested healthy Relay-C and exclude falsified Relay-B"
+    );
+    assert!(!members.contains(&PREACCEL_LB_GROUP_NAME));
+
+    // Verify `CompiledRoutingTopology` continues to classify `n-aff` as `AffinityPreAccel`.
+    assert_eq!(
+        compiled.topology.bindings.get("n-aff"),
+        Some(&CompiledDialerBinding::AffinityPreAccel(expected_group))
+    );
+}

@@ -248,16 +248,20 @@ fn detail_has_confirmed_google_denial(detail: &str) -> Option<&'static str> {
 pub const GEMINI_WEB_SORRY_CAPTCHA_REASON_ZH: &str =
     "Gemini 网页端触发人机验证（/sorry 验证码，Antigravity/地区正常，非送中）";
 
-/// Strictly identify a Gemini semantic-unlock detail record where ONLY the Gemini web shell
-/// encountered a transient `/sorry` CAPTCHA redirect while CloudCode API (`401`), Google
-/// cleanliness (`google_clean=true`), exit region, and IP purity are all confirmed healthy.
-///
-/// Parses structured `key=value` segments after `semantic_gemini:` and stops BEFORE untrusted
-/// `flags=` / `asn=` tails so third-party IP-API strings can NEVER inject fake tokens.
-/// Any genuine CN/HK redirect, region block (`/faq` / `region_unsupported`), HTTP 403/451 or
-/// `body=true` denial, CloudCode failure, `google_clean=false`, `proxy_risk` IP, blocked
-/// `yt_gl`, or legacy detail lacking `app_redirect_kind=sorry_captcha` strictly returns `false`.
-pub fn is_gemini_web_sorry_captcha_only(detail: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeminiSorryGoogleCleanMode {
+    /// Strict web-only CAPTCHA advisory: requires `google_clean=true` from the SAME probe round.
+    RequireTrue,
+    /// Unknown-Google-clean variant: requires explicit `google_clean=NONE` (e.g. Stage 1 Google
+    /// cleanliness timed out or hit upstream 5xx) while keeping every other whitelist invariant
+    /// equally strict.
+    RequireUnknownNone,
+}
+
+fn matches_gemini_web_sorry_captcha_detail(
+    detail: &str,
+    google_clean_mode: GeminiSorryGoogleCleanMode,
+) -> bool {
     const PREFIX: &str = "semantic_gemini:";
     let trimmed = detail.trim();
     // Byte-safe ASCII prefix check: NEVER slice `&trimmed[..PREFIX.len()]` directly before
@@ -366,7 +370,15 @@ pub fn is_gemini_web_sorry_captcha_only(detail: &str) -> bool {
     if !cloudcode.is_some_and(|v| v.eq_ignore_ascii_case("ok(status=401)")) {
         return false;
     }
-    if !google_clean.is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+    let valid_google_clean = match google_clean_mode {
+        GeminiSorryGoogleCleanMode::RequireTrue => {
+            google_clean.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        }
+        GeminiSorryGoogleCleanMode::RequireUnknownNone => {
+            google_clean.is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        }
+    };
+    if !valid_google_clean {
         return false;
     }
     if ip_risk.is_some_and(|v| v.eq_ignore_ascii_case("proxy_risk")) {
@@ -384,6 +396,32 @@ pub fn is_gemini_web_sorry_captcha_only(detail: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Strictly identify a Gemini semantic-unlock detail record where ONLY the Gemini web shell
+/// encountered a transient `/sorry` CAPTCHA redirect while CloudCode API (`401`), Google
+/// cleanliness (`google_clean=true`), exit region, and IP purity are all confirmed healthy.
+///
+/// Parses structured `key=value` segments after `semantic_gemini:` and stops BEFORE untrusted
+/// `flags=` / `asn=` tails so third-party IP-API strings can NEVER inject fake tokens.
+/// Any genuine CN/HK redirect, region block (`/faq` / `region_unsupported`), HTTP 403/451 or
+/// `body=true` denial, CloudCode failure, `google_clean=false`, `proxy_risk` IP, blocked
+/// `yt_gl`, or legacy detail lacking `app_redirect_kind=sorry_captcha` strictly returns `false`.
+pub fn is_gemini_web_sorry_captcha_only(detail: &str) -> bool {
+    matches_gemini_web_sorry_captcha_detail(detail, GeminiSorryGoogleCleanMode::RequireTrue)
+}
+
+/// Strictly identify a Gemini semantic-unlock detail record where the Gemini web shell hit a
+/// transient `/sorry` CAPTCHA while Stage 1 Google cleanliness was unconfirmed (`google_clean=NONE`,
+/// e.g. timeout or upstream 5xx) and CloudCode API (`401`), exit region, and IP purity were all
+/// non-restricted.
+///
+/// Uses the exact same strict whitelist and `flags=`/`asn=` truncation guard as
+/// [`is_gemini_web_sorry_captcha_only`], differing ONLY in requiring `google_clean=NONE`.
+/// Callers must treat matches as `Inconclusive` (pending re-verification), NEVER as confirmed
+/// clean / 0 ms pre-switch fast-pass.
+pub fn is_gemini_web_sorry_captcha_with_unknown_google_clean(detail: &str) -> bool {
+    matches_gemini_web_sorry_captcha_detail(detail, GeminiSorryGoogleCleanMode::RequireUnknownNone)
 }
 
 /// Return `true` when an `AccountGuardVerdict::RiskDetected` was triggered *exclusively* by a
@@ -597,6 +635,18 @@ pub fn classify_account_guard_records(
                 // timeouts/missing probes/login walls ALWAYS surface as `Inconclusive` instead of
                 // being whitewashed into a soft-protected verdict.
                 gemini_web_sorry_captcha = true;
+            } else if svc == AccountGuardService::Gemini
+                && !google_confirmed_dirty
+                && is_gemini_web_sorry_captcha_with_unknown_google_clean(detail)
+            {
+                // Stage 1 Google cleanliness timed out or hit transient 5xx (`google_clean=NONE`)
+                // while ONLY the Gemini web shell saw a `/sorry` CAPTCHA and CloudCode (`401`) /
+                // geo / IP purity were non-restricted: classify as `Inconclusive` instead of
+                // letting `=blocked(` escalate into a hard `RiskDetected` and pollute `risk_n`.
+                push_unique(
+                    &mut inconclusive_reasons,
+                    "Gemini 网页端触发人机验证（Google 纯净度本轮未确认，待复核）".to_string(),
+                );
             } else if let Some(reason) = detail_has_confirmed_ai_denial(svc, detail) {
                 push_unique(&mut risk_reasons, reason);
                 push_unique(&mut failed_services, svc.as_str().to_string());
@@ -1385,5 +1435,115 @@ mod tests {
             checked_at: Utc::now().to_rfc3339(),
         };
         assert!(!is_verdict_gemini_web_sorry_captcha_only(&forged_hk));
+    }
+
+    #[test]
+    fn gemini_web_sorry_captcha_with_unknown_google_clean_classifies_inconclusive_unless_dirty() {
+        let services = vec![
+            AccountGuardService::GoogleClean,
+            AccountGuardService::Gemini,
+            AccountGuardService::Claude,
+            AccountGuardService::ChatGpt,
+        ];
+
+        let sorry_unknown_google = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512";
+        assert!(is_gemini_web_sorry_captcha_with_unknown_google_clean(
+            sorry_unknown_google
+        ));
+        assert!(
+            !is_gemini_web_sorry_captcha_only(sorry_unknown_google),
+            "google_clean=NONE MUST NEVER match strict google_clean=true web-only CAPTCHA helper"
+        );
+
+        // Negative cases for `is_gemini_web_sorry_captcha_with_unknown_google_clean`:
+        for rejected in [
+            // `google_clean=true` belongs strictly to `is_gemini_web_sorry_captcha_only`
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            // `google_clean=false` -> confirmed dirty, MUST reject
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=false, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            // Missing `google_clean=` field -> truncated/legacy, MUST reject
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            // Genuine region_unsupported or cn_hk_redirect with google_clean=NONE -> MUST reject
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=region_unsupported, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=cn_hk_redirect, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            // CloudCode blocked or HTTP 403 / body=true -> MUST reject
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=blocked(status=403), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=403,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=true), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean",
+            // proxy_risk / blocked yt_gl / missing yt_gl + blocked cf_loc -> MUST reject
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=proxy_risk",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=HK, cf_loc=TW, ip_risk=clean",
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=NONE, cf_loc=HK, ip_risk=clean",
+            // Spoofing inside untrusted `asn=` tail + UTF-8 multi-byte safety
+            "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=ok(status=200,eligible), cloudcode=blocked(status=403), google_clean=false, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512, app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE",
+            "代理连接超时，无法完成检测",
+        ] {
+            assert!(
+                !is_gemini_web_sorry_captcha_with_unknown_google_clean(rejected),
+                "must reject invalid/hard-blocked detail: {rejected}"
+            );
+        }
+
+        // Case 1: Stage 1 Google timed out (`no_google_ground_truth`, !google_confirmed_dirty) +
+        // Gemini web `/sorry` CAPTCHA with `google_clean=NONE` -> Inconclusive (NEVER hard RiskDetected!).
+        let mut g_timeout = mk_rec(
+            "builtin_google_cn",
+            false,
+            Some(false),
+            "google_clean=false, google_risk_mismatch=false, reasons=[no_google_ground_truth]",
+        );
+        g_timeout.yt_gl = Some("TW".to_string());
+        g_timeout.cf_loc = Some("TW".to_string());
+        let recs_inconclusive = vec![
+            g_timeout,
+            mk_rec("builtin_unlock_gemini", false, None, sorry_unknown_google),
+            mk_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+        ];
+        let v_inc = classify_account_guard_records(
+            &recs_inconclusive,
+            &services,
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(
+            v_inc.is_inconclusive(),
+            "google timeout + sorry_captcha(google_clean=NONE) MUST classify as Inconclusive, got {v_inc:?}"
+        );
+        assert!(!v_inc.is_risk());
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&v_inc));
+
+        // Case 2: Same batch has confirmed Google dirty (`google_redirect_to_cn`) -> 100% hard RiskDetected!
+        let mut g_dirty = mk_rec(
+            "builtin_google_cn",
+            false,
+            Some(false),
+            "google_clean=false, google_risk_mismatch=false, reasons=[google_redirect_to_cn:https://www.google.cn/]",
+        );
+        g_dirty.yt_gl = Some("TW".to_string());
+        g_dirty.cf_loc = Some("TW".to_string());
+        let recs_dirty = vec![
+            g_dirty,
+            mk_rec("builtin_unlock_gemini", false, None, sorry_unknown_google),
+            mk_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+            mk_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+        ];
+        let v_dirty =
+            classify_account_guard_records(&recs_dirty, &services, Some("TW"), Some("clean"));
+        assert!(
+            v_dirty.is_risk(),
+            "confirmed Google dirty in same batch MUST still trigger hard RiskDetected, got {v_dirty:?}"
+        );
+        assert!(!is_verdict_gemini_web_sorry_captcha_only(&v_dirty));
+        match v_dirty {
+            AccountGuardVerdict::RiskDetected { failed_services, .. } => {
+                assert!(failed_services.iter().any(|s| s == "google_clean"));
+                assert!(
+                    failed_services.iter().any(|s| s == "gemini"),
+                    "gemini with google_confirmed_dirty=true must not be downgraded to inconclusive"
+                );
+            }
+            other => panic!("expected RiskDetected, got {other:?}"),
+        }
     }
 }

@@ -24,14 +24,15 @@ use crate::config::validate_config;
 use crate::core_adapter::format_host_port;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    ChainDialerTarget, ChainResolutionIndex, FallbackPolicy, LegacyDialerResolveResult, MultiGroup,
-    MultiGroupMode, MultiGroupState, OverrideMode, PreAccelRelay, ProxyNode, RouteTargetMode,
-    pick_smart_default_node_id,
+    ChainDialerTarget, ChainResolutionIndex, FallbackPolicy, HostRelayAffinity,
+    LegacyDialerResolveResult, MultiGroup, MultiGroupMode, MultiGroupState, OverrideMode,
+    PreAccelRelay, ProxyNode, RouteTargetMode, is_ipv6_only_node, pick_smart_default_node_id,
 };
 use crate::preaccel::generator::{
     AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_proxy_groups,
     resolve_node_preaccel_target,
 };
+use crate::preaccel::schema::normalize_relay_host_key;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -61,6 +62,23 @@ pub fn compile_mihomo_config_with_tun_excludes(
     input: &CompileInput<'_>,
     runtime_dir: Option<&Path>,
     extra_tun_route_exclude_cidrs: &[String],
+) -> CatResult<CompiledCoreConfig> {
+    compile_mihomo_config_with_tun_excludes_and_affinities(
+        input,
+        runtime_dir,
+        extra_tun_route_exclude_cidrs,
+        None,
+    )
+}
+
+/// Compile a full Mihomo YAML configuration with optional `runtime_dir` GeoData detection,
+/// dynamic domestic IM L3 TUN bypass CIDRs (`/24`), and persisted per-host relay affinity metadata
+/// (`tested_relay_hosts`) for cross-physical-host affinity fallback expansion.
+pub fn compile_mihomo_config_with_tun_excludes_and_affinities(
+    input: &CompileInput<'_>,
+    runtime_dir: Option<&Path>,
+    extra_tun_route_exclude_cidrs: &[String],
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
 ) -> CatResult<CompiledCoreConfig> {
     let cfg = input.config;
     validate_config(cfg)?;
@@ -771,20 +789,32 @@ pub fn compile_mihomo_config_with_tun_excludes(
                 }
             }
         } else if preaccel_active {
+            let effective_affinities = host_affinities.filter(|map| !map.is_empty());
             match resolve_node_preaccel_target(
                 node,
                 cfg.preaccel.skip_443_native,
                 &enabled_owned,
-                None,
+                effective_affinities,
             ) {
                 NodePreAccelTarget::AffinityRelays(aff_relays) => {
-                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
-                        &aff_relays,
-                        &relay_id_to_name,
-                        cfg.preaccel.probe_url.trim(),
-                        cfg.preaccel.probe_interval_sec,
-                        &mut affinity_reserved_names,
-                    ) {
+                    let node_host_key = normalize_relay_host_key(&node.server);
+                    let tested_hosts = effective_affinities
+                        .and_then(|map| map.get(&node_host_key))
+                        .map(|aff| aff.tested_relay_hosts.as_slice());
+                    let require_ipv6 =
+                        is_ipv6_only_node(node) && node.preaccel_override != Some(true);
+                    if let Some(group_name) =
+                        affinity_builder.allocate_group_for_relays_with_failover(
+                            &aff_relays,
+                            &enabled_owned,
+                            require_ipv6,
+                            tested_hosts,
+                            &relay_id_to_name,
+                            cfg.preaccel.probe_url.trim(),
+                            cfg.preaccel.probe_interval_sec,
+                            &mut affinity_reserved_names,
+                        )
+                    {
                         used_proxy_names.insert(group_name.clone());
                         insert_str(&mut proxy_map, "dialer-proxy", &group_name);
                         dialer_wrapped_proxies += 1;

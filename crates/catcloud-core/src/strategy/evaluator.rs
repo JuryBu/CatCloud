@@ -2,11 +2,14 @@
 
 use crate::error::CatResult;
 use crate::models::{
-    DEFAULT_COST_EFFECTIVE_FORMULA, DynamicFilterSpec, MultiGroup, MultiGroupMode, ProbeKind,
-    ProbeSnapshot, ProxyNode, TriggerRule, infer_builtin_probe_kind, node_instability_tier,
+    ChainDialerTarget, DEFAULT_COST_EFFECTIVE_FORMULA, DynamicFilterSpec,
+    LOCAL_CHAIN_CLONES_SUB_ID, MultiGroup, MultiGroupMode, ProbeKind, ProbeSnapshot, ProxyNode,
+    SubscriptionRecord, TriggerRule, infer_builtin_probe_kind, node_instability_tier,
 };
+use crate::preaccel::normalize_relay_host_key;
 use crate::strategy::formula::{DEFAULT_MISSING_PING_MS, EvalContext, FormulaExpr};
 use crate::strategy::health_pool::{NodeHealthPool, RuntimeDualHealth, RuntimeNodeHealth};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -316,6 +319,10 @@ pub struct EvaluatedCandidate {
     /// Indices into `group.trigger_rules` that evaluated to `true` for this node.
     pub triggered_rule_indices: Vec<usize>,
     pub score: f64,
+    /// True when this node uses an effective explicit chain dialer (`chain_dialer`), used to
+    /// place chained landings behind healthy direct/single-hop peers as last-resort fallbacks.
+    #[serde(default)]
+    pub is_chained: bool,
     /// RFC 3339 timestamp of the latest probe snapshot backing this candidate evaluation, if any.
     #[serde(default)]
     pub tested_at: Option<String>,
@@ -407,6 +414,39 @@ pub fn evaluate_group_candidates_with_runtime(
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
 ) -> CatResult<GroupEvaluationReport> {
+    evaluate_group_candidates_with_runtime_and_subs(
+        group,
+        nodes,
+        snapshots,
+        health_pool,
+        now,
+        None,
+        None,
+        Utc::now(),
+    )
+}
+
+/// Evaluate a [`MultiGroup`] while fusing live runtime health signals from [`NodeHealthPool`]
+/// and optional subscription traffic scarcity soft-demotion for high-multiplier (`> 1.0x`) nodes:
+/// - Injects fresh EWMA smoothed latency into `EvalContext.ping_ms`;
+/// - Subtracts `penalty_score` for degraded or probation nodes so recovering nodes do not
+///   immediately steal the #1 slot;
+/// - Applies a continuous, zero-cliff scarcity soft penalty to high-multiplier nodes whose
+///   subscription (or traced clone source / explicit chain front node subscription) has low
+///   remaining traffic quota, without altering `passed_hard_gates` or `meets_thresholds`;
+/// - Ranks actively cooling / unrecovered failed nodes behind healthy candidates while keeping
+///   them at the tail of `gate_passed` as last-resort fallbacks (never permanently banned).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_group_candidates_with_runtime_and_subs(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    now_utc: DateTime<Utc>,
+) -> CatResult<GroupEvaluationReport> {
     let formula_str = if group.formula_expr.trim().is_empty() {
         DEFAULT_COST_EFFECTIVE_FORMULA
     } else {
@@ -456,6 +496,7 @@ pub fn evaluate_group_candidates_with_runtime(
         .collect();
 
     let primary_probe = group.primary_probe_id.as_deref();
+    let quota_ctx = subs.map(|list| SubscriptionScarcityLookup::new(list, all_nodes.unwrap_or(nodes), now_utc));
 
     let mut pool_node_ids = HashSet::new();
     let mut gate_passed = Vec::new();
@@ -519,7 +560,10 @@ pub fn evaluate_group_candidates_with_runtime(
         let failed_gates = evaluate_hard_gates(&hard_gates, &ctx, snap)?;
         let passed_hard_gates = failed_gates.is_empty();
         let raw_score = score_formula.eval_f64(&ctx)?;
-        let score = apply_runtime_penalty(raw_score, runtime_health, snap, now);
+        let quota_penalty = quota_ctx
+            .as_ref()
+            .map_or(0.0, |q| q.node_penalty(node, raw_score, ctx.multiplier));
+        let score = apply_runtime_penalty(raw_score, runtime_health, snap, now) - quota_penalty;
 
         let mut triggered_indices = Vec::new();
         for trig in &compiled_triggers {
@@ -546,6 +590,7 @@ pub fn evaluate_group_candidates_with_runtime(
             meets_thresholds,
             triggered_rule_indices: triggered_indices,
             score,
+            is_chained: node.has_effective_chain_dialer(),
             tested_at,
         };
 
@@ -585,6 +630,7 @@ pub fn evaluate_group_candidates_with_runtime(
             &score_formula,
             &group.trigger_rules,
             &compiled_triggers,
+            quota_ctx.as_ref(),
         )?),
         _ => None,
     };
@@ -647,6 +693,139 @@ pub fn instability_score_penalty(snap: Option<&ProbeSnapshot>) -> f64 {
     } else {
         0.0
     }
+}
+
+const LOW_QUOTA_RATIO_THRESHOLD: f64 = 0.10;
+const LOW_QUOTA_ABS_BYTES: f64 = 15.0 * 1024.0 * 1024.0 * 1024.0;
+const LOW_QUOTA_ABS_RATIO_CEILING: f64 = 0.35;
+
+struct SubscriptionScarcityLookup<'a> {
+    scarcity_by_sub_id: HashMap<&'a str, f64>,
+    node_by_id: HashMap<&'a str, &'a ProxyNode>,
+    source_scarcity_by_endpoint: HashMap<(String, String, u16), f64>,
+}
+
+impl<'a> SubscriptionScarcityLookup<'a> {
+    fn new(subs: &'a [SubscriptionRecord], source_nodes: &'a [ProxyNode], now_utc: DateTime<Utc>) -> Self {
+        let mut scarcity_by_sub_id = HashMap::with_capacity(subs.len());
+        for sub in subs {
+            scarcity_by_sub_id.insert(sub.id.as_str(), subscription_quota_scarcity(sub, now_utc));
+        }
+        let mut node_by_id = HashMap::with_capacity(source_nodes.len());
+        let mut source_scarcity_by_endpoint: HashMap<(String, String, u16), f64> = HashMap::new();
+        for n in source_nodes {
+            node_by_id.insert(n.id.as_str(), n);
+            if n.sub_id == LOCAL_CHAIN_CLONES_SUB_ID {
+                continue;
+            }
+            let scarcity = scarcity_by_sub_id.get(n.sub_id.as_str()).copied().unwrap_or(0.0);
+            if scarcity <= 0.0 {
+                continue;
+            }
+            let host_key = normalize_relay_host_key(&n.server);
+            if host_key.is_empty() {
+                continue;
+            }
+            let key = (n.protocol.trim().to_ascii_lowercase(), host_key, n.port);
+            source_scarcity_by_endpoint
+                .entry(key)
+                .and_modify(|cur| *cur = cur.max(scarcity))
+                .or_insert(scarcity);
+        }
+        Self {
+            scarcity_by_sub_id,
+            node_by_id,
+            source_scarcity_by_endpoint,
+        }
+    }
+
+    fn own_scarcity(&self, node: &ProxyNode) -> f64 {
+        if node.sub_id != LOCAL_CHAIN_CLONES_SUB_ID {
+            return self
+                .scarcity_by_sub_id
+                .get(node.sub_id.as_str())
+                .copied()
+                .unwrap_or(0.0);
+        }
+        let host_key = normalize_relay_host_key(&node.server);
+        if host_key.is_empty() {
+            return 0.0;
+        }
+        let key = (node.protocol.trim().to_ascii_lowercase(), host_key, node.port);
+        self.source_scarcity_by_endpoint
+            .get(&key)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn node_penalty(&self, node: &ProxyNode, raw_score: f64, node_multiplier: f64) -> f64 {
+        if !raw_score.is_finite() {
+            return 0.0;
+        }
+        let own_penalty = compute_scarcity_multiplier_penalty(
+            raw_score,
+            self.own_scarcity(node),
+            node_multiplier,
+        );
+        let front_penalty = match &node.chain_dialer {
+            Some(ChainDialerTarget::Node { node_id }) => {
+                let front_id = node_id.trim();
+                if front_id.is_empty() || front_id == node.id {
+                    0.0
+                } else if let Some(front_node) = self.node_by_id.get(front_id).copied() {
+                    let front_mult = if front_node.multiplier.is_finite() && front_node.multiplier >= 0.0 {
+                        front_node.multiplier
+                    } else {
+                        1.0
+                    };
+                    compute_scarcity_multiplier_penalty(
+                        raw_score,
+                        self.own_scarcity(front_node),
+                        front_mult,
+                    )
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        own_penalty.max(front_penalty)
+    }
+}
+
+fn subscription_quota_scarcity(sub: &SubscriptionRecord, now_utc: DateTime<Utc>) -> f64 {
+    if sub.traffic_total_bytes == 0 {
+        return 0.0;
+    }
+    if sub.is_quota_exhausted() || sub.is_expired_at(now_utc) {
+        return 1.0;
+    }
+    let total = sub.traffic_total_bytes as f64;
+    let rem = sub.remaining_bytes() as f64;
+    // Unified effective threshold: `max(10% * total, min(15 GiB, 35% * total))`.
+    // Guarantees strictly continuous zero-step ramp (`scarcity == 0.0` at `rem == eff_threshold`)
+    // across all plan sizes (large 500 GiB plans, mid 100 GiB plans, and small 10–30 GiB plans).
+    let eff_threshold = (total * LOW_QUOTA_RATIO_THRESHOLD)
+        .max(LOW_QUOTA_ABS_BYTES.min(total * LOW_QUOTA_ABS_RATIO_CEILING));
+    if eff_threshold <= 0.0 || rem >= eff_threshold {
+        return 0.0;
+    }
+    ((eff_threshold - rem) / eff_threshold).clamp(0.0, 1.0)
+}
+
+fn compute_scarcity_multiplier_penalty(raw_score: f64, scarcity: f64, multiplier: f64) -> f64 {
+    if !raw_score.is_finite()
+        || !scarcity.is_finite()
+        || scarcity <= 0.0
+        || !multiplier.is_finite()
+        || multiplier <= 1.0 + 1e-6
+    {
+        return 0.0;
+    }
+    let s = scarcity.clamp(0.0, 1.0);
+    let mult_excess = (multiplier - 1.0).clamp(0.0, 4.0);
+    (60.0 * s) * mult_excess
+        + raw_score.max(0.0) * (0.30 * s) * (mult_excess / (1.0 + 0.5 * mult_excess))
 }
 
 fn apply_runtime_penalty(
@@ -739,6 +918,7 @@ fn assess_active_node(
     score_formula: &FormulaExpr,
     all_rules: &[TriggerRule],
     compiled_triggers: &[CompiledTrigger<'_>],
+    quota_ctx: Option<&SubscriptionScarcityLookup<'_>>,
 ) -> CatResult<ActiveNodeAssessment> {
     let Some(node) = nodes.iter().find(|n| n.id == active_id) else {
         let allow_bypass = all_rules.is_empty()
@@ -771,7 +951,10 @@ fn assess_active_node(
     let failed_hard_gates = evaluate_hard_gates(hard_gates, &ctx, snap)?;
     let passed_hard_gates = failed_hard_gates.is_empty();
     let raw_score = score_formula.eval_f64(&ctx)?;
-    let score = apply_runtime_penalty(raw_score, runtime_health, snap, now);
+    let quota_penalty = quota_ctx
+        .as_ref()
+        .map_or(0.0, |q| q.node_penalty(node, raw_score, ctx.multiplier));
+    let score = apply_runtime_penalty(raw_score, runtime_health, snap, now) - quota_penalty;
     let is_disconnected = !ctx.ok;
 
     let mut triggered_rules = Vec::with_capacity(compiled_triggers.len());
@@ -902,12 +1085,14 @@ fn compare_candidates_with_runtime_desc(
 /// Descending candidate comparator:
 /// 1. `meets_thresholds == true` before `false`
 /// 2. healthy (`ok == true`) before failed/untested (`ok == false`)
-/// 3. finite higher scores before lower scores (non-finite/NaN last)
-/// 4. deterministic `node_id` ascending tie-break.
+/// 3. direct/single-hop (`is_chained == false`) before explicitly chained (`is_chained == true`)
+/// 4. finite higher scores before lower scores (non-finite/NaN last)
+/// 5. deterministic `node_id` ascending tie-break.
 pub(crate) fn compare_candidates_desc(a: &EvaluatedCandidate, b: &EvaluatedCandidate) -> Ordering {
     b.meets_thresholds
         .cmp(&a.meets_thresholds)
         .then_with(|| b.ok.cmp(&a.ok))
+        .then_with(|| a.is_chained.cmp(&b.is_chained))
         .then_with(|| match (a.score.is_finite(), b.score.is_finite()) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
@@ -2099,5 +2284,229 @@ mod tests {
         let empty_rep = evaluate_group_candidates(&empty_manual, &nodes, &snaps).unwrap();
         assert_eq!(empty_rep.pool_size, 0);
         assert!(empty_rep.gate_passed.is_empty());
+    }
+
+    #[test]
+    fn chained_candidate_ranks_behind_healthy_direct_peer_even_with_higher_score() {
+        let direct = test_node("n-direct", "TW-Direct", "TW");
+        let mut chained = test_node("n-chained", "TW-Chained", "TW");
+        chained.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-front".to_string(),
+        });
+        let nodes = vec![direct, chained];
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-direct".to_string(),
+            ProbeSnapshot {
+                node_id: "n-direct".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(120.0),
+                up_mbps: Some(20.0),
+                down_mbps: Some(80.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-chained".to_string(),
+            ProbeSnapshot {
+                node_id: "n-chained".to_string(),
+                tested_at: "2026-12-25T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(80.0),
+                down_mbps: Some(300.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        let group = MultiGroup {
+            id: "grp-chain-rank".to_string(),
+            name: "Chain-Rank".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-direct".to_string(), "n-chained".to_string()],
+            formula_expr: "up_mbps * 10 - ping_ms * 0.1".to_string(),
+            ..Default::default()
+        };
+
+        let rep = evaluate_group_candidates(&group, &nodes, &snaps).unwrap();
+        assert_eq!(rep.healthy_candidates[0].node_id, "n-direct");
+        assert!(!rep.healthy_candidates[0].is_chained);
+        assert_eq!(rep.healthy_candidates[1].node_id, "n-chained");
+        assert!(rep.healthy_candidates[1].is_chained);
+        assert!(rep.healthy_candidates[1].score > rep.healthy_candidates[0].score);
+    }
+
+    #[test]
+    fn low_quota_high_multiplier_soft_demotion_is_continuous_and_safe() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let now_utc = Utc::now();
+        let make_sub = |id: &str, total_gib: u64, used_bytes: u64, expire_offset_secs: Option<i64>| {
+            SubscriptionRecord {
+                id: id.to_string(),
+                name: id.to_string(),
+                url_or_cmd: "https://example.invalid/sub".to_string(),
+                enabled: true,
+                traffic_total_bytes: total_gib.saturating_mul(GIB),
+                traffic_used_bytes: used_bytes,
+                expires_at: expire_offset_secs.map(|s| (now_utc + chrono::Duration::seconds(s)).to_rfc3339()),
+                ..Default::default()
+            }
+        };
+
+        // 1. Continuity around the 10% ratio boundary on a 200 GiB plan (zero cliff):
+        let sub_10pct = make_sub("s-10", 200, 180 * GIB, Some(86400));
+        let sub_just_below = make_sub("s-999", 200, 180 * GIB + (GIB / 100), Some(86400));
+        assert_eq!(subscription_quota_scarcity(&sub_10pct, now_utc), 0.0);
+        let s_below = subscription_quota_scarcity(&sub_just_below, now_utc);
+        assert!(s_below > 0.0 && s_below < 0.01, "expected smooth ramp near 10%, got {s_below}");
+
+        // 2. Continuity around the 15 GiB absolute boundary on a 100 GiB plan (ratio 15% < 35%):
+        let sub_15g = make_sub("s-15g", 100, 85 * GIB, Some(86400));
+        let sub_1499g = make_sub("s-1499g", 100, 85 * GIB + (GIB / 100), Some(86400));
+        assert_eq!(subscription_quota_scarcity(&sub_15g, now_utc), 0.0);
+        let s_abs = subscription_quota_scarcity(&sub_1499g, now_utc);
+        assert!(s_abs > 0.0 && s_abs < 0.01, "expected smooth ramp near 15 GiB, got {s_abs}");
+
+        // 3. Small plan (10 GiB) near full health (9 GiB left, 90% >= 35%) MUST NOT be penalized,
+        //    and a 30 GiB plan ramps smoothly from 0.0 right across its 35% (10.5 GiB) boundary.
+        let sub_small_full = make_sub("s-small", 10, GIB, Some(86400));
+        assert_eq!(subscription_quota_scarcity(&sub_small_full, now_utc), 0.0);
+        let sub_30g_edge = make_sub("s-30g-edge", 30, 19 * GIB + GIB / 2, Some(86400));
+        let sub_30g_just_below =
+            make_sub("s-30g-below", 30, 19 * GIB + GIB / 2 + (GIB / 100), Some(86400));
+        assert_eq!(subscription_quota_scarcity(&sub_30g_edge, now_utc), 0.0);
+        let s_30g = subscription_quota_scarcity(&sub_30g_just_below, now_utc);
+        assert!(s_30g > 0.0 && s_30g < 0.01, "expected smooth ramp on 30 GiB plan, got {s_30g}");
+
+        // 4. Zero quota (`traffic_total_bytes == 0`) NEVER penalized; exhausted/expired => 1.0.
+        let sub_zero = make_sub("s-zero", 0, 0, None);
+        let sub_exhausted = make_sub("s-ex", 100, 100 * GIB, Some(86400));
+        let sub_expired = make_sub("s-exp", 100, 10 * GIB, Some(-60));
+        assert_eq!(subscription_quota_scarcity(&sub_zero, now_utc), 0.0);
+        assert_eq!(subscription_quota_scarcity(&sub_exhausted, now_utc), 1.0);
+        assert_eq!(subscription_quota_scarcity(&sub_expired, now_utc), 1.0);
+
+        // 5. Negative-score pure latency group & active_assessment + clone source/front tracing:
+        let sub_scarce = make_sub("sub-scarce", 100, 95 * GIB, Some(86400)); // 5% left => scarcity = 10/15
+        let sub_plenty = make_sub("sub-plenty", 100, 10 * GIB, Some(86400));
+        let sub_front_scarce = make_sub("sub-front-scarce", 100, 98 * GIB, Some(86400)); // 2% left => scarcity = 13/15
+        let subs = vec![sub_scarce, sub_plenty, sub_front_scarce];
+
+        let mut n_high_mult_scarce = test_node("n-scarce-2x", "Scarce-2x", "TW");
+        n_high_mult_scarce.sub_id = "sub-scarce".to_string();
+        n_high_mult_scarce.server = "entry-a.example.test".to_string();
+        n_high_mult_scarce.multiplier = 2.0;
+
+        let mut n_unit_mult_scarce = test_node("n-scarce-1x", "Scarce-1x", "TW");
+        n_unit_mult_scarce.sub_id = "sub-scarce".to_string();
+        n_unit_mult_scarce.server = "entry-b.example.test".to_string();
+        n_unit_mult_scarce.multiplier = 1.0;
+
+        let mut n_front_2x = test_node("n-front-2x", "Front-2x", "HK");
+        n_front_2x.sub_id = "sub-front-scarce".to_string();
+        n_front_2x.server = "front-2x.example.test".to_string();
+        n_front_2x.multiplier = 2.0;
+
+        // Clone node in `LOCAL_CHAIN_CLONES_SUB_ID` matching `n-scarce-2x` endpoint + scarce front:
+        let mut n_clone = test_node("n-clone", "Clone-2x", "TW");
+        n_clone.sub_id = LOCAL_CHAIN_CLONES_SUB_ID.to_string();
+        n_clone.server = " ENTRY-A.EXAMPLE.TEST. ".to_string();
+        n_clone.multiplier = 1.0; // own multiplier = 1.0, but front node is 2x on sub-front-scarce!
+        n_clone.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-front-2x".to_string(),
+        });
+
+        let mut n_plenty = test_node("n-plenty-2x", "Plenty-2x", "TW");
+        n_plenty.sub_id = "sub-plenty".to_string();
+        n_plenty.server = "entry-c.example.test".to_string();
+        n_plenty.multiplier = 2.0;
+
+        let all_nodes = vec![
+            n_high_mult_scarce.clone(),
+            n_unit_mult_scarce.clone(),
+            n_front_2x.clone(),
+            n_clone.clone(),
+            n_plenty.clone(),
+        ];
+        let mut snaps = HashMap::new();
+        for (id, lat) in [
+            ("n-scarce-2x", 60.0),
+            ("n-scarce-1x", 80.0),
+            ("n-clone", 50.0),
+            ("n-plenty-2x", 75.0),
+        ] {
+            snaps.insert(
+                id.to_string(),
+                ProbeSnapshot {
+                    node_id: id.to_string(),
+                    tested_at: "2026-12-25T00:00:00Z".to_string(),
+                    ok: true,
+                    latency_ms: Some(lat),
+                    up_mbps: Some(30.0),
+                    down_mbps: Some(120.0),
+                    google_clean: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let neg_group = MultiGroup {
+            id: "grp-neg-latency".to_string(),
+            name: "Latency-Neg".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "n-scarce-2x".to_string(),
+                "n-scarce-1x".to_string(),
+                "n-clone".to_string(),
+                "n-plenty-2x".to_string(),
+            ],
+            active_node_id: Some("n-scarce-2x".to_string()),
+            formula_expr: "-ping_ms".to_string(),
+            ..Default::default()
+        };
+
+        let rep = evaluate_group_candidates_with_runtime_and_subs(
+            &neg_group,
+            &[
+                n_high_mult_scarce.clone(),
+                n_unit_mult_scarce.clone(),
+                n_clone.clone(),
+                n_plenty.clone(),
+            ],
+            &snaps,
+            None,
+            Instant::now(),
+            Some(&subs),
+            Some(&all_nodes),
+            now_utc,
+        )
+        .unwrap();
+
+        let score_of = |id: &str| {
+            rep.healthy_candidates
+                .iter()
+                .find(|c| c.node_id == id)
+                .unwrap()
+                .score
+        };
+        // `n-plenty-2x` (-75) and `n-scarce-1x` (-80) are unpenalized; `n-scarce-2x` (-60 - 60*(10/15)*1 = -100)
+        // is strictly penalized even in a negative-score group, without breaking gates/thresholds.
+        assert!((score_of("n-plenty-2x") - (-75.0)).abs() < 1e-6);
+        assert!((score_of("n-scarce-1x") - (-80.0)).abs() < 1e-6);
+        assert!(score_of("n-scarce-2x") < -99.0);
+        // Active assessment applies the exact same penalty to `n-scarce-2x`:
+        let active_score = rep.active_assessment.as_ref().and_then(|a| a.score).unwrap();
+        assert!((active_score - score_of("n-scarce-2x")).abs() < 1e-6);
+        // Clone node picks up its scarce 2x chain front penalty (`-50 - 60*(13/15)*1 = -102`):
+        assert!(score_of("n-clone") < -100.0);
+        assert_eq!(rep.healthy_candidates[0].node_id, "n-plenty-2x");
+        // Verify clone source endpoint back-trace when clone itself has multiplier > 1.0:
+        let mut n_clone_own_2x = n_clone;
+        n_clone_own_2x.multiplier = 2.0;
+        n_clone_own_2x.chain_dialer = None;
+        let lookup = SubscriptionScarcityLookup::new(&subs, &all_nodes, now_utc);
+        assert!(lookup.node_penalty(&n_clone_own_2x, 500.0, 2.0) > 100.0);
     }
 }

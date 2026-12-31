@@ -1,9 +1,11 @@
 use crate::config::{load_or_default, validate_config};
 use crate::core_adapter::binary_resolver::resolve_mihomo_binary;
 use crate::core_adapter::config_compiler::{
-    CompileInput, CompiledCoreConfig, build_tun_route_exclude_addresses_with_all_extras,
-    compile_mihomo_config_with_tun_excludes, config_has_explicit_tun_route_exclude_override,
-    is_effective_domestic_im_tun_bypass_enabled, is_public_relay_host_cidr,
+    CompileInput, CompiledCoreConfig, TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS,
+    build_tun_route_exclude_addresses_with_all_extras,
+    compile_mihomo_config_with_tun_excludes_and_affinities,
+    config_has_explicit_tun_route_exclude_override, is_effective_domestic_im_tun_bypass_enabled,
+    is_public_relay_host_cidr,
 };
 use crate::core_adapter::domestic_im_bypass::{
     AppliedTunRouteExcludeMeta, adopt_live_im_bypass_cidrs_with_meta,
@@ -23,7 +25,7 @@ use crate::core_adapter::port_guard::{
 use crate::core_adapter::stream_client::StreamCancelToken;
 use crate::core_adapter::{CoreRuntimeStatus, CoreStartRequest, ReloadLevel, ReloadOutcome};
 use crate::error::{CatError, CatResult};
-use crate::models::{AppConfig, MultiGroup, PreAccelRelay, ProxyNode};
+use crate::models::{AppConfig, HostRelayAffinity, MultiGroup, PreAccelRelay, ProxyNode};
 use crate::paths::AppPaths;
 use crate::storage::Storage;
 use chrono::Utc;
@@ -272,6 +274,10 @@ pub struct DiskReloadOptions {
     pub allow_tun: bool,
     /// Optional override for nodes/groups/relays instead of reading SQLite.
     pub snapshot_override: Option<DiskReloadSnapshot>,
+    /// Optional override for per-host relay affinities captured alongside `snapshot_override`
+    /// under the same storage lock, avoiding redundant DB opens and preventing `SQLITE_BUSY`
+    /// from silently dropping `tested_relay_hosts` filters.
+    pub host_affinities_override: Option<HashMap<String, HostRelayAffinity>>,
     /// Extra high-priority rules prepended after anti-loop rules (e.g., temporary campus portal rules).
     pub extra_prepend_rules: Vec<String>,
     /// Extra temporary fake-ip-filter entries (e.g., captive portal redirect host).
@@ -309,6 +315,7 @@ impl Default for DiskReloadOptions {
             allow_l3_restart: true,
             allow_tun: true,
             snapshot_override: None,
+            host_affinities_override: None,
             extra_prepend_rules: Vec::new(),
             extra_fake_ip_filters: Vec::new(),
             extra_tun_route_exclude_cidrs: Vec::new(),
@@ -506,6 +513,11 @@ pub fn is_relay_only_tun_route_exclude_diff_with_meta(
     );
     let base_set: std::collections::BTreeSet<&str> =
         base_expected_vec.iter().map(|s| s.trim()).collect();
+    let base_without_cf: std::collections::BTreeSet<&str> = base_set
+        .iter()
+        .copied()
+        .filter(|entry| !TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS.contains(entry))
+        .collect();
     let prev_set: std::collections::BTreeSet<&str> =
         prev_excl.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let next_set: std::collections::BTreeSet<&str> =
@@ -516,9 +528,17 @@ pub fn is_relay_only_tun_route_exclude_diff_with_meta(
     }
     // Every static baseline entry (private LAN, Fake-IP, user manual excludes) must remain intact
     // on both sides so manual or structural TUN changes never slip through.
-    if !base_set.is_subset(&prev_set) || !base_set.is_subset(&next_set) {
+    // Permit seamless L2 upgrades from older cores whose baseline lacked built-in cloudflared CIDRs
+    // (`base_without_cf.is_subset(&prev_set)`), while strictly requiring full `base_set` on `next_set`.
+    if !base_without_cf.is_subset(&prev_set) || !base_set.is_subset(&next_set) {
         return false;
     }
+
+    let is_oneway_cf_tunnel_addition = |entry: &str| -> bool {
+        TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS.contains(&entry)
+            && next_set.contains(entry)
+            && !prev_set.contains(entry)
+    };
 
     let fake_ranges = config_fake_ip_ranges(effective_cfg);
     if let Some(meta) = applied_meta {
@@ -531,6 +551,7 @@ pub fn is_relay_only_tun_route_exclude_diff_with_meta(
             .collect();
         return prev_set.symmetric_difference(&next_set).all(|entry| {
             is_public_relay_host_cidr(entry)
+                || is_oneway_cf_tunnel_addition(entry)
                 || (im_enabled
                     && allowed_im.contains(entry)
                     && is_valid_public_im_bypass_slash24(entry, &fake_ranges))
@@ -551,6 +572,7 @@ pub fn is_relay_only_tun_route_exclude_diff_with_meta(
 
     prev_set.symmetric_difference(&next_set).all(|entry| {
         is_public_relay_host_cidr(entry)
+            || is_oneway_cf_tunnel_addition(entry)
             || (allow_im_slash24_drift
                 && is_valid_cn_im_bypass_slash24(entry, &fake_ranges, mmdb.as_ref()).is_some())
     })
@@ -852,11 +874,35 @@ impl HotReloadCoordinator {
             effective_cfg.tun.enabled = false;
         }
 
-        // 2. Load nodes, multi-groups, and domestic relays from override or SQLite.
-        let snapshot = match options.snapshot_override.clone() {
-            Some(s) => s,
-            None => match self.load_snapshot_from_storage() {
-                Ok(s) => s,
+        // 2. Load nodes, multi-groups, domestic relays, and per-host affinities from override or SQLite.
+        let (snapshot, host_affinities) = match options.snapshot_override.clone() {
+            Some(s) => {
+                let affinities = match options.host_affinities_override.clone() {
+                    Some(affs) => affs,
+                    None if self.paths.db_path.is_file() => {
+                        match Storage::open(&self.paths.db_path)
+                            .and_then(|db| db.list_host_relay_affinities())
+                        {
+                            Ok(affs) => affs,
+                            Err(err) => {
+                                return rejected_outcome(
+                                    ReloadLevel::L2HotReload,
+                                    format!(
+                                        "failed to load host relay affinities from SQLite: {err}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    None => HashMap::new(),
+                };
+                (s, affinities)
+            }
+            None => match self.load_snapshot_and_affinities_from_storage() {
+                Ok((s, db_affs)) => {
+                    let affs = options.host_affinities_override.clone().unwrap_or(db_affs);
+                    (s, affs)
+                }
                 Err(err) => {
                     return rejected_outcome(
                         ReloadLevel::L2HotReload,
@@ -865,10 +911,12 @@ impl HotReloadCoordinator {
                 }
             },
         };
+        let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
 
         // 3. Determine reload tier against the last applied config and data snapshot.
         let current_snapshot_fp = compute_snapshot_fingerprint(
             &snapshot,
+            &host_affinities,
             &options.extra_prepend_rules,
             &options.extra_fake_ip_filters,
             &options.extra_tun_route_exclude_cidrs,
@@ -1039,10 +1087,11 @@ impl HotReloadCoordinator {
             group_filtered_members: &options.group_filtered_members,
         };
 
-        let mut compiled = match compile_mihomo_config_with_tun_excludes(
+        let mut compiled = match compile_mihomo_config_with_tun_excludes_and_affinities(
             &compile_input,
             Some(&self.paths.runtime_dir),
             &options.extra_tun_route_exclude_cidrs,
+            host_affinities_opt,
         ) {
             Ok(c) => c,
             Err(err) => {
@@ -1236,7 +1285,7 @@ impl HotReloadCoordinator {
             effective_tun_route_exclude_changed = false;
             tun_route_exclude_deferred = true;
             let deferred_msg = if has_im_diff {
-                "[preaccel_l2_route_exclude_deferred] 配置变更已零断流生效，中转或国内 IM 动态物理排除路由差异将在下次核心重启时自动对齐"
+                "[preaccel_l2_route_exclude_deferred] 配置变更已零断流生效，中转、国内 IM 或默认隧道排除网段差异将在下次核心重启时自动对齐"
             } else {
                 "[preaccel_l2_route_exclude_deferred] 国内中转变更已零断流生效，中转公网 IP 物理排除路由将在下次核心重启时自动补齐"
             };
@@ -1304,10 +1353,11 @@ impl HotReloadCoordinator {
                     extra_fake_ip_filters: &options.extra_fake_ip_filters,
                     group_filtered_members: &options.group_filtered_members,
                 };
-                compiled = match compile_mihomo_config_with_tun_excludes(
+                compiled = match compile_mihomo_config_with_tun_excludes_and_affinities(
                     &recompile_input,
                     Some(&self.paths.runtime_dir),
                     &options.extra_tun_route_exclude_cidrs,
+                    host_affinities_opt,
                 ) {
                     Ok(c) => c,
                     Err(err) => {
@@ -1878,19 +1928,25 @@ impl HotReloadCoordinator {
         })
     }
 
-    fn load_snapshot_from_storage(&self) -> CatResult<DiskReloadSnapshot> {
+    fn load_snapshot_and_affinities_from_storage(
+        &self,
+    ) -> CatResult<(DiskReloadSnapshot, HashMap<String, HostRelayAffinity>)> {
         if !self.paths.db_path.is_file() {
-            return Ok(DiskReloadSnapshot::default());
+            return Ok((DiskReloadSnapshot::default(), HashMap::new()));
         }
         let storage = Storage::open(&self.paths.db_path)?;
         let nodes = storage.list_nodes()?;
         let groups = storage.list_multi_groups()?;
         let relays = storage.list_preaccel_relays(false)?;
-        Ok(DiskReloadSnapshot {
-            nodes,
-            groups,
-            relays,
-        })
+        let host_affinities = storage.list_host_relay_affinities()?;
+        Ok((
+            DiskReloadSnapshot {
+                nodes,
+                groups,
+                relays,
+            },
+            host_affinities,
+        ))
     }
 }
 
@@ -2165,6 +2221,7 @@ fn compute_watched_disk_fingerprint(paths: &AppPaths, extra_paths: &[PathBuf]) -
 
 fn compute_snapshot_fingerprint(
     snapshot: &DiskReloadSnapshot,
+    host_affinities: &HashMap<String, HostRelayAffinity>,
     extra_prepend_rules: &[String],
     extra_fake_ip_filters: &[String],
     extra_tun_route_exclude_cidrs: &[String],
@@ -2179,6 +2236,24 @@ fn compute_snapshot_fingerprint(
     }
     if let Ok(bytes) = serde_json::to_vec(&snapshot.relays) {
         hasher.update(bytes);
+    }
+    let mut aff_keys: Vec<&String> = host_affinities.keys().collect();
+    aff_keys.sort();
+    for key in aff_keys {
+        hasher.update(key.as_bytes());
+        hasher.update([0u8]);
+        if let Some(aff) = host_affinities.get(key) {
+            for rid in &aff.relay_ids {
+                hasher.update(rid.as_bytes());
+                hasher.update([1u8]);
+            }
+            hasher.update([2u8]);
+            for th in &aff.tested_relay_hosts {
+                hasher.update(th.as_bytes());
+                hasher.update([3u8]);
+            }
+            hasher.update([4u8]);
+        }
     }
     if let Ok(bytes) = serde_json::to_vec(extra_prepend_rules) {
         hasher.update(bytes);
@@ -4312,5 +4387,119 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&paths.root_data_dir);
+    }
+
+    #[test]
+    fn cloudflare_tunnel_cidrs_allow_oneway_l2_upgrade_and_reject_unexpected_removal() {
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        cfg.tun.auto_route = true;
+        cfg.tun.bypass_domestic_im_tun = false;
+
+        let next_full = build_tun_route_exclude_addresses_with_all_extras(
+            &[&cfg.dns.fake_ip_range],
+            &[],
+            &cfg.tun.route_exclude_addresses,
+            &[],
+        );
+        assert!(next_full.iter().any(|c| c == "198.41.192.0/24"));
+        assert!(next_full.iter().any(|c| c == "198.41.200.0/24"));
+
+        // Pre-v0.3.30 live core without built-in cloudflared CIDRs -> one-way addition is L2-safe
+        // both WITHOUT `applied_meta` and WITH `applied_meta`.
+        let prev_legacy: Vec<String> = next_full
+            .iter()
+            .filter(|c| !TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        assert!(
+            is_relay_only_tun_route_exclude_diff(&cfg, Some(&cfg), &[], &prev_legacy, &next_full),
+            "one-way cloudflared CIDR upgrade without applied_meta must allow L2 deferral"
+        );
+        assert!(
+            is_relay_only_tun_route_exclude_diff(&cfg, None, &[], &prev_legacy, &next_full),
+            "stateless CLI one-way cloudflared CIDR upgrade without applied_meta must allow L2 deferral"
+        );
+        let meta = build_applied_tun_route_exclude_meta("sha-legacy", &cfg, &[]);
+        assert!(
+            is_relay_only_tun_route_exclude_diff_with_meta(
+                &cfg,
+                None,
+                Some(&meta),
+                None,
+                &[],
+                &prev_legacy,
+                &next_full,
+            ),
+            "one-way cloudflared CIDR upgrade with applied_meta must allow L2 deferral"
+        );
+
+        // Negative: removing cloudflared CIDRs (next lacks them while prev has them) MUST be rejected!
+        assert!(
+            !is_relay_only_tun_route_exclude_diff(&cfg, Some(&cfg), &[], &next_full, &prev_legacy),
+            "unexpected removal of cloudflared CIDRs without applied_meta must require L3"
+        );
+        assert!(
+            !is_relay_only_tun_route_exclude_diff_with_meta(
+                &cfg,
+                None,
+                Some(&meta),
+                None,
+                &[],
+                &next_full,
+                &prev_legacy,
+            ),
+            "unexpected removal of cloudflared CIDRs with applied_meta must require L3"
+        );
+
+        // Negative: missing a standard private LAN CIDR in prev_excl must STILL require L3.
+        let prev_missing_lan: Vec<String> = prev_legacy
+            .iter()
+            .filter(|c| c.as_str() != "192.168.0.0/16")
+            .cloned()
+            .collect();
+        assert!(
+            !is_relay_only_tun_route_exclude_diff(
+                &cfg,
+                Some(&cfg),
+                &[],
+                &prev_missing_lan,
+                &next_full,
+            ),
+            "missing private LAN baseline CIDR in prev_excl must still require L3"
+        );
+    }
+
+    #[test]
+    fn compute_snapshot_fingerprint_reflects_tested_relay_hosts_changes() {
+        let snap = DiskReloadSnapshot::default();
+        let empty_filtered = HashMap::new();
+        let aff_unfalsified = HashMap::from([(
+            "198.51.100.170".to_string(),
+            HostRelayAffinity {
+                host_key: "198.51.100.170".to_string(),
+                relay_ids: vec!["r-cm".to_string()],
+                tested_relay_hosts: vec!["198.51.100.20".to_string()],
+                updated_at: "2026-12-31T00:00:00Z".to_string(),
+            },
+        )]);
+        let aff_falsified = HashMap::from([(
+            "198.51.100.170".to_string(),
+            HostRelayAffinity {
+                host_key: "198.51.100.170".to_string(),
+                relay_ids: vec!["r-cm".to_string()],
+                tested_relay_hosts: vec![
+                    "198.51.100.20".to_string(),
+                    "203.0.113.10".to_string(),
+                ],
+                updated_at: "2026-12-31T00:00:00Z".to_string(),
+            },
+        )]);
+        let fp1 = compute_snapshot_fingerprint(&snap, &aff_unfalsified, &[], &[], &[], &empty_filtered);
+        let fp2 = compute_snapshot_fingerprint(&snap, &aff_falsified, &[], &[], &[], &empty_filtered);
+        assert_ne!(
+            fp1, fp2,
+            "tested_relay_hosts mutation must change snapshot fingerprint to prevent false unchanged skips"
+        );
     }
 }

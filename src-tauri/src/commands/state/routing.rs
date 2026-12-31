@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -5,14 +6,14 @@ use std::time::Instant;
 use catcloud_core::config;
 use catcloud_core::core_adapter::config_compiler::{
     CompileInput, CompiledCoreConfig, CompiledRoutingTopology, MAX_YAML_BYTES,
-    apply_yaml_merge_patch, compile_mihomo_config_with_tun_excludes,
+    apply_yaml_merge_patch, compile_mihomo_config_with_tun_excludes_and_affinities,
 };
 use catcloud_core::core_adapter::hot_reload::{
     DiskReloadOptions, DiskReloadSnapshot, enforce_tun_disabled_on_compiled,
 };
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::{CoreAdapter, CoreRuntimeStatus, ReloadLevel, ReloadOutcome};
-use catcloud_core::models::AppConfig;
+use catcloud_core::models::{AppConfig, HostRelayAffinity};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
@@ -337,6 +338,7 @@ impl AppState {
 
 struct ReloadCapture {
     snapshot: DiskReloadSnapshot,
+    host_affinities: HashMap<String, HostRelayAffinity>,
     config: AppConfig,
 }
 
@@ -346,17 +348,25 @@ impl ReloadCapture {
         if !options.allow_tun {
             config.tun.enabled = false;
         }
-        let snapshot = if let Some(snapshot) = &options.snapshot_override {
-            snapshot.clone()
-        } else {
+        let (snapshot, host_affinities) = {
             let db = state.storage.lock().ok()?;
-            DiskReloadSnapshot {
-                nodes: db.list_nodes().ok()?,
-                groups: db.list_multi_groups().ok()?,
-                relays: db.list_preaccel_relays(false).ok()?,
-            }
+            let host_affinities = db.list_host_relay_affinities().ok()?;
+            let snapshot = if let Some(snapshot) = &options.snapshot_override {
+                snapshot.clone()
+            } else {
+                DiskReloadSnapshot {
+                    nodes: db.list_nodes().ok()?,
+                    groups: db.list_multi_groups().ok()?,
+                    relays: db.list_preaccel_relays(false).ok()?,
+                }
+            };
+            (snapshot, host_affinities)
         };
-        Some(Self { snapshot, config })
+        Some(Self {
+            snapshot,
+            host_affinities,
+            config,
+        })
     }
 
     fn recover_applied(
@@ -385,10 +395,11 @@ impl ReloadCapture {
             extra_fake_ip_filters: &options.extra_fake_ip_filters,
             group_filtered_members: &options.group_filtered_members,
         };
-        let mut compiled = compile_mihomo_config_with_tun_excludes(
+        let mut compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
             &input,
             Some(&state.paths.runtime_dir),
             &options.extra_tun_route_exclude_cidrs,
+            Some(&self.host_affinities),
         )
         .ok()?;
         if !options.allow_tun {
@@ -522,6 +533,7 @@ pub(in crate::commands) async fn apply_routing_disk_reload(
     let mut apply_options = options.clone();
     if let Some(captured) = &captured {
         apply_options.snapshot_override = Some(captured.snapshot.clone());
+        apply_options.host_affinities_override = Some(captured.host_affinities.clone());
     }
     let transition = state.begin_routing_transition();
     transition.suppress_planned_closes();

@@ -1162,3 +1162,48 @@ fn f9_finalize_recheck_clears_exhausted_or_unreadable_next_front_and_cancels_swi
     assert_eq!(dec_unrelated.next_front, Some("front-alt"));
     assert_eq!(dec_unrelated.action, Action::SwitchFront);
 }
+
+#[test]
+fn b4_global_healthy_cloud_with_same_entry_reference_downgrades_single_alt_cloud_to_inconclusive() {
+    use super::evidence::{CloudTrial, Evidence, classify};
+    use super::{ChainAttributionAction as Action, ChainAttributionOutcome as Outcome, ProbeSample};
+
+    let mk_evidence = |cloud: ProbeSample, ref_same_entry: bool| Evidence {
+        control: ProbeSample::failed(),
+        cloud,
+        reference: ProbeSample::healthy(Some(110)),
+        reference_on_current_entry: ref_same_entry,
+        cloud_trials: vec![CloudTrial {
+            id: "cloud-alt-1".into(),
+            full_path: ProbeSample::healthy(Some(140)),
+            witness: ProbeSample::healthy(Some(130)),
+        }],
+        ..Evidence::default()
+    };
+
+    // 1. Global cloud (`affinity = false`) with healthy cloud + same-entry healthy reference:
+    //    single incidental alternate cloud hit MUST downgrade to `Inconclusive` +
+    //    `TryBusinessBackupWithoutBlame` instead of blaming `DomesticCloud`.
+    let healthy_cloud_and_ref = mk_evidence(ProbeSample::healthy(Some(35)), true);
+    let dec_global = classify(&healthy_cloud_and_ref, false, true, false);
+    assert_eq!(dec_global.outcome, Outcome::Inconclusive);
+    assert_eq!(dec_global.action, Action::TryBusinessBackupWithoutBlame);
+    assert_eq!(dec_global.cloud, Some("cloud-alt-1"));
+
+    // 2. Affinity cloud (`affinity = true`) retains `DomesticCloud` + `RefreshAffinityCloud`.
+    let dec_affinity = classify(&healthy_cloud_and_ref, false, true, true);
+    assert_eq!(dec_affinity.outcome, Outcome::DomesticCloud);
+    assert_eq!(dec_affinity.action, Action::RefreshAffinityCloud);
+
+    // 3. When current domestic cloud single-hop is NOT healthy, global still classifies `DomesticCloud`.
+    let unhealthy_cloud = mk_evidence(ProbeSample::failed(), true);
+    let dec_unhealthy = classify(&unhealthy_cloud, false, true, false);
+    assert_eq!(dec_unhealthy.outcome, Outcome::DomesticCloud);
+    assert_eq!(dec_unhealthy.action, Action::VerifyAndSwitchGlobalCloud);
+
+    // 4. When same-entry reference is NOT healthy (`reference_on_current_entry = false`), still `DomesticCloud`.
+    let no_same_entry_ref = mk_evidence(ProbeSample::healthy(Some(35)), false);
+    let dec_no_ref = classify(&no_same_entry_ref, false, true, false);
+    assert_eq!(dec_no_ref.outcome, Outcome::DomesticCloud);
+    assert_eq!(dec_no_ref.action, Action::VerifyAndSwitchGlobalCloud);
+}

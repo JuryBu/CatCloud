@@ -3,7 +3,7 @@
 use anyhow::Result;
 use catcloud_core::config::{self, ValidationSeverity};
 use catcloud_core::core_adapter::config_compiler::{
-    CompileInput, compile_mihomo_config_with_tun_excludes,
+    CompileInput, compile_mihomo_config_with_tun_excludes_and_affinities,
 };
 use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::dns_diag::{
@@ -1251,6 +1251,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
     let relays = db.list_preaccel_relays(false)?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
 
     let mut checks: Vec<Value> = Vec::with_capacity(8);
     let mut recommendations: Vec<String> = Vec::new();
@@ -1321,7 +1322,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
     let empty_filter = HashMap::new();
     let im_bypass_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
-    let compile_res = compile_mihomo_config_with_tun_excludes(
+    let compile_res = compile_mihomo_config_with_tun_excludes_and_affinities(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1335,6 +1336,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         },
         Some(&paths.runtime_dir),
         &im_bypass_cidrs,
+        (!host_affinities.is_empty()).then_some(&host_affinities),
     );
     let (compile_ok, compile_err, compile_warn_count, compile_stats) = match compile_res {
         Ok(c) => {
@@ -2016,6 +2018,7 @@ pub(super) async fn build_net_match_payload(
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
     let relays = db.list_preaccel_relays(false)?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
     let (live_version, _, _) = probe_live_controller(paths, &cfg).await;
 
     let offline_ports = AllocatedPorts {
@@ -2032,7 +2035,7 @@ pub(super) async fn build_net_match_payload(
     let empty_filter = HashMap::new();
     let im_bypass_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
-    let compiled = compile_mihomo_config_with_tun_excludes(
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -2046,6 +2049,7 @@ pub(super) async fn build_net_match_payload(
         },
         Some(&paths.runtime_dir),
         &im_bypass_cidrs,
+        (!host_affinities.is_empty()).then_some(&host_affinities),
     )?;
 
     let bypass_fake_ip = matches_compiled_fake_ip_filter(&compiled.value, &host);

@@ -2239,10 +2239,63 @@ impl ProbeSnapshot {
             .is_some_and(|detail| crate::probe::is_gemini_web_sorry_captcha_only(detail))
     }
 
+    /// Return `true` when this snapshot's `gemini` unlock failure was a web-only `/sorry` CAPTCHA
+    /// recorded with `google_clean=NONE` (Stage 1 Google cleanliness unconfirmed) while the
+    /// snapshot has no confirmed Google-dirty (`Some(false)`), `proxy_risk`, or blocked geo tags.
+    ///
+    /// Deliberately kept SEPARATE from [`ProbeSnapshot::is_gemini_web_sorry_captcha_only`] so a
+    /// stale historical `self.google_clean == Some(true)` can NEVER endorse a fresh
+    /// `google_clean=NONE` Gemini record to bypass 0 ms pre-switch live cleanliness checks.
+    fn is_gemini_web_sorry_captcha_with_unknown_google_clean(&self) -> bool {
+        if self.unlocked_sites.get("gemini") != Some(&false) {
+            return false;
+        }
+        if self.google_clean == Some(false) {
+            return false;
+        }
+        if self.ip_risk_level.as_deref() == Some("proxy_risk") {
+            return false;
+        }
+        if self
+            .yt_gl
+            .as_deref()
+            .is_some_and(crate::probe::is_blocked_country)
+        {
+            return false;
+        }
+        if self.yt_gl.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .cf_loc
+                .as_deref()
+                .is_some_and(crate::probe::is_blocked_country)
+        {
+            return false;
+        }
+        self.per_probe_detail
+            .get("builtin_unlock_gemini")
+            .is_some_and(|detail| {
+                crate::probe::is_gemini_web_sorry_captcha_with_unknown_google_clean(detail)
+            })
+    }
+
+    /// Ranking-only demotion predicate: return `true` for ANY web-only Gemini `/sorry` CAPTCHA
+    /// snapshot (both Stage 1 verified `google_clean=true` and unconfirmed `google_clean=NONE`).
+    ///
+    /// IMPORTANT: Use ONLY for ranking/tie-break demotion so CAPTCHA-hit nodes stay behind
+    /// fully clean nodes. NEVER use this as positive cleanliness evidence or to bypass 0ms
+    /// pre-switch live checks — use [`ProbeSnapshot::is_gemini_web_sorry_captcha_only`] for that.
+    pub fn is_gemini_web_sorry_captcha_any(&self) -> bool {
+        self.is_gemini_web_sorry_captcha_only()
+            || self.is_gemini_web_sorry_captcha_with_unknown_google_clean()
+    }
+
     /// Single source of truth: return `true` when `gemini` failed due to a genuine regional block,
-    /// CN/HK redirect, CloudCode denial, or proxy-risk IP (excluding web-only `/sorry` CAPTCHAs).
+    /// CN/HK redirect, CloudCode denial, or proxy-risk IP (excluding verified web-only `/sorry`
+    /// CAPTCHAs and unconfirmed `google_clean=NONE` web-only `/sorry` CAPTCHAs pending recheck).
     pub fn is_gemini_hard_restricted(&self) -> bool {
-        self.unlocked_sites.get("gemini") == Some(&false) && !self.is_gemini_web_sorry_captcha_only()
+        self.unlocked_sites.get("gemini") == Some(&false)
+            && !self.is_gemini_web_sorry_captcha_only()
+            && !self.is_gemini_web_sorry_captcha_with_unknown_google_clean()
     }
 
     /// Return `unlocked_sites` adjusted for strategy/hard-gate evaluation: preserves raw persisted
@@ -3795,5 +3848,64 @@ mod tests {
         assert_eq!(snap_clean.ip_clean, Some(true));
         assert_eq!(snap_clean.ip_asn.as_deref(), Some("AS3462"));
         assert_eq!(snap_clean.ip_risk_flags.as_deref(), Some("clean"));
+    }
+
+    #[test]
+    fn probe_snapshot_sorry_captcha_unknown_google_clean_never_bypasses_strict_fast_path_or_whitewashes_dirty() {
+        let sorry_unknown_detail = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512";
+
+        // Case 1: Historical `google_clean=Some(true)` + fresh Gemini `google_clean=NONE + sorry_captcha`:
+        // - MUST NOT satisfy strict `is_gemini_web_sorry_captcha_only()` (prevents 0ms fast-pass bypass);
+        // - MUST NOT flip `effective_unlocked_sites()["gemini"]` to true;
+        // - MUST return `is_gemini_hard_restricted() == false` (treated as non-hard-blocked / pending recheck).
+        let mut hist_clean = ProbeSnapshot {
+            node_id: "n-hist-clean".into(),
+            ok: true,
+            google_clean: Some(true),
+            yt_gl: Some("TW".into()),
+            cf_loc: Some("TW".into()),
+            ip_risk_level: Some("clean".into()),
+            ..Default::default()
+        };
+        hist_clean.unlocked_sites.insert("gemini".into(), false);
+        hist_clean.per_probe_detail.insert(
+            "builtin_unlock_gemini".into(),
+            sorry_unknown_detail.into(),
+        );
+        assert!(
+            !hist_clean.is_gemini_web_sorry_captcha_only(),
+            "historical google_clean=Some(true) MUST NOT endorse fresh google_clean=NONE sorry_captcha"
+        );
+        assert_eq!(hist_clean.effective_unlocked_sites().get("gemini"), Some(&false));
+        assert!(
+            !hist_clean.is_gemini_hard_restricted(),
+            "google_clean=NONE sorry_captcha on non-dirty node must not be flagged as hard regional block"
+        );
+
+        // Case 2: Historical `google_clean=Some(false)` -> 100% hard restricted (NEVER whitewashed!).
+        let mut hist_dirty = hist_clean.clone();
+        hist_dirty.google_clean = Some(false);
+        assert!(!hist_dirty.is_gemini_web_sorry_captcha_only());
+        assert!(
+            hist_dirty.is_gemini_hard_restricted(),
+            "historical google_clean=Some(false) must remain hard restricted"
+        );
+
+        // Case 3: `proxy_risk` or blocked `yt_gl` or missing `yt_gl` + blocked `cf_loc` -> hard restricted!
+        let mut proxy_risk = hist_clean.clone();
+        proxy_risk.ip_risk_level = Some("proxy_risk".into());
+        assert!(proxy_risk.is_gemini_hard_restricted());
+
+        let mut blocked_yt = hist_clean.clone();
+        blocked_yt.yt_gl = Some("HK".into());
+        assert!(blocked_yt.is_gemini_hard_restricted());
+
+        let mut missing_yt_blocked_cf = hist_clean.clone();
+        missing_yt_blocked_cf.yt_gl = None;
+        missing_yt_blocked_cf.cf_loc = Some("CN".into());
+        assert!(
+            missing_yt_blocked_cf.is_gemini_hard_restricted(),
+            "missing yt_gl + blocked cf_loc with google_clean=NONE must not be exempted even with historical google_clean=Some(true)"
+        );
     }
 }

@@ -2017,7 +2017,7 @@ pub(crate) fn evaluate_pre_switch_fresh_snapshot(
                 return None;
             }
         }
-        if !snap.per_probe_ok.is_empty()
+        if (!snap.per_probe_ok.is_empty() || !snap.unlocked_sites.is_empty())
             && !has_positive_evidence_for_all_services_inner(snap, required_services, true)
         {
             return None;

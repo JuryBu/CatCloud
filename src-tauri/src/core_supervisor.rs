@@ -23,6 +23,10 @@ use tauri::Manager;
 use crate::commands::{self, AppState};
 
 const CORE_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const CORE_SUPERVISOR_RECHECK_DELAYS: [Duration; 2] = [
+    Duration::from_millis(1200),
+    Duration::from_millis(1800),
+];
 const CORE_SUPERVISOR_CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
 const CORE_SUPERVISOR_STABLE_RESET_SECS: u64 = 5 * 60;
 const CORE_SUPERVISOR_COOLDOWN_SECS: u64 = 10 * 60;
@@ -160,6 +164,76 @@ fn should_supervise_now(st: &AppState) -> bool {
         && !st.update_apply_in_progress.load(Ordering::SeqCst)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivenessRecheckOutcome {
+    /// Core was already alive or recovered during bounded rechecks (`stages_run` in `0..=2`).
+    Alive { stages_run: usize },
+    /// Core is confirmed dead (either initial/recheck probe captured explicit crash evidence, or
+    /// all bounded recheck stages elapsed without a live controller).
+    ConfirmedDead {
+        crash_evidence: Option<CoreCrashEvidence>,
+        stages_run: usize,
+    },
+    /// Supervision was interrupted or a concurrent lifecycle/config transition acquired the lock.
+    Aborted,
+}
+
+/// Bounded multi-stage confirmation helper for unconfirmed liveness misses (`!initial_alive &&
+/// initial_evidence.is_none()`):
+/// - Immediately returns `Alive { stages_run: 0 }` when `initial_alive == true`.
+/// - Immediately skips all waits (`ConfirmedDead { stages_run: 0 }`) when `initial_evidence` is
+///   already present so real core exits enter restart recovery without extra delay.
+/// - Otherwise sleeps one stage at a time (`[1200ms, 1800ms]`), running at most one atomic probe
+///   per stage and breaking immediately as soon as `alive || evidence.is_some()`.
+pub(crate) async fn confirm_unconfirmed_dead_with_rechecks<SleepFn, SleepFut, ProbeFn, ProbeFut>(
+    initial_alive: bool,
+    initial_evidence: Option<CoreCrashEvidence>,
+    recheck_delays: &[Duration],
+    mut sleep_stage: SleepFn,
+    mut probe_stage: ProbeFn,
+) -> LivenessRecheckOutcome
+where
+    SleepFn: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = bool>,
+    ProbeFn: FnMut(usize) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Option<(bool, Option<CoreCrashEvidence>)>>,
+{
+    if initial_alive {
+        return LivenessRecheckOutcome::Alive { stages_run: 0 };
+    }
+    if initial_evidence.is_some() {
+        return LivenessRecheckOutcome::ConfirmedDead {
+            crash_evidence: initial_evidence,
+            stages_run: 0,
+        };
+    }
+
+    let mut stages_run = 0usize;
+    for &delay in recheck_delays {
+        if !sleep_stage(delay).await {
+            return LivenessRecheckOutcome::Aborted;
+        }
+        stages_run += 1;
+        let Some((alive, evidence)) = probe_stage(stages_run).await else {
+            return LivenessRecheckOutcome::Aborted;
+        };
+        if alive {
+            return LivenessRecheckOutcome::Alive { stages_run };
+        }
+        if evidence.is_some() {
+            return LivenessRecheckOutcome::ConfirmedDead {
+                crash_evidence: evidence,
+                stages_run,
+            };
+        }
+    }
+
+    LivenessRecheckOutcome::ConfirmedDead {
+        crash_evidence: None,
+        stages_run,
+    }
+}
+
 async fn sleep_interruptible_for_supervisor(app: &tauri::AppHandle, delay: Duration) -> bool {
     let deadline = Instant::now() + delay;
     while Instant::now() < deadline {
@@ -208,176 +282,198 @@ pub(crate) fn spawn_core_crash_supervisor(app: &tauri::AppHandle) {
                 continue;
             }
 
-            let mut crash_evidence = st.adapter.take_unexpected_core_exit().await;
-            let mut alive = if crash_evidence.is_some() {
-                false
-            } else {
-                st.adapter.has_live_controller().await
-            };
+            // Single atomic liveness + unexpected-exit probe under both global locks (never runs
+            // back-to-back `take_unexpected_core_exit` + `has_live_controller` + `runtime_status`).
+            let (initial_alive, initial_evidence) = st.adapter.probe_managed_liveness().await;
 
-            // Guard against transient single-shot service IPC timeouts (e.g. 600ms named-pipe
-            // jitter while `mihomo.exe` is still completely healthy): when NO crash evidence was
-            // captured, release locks, pause briefly, and re-verify before tearing down telemetry
-            // streams or entering restart backoff.
-            if !alive && crash_evidence.is_none() {
-                drop(_life_guard);
-                drop(_cfg_guard);
-                if !sleep_interruptible_for_supervisor(&app_h, Duration::from_millis(800)).await {
+            let crash_evidence = if initial_alive {
+                if st.has_attached_streams() {
+                    // Fast steady-state heartbeat path: streams already attached and controller
+                    // confirmed live in a single atomic check.
+                    if should_supervise_now(&st) {
+                        policy.observe_healthy(Instant::now());
+                    }
                     continue;
                 }
-                let Some(st_recheck) = app_h.try_state::<AppState>() else {
-                    break;
-                };
-                if !should_supervise_now(&st_recheck) {
-                    continue;
-                }
-                let Ok(_cfg_recheck) = Arc::clone(&st_recheck.config_transition_lock).try_lock_owned()
-                else {
-                    continue;
-                };
-                let Ok(_life_recheck) = Arc::clone(&st_recheck.core_lifecycle_lock).try_lock_owned()
-                else {
-                    continue;
-                };
-                if !should_supervise_now(&st_recheck) {
-                    continue;
-                }
-                crash_evidence = st_recheck.adapter.take_unexpected_core_exit().await;
-                alive = if crash_evidence.is_some() {
-                    false
-                } else {
-                    st_recheck.adapter.has_live_controller().await
-                };
-                let mut recheck_dead_status = None;
-                if alive {
-                    let live_status = st_recheck.adapter.runtime_status().await;
-                    if !live_status.running {
-                        recheck_dead_status = Some(live_status);
-                        alive = false;
-                    } else {
-                        tracing::debug!(
-                            "core supervisor transient liveness probe miss recovered on 800ms recheck"
-                        );
-                        if !should_supervise_now(&st_recheck) {
-                            continue;
-                        }
-                        if !st_recheck.has_attached_streams() {
-                            let secret = st_recheck.adapter.controller_secret().await;
-                            let cfg_snap = st_recheck.snapshot_config();
-                            if !should_supervise_now(&st_recheck) {
-                                continue;
-                            }
-                            let already_attached = st_recheck.has_attached_streams();
-                            let attached_now = if already_attached {
-                                true
-                            } else {
-                                st_recheck.attach_streams(
-                                    &live_status.controller_host,
-                                    live_status.controller_port,
-                                    &secret,
-                                    cfg_snap.log_level.clone(),
-                                )
-                            };
-                            st_recheck.update_cached_runtime(live_status);
-                            commands::emit_runtime_snapshot(&app_h, &st_recheck);
-                            if attached_now {
-                                policy.observe_healthy(Instant::now());
-                            } else {
-                                st_recheck.log_app_event(
-                                    "warning",
-                                    "核心守护",
-                                    "代理核心在 800ms 复核中保持在线，但重接日志与状态流未就绪，将在下轮继续复核",
-                                );
-                            }
-                        } else {
-                            policy.observe_healthy(Instant::now());
-                        }
+                let live_status = st.adapter.cached_runtime_status(true).await;
+                if live_status.running {
+                    if !should_supervise_now(&st) {
                         continue;
                     }
-                }
-                if !alive {
-                    // Still dead after confirmation: stop streams, refresh runtime snapshot
-                    // (reusing any already-fetched non-running status instead of double-querying),
-                    // release locks, and proceed into bounded restart backoff below.
-                    let live_status = match recheck_dead_status {
-                        Some(status) => status,
-                        None => st_recheck.adapter.runtime_status().await,
+                    let secret = st.adapter.controller_secret().await;
+                    let cfg_snap = st.snapshot_config();
+                    if !should_supervise_now(&st) {
+                        continue;
+                    }
+                    let already_attached = st.has_attached_streams();
+                    let attached_now = if already_attached {
+                        true
+                    } else {
+                        st.attach_streams(
+                            &live_status.controller_host,
+                            live_status.controller_port,
+                            &secret,
+                            cfg_snap.log_level.clone(),
+                        )
                     };
-                    st_recheck.stop_streams();
-                    st_recheck.update_cached_runtime(live_status);
-                    commands::emit_runtime_snapshot(&app_h, &st_recheck);
-                    let cfg_snap = st_recheck.snapshot_config();
-                    commands::sync_tray_and_window_side_effects(&app_h, &st_recheck, &cfg_snap);
-                    drop(_life_recheck);
-                    drop(_cfg_recheck);
-                }
-            } else {
-                let mut dead_status = None;
-                if alive {
-                    if !st.has_attached_streams() {
-                        let live_status = st.adapter.runtime_status().await;
-                        if !live_status.running {
-                            dead_status = Some(live_status);
-                            alive = false;
-                        } else if should_supervise_now(&st) {
-                            let secret = st.adapter.controller_secret().await;
-                            let cfg_snap = st.snapshot_config();
-                            if !should_supervise_now(&st) {
-                                continue;
-                            }
-                            let already_attached = st.has_attached_streams();
-                            let attached_now = if already_attached {
-                                true
-                            } else {
-                                st.attach_streams(
-                                    &live_status.controller_host,
-                                    live_status.controller_port,
-                                    &secret,
-                                    cfg_snap.log_level.clone(),
-                                )
-                            };
-                            st.update_cached_runtime(live_status);
-                            commands::emit_runtime_snapshot(&app_h, &st);
-                            if attached_now {
-                                policy.observe_healthy(Instant::now());
-                            } else {
-                                st.log_app_event(
-                                    "warning",
-                                    "核心守护",
-                                    "代理核心保持在线但重接日志与状态流未就绪，将在下轮继续复核",
-                                );
-                            }
-                            continue;
-                        } else {
-                            continue;
-                        }
+                    st.update_cached_runtime(live_status);
+                    commands::emit_runtime_snapshot(&app_h, &st);
+                    if attached_now {
+                        policy.observe_healthy(Instant::now());
                     } else {
-                        // Fast steady-state heartbeat path: streams already attached and controller
-                        // responded live; avoid extra Named Pipe `runtime_status()` RPCs every 5s.
-                        if should_supervise_now(&st) {
-                            policy.observe_healthy(Instant::now());
-                        }
-                        continue;
+                        st.log_app_event(
+                            "warning",
+                            "核心守护",
+                            "代理核心保持在线但重接日志与状态流未就绪，将在下轮继续复核",
+                        );
                     }
-                }
-                if alive {
                     continue;
                 }
-
-                // Confirmed unexpected exit while `desired_core_running == true`:
-                // Release locks before waiting on backoff so user UI actions remain instant.
-                let live_status = match dead_status {
-                    Some(status) => status,
-                    None => st.adapter.runtime_status().await,
-                };
+                let offline_status = st.adapter.cached_runtime_status(false).await;
                 st.stop_streams();
-                st.update_cached_runtime(live_status);
+                st.update_cached_runtime(offline_status);
                 commands::emit_runtime_snapshot(&app_h, &st);
                 let cfg_snap = st.snapshot_config();
                 commands::sync_tray_and_window_side_effects(&app_h, &st, &cfg_snap);
                 drop(_life_guard);
                 drop(_cfg_guard);
-            }
+                None
+            } else if initial_evidence.is_some() {
+                // Explicit exit evidence captured (process exit code or helper service confirmed
+                // stop/PID change): skip bounded recheck waits and enter restart recovery right away.
+                let offline_status = st.adapter.cached_runtime_status(false).await;
+                st.stop_streams();
+                st.update_cached_runtime(offline_status);
+                commands::emit_runtime_snapshot(&app_h, &st);
+                let cfg_snap = st.snapshot_config();
+                commands::sync_tray_and_window_side_effects(&app_h, &st, &cfg_snap);
+                drop(_life_guard);
+                drop(_cfg_guard);
+                initial_evidence
+            } else {
+                // Unconfirmed dead (`!initial_alive && initial_evidence.is_none()`): immediately
+                // release both global locks and run bounded two-stage confirmation
+                // `[1200ms, 1800ms]`, breaking immediately on recovery or explicit crash evidence.
+                drop(_life_guard);
+                drop(_cfg_guard);
+
+                let recheck_streams_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let app_for_sleep = app_h.clone();
+                let app_for_probe = app_h.clone();
+                let streams_ready_for_probe = Arc::clone(&recheck_streams_ready);
+                let total_stages = CORE_SUPERVISOR_RECHECK_DELAYS.len();
+
+                let outcome = confirm_unconfirmed_dead_with_rechecks(
+                    false,
+                    None,
+                    &CORE_SUPERVISOR_RECHECK_DELAYS,
+                    move |delay| {
+                        let app_s = app_for_sleep.clone();
+                        async move { sleep_interruptible_for_supervisor(&app_s, delay).await }
+                    },
+                    move |stage_idx| {
+                        let app_p = app_for_probe.clone();
+                        let ready_flag = Arc::clone(&streams_ready_for_probe);
+                        async move {
+                            let st_recheck = app_p.try_state::<AppState>()?;
+                            if !should_supervise_now(&st_recheck) {
+                                return None;
+                            }
+                            // Strict lock order: `config_transition_lock -> core_lifecycle_lock`.
+                            let _cfg_recheck = Arc::clone(&st_recheck.config_transition_lock)
+                                .try_lock_owned()
+                                .ok()?;
+                            let _life_recheck = Arc::clone(&st_recheck.core_lifecycle_lock)
+                                .try_lock_owned()
+                                .ok()?;
+                            if !should_supervise_now(&st_recheck) {
+                                return None;
+                            }
+                            let (mut alive, ev) = st_recheck.adapter.probe_managed_liveness().await;
+                            if alive {
+                                if !st_recheck.has_attached_streams() {
+                                    let live_status =
+                                        st_recheck.adapter.cached_runtime_status(true).await;
+                                    if !live_status.running {
+                                        alive = false;
+                                    } else {
+                                        if !should_supervise_now(&st_recheck) {
+                                            return None;
+                                        }
+                                        let secret = st_recheck.adapter.controller_secret().await;
+                                        let cfg_snap = st_recheck.snapshot_config();
+                                        if !should_supervise_now(&st_recheck) {
+                                            return None;
+                                        }
+                                        let already_attached = st_recheck.has_attached_streams();
+                                        let attached_now = if already_attached {
+                                            true
+                                        } else {
+                                            st_recheck.attach_streams(
+                                                &live_status.controller_host,
+                                                live_status.controller_port,
+                                                &secret,
+                                                cfg_snap.log_level.clone(),
+                                            )
+                                        };
+                                        st_recheck.update_cached_runtime(live_status);
+                                        commands::emit_runtime_snapshot(&app_p, &st_recheck);
+                                        ready_flag.store(attached_now, Ordering::Release);
+                                        if !attached_now {
+                                            st_recheck.log_app_event(
+                                                "warning",
+                                                "核心守护",
+                                                &format!(
+                                                    "代理核心在第 {stage_idx} 段复核中保持在线，但重接日志与状态流未就绪，将在下轮继续复核"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    ready_flag.store(true, Ordering::Release);
+                                }
+                            }
+                            if !alive && (ev.is_some() || stage_idx >= total_stages) {
+                                let offline_status =
+                                    st_recheck.adapter.cached_runtime_status(false).await;
+                                st_recheck.stop_streams();
+                                st_recheck.update_cached_runtime(offline_status);
+                                commands::emit_runtime_snapshot(&app_p, &st_recheck);
+                                let cfg_snap = st_recheck.snapshot_config();
+                                commands::sync_tray_and_window_side_effects(
+                                    &app_p,
+                                    &st_recheck,
+                                    &cfg_snap,
+                                );
+                            }
+                            Some((alive, ev))
+                        }
+                    },
+                )
+                .await;
+
+                match outcome {
+                    LivenessRecheckOutcome::Alive { stages_run } => {
+                        tracing::debug!(
+                            stages_run,
+                            "core supervisor transient liveness probe miss recovered on bounded recheck"
+                        );
+                        if recheck_streams_ready.load(Ordering::Acquire) {
+                            if let Some(st_now) = app_h.try_state::<AppState>() {
+                                if should_supervise_now(&st_now) {
+                                    policy.observe_healthy(Instant::now());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    LivenessRecheckOutcome::Aborted => continue,
+                    LivenessRecheckOutcome::ConfirmedDead {
+                        crash_evidence: confirmed_ev,
+                        ..
+                    } => confirmed_ev,
+                }
+            };
 
             let crash_msg = format_unexpected_exit_log_message(crash_evidence.as_ref());
             let decision = policy.record_unexpected_exit(Instant::now());
@@ -419,8 +515,8 @@ pub(crate) fn spawn_core_crash_supervisor(app: &tauri::AppHandle) {
                             .await;
                         if !should_supervise_now(&st_retry) {
                             true
-                        } else if st_retry.adapter.has_live_controller().await {
-                            let live_status = st_retry.adapter.runtime_status().await;
+                        } else if st_retry.adapter.probe_managed_liveness().await.0 {
+                            let live_status = st_retry.adapter.cached_runtime_status(true).await;
                             if live_status.running {
                                 if !should_supervise_now(&st_retry) {
                                     true
@@ -482,8 +578,8 @@ pub(crate) fn spawn_core_crash_supervisor(app: &tauri::AppHandle) {
                                     }
                                 }
                             } else {
-                                // `has_live_controller` returned true briefly, yet `runtime_status`
-                                // reports not running: do NOT log false recovery or skip relaunch!
+                                // `probe_managed_liveness` returned true briefly, yet cached runtime
+                                // status reports not running: do NOT log false recovery or skip relaunch!
                                 false
                             }
                         } else {
@@ -632,5 +728,157 @@ mod tests {
         };
         let empty_msg = format_unexpected_exit_log_message(Some(&empty_ev));
         assert!(empty_msg.contains("stderr 遗言为空"));
+    }
+
+    #[tokio::test]
+    async fn recheck_skips_waits_on_crash_evidence_and_stops_immediately_on_stage1_recovery() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Explicit crash evidence present initially -> skips all recheck waits immediately.
+        let sleeps_1 = Arc::new(StdMutex::new(Vec::<Duration>::new()));
+        let probes_1 = Arc::new(AtomicUsize::new(0));
+        let ev_init = CoreCrashEvidence {
+            pid: Some(4242),
+            mode: "后台服务模式",
+            exit_status: None,
+            stderr_tail: Some("service reported exit".to_string()),
+        };
+        let sleeps_1_cb = Arc::clone(&sleeps_1);
+        let probes_1_cb = Arc::clone(&probes_1);
+        let out_1 = confirm_unconfirmed_dead_with_rechecks(
+            false,
+            Some(ev_init.clone()),
+            &CORE_SUPERVISOR_RECHECK_DELAYS,
+            move |d| {
+                let s = Arc::clone(&sleeps_1_cb);
+                async move {
+                    s.lock().unwrap().push(d);
+                    true
+                }
+            },
+            move |_| {
+                let p = Arc::clone(&probes_1_cb);
+                async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Some((false, None))
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            out_1,
+            LivenessRecheckOutcome::ConfirmedDead {
+                crash_evidence: Some(ev_init),
+                stages_run: 0,
+            }
+        );
+        assert!(sleeps_1.lock().unwrap().is_empty());
+        assert_eq!(probes_1.load(Ordering::SeqCst), 0);
+
+        // 2. Stage 1 recovers (`alive=true`) -> stops immediately after 1200ms without sleeping 1800ms.
+        let sleeps_2 = Arc::new(StdMutex::new(Vec::<Duration>::new()));
+        let probes_2 = Arc::new(AtomicUsize::new(0));
+        let sleeps_2_cb = Arc::clone(&sleeps_2);
+        let probes_2_cb = Arc::clone(&probes_2);
+        let out_2 = confirm_unconfirmed_dead_with_rechecks(
+            false,
+            None,
+            &CORE_SUPERVISOR_RECHECK_DELAYS,
+            move |d| {
+                let s = Arc::clone(&sleeps_2_cb);
+                async move {
+                    s.lock().unwrap().push(d);
+                    true
+                }
+            },
+            move |stage| {
+                let p = Arc::clone(&probes_2_cb);
+                async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Some((stage == 1, None))
+                }
+            },
+        )
+        .await;
+        assert_eq!(out_2, LivenessRecheckOutcome::Alive { stages_run: 1 });
+        assert_eq!(*sleeps_2.lock().unwrap(), vec![Duration::from_millis(1200)]);
+        assert_eq!(probes_2.load(Ordering::SeqCst), 1);
+
+        // 3. Stage 1 captures explicit crash evidence -> breaks immediately without sleeping stage 2.
+        let sleeps_3 = Arc::new(StdMutex::new(Vec::<Duration>::new()));
+        let ev_stage1 = CoreCrashEvidence {
+            pid: Some(5151),
+            mode: "后台服务模式",
+            exit_status: None,
+            stderr_tail: None,
+        };
+        let sleeps_3_cb = Arc::clone(&sleeps_3);
+        let ev_stage1_cb = ev_stage1.clone();
+        let out_3 = confirm_unconfirmed_dead_with_rechecks(
+            false,
+            None,
+            &CORE_SUPERVISOR_RECHECK_DELAYS,
+            move |d| {
+                let s = Arc::clone(&sleeps_3_cb);
+                async move {
+                    s.lock().unwrap().push(d);
+                    true
+                }
+            },
+            move |_| {
+                let ev = ev_stage1_cb.clone();
+                async move { Some((false, Some(ev))) }
+            },
+        )
+        .await;
+        assert_eq!(
+            out_3,
+            LivenessRecheckOutcome::ConfirmedDead {
+                crash_evidence: Some(ev_stage1),
+                stages_run: 1,
+            }
+        );
+        assert_eq!(*sleeps_3.lock().unwrap(), vec![Duration::from_millis(1200)]);
+
+        // 4. Persistent unconfirmed dead runs both `[1200ms, 1800ms]` stages then confirms dead.
+        let sleeps_4 = Arc::new(StdMutex::new(Vec::<Duration>::new()));
+        let sleeps_4_cb = Arc::clone(&sleeps_4);
+        let out_4 = confirm_unconfirmed_dead_with_rechecks(
+            false,
+            None,
+            &CORE_SUPERVISOR_RECHECK_DELAYS,
+            move |d| {
+                let s = Arc::clone(&sleeps_4_cb);
+                async move {
+                    s.lock().unwrap().push(d);
+                    true
+                }
+            },
+            |_| async move { Some((false, None)) },
+        )
+        .await;
+        assert_eq!(
+            out_4,
+            LivenessRecheckOutcome::ConfirmedDead {
+                crash_evidence: None,
+                stages_run: 2,
+            }
+        );
+        assert_eq!(
+            *sleeps_4.lock().unwrap(),
+            vec![Duration::from_millis(1200), Duration::from_millis(1800)]
+        );
+
+        // 5. Interrupted sleep or contended lock during recheck aborts cleanly.
+        let out_5 = confirm_unconfirmed_dead_with_rechecks(
+            false,
+            None,
+            &CORE_SUPERVISOR_RECHECK_DELAYS,
+            |_| async move { false },
+            |_| async move { Some((false, None)) },
+        )
+        .await;
+        assert_eq!(out_5, LivenessRecheckOutcome::Aborted);
     }
 }

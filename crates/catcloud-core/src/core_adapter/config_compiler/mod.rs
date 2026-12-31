@@ -44,22 +44,23 @@ pub use rules::{
     rewrite_mihomo_rule_target,
 };
 pub use proxies_net::{
-    build_node_proxy_mapping, build_tun_route_exclude_addresses,
-    build_tun_route_exclude_addresses_for_ranges, build_tun_route_exclude_addresses_with_all_extras,
-    build_tun_route_exclude_addresses_with_extras, build_tun_route_exclude_addresses_with_relays,
-    collect_public_relay_exclude_cidrs, derive_tun_inet4_from_fake_ip_range,
-    is_effective_domestic_im_tun_bypass_enabled, is_effective_tun_lan_bypass_enabled,
-    is_public_relay_host_cidr, pick_safe_tun_inet4_address, resolve_effective_tun_device_and_inet4,
-    sanitize_business_node_transport, should_emit_tun_device_name,
+    TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS, build_node_proxy_mapping,
+    build_tun_route_exclude_addresses, build_tun_route_exclude_addresses_for_ranges,
+    build_tun_route_exclude_addresses_with_all_extras, build_tun_route_exclude_addresses_with_extras,
+    build_tun_route_exclude_addresses_with_relays, collect_public_relay_exclude_cidrs,
+    derive_tun_inet4_from_fake_ip_range, is_effective_domestic_im_tun_bypass_enabled,
+    is_effective_tun_lan_bypass_enabled, is_public_relay_host_cidr, pick_safe_tun_inet4_address,
+    resolve_effective_tun_device_and_inet4, sanitize_business_node_transport,
+    should_emit_tun_device_name,
 };
 pub use validation::{
     apply_yaml_merge_patch, format_static_validation_summary_zh, validate_compiled_yaml,
 };
 pub use compiler::{
     compile_mihomo_config, compile_mihomo_config_with_runtime_dir,
-    compile_mihomo_config_with_tun_excludes, config_has_explicit_tun_route_exclude_override,
-    redact_compiled_yaml_for_preview,
+    compile_mihomo_config_with_tun_excludes, compile_mihomo_config_with_tun_excludes_and_affinities,
+    config_has_explicit_tun_route_exclude_override, redact_compiled_yaml_for_preview,
 };
-pub use gateway_export::export_gateway_yaml;
+pub use gateway_export::{export_gateway_yaml, export_gateway_yaml_with_affinities};
 #[cfg(test)]
 use rules::is_match_rule;

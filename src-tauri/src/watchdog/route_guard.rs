@@ -261,6 +261,7 @@ pub(super) fn evidence_gate_with_signals(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evidence_gate_with_silent_drop_signals(
     summary: &ChainAttributionSummary,
@@ -272,6 +273,33 @@ pub(super) fn evidence_gate_with_silent_drop_signals(
     stale_cloud_already_cleared: bool,
     confirmed_silent_drop: bool,
     chain_front_deadlock_escaped: bool,
+) -> Gate {
+    evidence_gate_with_all_signals(
+        summary,
+        topology,
+        live,
+        pending,
+        storm,
+        l1_stall,
+        stale_cloud_already_cleared,
+        confirmed_silent_drop,
+        chain_front_deadlock_escaped,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evidence_gate_with_all_signals(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    live: Option<DualProbeHealth>,
+    pending: bool,
+    storm: bool,
+    l1_stall: bool,
+    stale_cloud_already_cleared: bool,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
+    chronic_drip: bool,
 ) -> Gate {
     if pending {
         return Gate::Hold;
@@ -323,10 +351,12 @@ pub(super) fn evidence_gate_with_silent_drop_signals(
                 && (summary.affinity_group_name.is_some() || stale_cloud_already_cleared);
             let allow_degraded = matches!(live, Some(DualProbeHealth::Degraded { .. }));
             let allow_l1 = l1_stall && !is_total_failure;
+            let allow_chronic_drip = chronic_drip && !is_total_failure;
             if allow_non_total_storm
                 || allow_cleared_or_affinity_total_storm
                 || allow_degraded
                 || allow_l1
+                || allow_chronic_drip
             {
                 return Gate::RecoverOnly;
             }
@@ -339,7 +369,10 @@ pub(super) fn evidence_gate_with_silent_drop_signals(
         {
             if has_live_probe
                 && upstream_ok
-                && (matches!(live, Some(DualProbeHealth::Degraded { .. })) || storm || l1_stall)
+                && (matches!(live, Some(DualProbeHealth::Degraded { .. }))
+                    || storm
+                    || l1_stall
+                    || chronic_drip)
             {
                 return Gate::RecoverOnly;
             }
@@ -592,6 +625,44 @@ pub(super) async fn evaluate_active_with_origin(
     origin_kind: Option<AttributionOriginKind>,
     can_switch_business_backup: bool,
 ) -> ActiveRouteEvaluation {
+    evaluate_active_with_origin_and_drip(
+        app,
+        state,
+        node,
+        version,
+        health,
+        urgent,
+        storm,
+        l1_stall,
+        allow_front_switch,
+        confirmed_silent_drop,
+        chain_front_deadlock_escaped,
+        origin_group_id,
+        origin_kind,
+        can_switch_business_backup,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_active_with_origin_and_drip(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    node: &str,
+    version: TopologyVersion,
+    health: DualProbeHealth,
+    urgent: bool,
+    storm: bool,
+    l1_stall: bool,
+    allow_front_switch: bool,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
+    origin_group_id: Option<&str>,
+    origin_kind: Option<AttributionOriginKind>,
+    can_switch_business_backup: bool,
+    chronic_drip: bool,
+) -> ActiveRouteEvaluation {
     let (current, topology) = state.routing_snapshot();
     if current != version {
         return ActiveRouteEvaluation {
@@ -687,6 +758,7 @@ pub(super) async fn evaluate_active_with_origin(
         chain_front_deadlock_escaped,
         origin_kind,
         can_switch_business_backup,
+        chronic_drip,
     )
     .await
 }
@@ -739,6 +811,7 @@ pub(super) async fn evaluate_front_alert_with_origin(
         false,
         origin_kind,
         false,
+        false,
     )
     .await;
 }
@@ -782,7 +855,7 @@ fn cloud_incident_escalation_detailed(
                         summary.domestic_cloud.status,
                         SegmentStatus::Failed | SegmentStatus::Incomplete
                     ))
-                    || summary.alternate_cloud_healthy);
+                    || summary.strong_alternate_cloud_proof);
             Some(CloudIncidentEscalation {
                 enqueue_immediately: strong_cloud_hint,
                 proven_domestic_cloud: false,
@@ -881,11 +954,8 @@ fn classify_hold_strike_policy(
     if matches!(outcome, Outcome::DomesticCloud | Outcome::LocalNetwork) {
         return (true, false);
     }
-    if awaiting_cloud {
-        if confirmed_silent_drop {
-            return (false, true);
-        }
-        return (true, false);
+    if awaiting_cloud && confirmed_silent_drop {
+        return (false, true);
     }
     (false, false)
 }
@@ -906,6 +976,7 @@ async fn apply_evidence(
     chain_front_deadlock_escaped: bool,
     origin_kind: Option<AttributionOriginKind>,
     can_switch_business_backup: bool,
+    chronic_drip: bool,
 ) -> ActiveRouteEvaluation {
     let (_, topology) = state.routing_snapshot();
     if !state.is_routing_version(version)
@@ -1092,7 +1163,7 @@ async fn apply_evidence(
     }
     let mut upstream_single_ok =
         upstream_verified_single_path(&summary, &topology, live, awaiting_cloud);
-    let mut decision = evidence_gate_with_silent_drop_signals(
+    let mut decision = evidence_gate_with_all_signals(
         &summary,
         &topology,
         live,
@@ -1102,6 +1173,7 @@ async fn apply_evidence(
         stale_cloud_already_cleared,
         confirmed_silent_drop,
         chain_front_deadlock_escaped,
+        chronic_drip,
     );
     // Only clear accumulated storm/silent-drop strikes automatically for confirmed domestic-cloud
     // or local-network incidents (or non-silent-drop pending cloud review). Park the original
@@ -1515,7 +1587,8 @@ mod tests {
                             local: SegmentStatus,
                             cloud: SegmentStatus,
                             alt: SegmentStatus,
-                            alt_cloud_healthy: bool| {
+                            alt_cloud_healthy: bool,
+                            strong_alt_proof: bool| {
             ChainAttributionSummary {
                 outcome,
                 blame_allowed: false,
@@ -1543,6 +1616,7 @@ mod tests {
                 business_backup_path: ProbeSample::default(),
                 landing_segment: ProbeSample::default(),
                 alternate_cloud_healthy: alt_cloud_healthy,
+                strong_alternate_cloud_proof: strong_alt_proof,
                 observed_upstream_selections: Vec::new(),
                 uncomposable_topology: false,
                 fallback_internal_drifted: false,
@@ -1558,6 +1632,7 @@ mod tests {
             SegmentStatus::Incomplete,
             SegmentStatus::NotProbed,
             false,
+            false,
         );
         assert_eq!(
             cloud_incident_escalation(
@@ -1570,12 +1645,13 @@ mod tests {
         );
 
         // 3-hop false-positive guard: alternate_path populated from healthy front_trials (same
-        // cloud!) MUST NOT set strong_cloud_hint when alternate_cloud_healthy is false.
+        // cloud!) MUST NOT set strong_cloud_hint when strong_alternate_cloud_proof is false.
         let three_hop_front_alt = make_summary(
             Outcome::Inconclusive,
             SegmentStatus::Healthy,
             SegmentStatus::Healthy,
             SegmentStatus::Healthy,
+            false,
             false,
         );
         assert_eq!(
@@ -1588,12 +1664,33 @@ mod tests {
             Some((false, true, None))
         );
 
-        // True alternate cloud healthy in isolated probing escalates immediately.
+        // B4: Weak single incidental alternate-cloud hit while active cloud + same-entry ref are
+        // healthy (`strong_alternate_cloud_proof == false`) must NOT force immediate enqueue.
+        let weak_single_alt = make_summary(
+            Outcome::Inconclusive,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            true,
+            false,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &weak_single_alt,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            Some((false, true, None))
+        );
+
+        // Strong alternate cloud proof in isolated probing escalates immediately.
         let alternate_cloud_ok = make_summary(
             Outcome::Inconclusive,
             SegmentStatus::Healthy,
             SegmentStatus::Healthy,
             SegmentStatus::Healthy,
+            true,
             true,
         );
         assert_eq!(
@@ -1613,6 +1710,7 @@ mod tests {
             SegmentStatus::Healthy,
             SegmentStatus::Failed,
             false,
+            false,
         );
         assert_eq!(
             cloud_incident_escalation(
@@ -1630,6 +1728,7 @@ mod tests {
             SegmentStatus::Healthy,
             SegmentStatus::Healthy,
             SegmentStatus::NotProbed,
+            false,
             false,
         );
         assert_eq!(
@@ -1701,6 +1800,7 @@ mod tests {
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
+            strong_alternate_cloud_proof: false,
             observed_upstream_selections: vec![("⚡ 国内预加速入口".into(), "云-HZ".into())],
             uncomposable_topology: false,
             fallback_internal_drifted: false,
@@ -2091,6 +2191,7 @@ mod tests {
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
+            strong_alternate_cloud_proof: false,
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
             fallback_internal_drifted: false,
@@ -2227,10 +2328,15 @@ mod tests {
             classify_hold_strike_policy(Outcome::LocalNetwork, false, true),
             (true, false)
         );
-        // 3. Non-silent-drop pending cloud review keeps legacy clear-on-hold semantics.
+        // 3. B4: Non-DomesticCloud/Non-LocalNetwork pending cloud review preserves `storm_strikes`
+        //    (`clear = false`) so unconfirmed cloud review waits never silently wipe accumulated strikes.
         assert_eq!(
             classify_hold_strike_policy(Outcome::TransientSelfHealed, true, false),
-            (true, false)
+            (false, false)
+        );
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::Inconclusive, true, false),
+            (false, false)
         );
         // 4. Benign hold without awaiting cloud neither clears nor parks.
         assert_eq!(
@@ -2293,6 +2399,7 @@ mod tests {
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
+            strong_alternate_cloud_proof: false,
             observed_upstream_selections: Vec::new(),
             uncomposable_topology: false,
             fallback_internal_drifted: false,
@@ -2379,5 +2486,84 @@ mod tests {
             "exit-direct",
             Some(AttributionOriginKind::PrimaryFailover),
         ));
+    }
+
+    #[test]
+    fn b3_chronic_drip_unlocks_recover_only_on_transient_self_healed_without_escalating_cloud() {
+        use super::super::chain_attribution::ProbeSample;
+        let sample = |status: SegmentStatus, delay_ms: Option<u64>| {
+            let mut s = ProbeSample::default();
+            s.status = status;
+            s.delay_ms = delay_ms;
+            s
+        };
+        let mut summary = ChainAttributionSummary {
+            outcome: Outcome::TransientSelfHealed,
+            blame_allowed: false,
+            node_id: "tw-drip".into(),
+            relay_group_id: None,
+            from_relay_id: None,
+            to_relay_id: None,
+            cloud_id: Some("cloud-hz".into()),
+            cloud_scope: Some(ChainCloudScope::Global),
+            affinity_group_name: None,
+            cloud_selection_rechecked: true,
+            alternate_cloud_id: None,
+            business_group_id: Some("grp-tw".into()),
+            business_backup_id: None,
+            origin_group_id: Some("grp-tw".into()),
+            origin_kind: Some(AttributionOriginKind::PrimaryFailover),
+            origin_route_unconfirmed: false,
+            evidence_note: String::new(),
+            suggested_action: Action::KeepCurrent,
+            local_network: sample(SegmentStatus::Healthy, Some(15)),
+            domestic_cloud: sample(SegmentStatus::Healthy, Some(38)),
+            front_path: ProbeSample::default(),
+            control_path: sample(SegmentStatus::Healthy, Some(165)),
+            alternate_path: ProbeSample::default(),
+            business_backup_path: ProbeSample::default(),
+            landing_segment: ProbeSample::default(),
+            alternate_cloud_healthy: false,
+            strong_alternate_cloud_proof: false,
+            observed_upstream_selections: Vec::new(),
+            uncomposable_topology: false,
+            fallback_internal_drifted: false,
+            has_business_backup_candidates: true,
+            cloud_signal_ineligible: false,
+        };
+        let mut topology = CompiledRoutingTopology::default();
+        topology
+            .bindings
+            .insert("tw-drip".into(), CompiledDialerBinding::GlobalPreAccel);
+        let healthy = Some(DualProbeHealth::FullHealthy(155));
+
+        // Without chronic_drip (and without storm/l1/degraded): holds.
+        assert_eq!(
+            evidence_gate_with_all_signals(
+                &summary, &topology, healthy, false, false, false, false, false, false, false,
+            ),
+            Gate::Hold
+        );
+        // With chronic_drip + upstream_ok: unlocks RecoverOnly without charging exit.
+        assert_eq!(
+            evidence_gate_with_all_signals(
+                &summary, &topology, healthy, false, false, false, false, false, false, true,
+            ),
+            Gate::RecoverOnly
+        );
+        // When upstream domestic cloud is NOT healthy: stays Hold even with chronic_drip.
+        summary.domestic_cloud = sample(SegmentStatus::Failed, None);
+        assert_eq!(
+            evidence_gate_with_all_signals(
+                &summary, &topology, healthy, false, false, false, false, false, false, true,
+            ),
+            Gate::Hold
+        );
+        // Chronic drip passes `storm = false` to `cloud_incident_escalation_detailed` so it never
+        // escalates a FullHealthy transient self-heal into forced cross-cloud queuing.
+        assert!(
+            cloud_incident_escalation_detailed(&summary, false, healthy, std::time::Instant::now())
+                .is_none()
+        );
     }
 }

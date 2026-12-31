@@ -40,6 +40,13 @@ const SERVICE_STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(14);
 /// Minimum interval between `status` liveness RPCs while waiting for a helper-service core to start.
 const SERVICE_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 
+/// Timeout for helper-service `Status` Named Pipe RPC during managed core liveness probes.
+const SERVICE_LIVENESS_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Timeout for lock-free loopback controller `GET /version` fallback probes when the helper-service
+/// Named Pipe `Status` RPC transiently errors or times out.
+const SERVICE_LOOPBACK_LIVENESS_TIMEOUT: Duration = Duration::from_millis(600);
+
 /// Polling interval while waiting for `/version` during core startup.
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -498,6 +505,32 @@ fn normalize_loopback_controller_host(host: &str) -> Option<&'static str> {
         "127.0.0.1" => Some("127.0.0.1"),
         "localhost" => Some("localhost"),
         "::1" => Some("::1"),
+        _ => None,
+    }
+}
+
+/// Map a locally-managed Mihomo controller bind host to a strictly local loopback probe target.
+/// Keeps [`normalize_loopback_controller_host`] strictly loopback-only for persisted metadata and
+/// trust checks while allowing wildcard binds (`0.0.0.0` / `::`) on the adapter's own managed
+/// controller to be probed safely over loopback (`127.0.0.1` / `::1`).
+fn resolve_local_controller_probe_host(host: &str) -> Option<&'static str> {
+    if let Some(loopback) = normalize_loopback_controller_host(host) {
+        return Some(loopback);
+    }
+    if host.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let trimmed = host.trim();
+    let unwrapped = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.strip_suffix(']')?
+    } else if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    } else {
+        trimmed
+    };
+    match unwrapped {
+        "0.0.0.0" => Some("127.0.0.1"),
+        "::" => Some("::1"),
         _ => None,
     }
 }
@@ -1100,6 +1133,110 @@ pub struct CoreCrashEvidence {
     pub stderr_tail: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ServiceProbeSnapshot {
+    pid: u32,
+    working_dir: PathBuf,
+    controller_host: String,
+    controller_port: u16,
+    controller_secret: String,
+    cached_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceLivenessOutcome {
+    /// Helper service explicitly confirmed the expected PID is running, OR the Named Pipe RPC
+    /// transiently errored while the authenticated loopback `/version` confirmed the core alive.
+    Alive,
+    /// Helper service explicitly reported that the core stopped or its PID changed; never fall
+    /// back to loopback HTTP (record `CoreCrashEvidence` and clear managed state immediately).
+    ConfirmedExited,
+    /// Liveness could not be confirmed (helper RPC returned `ok=false`, or helper RPC errored and
+    /// loopback `/version` also failed); do NOT fabricate crash evidence so bounded supervisor
+    /// rechecks can distinguish transient stalls from genuine exits.
+    UnconfirmedDead,
+}
+
+fn build_runtime_status_from_state(
+    guard: &MihomoRuntimeState,
+    assume_alive: bool,
+) -> CoreRuntimeStatus {
+    if !assume_alive {
+        return CoreRuntimeStatus {
+            running: false,
+            kind: CoreKind::Mihomo,
+            pid: None,
+            version: guard.version.clone(),
+            binary_path: guard.binary_path.clone(),
+            config_path: guard.config_path.clone(),
+            bind_host: guard.bind_host.clone(),
+            mixed_port: guard.mixed_port,
+            controller_host: guard.controller_host.clone(),
+            controller_port: guard.controller_port,
+            dns_listen_port: guard.dns_listen_port,
+            proxy_mode: guard.proxy_mode.clone(),
+            started_at: guard.started_at.map(|dt| dt.to_rfc3339()),
+            uptime_sec: 0,
+            rule_count: guard.rule_count,
+            node_count: guard.node_count,
+            shifted_ports: guard.shifted_ports.clone(),
+            last_reload_at: guard.last_reload_at.clone(),
+            last_reload_level: guard.last_reload_level,
+            last_error: guard.last_error.clone(),
+            managed_by_service: false,
+            tun_active_in_core: false,
+        };
+    }
+
+    let (running, managed_by_service) = match &guard.managed_process {
+        Some(ManagedCoreProcess::Local(_)) | Some(ManagedCoreProcess::AdoptedLocal { .. }) => {
+            (true, false)
+        }
+        Some(ManagedCoreProcess::Service { .. }) => (true, true),
+        None => (
+            guard.external_endpoint_configured,
+            guard.external_endpoint_configured && guard.external_managed_by_service,
+        ),
+    };
+
+    let uptime_sec = if running {
+        guard
+            .started_instant
+            .map_or(0, |started| started.elapsed().as_secs())
+    } else {
+        0
+    };
+
+    CoreRuntimeStatus {
+        running,
+        kind: CoreKind::Mihomo,
+        pid: if running { guard.pid } else { None },
+        version: guard.version.clone(),
+        binary_path: guard.binary_path.clone(),
+        config_path: guard.config_path.clone(),
+        bind_host: guard.bind_host.clone(),
+        mixed_port: guard.mixed_port,
+        controller_host: guard.controller_host.clone(),
+        controller_port: guard.controller_port,
+        dns_listen_port: guard.dns_listen_port,
+        proxy_mode: guard.proxy_mode.clone(),
+        started_at: guard.started_at.map(|dt| dt.to_rfc3339()),
+        uptime_sec,
+        rule_count: guard.rule_count,
+        node_count: guard.node_count,
+        shifted_ports: guard.shifted_ports.clone(),
+        last_reload_at: guard.last_reload_at.clone(),
+        last_reload_level: guard.last_reload_level,
+        last_error: guard.last_error.clone(),
+        managed_by_service,
+        tun_active_in_core: if running {
+            guard.tun_active_in_core
+        } else {
+            false
+        },
+    }
+}
+
 fn capture_unexpected_local_stderr(
     working_dir: Option<&Path>,
     ring: &Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
@@ -1530,12 +1667,143 @@ impl MihomoAdapter {
         guard.active_selections.clone()
     }
 
-    /// Return whether a managed local/service core is alive or an external controller is bound.
-    pub async fn has_live_controller(&self) -> bool {
+    /// Lock-free authoritative loopback controller `/version` liveness check used ONLY as a
+    /// fallback when `CatCloudHelperService` Named Pipe `Status` RPC transiently errors/times out.
+    ///
+    /// Enforces Windows cross-IL safety (never calls `OpenProcess` on `LocalSystem` processes) and
+    /// requires:
+    /// - loopback controller host (`127.0.0.1` / `localhost` / `::1`) and non-zero port;
+    /// - non-empty, control-char-free Bearer `secret`;
+    /// - HTTP `200 OK` over the `.no_proxy()` controller HTTP client within `timeout`;
+    /// - non-empty JSON `version`, matching `cached_version` whenever a non-empty cached version
+    ///   is recorded.
+    async fn probe_loopback_controller_alive(
+        &self,
+        host: &str,
+        port: u16,
+        secret: &str,
+        cached_version: Option<&str>,
+        timeout: Duration,
+    ) -> bool {
+        let Some(norm_host) = resolve_local_controller_probe_host(host) else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+        let Some(clean_secret) = sanitize_runtime_secret(secret) else {
+            return false;
+        };
+        let url = format!("{}/version", format_http_base_url(norm_host, port));
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .bearer_auth(&clean_secret)
+            .timeout(timeout)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if resp.status() != reqwest::StatusCode::OK {
+            return false;
+        }
+        let Ok(payload) = resp.json::<VersionResponse>().await else {
+            return false;
+        };
+        let reported = payload.version.trim();
+        if reported.is_empty() {
+            return false;
+        }
+        if let Some(expected) = cached_version.map(str::trim).filter(|s| !s.is_empty()) {
+            if reported != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn evaluate_service_liveness_result(
+        &self,
+        svc: &ServiceProbeSnapshot,
+        rpc_result: CatResult<crate::core_adapter::helper_service::HelperRpcResponse>,
+        loopback_timeout: Duration,
+    ) -> ServiceLivenessOutcome {
+        match rpc_result {
+            Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(svc.pid) => {
+                ServiceLivenessOutcome::Alive
+            }
+            Ok(resp) if resp.ok => {
+                // Service explicitly confirmed the managed core exited or changed PID:
+                // NEVER fall back to loopback HTTP; record forensic evidence immediately.
+                let stderr_tail = capture_unexpected_service_stderr(
+                    Some(&svc.working_dir),
+                    resp.stderr_tail.as_deref(),
+                );
+                let mut should_clean_meta = false;
+                {
+                    let mut guard = self.state.lock().await;
+                    if matches!(
+                        guard.managed_process,
+                        Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == svc.pid
+                    ) {
+                        guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                            pid: Some(svc.pid),
+                            mode: "后台服务模式",
+                            exit_status: None,
+                            stderr_tail,
+                        });
+                        guard.managed_process = None;
+                        guard.pid = None;
+                        guard.process_start_time_unix = None;
+                        guard.started_instant = None;
+                        guard.tun_active_in_core = false;
+                        self.managed_service_process_flag
+                            .store(false, Ordering::Release);
+                        should_clean_meta = true;
+                    }
+                }
+                if should_clean_meta {
+                    remove_runtime_controller_meta_if_pid_matches(&svc.working_dir, svc.pid);
+                }
+                ServiceLivenessOutcome::ConfirmedExited
+            }
+            Ok(_) => {
+                // Service returned an explicit non-ok RPC response (not a pipe transport timeout):
+                // do NOT fall back to loopback HTTP.
+                ServiceLivenessOutcome::UnconfirmedDead
+            }
+            Err(err) => {
+                // Only on transient Named Pipe transport/timeout errors: fall back to the
+                // authenticated loopback controller `/version` check (lock-free, `.no_proxy()`).
+                let loopback_alive = self
+                    .probe_loopback_controller_alive(
+                        &svc.controller_host,
+                        svc.controller_port,
+                        &svc.controller_secret,
+                        svc.cached_version.as_deref(),
+                        loopback_timeout,
+                    )
+                    .await;
+                if loopback_alive {
+                    tracing::debug!(
+                        pid = svc.pid,
+                        error = %err,
+                        "helper service Status RPC transiently errored while authenticated loopback /version confirmed core alive"
+                    );
+                    ServiceLivenessOutcome::Alive
+                } else {
+                    ServiceLivenessOutcome::UnconfirmedDead
+                }
+            }
+        }
+    }
+
+    async fn check_live_controller_once(&self) -> bool {
         enum ProbeAction {
             Alive,
             Dead { stale_dir: Option<PathBuf> },
-            CheckService { pid: u32, working_dir: PathBuf },
+            CheckService(ServiceProbeSnapshot),
         }
 
         let action = {
@@ -1602,10 +1870,14 @@ impl MihomoAdapter {
                 }
                 Some(ManagedCoreProcess::Service {
                     pid, working_dir, ..
-                }) => ProbeAction::CheckService {
+                }) => ProbeAction::CheckService(ServiceProbeSnapshot {
                     pid: *pid,
                     working_dir: working_dir.clone(),
-                },
+                    controller_host: guard.controller_host.clone(),
+                    controller_port: guard.controller_port,
+                    controller_secret: guard.controller_secret.clone(),
+                    cached_version: guard.version.clone(),
+                }),
                 None => {
                     if guard.external_endpoint_configured {
                         ProbeAction::Alive
@@ -1624,61 +1896,54 @@ impl MihomoAdapter {
                 }
                 false
             }
-            ProbeAction::CheckService { pid, working_dir } => {
-                match rpc_status(Duration::from_millis(600)).await {
-                    Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(pid) => true,
-                    Ok(resp) if resp.ok => {
-                        let stderr_tail = capture_unexpected_service_stderr(
-                            Some(&working_dir),
-                            resp.stderr_tail.as_deref(),
-                        );
-                        let mut should_clean_meta = false;
-                        {
-                            let mut guard = self.state.lock().await;
-                            if matches!(
-                                guard.managed_process,
-                                Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == pid
-                            ) {
-                                guard.last_unexpected_exit = Some(CoreCrashEvidence {
-                                    pid: Some(pid),
-                                    mode: "后台服务模式",
-                                    exit_status: None,
-                                    stderr_tail,
-                                });
-                                guard.managed_process = None;
-                                guard.pid = None;
-                                guard.process_start_time_unix = None;
-                                guard.started_instant = None;
-                                guard.tun_active_in_core = false;
-                                self.managed_service_process_flag
-                                    .store(false, Ordering::Release);
-                                should_clean_meta = true;
-                            }
-                        }
-                        if should_clean_meta {
-                            remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
-                        }
-                        false
-                    }
-                    _ => false,
-                }
+            ProbeAction::CheckService(svc) => {
+                let rpc_res = rpc_status(SERVICE_LIVENESS_RPC_TIMEOUT).await;
+                self.evaluate_service_liveness_result(
+                    &svc,
+                    rpc_res,
+                    SERVICE_LOOPBACK_LIVENESS_TIMEOUT,
+                )
+                .await
+                    == ServiceLivenessOutcome::Alive
             }
         }
+    }
+
+    /// Return whether a managed local/service core is alive or an external controller is bound.
+    pub async fn has_live_controller(&self) -> bool {
+        self.check_live_controller_once().await
+    }
+
+    /// Atomically probe managed core liveness once and consume any captured unexpected-exit
+    /// forensic evidence in a single pass (eliminating duplicate back-to-back RPC/HTTP checks in
+    /// the crash supervisor).
+    pub async fn probe_managed_liveness(&self) -> (bool, Option<CoreCrashEvidence>) {
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(ev) = guard.last_unexpected_exit.take() {
+                return (false, Some(ev));
+            }
+        }
+        if self.check_live_controller_once().await {
+            return (true, None);
+        }
+        let mut guard = self.state.lock().await;
+        (false, guard.last_unexpected_exit.take())
+    }
+
+    /// Snapshot the cached `CoreRuntimeStatus` directly from memory without issuing any secondary
+    /// Named Pipe RPC or HTTP request (used by the crash supervisor immediately after
+    /// `probe_managed_liveness()` so global lifecycle locks are never blocked by duplicate probes).
+    pub async fn cached_runtime_status(&self, assume_alive: bool) -> CoreRuntimeStatus {
+        let guard = self.state.lock().await;
+        build_runtime_status_from_state(&guard, assume_alive)
     }
 
     /// Inspect managed core liveness and consume any captured unexpected-exit forensic evidence
     /// (exit status and persisted/service stderr tail). Safe to poll periodically from the
     /// desktop crash-recovery supervisor without interfering with live traffic.
     pub async fn take_unexpected_core_exit(&self) -> Option<CoreCrashEvidence> {
-        {
-            let mut guard = self.state.lock().await;
-            if let Some(ev) = guard.last_unexpected_exit.take() {
-                return Some(ev);
-            }
-        }
-        let _ = self.has_live_controller().await;
-        let mut guard = self.state.lock().await;
-        guard.last_unexpected_exit.take()
+        self.probe_managed_liveness().await.1
     }
 
     /// Build a matching `MihomoStreamClient` targeting the active controller endpoint and secret.
@@ -2869,124 +3134,31 @@ impl MihomoAdapter {
                 }
                 Some(ManagedCoreProcess::Service {
                     pid, working_dir, ..
-                }) => Some((*pid, working_dir.clone())),
+                }) => Some(ServiceProbeSnapshot {
+                    pid: *pid,
+                    working_dir: working_dir.clone(),
+                    controller_host: guard.controller_host.clone(),
+                    controller_port: guard.controller_port,
+                    controller_secret: guard.controller_secret.clone(),
+                    cached_version: guard.version.clone(),
+                }),
                 None => None,
             }
         };
 
-        if let Some((svc_pid, svc_dir)) = maybe_service_check {
-            match rpc_status(Duration::from_millis(600)).await {
-                Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(svc_pid) => {}
-                Ok(resp) if resp.ok => {
-                    let stderr_tail = capture_unexpected_service_stderr(
-                        Some(&svc_dir),
-                        resp.stderr_tail.as_deref(),
-                    );
-                    let mut should_clean_meta = false;
-                    {
-                        let mut guard = self.state.lock().await;
-                        if matches!(
-                            guard.managed_process,
-                            Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == svc_pid
-                        ) {
-                            guard.last_unexpected_exit = Some(CoreCrashEvidence {
-                                pid: Some(svc_pid),
-                                mode: "后台服务模式",
-                                exit_status: None,
-                                stderr_tail,
-                            });
-                            guard.managed_process = None;
-                            guard.pid = None;
-                            guard.process_start_time_unix = None;
-                            guard.started_instant = None;
-                            guard.tun_active_in_core = false;
-                            self.managed_service_process_flag
-                                .store(false, Ordering::Release);
-                            should_clean_meta = true;
-                        }
-                    }
-                    if should_clean_meta {
-                        remove_runtime_controller_meta_if_pid_matches(&svc_dir, svc_pid);
-                    }
-                }
-                _ => {
-                    let guard = self.state.lock().await;
-                    return CoreRuntimeStatus {
-                        running: false,
-                        kind: CoreKind::Mihomo,
-                        pid: None,
-                        version: guard.version.clone(),
-                        binary_path: guard.binary_path.clone(),
-                        config_path: guard.config_path.clone(),
-                        bind_host: guard.bind_host.clone(),
-                        mixed_port: guard.mixed_port,
-                        controller_host: guard.controller_host.clone(),
-                        controller_port: guard.controller_port,
-                        dns_listen_port: guard.dns_listen_port,
-                        proxy_mode: guard.proxy_mode.clone(),
-                        started_at: guard.started_at.map(|dt| dt.to_rfc3339()),
-                        uptime_sec: 0,
-                        rule_count: guard.rule_count,
-                        node_count: guard.node_count,
-                        shifted_ports: guard.shifted_ports.clone(),
-                        last_reload_at: guard.last_reload_at.clone(),
-                        last_reload_level: guard.last_reload_level,
-                        last_error: guard.last_error.clone(),
-                        managed_by_service: false,
-                        tun_active_in_core: false,
-                    };
-                }
+        if let Some(svc) = maybe_service_check {
+            let rpc_res = rpc_status(SERVICE_LIVENESS_RPC_TIMEOUT).await;
+            let outcome = self
+                .evaluate_service_liveness_result(&svc, rpc_res, SERVICE_LOOPBACK_LIVENESS_TIMEOUT)
+                .await;
+            if outcome == ServiceLivenessOutcome::UnconfirmedDead {
+                let guard = self.state.lock().await;
+                return build_runtime_status_from_state(&guard, false);
             }
         }
 
         let guard = self.state.lock().await;
-        let (running, managed_by_service) = match &guard.managed_process {
-            Some(ManagedCoreProcess::Local(_)) | Some(ManagedCoreProcess::AdoptedLocal { .. }) => {
-                (true, false)
-            }
-            Some(ManagedCoreProcess::Service { .. }) => (true, true),
-            None => (
-                guard.external_endpoint_configured,
-                guard.external_endpoint_configured && guard.external_managed_by_service,
-            ),
-        };
-
-        let uptime_sec = if running {
-            guard
-                .started_instant
-                .map_or(0, |started| started.elapsed().as_secs())
-        } else {
-            0
-        };
-
-        CoreRuntimeStatus {
-            running,
-            kind: CoreKind::Mihomo,
-            pid: guard.pid,
-            version: guard.version.clone(),
-            binary_path: guard.binary_path.clone(),
-            config_path: guard.config_path.clone(),
-            bind_host: guard.bind_host.clone(),
-            mixed_port: guard.mixed_port,
-            controller_host: guard.controller_host.clone(),
-            controller_port: guard.controller_port,
-            dns_listen_port: guard.dns_listen_port,
-            proxy_mode: guard.proxy_mode.clone(),
-            started_at: guard.started_at.map(|dt| dt.to_rfc3339()),
-            uptime_sec,
-            rule_count: guard.rule_count,
-            node_count: guard.node_count,
-            shifted_ports: guard.shifted_ports.clone(),
-            last_reload_at: guard.last_reload_at.clone(),
-            last_reload_level: guard.last_reload_level,
-            last_error: guard.last_error.clone(),
-            managed_by_service,
-            tun_active_in_core: if running {
-                guard.tun_active_in_core
-            } else {
-                false
-            },
-        }
+        build_runtime_status_from_state(&guard, true)
     }
 
     /// Hot-reload Mihomo from `config_path` (via `ReloadCore` RPC when service-managed, or
@@ -5739,5 +5911,335 @@ mod tests {
         let diag = extract_tun_timeout_diagnostic(raw).expect("must extract last [TUN] line");
         assert!(diag.contains("TUN activation timed out"));
         assert!(diag.contains("[TUN] default interface changed by monitor"));
+    }
+
+    #[tokio::test]
+    async fn loopback_controller_liveness_validates_secret_status_and_version_strictly() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = generate_controller_secret();
+        let expected_auth = format!("Bearer {secret}");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let auth_srv = expected_auth.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw_bytes = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") || raw_bytes.len() >= 8192 {
+                        break;
+                    }
+                }
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&raw_bytes);
+                let step = hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let (status_line, body) = if !req.contains(&auth_srv) {
+                    ("HTTP/1.1 401 Unauthorized", "")
+                } else {
+                    match step {
+                        // Step 0: valid HTTP 200 with matching version
+                        0 => ("HTTP/1.1 200 OK", r#"{"version":"v1.19.10"}"#),
+                        // Step 1: valid HTTP 200 with no cached_version constraint
+                        1 => ("HTTP/1.1 200 OK", r#"{"version":"v1.19.10"}"#),
+                        // Step 2: mismatched version -> must reject
+                        2 => ("HTTP/1.1 200 OK", r#"{"version":"v1.18.0"}"#),
+                        // Step 3: empty version string -> must reject
+                        3 => ("HTTP/1.1 200 OK", r#"{"version":"   "}"#),
+                        // Step 4: non-200 HTTP 204 -> must reject
+                        4 => ("HTTP/1.1 204 No Content", ""),
+                        // Step 5: non-JSON body -> must reject
+                        _ => ("HTTP/1.1 200 OK", "not-json"),
+                    }
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let guard = Arc::new(JobGuard::new().unwrap());
+        let adapter = MihomoAdapter::new(guard).unwrap();
+
+        // Empty or whitespace-only secret MUST be rejected before touching loopback.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, "", Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, "   \t ", Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 0, "empty secret must fail closed without HTTP call");
+
+        // Non-loopback host or port 0 MUST fail closed without HTTP call.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("192.0.2.10", port, &secret, Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", 0, &secret, Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 0);
+
+        // Step 0: valid HTTP 200 + matching cached_version -> true.
+        assert!(
+            adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        // Step 1: valid HTTP 200 + cached_version=None -> true.
+        assert!(
+            adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, None, Duration::from_millis(600))
+                .await
+        );
+        // Step 2: version mismatch -> false.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+        // Step 3: blank version -> false.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, None, Duration::from_millis(600))
+                .await
+        );
+        // Step 4: HTTP 204 (non-200) -> false.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, None, Duration::from_millis(600))
+                .await
+        );
+        // Step 5: malformed JSON -> false.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, &secret, None, Duration::from_millis(600))
+                .await
+        );
+        // Wrong Bearer secret (401) -> false.
+        assert!(
+            !adapter
+                .probe_loopback_controller_alive("127.0.0.1", port, "wrong-secret", Some("v1.19.10"), Duration::from_millis(600))
+                .await
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn service_liveness_uses_loopback_only_on_rpc_error_and_never_masks_explicit_exit() {
+        use crate::core_adapter::helper_service::HelperRpcResponse;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = generate_controller_secret();
+        let expected_auth = format!("Bearer {secret}");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw_bytes = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") || raw_bytes.len() >= 8192 {
+                        break;
+                    }
+                }
+                if raw_bytes.is_empty() {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&raw_bytes);
+                let (status_line, body) = if req.contains(&expected_auth) {
+                    ("HTTP/1.1 200 OK", r#"{"version":"v1.19.10"}"#)
+                } else {
+                    ("HTTP/1.1 401 Unauthorized", "")
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-mihomo-svc-liveness-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let guard = Arc::new(JobGuard::new().unwrap());
+        let adapter = MihomoAdapter::new(guard).unwrap();
+        {
+            let mut st = adapter.state.lock().await;
+            st.managed_process = Some(ManagedCoreProcess::Service {
+                pid: 4242,
+                process_start_time_unix: Some(1_764_500_000),
+                working_dir: dir.clone(),
+                config_path: dir.join("runtime.yaml"),
+            });
+            st.pid = Some(4242);
+            st.working_dir = Some(dir.clone());
+            st.controller_host = "127.0.0.1".to_string();
+            st.controller_port = port;
+            st.controller_secret = secret.clone();
+            st.version = Some("v1.19.10".to_string());
+            st.tun_active_in_core = true;
+            st.detach_on_drop = true;
+        }
+        adapter
+            .managed_service_process_flag
+            .store(true, Ordering::Release);
+
+        let snap = ServiceProbeSnapshot {
+            pid: 4242,
+            working_dir: dir.clone(),
+            controller_host: "127.0.0.1".to_string(),
+            controller_port: port,
+            controller_secret: secret.clone(),
+            cached_version: Some("v1.19.10".to_string()),
+        };
+
+        // 1. Named Pipe transient Err(_) + healthy authenticated loopback /version -> Alive,
+        //    preserving cached running state and zero crash evidence.
+        let outcome_err_alive = adapter
+            .evaluate_service_liveness_result(
+                &snap,
+                Err(CatError::Core("named pipe timeout".into())),
+                Duration::from_millis(600),
+            )
+            .await;
+        assert_eq!(outcome_err_alive, ServiceLivenessOutcome::Alive);
+        let cached_ok = adapter.cached_runtime_status(true).await;
+        assert!(cached_ok.running);
+        assert!(cached_ok.managed_by_service);
+        assert!(cached_ok.tun_active_in_core);
+        assert_eq!(cached_ok.pid, Some(4242));
+
+        // 2. Helper RPC `ok: false` (non-transport error) MUST NOT fall back to loopback HTTP.
+        let outcome_not_ok = adapter
+            .evaluate_service_liveness_result(
+                &snap,
+                Ok(HelperRpcResponse {
+                    ok: false,
+                    error: Some("unauthorized".into()),
+                    ..Default::default()
+                }),
+                Duration::from_millis(600),
+            )
+            .await;
+        assert_eq!(outcome_not_ok, ServiceLivenessOutcome::UnconfirmedDead);
+        assert!(
+            adapter.state.lock().await.last_unexpected_exit.is_none(),
+            "non-ok RPC must not fabricate crash evidence"
+        );
+
+        // 3. Helper RPC explicitly reporting stopped (`running=Some(false)`) MUST NEVER fall back
+        //    to loopback HTTP even while mock HTTP server is still responding 200.
+        let outcome_exited = adapter
+            .evaluate_service_liveness_result(
+                &snap,
+                Ok(HelperRpcResponse {
+                    ok: true,
+                    running: Some(false),
+                    pid: None,
+                    stderr_tail: Some("fatal: wintun ring closed".into()),
+                    ..Default::default()
+                }),
+                Duration::from_millis(600),
+            )
+            .await;
+        assert_eq!(outcome_exited, ServiceLivenessOutcome::ConfirmedExited);
+        assert!(!adapter.has_managed_service_process());
+
+        // Atomic `probe_managed_liveness()` consumes the captured crash evidence in one pass.
+        let (alive_after, ev_after) = adapter.probe_managed_liveness().await;
+        assert!(!alive_after);
+        let ev = ev_after.expect("crash evidence must be returned atomically");
+        assert_eq!(ev.pid, Some(4242));
+        assert!(
+            ev.stderr_tail
+                .as_deref()
+                .is_some_and(|t| t.contains("wintun ring closed"))
+        );
+        // Consumed once; second probe returns no duplicate evidence.
+        assert_eq!(adapter.probe_managed_liveness().await, (false, None));
+
+        // 4. Helper RPC reporting mismatched PID (`pid=Some(9999)`) also NEVER falls back.
+        {
+            let mut st = adapter.state.lock().await;
+            st.managed_process = Some(ManagedCoreProcess::Service {
+                pid: 4242,
+                process_start_time_unix: Some(1_764_500_000),
+                working_dir: dir.clone(),
+                config_path: dir.join("runtime.yaml"),
+            });
+            st.pid = Some(4242);
+        }
+        let outcome_pid_mismatch = adapter
+            .evaluate_service_liveness_result(
+                &snap,
+                Ok(HelperRpcResponse {
+                    ok: true,
+                    running: Some(true),
+                    pid: Some(9999),
+                    ..Default::default()
+                }),
+                Duration::from_millis(600),
+            )
+            .await;
+        assert_eq!(outcome_pid_mismatch, ServiceLivenessOutcome::ConfirmedExited);
+        assert_eq!(
+            adapter
+                .probe_managed_liveness()
+                .await
+                .1
+                .and_then(|e| e.pid),
+            Some(4242)
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_local_controller_probe_host_maps_wildcards_while_keeping_metadata_strict() {
+        assert_eq!(normalize_loopback_controller_host("0.0.0.0"), None);
+        assert_eq!(normalize_loopback_controller_host("::"), None);
+        assert_eq!(resolve_local_controller_probe_host("127.0.0.1"), Some("127.0.0.1"));
+        assert_eq!(resolve_local_controller_probe_host("0.0.0.0"), Some("127.0.0.1"));
+        assert_eq!(resolve_local_controller_probe_host("::1"), Some("::1"));
+        assert_eq!(resolve_local_controller_probe_host("[::]"), Some("::1"));
+        assert_eq!(resolve_local_controller_probe_host("::"), Some("::1"));
+        assert_eq!(resolve_local_controller_probe_host("localhost"), Some("localhost"));
+        assert_eq!(resolve_local_controller_probe_host("192.168.1.10"), None);
     }
 }

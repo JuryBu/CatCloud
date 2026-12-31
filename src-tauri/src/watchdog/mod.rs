@@ -28,7 +28,7 @@ pub(crate) use policy::{
     node_uses_domestic_preaccel, node_uses_global_domestic_preaccel,
 };
 pub(crate) use runner::spawn_group_strategy_watchdog;
-pub use storm::{RelayDialAlert, SessionStormAlert, SessionStormTracker};
+pub use storm::{ChronicDialDripAlert, RelayDialAlert, SessionStormAlert, SessionStormTracker};
 
 pub(super) const WATCHDOG_PROBE_PRIMARY_URL: &str = "https://www.gstatic.com/generate_204";
 pub(super) const WATCHDOG_PROBE_SECONDARY_URL: &str = "https://cp.cloudflare.com/generate_204";
@@ -90,3 +90,11 @@ pub(super) const WATCHDOG_SUBSTORM_DRIP_WINDOW: Duration = Duration::from_secs(9
 pub(super) const WATCHDOG_SUBSTORM_CORROBORATION_THRESHOLD: usize = 2;
 pub(crate) const WATCHDOG_CHRONIC_L2_SOFT_UP_MBPS: f64 = 8.0;
 pub(super) const WATCHDOG_CHRONIC_L2_HINT_TTL: Duration = Duration::from_secs(35 * 60);
+
+/// 10-minute cross-minute chronic dial/session drip detection constants (B3).
+pub(super) const WATCHDOG_CHRONIC_DRIP_WINDOW: Duration = Duration::from_secs(600);
+pub(super) const WATCHDOG_CHRONIC_DRIP_THRESHOLD: usize = 18;
+pub(super) const WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES: usize = 5;
+pub(super) const WATCHDOG_CHRONIC_DRIP_COOLDOWN: Duration = Duration::from_secs(300);
+pub(super) const WATCHDOG_CHRONIC_DRIP_ALERT_TTL: Duration = Duration::from_secs(120);
+pub(super) const WATCHDOG_CHRONIC_DRIP_MAX_RECORDS_PER_GROUP: usize = 192;

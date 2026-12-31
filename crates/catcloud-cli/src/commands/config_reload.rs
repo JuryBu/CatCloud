@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use catcloud_core::config;
 use catcloud_core::core_adapter::config_compiler::{
     CompileInput, DanglingRuleRepairAction, GatewayExportOptions, GatewayExportOutput,
-    GatewayExportProfile, audit_dangling_global_rules, compile_mihomo_config_with_tun_excludes,
-    export_gateway_yaml, format_static_validation_summary_zh, repair_dangling_global_rules,
+    GatewayExportProfile, audit_dangling_global_rules,
+    compile_mihomo_config_with_tun_excludes_and_affinities, export_gateway_yaml_with_affinities,
+    format_static_validation_summary_zh, repair_dangling_global_rules,
     resolve_default_fallback_group_name, validate_compiled_yaml,
 };
 use catcloud_core::core_adapter::dns_diag::{
@@ -1151,6 +1152,8 @@ pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(b
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
     let relays = db.list_preaccel_relays(false)?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+    let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
     let active_ports = inspect_active_core_ports(paths, &cfg).await;
     let (ports, new_instance_preview_ports, third_party_conflicts) =
         resolve_compile_and_preview_ports(&cfg, &active_ports)?;
@@ -1158,7 +1161,7 @@ pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(b
     let empty_filter = HashMap::new();
     let im_bypass_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
-    let compiled = compile_mihomo_config_with_tun_excludes(
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1172,6 +1175,7 @@ pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(b
         },
         Some(&paths.runtime_dir),
         &im_bypass_cidrs,
+        host_affinities_opt,
     )?;
     let relay_servers: Vec<String> = if cfg.preaccel.enabled {
         relays
@@ -1236,6 +1240,8 @@ async fn build_config_compile_result(
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
     let relays = db.list_preaccel_relays(false)?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+    let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
     let active_ports = inspect_active_core_ports(paths, &cfg).await;
     let (ports, new_instance_preview_ports, third_party_conflicts) =
         resolve_compile_and_preview_ports(&cfg, &active_ports)?;
@@ -1243,7 +1249,7 @@ async fn build_config_compile_result(
     let empty_filter = HashMap::new();
     let im_bypass_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
-    let compiled = compile_mihomo_config_with_tun_excludes(
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1261,6 +1267,7 @@ async fn build_config_compile_result(
         },
         Some(&paths.runtime_dir),
         &im_bypass_cidrs,
+        host_affinities_opt,
     )?;
     let rendered_yaml = if reveal_secrets {
         compiled.yaml.clone()
@@ -1365,6 +1372,8 @@ fn build_config_export_gateway_result(
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
     let relays = db.list_preaccel_relays(false)?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+    let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
     let opts = GatewayExportOptions {
         profile,
         tproxy_port,
@@ -1372,13 +1381,14 @@ fn build_config_export_gateway_result(
         dns_listen_port: dns_port,
         redact_secrets: !reveal_secrets,
     };
-    let exported = export_gateway_yaml(
+    let exported = export_gateway_yaml_with_affinities(
         &cfg,
         &nodes,
         &groups,
         &relays,
         Some(&paths.runtime_dir),
         &opts,
+        host_affinities_opt,
     )?;
     Ok(exported)
 }
@@ -1589,6 +1599,8 @@ pub(super) async fn run_config_reload_inner_with_options(
         let nodes = db.list_nodes()?;
         let groups = db.list_multi_groups()?;
         let relays = db.list_preaccel_relays(false)?;
+        let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+        let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
         let bind_host = if effective_cfg.allow_lan {
             effective_cfg.bind_address.clone()
         } else {
@@ -1627,7 +1639,7 @@ pub(super) async fn run_config_reload_inner_with_options(
         } else {
             disk_im_cidrs
         };
-        let mut compiled = compile_mihomo_config_with_tun_excludes(
+        let mut compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
             &CompileInput {
                 config: &effective_cfg,
                 nodes: &nodes,
@@ -1641,6 +1653,7 @@ pub(super) async fn run_config_reload_inner_with_options(
             },
             Some(&paths.runtime_dir),
             &dry_run_im_cidrs,
+            host_affinities_opt,
         )?;
         if !allow_tun {
             catcloud_core::core_adapter::enforce_tun_disabled_on_compiled(&mut compiled)?;

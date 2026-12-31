@@ -2950,8 +2950,8 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
     };
 
     // 1. Full ordering:
-    //    - `home-fast` diversifies first (tier 0)
-    //    - same-sub different-host `tw-diff-host` second (tier 1)
+    //    - same-sub different-host direct `tw-diff-host` wins first (tier 0, non-chain)
+    //    - independent healthy chain `home-fast` follows (tier 0, chained fallback)
     //    - healthy verified-independent soft-demoted peers (`chain-slow-up`, `hk-ip4-low`,
     //      `nonchain-low`, `hk-ip3-low`) rank strictly AHEAD of confirmed same-fault-domain
     //      `tw-06` (tier 2 vs tier 4) so fault escape never prefers the failing physical host
@@ -2973,12 +2973,12 @@ fn incident_1812_storm_diversify_gates_low_score_and_unstable_chains_while_prese
         Some(&scores),
     );
     let pos = |id: &str| full.iter().position(|x| x == id).unwrap();
-    assert_eq!(full[0], "home-fast");
-    assert_eq!(full[1], "tw-diff-host");
+    assert_eq!(full[0], "tw-diff-host");
+    assert_eq!(full[1], "home-fast");
     for soft_independent in ["chain-slow-up", "hk-ip4-low", "nonchain-low", "hk-ip3-low"] {
         assert!(
-            pos("tw-diff-host") < pos(soft_independent) && pos(soft_independent) < pos("tw-06"),
-            "healthy soft-demoted independent {soft_independent} must rank after tw-diff-host and before same-host tw-06, full={full:?}"
+            pos("home-fast") < pos(soft_independent) && pos(soft_independent) < pos("tw-06"),
+            "healthy soft-demoted independent {soft_independent} must rank after home-fast and before same-host tw-06, full={full:?}"
         );
     }
     for hard_unstable in ["chain-recent-instab", "chain-4h-storm"] {
@@ -3415,22 +3415,54 @@ fn scoreless_synthetic_prioritization_remains_backward_compatible() {
     );
     assert_eq!(ordered_none.len(), 6);
     // Without score_map, top-score anchoring must NOT use `orig_idx` to pull same-host entries
-    // back ahead of diversified cross-subscription standbys (`cross-4`, `cross-5`).
+    // back ahead of diversified cross-subscription direct standbys (`cross-1..=6`), and chained
+    // fallback (`untested-chain`) sits strictly after independent healthy direct peers.
     assert_eq!(
         ordered_none,
         vec![
-            "untested-chain",
             "cross-1",
             "cross-2",
             "cross-3",
             "cross-4",
             "cross-5",
+            "cross-6",
+        ]
+    );
+    // With full capacity, `untested-chain` is still NOT falsely demoted behind same-host peers.
+    let ordered_none_full = prioritize_with_topology_and_pool(
+        ranked.clone(),
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        9,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+    );
+    assert_eq!(
+        ordered_none_full,
+        vec![
+            "cross-1",
+            "cross-2",
+            "cross-3",
+            "cross-4",
+            "cross-5",
+            "cross-6",
+            "untested-chain",
+            "top-same-1",
+            "top-same-2",
         ]
     );
 
     // Negative-only finite score map (e.g. latency-only formula scores) must NOT falsely trigger
-    // positive-ratio demotion, while strictly higher-scored same-stratum entries (`top-same-1/2`
-    // at -5/-8 vs tail `cross-4/5` at -23/-26) may still claim the 2 trailing top-score anchors.
+    // positive-ratio demotion, while strictly higher-scored non-chained same-stratum entries
+    // (`top-same-1/2` at -5/-8 vs tail `cross-5/6` at -26/-29) claim the 2 trailing top-score
+    // anchors and chained `untested-chain` is skipped by the Top-2 anchor filter when direct
+    // peers lead the shortlist.
     let neg_scores: HashMap<String, f64> = ranked
         .iter()
         .enumerate()
@@ -3454,10 +3486,10 @@ fn scoreless_synthetic_prioritization_remains_backward_compatible() {
     assert_eq!(
         ordered_neg,
         vec![
-            "untested-chain",
             "cross-1",
             "cross-2",
             "cross-3",
+            "cross-4",
             "top-same-1",
             "top-same-2",
         ]
@@ -4452,15 +4484,16 @@ fn local_chain_clones_sub_id_ignores_virtual_sub_while_respecting_entry_sub() {
         Instant::now(),
         Some(&scores),
     );
-    // `clone-diff-front` ignores virtual `LOCAL_CHAIN_CLONES_SUB_ID` and gets penalty=0 (ties
-    // with `direct-other` and stays ahead by input order), while `clone-same-front-sub` still
-    // matches `entry_sub == "sub-airport-a"` (penalty=1) and `clone-same-front-host` matches
-    // `entry_host == "a1.example.test"` (penalty=2).
+    // Independent direct `direct-other` ranks ahead of chained fallbacks; among equal-score
+    // chains, `clone-diff-front` ignores virtual `LOCAL_CHAIN_CLONES_SUB_ID` (`same_sub=false`)
+    // and wins the secondary `same_sub` tie-break over `clone-same-front-sub` (`entry_sub ==
+    // "sub-airport-a"`), while `clone-same-front-host` matches `entry_host == "a1.example.test"`
+    // (same physical fault domain -> `provider_penalty = 3`) and ranks last.
     assert_eq!(
         ordered,
         vec![
-            "clone-diff-front",
             "direct-other",
+            "clone-diff-front",
             "clone-same-front-sub",
             "clone-same-front-host",
         ]
@@ -5322,7 +5355,9 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
 
     // 2. When `active_node_id` explicitly points to an enabled in-group member (`front-first`),
     //    only that confirmed active member's host (`first-diff.example.test`) is used -> truly
-    //    independent (`penalty = 0`).
+    //    independent (`penalty = 0`). Independent direct standbys still rank ahead of chained
+    //    fallback `chain-sel`, while `chain-sel` strictly beats a same-fault-domain direct peer
+    //    (`same-host-direct`), proving `grp_with_active` cleared the fault-domain overlap.
     let mut grp_with_active = grp_no_active.clone();
     grp_with_active.active_node_id = Some("front-first".into());
     let ordered_with_active = prioritize_with_topology_and_pool_and_scores(
@@ -5346,7 +5381,67 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
     );
     assert_eq!(
         ordered_with_active,
-        vec!["chain-sel", "truly-indep", "same-sub-diff-host"]
+        vec!["truly-indep", "same-sub-diff-host", "chain-sel"]
+    );
+    let mut nodes_with_same_host = nodes.clone();
+    let same_host_direct =
+        mk_node("same-host-direct", "sub-ys", "shared-second.example.test", true, None);
+    let same_host_dis =
+        mk_node("same-host-dis", "sub-ys", "disabled-conflict.example.test", true, None);
+    nodes_with_same_host.push(same_host_direct);
+    nodes_with_same_host.push(same_host_dis);
+    let mut snaps_with_same_host = snaps.clone();
+    snaps_with_same_host.insert("same-host-direct".into(), mk_fast_snap("same-host-direct"));
+    snaps_with_same_host.insert("same-host-dis".into(), mk_fast_snap("same-host-dis"));
+    let mut scores_with_same_host = scores.clone();
+    scores_with_same_host.insert("same-host-direct".into(), 900.0);
+    scores_with_same_host.insert("same-host-dis".into(), 900.0);
+    let mut topo_with_same_host = topology.clone();
+    topo_with_same_host
+        .bindings
+        .insert("same-host-direct".into(), CompiledDialerBinding::GlobalPreAccel);
+    topo_with_same_host
+        .bindings
+        .insert("same-host-dis".into(), CompiledDialerBinding::GlobalPreAccel);
+    let contrast_no_active = prioritize_with_topology_and_pool_and_scores(
+        vec![("chain-sel".into(), 0u8), ("same-host-direct".into(), 0u8)],
+        &active,
+        &nodes_with_same_host,
+        &snaps_with_same_host,
+        &[],
+        storm,
+        true,
+        6,
+        &topo_with_same_host,
+        std::slice::from_ref(&grp_no_active),
+        None,
+        Instant::now(),
+        Some(&scores_with_same_host),
+    );
+    assert_eq!(
+        contrast_no_active,
+        vec!["same-host-direct", "chain-sel"],
+        "without active_node_id, chain-sel shares fault domain with active so direct peer leads"
+    );
+    let contrast_with_active = prioritize_with_topology_and_pool_and_scores(
+        vec![("same-host-direct".into(), 0u8), ("chain-sel".into(), 0u8)],
+        &active,
+        &nodes_with_same_host,
+        &snaps_with_same_host,
+        &[],
+        storm,
+        true,
+        6,
+        &topo_with_same_host,
+        std::slice::from_ref(&grp_with_active),
+        None,
+        Instant::now(),
+        Some(&scores_with_same_host),
+    );
+    assert_eq!(
+        contrast_with_active,
+        vec!["chain-sel", "same-host-direct"],
+        "with active_node_id pointing to front-first, independent chain-sel beats same-host-direct"
     );
 
     // 3. When `active_node_id` points to a disabled member (`front-disabled`), it is NOT treated
@@ -5380,28 +5475,30 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
 
     // 4. Disabled member `front-disabled` (`disabled-conflict.example.test`) is skipped from the
     //    enabled-member union, so an active node on `disabled-conflict.example.test` does not
-    //    falsely collide with `chain-sel`.
+    //    falsely collide with `chain-sel`: independent direct `same-sub-diff-host` leads chained
+    //    `chain-sel`, and `chain-sel` strictly beats same-host `same-host-dis`.
     let ordered_ignores_disabled = prioritize_with_topology_and_pool_and_scores(
         vec![
             ("same-sub-diff-host".into(), 0u8),
             ("chain-sel".into(), 0u8),
+            ("same-host-dis".into(), 0u8),
         ],
         &active_disabled_host,
-        &nodes,
-        &snaps,
+        &nodes_with_same_host,
+        &snaps_with_same_host,
         &[],
         storm,
         true,
         6,
-        &topology,
+        &topo_with_same_host,
         std::slice::from_ref(&grp_no_active),
         None,
         Instant::now(),
-        Some(&scores),
+        Some(&scores_with_same_host),
     );
     assert_eq!(
         ordered_ignores_disabled,
-        vec!["chain-sel", "same-sub-diff-host"]
+        vec!["same-sub-diff-host", "chain-sel", "same-host-dis"]
     );
 }
 
@@ -7047,5 +7144,1118 @@ fn web_captcha_candidate_never_outranks_fully_clean_peer_under_watchdog_prioriti
         prioritized,
         vec![clean_peer.id.clone(), captcha_cross_sub.id.clone()],
         "fully clean candidate MUST outrank cross-sub high-upload web-CAPTCHA peer"
+    );
+}
+
+#[test]
+fn stage48_b1_b2_normalized_host_fault_domain_chained_fallback_and_same_sub_5pct_tiebreak() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use catcloud_core::models::ChainDialerTarget;
+    use super::policy::{
+        has_verified_fast_clean_standby_with_topology,
+        prioritize_with_topology_and_pool_and_scores,
+    };
+
+    let now_utc = chrono::Utc::now();
+    let fresh_ts = (now_utc - chrono::Duration::minutes(2)).to_rfc3339();
+    let mk_direct = |id: &str, sub: &str, host: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "anytls".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        multiplier: 1.0,
+        preaccel_eligible: true,
+        ..Default::default()
+    };
+    let mk_chain = |id: &str, sub: &str, host: &str, front_id: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "socks5".into(),
+        server: host.into(),
+        port: 1080,
+        enabled: true,
+        multiplier: 1.0,
+        preaccel_eligible: false,
+        chain_dialer: Some(ChainDialerTarget::Node {
+            node_id: front_id.into(),
+        }),
+        ..Default::default()
+    };
+    let mk_fast_snap = |id: &str| {
+        let mut s = ProbeSnapshot {
+            node_id: id.into(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(85.0),
+            google_clean: Some(true),
+            up_mbps: Some(25.0),
+            down_mbps: Some(100.0),
+            ..Default::default()
+        };
+        s.per_probe_ok.insert("builtin_google_cn".into(), true);
+        s.per_probe_ok.insert("builtin_upload".into(), true);
+        s.per_probe_ok.insert("builtin_download".into(), true);
+        s.per_probe_tested_at
+            .insert("builtin_google_cn".into(), fresh_ts.clone());
+        s.per_probe_tested_at
+            .insert("builtin_upload".into(), fresh_ts.clone());
+        s.per_probe_tested_at
+            .insert("builtin_download".into(), fresh_ts.clone());
+        s
+    };
+
+    // 1. Host normalization: trailing dot, mixed case, and IPv6 bracket variants collide in
+    //    the same physical fault domain (`provider_penalty = 3`) and rank behind an independent
+    //    healthy chain.
+    let active_fqdn = mk_direct("active-fqdn", "sub-a", " Edge-A.Example.Test. ");
+    let same_host_fqdn = mk_direct("same-host-fqdn", "sub-b", "edge-a.example.test");
+    let active_v6 = mk_direct("active-v6", "sub-a", "[2001:DB8::1]");
+    let same_host_v6 = mk_direct("same-host-v6", "sub-b", "2001:db8::1");
+    let same_sub_diff_host = mk_direct("same-sub-diff-host", "sub-a", "edge-b.example.test");
+    let cross_sub_direct = mk_direct("cross-sub-direct", "sub-c", "edge-c.example.test");
+    let soft_demoted_indep = mk_direct("soft-demoted-indep", "sub-d", "edge-d.example.test");
+    let front_indep = mk_direct("front-indep", "sub-front", "front-indep.example.test");
+    let front_alt = mk_direct("front-alt", "sub-front-alt", "front-alt.example.test");
+    let indep_chain = mk_chain("indep-chain", "sub-chain", "land-a.example.test", "front-indep");
+    let active_chain = mk_chain("active-chain", "sub-chain-0", "land-0.example.test", "front-alt");
+
+    let nodes = vec![
+        active_fqdn.clone(),
+        same_host_fqdn.clone(),
+        active_v6.clone(),
+        same_host_v6.clone(),
+        same_sub_diff_host.clone(),
+        cross_sub_direct.clone(),
+        soft_demoted_indep.clone(),
+        front_indep.clone(),
+        front_alt.clone(),
+        indep_chain.clone(),
+        active_chain.clone(),
+    ];
+    let mut snaps = HashMap::new();
+    let mut topology = CompiledRoutingTopology::default();
+    for n in &nodes {
+        snaps.insert(n.id.clone(), mk_fast_snap(&n.id));
+        topology.node_names.insert(n.id.clone(), n.name.clone());
+        let b = match &n.chain_dialer {
+            Some(ChainDialerTarget::Node { node_id }) => CompiledDialerBinding::ChainNode {
+                node_id: node_id.clone(),
+                proxy_name: node_id.clone(),
+            },
+            _ => CompiledDialerBinding::GlobalPreAccel,
+        };
+        topology.bindings.insert(n.id.clone(), b);
+    }
+
+    let storm = WatchdogFailoverTrigger::RepeatedSessionStorm {
+        burst_count: 8,
+        window_secs: 10,
+        strikes_in_window: 2,
+    };
+    let v6_scores = HashMap::from([
+        ("same-host-v6".to_string(), 960.0),
+        ("indep-chain".to_string(), 900.0),
+    ]);
+    let ordered_v6 = prioritize_with_topology_and_pool_and_scores(
+        vec![("same-host-v6".into(), 0), ("indep-chain".into(), 0)],
+        &active_v6,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&v6_scores),
+    );
+    assert_eq!(
+        ordered_v6,
+        vec!["indep-chain", "same-host-v6"],
+        "bracketed vs unbracketed IPv6 must normalize into the same physical fault domain"
+    );
+
+    // 2. Four-class ordering + secondary 5% `same_sub` tie-break:
+    //    (a) Score gap > 5% (960 vs 820 = 14.6%): high-score same-sub different-host direct beats
+    //        lower-score cross-sub direct; full order is:
+    //        same-sub-diff-host > cross-sub-direct > indep-chain > soft-demoted-indep > same-host-fqdn.
+    let scores_wide_gap = HashMap::from([
+        ("same-sub-diff-host".to_string(), 960.0),
+        ("cross-sub-direct".to_string(), 820.0),
+        ("indep-chain".to_string(), 880.0),
+        ("soft-demoted-indep".to_string(), 450.0), // < 55% of 960 -> soft demoted (tier 2)
+        ("same-host-fqdn".to_string(), 990.0),
+    ]);
+    let ranked_wide = vec![
+        ("same-host-fqdn".into(), 0u8),
+        ("same-sub-diff-host".into(), 0u8),
+        ("indep-chain".into(), 0u8),
+        ("cross-sub-direct".into(), 0u8),
+        ("soft-demoted-indep".into(), 0u8),
+    ];
+    let ordered_wide = prioritize_with_topology_and_pool_and_scores(
+        ranked_wide.clone(),
+        &active_fqdn,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores_wide_gap),
+    );
+    assert_eq!(
+        ordered_wide,
+        vec![
+            "same-sub-diff-host",
+            "cross-sub-direct",
+            "indep-chain",
+            "soft-demoted-indep",
+            "same-host-fqdn",
+        ]
+    );
+
+    //    (b) Score gap <= 5% (960 vs 920 = 4.17%): secondary `same_sub` tie-break lifts cross-sub
+    //        direct ahead of same-sub different-host direct, while preserving chained fallback order.
+    let mut scores_tight_gap = scores_wide_gap.clone();
+    scores_tight_gap.insert("cross-sub-direct".to_string(), 920.0);
+    let ordered_tight = prioritize_with_topology_and_pool_and_scores(
+        ranked_wide.clone(),
+        &active_fqdn,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores_tight_gap),
+    );
+    assert_eq!(
+        ordered_tight,
+        vec![
+            "cross-sub-direct",
+            "same-sub-diff-host",
+            "indep-chain",
+            "soft-demoted-indep",
+            "same-host-fqdn",
+        ]
+    );
+
+    //    (c) `diversify = false` (`SustainedDegraded`): all healthy direct peers stay strictly
+    //        ahead of healthy chained landings (`is_chained == false < true`).
+    let ordered_non_div = prioritize_with_topology_and_pool_and_scores(
+        vec![
+            ("indep-chain".into(), 0u8),
+            ("same-sub-diff-host".into(), 0u8),
+            ("cross-sub-direct".into(), 0u8),
+        ],
+        &active_fqdn,
+        &nodes,
+        &snaps,
+        &[],
+        WatchdogFailoverTrigger::SustainedDegraded {
+            degraded_rounds: 3,
+            failed_source: "Google",
+        },
+        true,
+        6,
+        &topology,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores_wide_gap),
+    );
+    assert_eq!(
+        ordered_non_div,
+        vec!["same-sub-diff-host", "cross-sub-direct", "indep-chain"]
+    );
+
+    // 3. Standby gate: mixed (non-all-chained) group skips bound chain `indep-chain` as fast
+    //    clean standby, whereas an all-chained group still accepts an independent healthy chain.
+    let pool = NodeHealthPool::new();
+    let empty_cd = HashSet::new();
+    let protected = vec!["google_clean".to_string()];
+    let now_inst = Instant::now();
+    let mixed_group = MultiGroup {
+        id: "grp-mixed".into(),
+        name: "混合组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["active-fqdn".into(), "indep-chain".into()],
+        active_node_id: Some("active-fqdn".into()),
+        ..Default::default()
+    };
+    assert!(
+        !has_verified_fast_clean_standby_with_topology(
+            &mixed_group,
+            "active-fqdn",
+            &[active_fqdn.clone(), indep_chain.clone()],
+            &nodes,
+            &snaps,
+            &protected,
+            60,
+            &empty_cd,
+            None,
+            &pool,
+            &topology,
+            &[],
+            now_inst,
+            now_utc,
+        ),
+        "mixed group must not treat a bound chain landing as a fast-clean direct standby"
+    );
+    let pure_chain_group = MultiGroup {
+        id: "grp-pure-chain".into(),
+        name: "纯链式组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["active-chain".into(), "indep-chain".into()],
+        active_node_id: Some("active-chain".into()),
+        ..Default::default()
+    };
+    assert!(
+        has_verified_fast_clean_standby_with_topology(
+            &pure_chain_group,
+            "active-chain",
+            &[active_chain.clone(), indep_chain.clone()],
+            &nodes,
+            &snaps,
+            &protected,
+            60,
+            &empty_cd,
+            None,
+            &pool,
+            &topology,
+            &[],
+            now_inst,
+            now_utc,
+        ),
+        "pure-chain group must still accept an independent healthy chain standby"
+    );
+
+    // 4. Trace attribution covers `web_captcha`, `is_chained`, 5% `same_sub` tie-break, and
+    //    `ChronicDialDrip` labels accurately.
+    let captcha_node = mk_direct("captcha-node", "sub-cap", "cap.example.test");
+    let mut trace_nodes = nodes.clone();
+    trace_nodes.push(captcha_node.clone());
+    let mut trace_snaps = snaps.clone();
+    let mut cap_snap = mk_fast_snap("captcha-node");
+    cap_snap.unlocked_sites.insert("gemini".into(), false);
+    cap_snap.per_probe_detail.insert(
+        "builtin_unlock_gemini".into(),
+        "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512"
+            .into(),
+    );
+    trace_snaps.insert("captcha-node".into(), cap_snap);
+    let mut trace_topo = topology.clone();
+    trace_topo
+        .node_names
+        .insert("captcha-node".into(), "captcha-node".into());
+    trace_topo
+        .bindings
+        .insert("captcha-node".into(), CompiledDialerBinding::GlobalPreAccel);
+    let member_ids: Vec<String> = vec![
+        "active-fqdn".into(),
+        "cross-sub-direct".into(),
+        "same-sub-diff-host".into(),
+        "indep-chain".into(),
+        "same-host-fqdn".into(),
+        "captcha-node".into(),
+    ];
+    let trace_group = MultiGroup {
+        id: "grp-trace-b12".into(),
+        name: "归因测试组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: member_ids.clone(),
+        active_node_id: Some("active-fqdn".into()),
+        ..Default::default()
+    };
+    let eff_ids: HashSet<String> = member_ids.iter().cloned().collect();
+    let ranked_map: HashMap<String, u8> = member_ids.iter().map(|id| (id.clone(), 0u8)).collect();
+    let trace_ctx = WatchdogTraceContext {
+        trigger: WatchdogFailoverTrigger::ChronicDialDrip {
+            error_count: 18,
+            distinct_minutes: 5,
+            window_secs: 600,
+        },
+        preaccel_active: true,
+        enabled_relays: &[],
+        topology: &trace_topo,
+        groups: &[trace_group.clone()],
+        effective_node_ids: &eff_ids,
+        ranked_buckets: &ranked_map,
+        shortlisted_candidate_ids: &eff_ids,
+        recent_failover_departures: None,
+    };
+    let traces = build_watchdog_candidate_traces_with_context(
+        &trace_group,
+        &trace_nodes,
+        &trace_snaps,
+        &pool,
+        now_inst,
+        "active-fqdn",
+        &HashSet::new(),
+        &[(
+            ("cross-sub-direct".into(), "cross-sub-direct".into()),
+            DualProbeHealth::FullHealthy(85),
+        )],
+        None,
+        Some("cross-sub-direct"),
+        Some(&trace_ctx),
+    );
+    let reason = |id: &str| traces.iter().find(|t| t.node_id == id).unwrap().reason.clone();
+    assert!(
+        reason("captcha-node").contains("风控验证码"),
+        "expected web_captcha attribution, got: {}",
+        reason("captcha-node")
+    );
+    assert!(
+        reason("indep-chain").contains("链式落地节点仅作末位兜底"),
+        "expected chained fallback attribution, got: {}",
+        reason("indep-chain")
+    );
+    assert!(
+        reason("same-sub-diff-host").contains("同订阅且分差在 5% 内")
+            && reason("same-sub-diff-host").contains("慢性掉线避险"),
+        "expected 5% same_sub tie-break attribution, got: {}",
+        reason("same-sub-diff-host")
+    );
+    assert!(
+        reason("same-host-fqdn").contains("同入口主机")
+            && reason("same-host-fqdn").contains("慢性掉线避险"),
+        "expected same-host ChronicDialDrip attribution, got: {}",
+        reason("same-host-fqdn")
+    );
+}
+
+#[test]
+fn stage48_b3_chronic_dial_drip_trigger_policy_filter_and_10m_anti_pingpong() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use super::policy::{
+        evaluate_pre_switch_gate_for_trigger_with_strict,
+        filter_chronic_drip_independent_candidates,
+        prioritize_with_topology_and_pool_and_scores_and_departures,
+    };
+
+    let trigger = WatchdogFailoverTrigger::ChronicDialDrip {
+        error_count: 20,
+        distinct_minutes: 6,
+        window_secs: 600,
+    };
+    // 1. Graceful connection preservation even under ForceCloseOld; never REJECT; strict clean gate.
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(trigger, &SwitchMode::ForceCloseOld, false),
+        (Some(false), true)
+    );
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, true));
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, false));
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger_with_strict(
+            trigger,
+            false,
+            &PreSwitchVerifyOutcome::Inconclusive {
+                reason: "timeout".into(),
+            },
+        ),
+        PreSwitchGateAction::RejectInconclusiveStrict
+    );
+    let trigger_reason = format_trigger_reason(trigger);
+    assert!(
+        trigger_reason.contains("慢性持续掉线")
+            && trigger_reason.contains("跨 6 个独立分钟累计 20 次"),
+        "unexpected ChronicDialDrip trigger reason: {trigger_reason}"
+    );
+
+    // 2. Hard fault-domain filter drops same-host (including normalized case/dot variants) and
+    //    unknown-domain candidates while retaining both cross-sub and same-sub independent hosts.
+    let mk_node = |id: &str, sub: &str, host: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "trojan".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+    let active = mk_node("active-tw", "sub-a", "2xp.example.test.");
+    let same_host_variant = mk_node("same-host-variant", "sub-b", "2XP.EXAMPLE.TEST");
+    let unknown_host = mk_node("unknown-host", "sub-c", "");
+    let same_sub_indep = mk_node("same-sub-indep", "sub-a", "alt-a.example.test");
+    let cross_sub_indep = mk_node("cross-sub-indep", "sub-d", "alt-d.example.test");
+    let departed_fast = mk_node("departed-fast", "sub-e", "alt-e.example.test");
+    let all_nodes = vec![
+        active.clone(),
+        same_host_variant,
+        unknown_host,
+        same_sub_indep,
+        cross_sub_indep,
+        departed_fast,
+    ];
+    let mut topo = CompiledRoutingTopology::default();
+    let mut snaps = HashMap::new();
+    for n in &all_nodes {
+        topo.bindings
+            .insert(n.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+        snaps.insert(
+            n.id.clone(),
+            ProbeSnapshot {
+                node_id: n.id.clone(),
+                ok: true,
+                latency_ms: Some(80.0),
+                google_clean: Some(true),
+                up_mbps: Some(25.0),
+                down_mbps: Some(100.0),
+                ..Default::default()
+            },
+        );
+    }
+
+    let filtered = filter_chronic_drip_independent_candidates(
+        vec![
+            ("same-host-variant".into(), 0),
+            ("unknown-host".into(), 0),
+            ("same-sub-indep".into(), 0),
+            ("cross-sub-indep".into(), 0),
+            ("departed-fast".into(), 0),
+        ],
+        &active,
+        &all_nodes,
+        &topo,
+        &[],
+    );
+    let filtered_ids: Vec<&str> = filtered.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        filtered_ids,
+        vec!["same-sub-indep", "cross-sub-indep", "departed-fast"],
+        "chronic drip filter must drop same-host variants and unknown domains"
+    );
+
+    // 3. 10m anti-ping-pong departure shield pushes recently departed high-score peer behind
+    //    un-departed independent standbys under ChronicDialDrip.
+    let scores = HashMap::from([
+        ("departed-fast".to_string(), 1100.0),
+        ("same-sub-indep".to_string(), 850.0),
+        ("cross-sub-indep".to_string(), 840.0),
+    ]);
+    let departures = HashSet::from(["departed-fast".to_string()]);
+    let ordered = prioritize_with_topology_and_pool_and_scores_and_departures(
+        filtered,
+        &active,
+        &all_nodes,
+        &snaps,
+        &[],
+        trigger,
+        true,
+        3,
+        &topo,
+        &[],
+        None,
+        Instant::now(),
+        Some(&scores),
+        Some(&departures),
+    );
+    assert_eq!(
+        ordered,
+        vec!["cross-sub-indep", "same-sub-indep", "departed-fast"],
+        "recently departed peer must yield behind un-departed peers (and tight <=5% gap prefers cross-sub)"
+    );
+}
+
+#[test]
+fn stage48_b4_global_relay_mitigation_retains_affinity_and_direct_storm_strikes() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use catcloud_core::models::ChainDialerTarget;
+
+    let mk_node = |id: &str, dialer: Option<ChainDialerTarget>| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: "sub-test".into(),
+        protocol: "trojan".into(),
+        server: format!("{id}.example.test"),
+        port: 443,
+        enabled: true,
+        chain_dialer: dialer,
+        ..Default::default()
+    };
+
+    let n_global_direct = mk_node("n-global-direct", None);
+    let n_global_front = mk_node("n-global-front", None);
+    let n_global_chain = mk_node(
+        "n-global-chain",
+        Some(ChainDialerTarget::Node {
+            node_id: "n-global-front".into(),
+        }),
+    );
+    let n_affinity = mk_node("n-affinity", None);
+    let n_direct = mk_node("n-direct", None);
+    let nodes = vec![
+        n_global_direct,
+        n_global_front,
+        n_global_chain,
+        n_affinity,
+        n_direct,
+    ];
+
+    let mut topology = CompiledRoutingTopology::default();
+    topology
+        .bindings
+        .insert("n-global-direct".into(), CompiledDialerBinding::GlobalPreAccel);
+    topology
+        .bindings
+        .insert("n-global-front".into(), CompiledDialerBinding::GlobalPreAccel);
+    topology.bindings.insert(
+        "n-global-chain".into(),
+        CompiledDialerBinding::ChainNode {
+            node_id: "n-global-front".into(),
+            proxy_name: "n-global-front".into(),
+        },
+    );
+    topology.bindings.insert(
+        "n-affinity".into(),
+        CompiledDialerBinding::AffinityPreAccel("aff-1".into()),
+    );
+    topology
+        .bindings
+        .insert("n-direct".into(), CompiledDialerBinding::Direct);
+
+    let now = Instant::now();
+    let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
+    for (gid, nid) in [
+        ("g-global-direct", "n-global-direct"),
+        ("g-global-chain", "n-global-chain"),
+        ("g-affinity", "n-affinity"),
+        ("g-direct", "n-direct"),
+    ] {
+        storm_strikes.insert((gid.into(), nid.into()), VecDeque::from([now]));
+    }
+
+    super::runner::retain_storm_strikes_after_global_relay_mitigation(
+        &mut storm_strikes,
+        &topology,
+        Some(&nodes),
+        &[],
+    );
+
+    assert!(
+        !storm_strikes.contains_key(&("g-global-direct".into(), "n-global-direct".into())),
+        "global preaccel direct group strikes must be cleared on global relay mitigation"
+    );
+    assert!(
+        !storm_strikes.contains_key(&("g-global-chain".into(), "n-global-chain".into())),
+        "chain riding a global preaccel front must also be cleared on global relay mitigation"
+    );
+    assert!(
+        storm_strikes.contains_key(&("g-affinity".into(), "n-affinity".into())),
+        "affinity preaccel group strikes must NOT be cleared by global relay mitigation"
+    );
+    assert!(
+        storm_strikes.contains_key(&("g-direct".into(), "n-direct".into())),
+        "direct group strikes must NOT be cleared by global relay mitigation"
+    );
+}
+
+#[test]
+fn stage48_review_b_policy_preserves_runtime_tier_l1_freshness_and_monotone_tiebreak() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use super::policy::{
+        effective_tiebreak_score, prioritize_with_topology_and_pool_and_scores,
+    };
+
+    // 1. `effective_tiebreak_score` exact boundary continuity & strict weak ordering.
+    assert_eq!(effective_tiebreak_score(100.0, true), 100.0);
+    assert_eq!(effective_tiebreak_score(-42.0, true), -42.0);
+    assert!((effective_tiebreak_score(95.0, false) - 100.0).abs() < 1e-12);
+    assert!(effective_tiebreak_score(94.9, false) < effective_tiebreak_score(100.0, true));
+    assert!((effective_tiebreak_score(0.95, false) - 1.0).abs() < 1e-12);
+    assert!((effective_tiebreak_score(0.0, false) - 0.05).abs() < 1e-12);
+    assert!((effective_tiebreak_score(-1.0, false) - (-0.95)).abs() < 1e-12);
+    assert!((effective_tiebreak_score(-100.0, false) - (-95.0)).abs() < 1e-12);
+    assert!(effective_tiebreak_score(-100.0, false) < effective_tiebreak_score(-94.0, true));
+
+    // Verify strict monotonicity across breakpoints and transitivity across mixed (score, same_sub).
+    let sample_scores = [-200.0, -100.0, -1.0001, -1.0, -0.5, 0.0, 0.95, 0.9501, 95.0, 100.0];
+    for w in sample_scores.windows(2) {
+        assert!(
+            effective_tiebreak_score(w[0], false) < effective_tiebreak_score(w[1], false),
+            "effective_tiebreak_score must be strictly increasing: {} vs {}",
+            w[0],
+            w[1]
+        );
+    }
+    let mut mixed_items: Vec<(f64, bool)> = Vec::new();
+    for &s in &[-100.0, -95.0, -1.0, -0.95, 0.0, 0.05, 0.95, 1.0, 95.0, 97.5, 100.0, 102.0] {
+        mixed_items.push((s, true));
+        mixed_items.push((s, false));
+    }
+    let cmp_item = |a: &(f64, bool), b: &(f64, bool)| {
+        effective_tiebreak_score(b.0, b.1)
+            .total_cmp(&effective_tiebreak_score(a.0, a.1))
+            .then_with(|| a.1.cmp(&b.1))
+    };
+    for a in &mixed_items {
+        for b in &mixed_items {
+            assert_eq!(cmp_item(a, b), cmp_item(b, a).reverse());
+            for c in &mixed_items {
+                if cmp_item(a, b).is_le() && cmp_item(b, c).is_le() {
+                    assert!(
+                        cmp_item(a, c).is_le(),
+                        "comparator must be transitive for {:?}, {:?}, {:?}",
+                        a,
+                        b,
+                        c
+                    );
+                }
+            }
+        }
+    }
+
+    let mk_node = |id: &str, sub: &str, host: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        sub_id: sub.into(),
+        protocol: "trojan".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        preaccel_eligible: true,
+        ..Default::default()
+    };
+    let active = mk_node("active", "sub-active", "active.example.test");
+    let n_fresh_l1 = mk_node("n-fresh-l1", "sub-1", "h1.example.test");
+    let n_stale_l1 = mk_node("n-stale-l1", "sub-2", "h2.example.test");
+    let n_no_l1 = mk_node("n-no-l1", "sub-3", "h3.example.test");
+    let n_l1_cool = mk_node("n-l1-cool", "sub-4", "h4.example.test");
+    let nodes = vec![
+        active.clone(),
+        n_fresh_l1,
+        n_stale_l1,
+        n_no_l1,
+        n_l1_cool,
+    ];
+    let mut topo = CompiledRoutingTopology::default();
+    for n in &nodes {
+        topo.node_names.insert(n.id.clone(), n.name.clone());
+        topo.bindings
+            .insert(n.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+    }
+
+    let now_utc = chrono::Utc::now();
+    let fresh_ts = (now_utc - chrono::Duration::hours(1)).to_rfc3339();
+    let stale_ts = (now_utc - chrono::Duration::hours(30)).to_rfc3339();
+
+    let mut snaps = HashMap::new();
+    let mk_snap = |id: &str, google_clean: Option<bool>, l1_ts: Option<&str>| {
+        let mut s = ProbeSnapshot {
+            node_id: id.into(),
+            ok: true,
+            latency_ms: Some(80.0),
+            up_mbps: Some(25.0),
+            down_mbps: Some(100.0),
+            google_clean,
+            tested_at: fresh_ts.clone(),
+            ..Default::default()
+        };
+        s.per_probe_ok.insert("builtin_upload".into(), true);
+        s.per_probe_tested_at
+            .insert("builtin_upload".into(), fresh_ts.clone());
+        if let Some(ts) = l1_ts {
+            s.per_probe_tested_at
+                .insert("builtin_google_cn".into(), ts.to_string());
+        }
+        s
+    };
+    snaps.insert("active".into(), mk_snap("active", Some(true), Some(&fresh_ts)));
+    snaps.insert(
+        "n-fresh-l1".into(),
+        mk_snap("n-fresh-l1", Some(true), Some(&fresh_ts)),
+    );
+    snaps.insert(
+        "n-stale-l1".into(),
+        mk_snap("n-stale-l1", Some(true), Some(&stale_ts)),
+    );
+    snaps.insert("n-no-l1".into(), mk_snap("n-no-l1", None, None));
+    snaps.insert(
+        "n-l1-cool".into(),
+        mk_snap("n-l1-cool", Some(true), Some(&fresh_ts)),
+    );
+
+    let now = Instant::now();
+    let mut pool = NodeHealthPool::new();
+    pool.record_l1_stall_cooldown("n-l1-cool", now);
+
+    // Higher raw scores given to l1-cool, no-l1, and stale-l1; fresh healthy L1 MUST NOT be inverted.
+    let scores = HashMap::from([
+        ("n-fresh-l1".to_string(), 800.0),
+        ("n-stale-l1".to_string(), 900.0),
+        ("n-no-l1".to_string(), 950.0),
+        ("n-l1-cool".to_string(), 1000.0),
+    ]);
+    let storm = WatchdogFailoverTrigger::RepeatedSessionStorm {
+        burst_count: 8,
+        window_secs: 10,
+        strikes_in_window: 2,
+    };
+    let ordered = prioritize_with_topology_and_pool_and_scores(
+        vec![
+            ("n-l1-cool".into(), 0),
+            ("n-no-l1".into(), 0),
+            ("n-stale-l1".into(), 0),
+            ("n-fresh-l1".into(), 0),
+        ],
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        4,
+        &topo,
+        &[],
+        Some(&pool),
+        now,
+        Some(&scores),
+    );
+    assert_eq!(
+        ordered,
+        vec!["n-fresh-l1", "n-stale-l1", "n-no-l1", "n-l1-cool"],
+        "watchdog prioritization must preserve upstream runtime_tier and l1_freshness_tier without inversion"
+    );
+
+    // 2. `explain_skipped_unprobed_reason` distinguishes `sc >= ss` (within 5%) vs `sc < ss`
+    //    vs L1 freshness difference without false 5% same_sub attribution.
+    let same_sub_lower = mk_node("same-sub-lower", "sub-active", "lower.example.test");
+    let same_sub_stale = mk_node("same-sub-stale", "sub-active", "stale.example.test");
+    let trace_nodes = vec![
+        active.clone(),
+        nodes[1].clone(),
+        same_sub_lower,
+        same_sub_stale,
+    ];
+    let mut trace_topo = topo.clone();
+    for id in ["same-sub-lower", "same-sub-stale"] {
+        trace_topo.node_names.insert(id.into(), id.into());
+        trace_topo
+            .bindings
+            .insert(id.into(), CompiledDialerBinding::GlobalPreAccel);
+    }
+    let mut trace_snaps = HashMap::new();
+    trace_snaps.insert("active".into(), mk_snap("active", Some(true), Some(&fresh_ts)));
+    trace_snaps.insert(
+        "n-fresh-l1".into(),
+        mk_snap("n-fresh-l1", Some(true), Some(&fresh_ts)),
+    );
+    let mut lower_snap = mk_snap("same-sub-lower", Some(true), Some(&fresh_ts));
+    lower_snap.up_mbps = Some(24.5); // strictly lower score than n-fresh-l1 (25.0), still within 5%
+    trace_snaps.insert("same-sub-lower".into(), lower_snap);
+    trace_snaps.insert(
+        "same-sub-stale".into(),
+        mk_snap("same-sub-stale", Some(true), Some(&stale_ts)),
+    );
+    let member_ids: Vec<String> = vec![
+        "active".into(),
+        "n-fresh-l1".into(),
+        "same-sub-lower".into(),
+        "same-sub-stale".into(),
+    ];
+    let trace_group = MultiGroup {
+        id: "g-trace-review-b".into(),
+        name: "归因区分组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: member_ids.clone(),
+        active_node_id: Some("active".into()),
+        ..Default::default()
+    };
+    let eff_ids: HashSet<String> = member_ids.iter().cloned().collect();
+    let ranked_map: HashMap<String, u8> = member_ids.iter().map(|id| (id.clone(), 0u8)).collect();
+    let trace_ctx = WatchdogTraceContext {
+        trigger: storm,
+        preaccel_active: true,
+        enabled_relays: &[],
+        topology: &trace_topo,
+        groups: std::slice::from_ref(&trace_group),
+        effective_node_ids: &eff_ids,
+        ranked_buckets: &ranked_map,
+        shortlisted_candidate_ids: &eff_ids,
+        recent_failover_departures: None,
+    };
+    let traces = build_watchdog_candidate_traces_with_context(
+        &trace_group,
+        &trace_nodes,
+        &trace_snaps,
+        &NodeHealthPool::new(),
+        now,
+        "active",
+        &HashSet::new(),
+        &[(
+            ("n-fresh-l1".into(), "n-fresh-l1".into()),
+            DualProbeHealth::FullHealthy(80),
+        )],
+        None,
+        Some("n-fresh-l1"),
+        Some(&trace_ctx),
+    );
+    let reason = |id: &str| traces.iter().find(|t| t.node_id == id).unwrap().reason.clone();
+    assert!(
+        !reason("same-sub-lower").contains("分差在 5% 内"),
+        "candidate with strictly lower score (`sc < ss`) must not be attributed to 5% tie-break, got: {}",
+        reason("same-sub-lower")
+    );
+    assert!(
+        reason("same-sub-stale").contains("L1 证据新鲜度"),
+        "stale L1 candidate must be attributed to L1 freshness rather than 5% tie-break, got: {}",
+        reason("same-sub-stale")
+    );
+}
+
+#[test]
+fn stage48_review_b_nodes_none_3hop_chain_global_preaccel_cleanup_and_affinity_retain() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+
+    let mut topology = CompiledRoutingTopology::default();
+    // 3-hop chain riding GlobalPreAccel via ChainNode -> ChainGroup(select) -> GlobalPreAccel.
+    topology.bindings.insert(
+        "n-global-hop3".into(),
+        CompiledDialerBinding::ChainNode {
+            node_id: "n-global-hop2".into(),
+            proxy_name: "n-global-hop2".into(),
+        },
+    );
+    topology.bindings.insert(
+        "n-global-hop2".into(),
+        CompiledDialerBinding::ChainGroup {
+            group_id: "g-front-global".into(),
+            group_name: "Front-Global".into(),
+            is_select_group: true,
+        },
+    );
+    topology
+        .group_members
+        .insert("g-front-global".into(), vec!["n-global-hop1".into()]);
+    topology
+        .bindings
+        .insert("n-global-hop1".into(), CompiledDialerBinding::GlobalPreAccel);
+
+    // 3-hop chain riding AffinityPreAccel via ChainNode -> ChainGroup -> AffinityPreAccel.
+    topology.bindings.insert(
+        "n-aff-hop3".into(),
+        CompiledDialerBinding::ChainNode {
+            node_id: "n-aff-hop2".into(),
+            proxy_name: "n-aff-hop2".into(),
+        },
+    );
+    topology.bindings.insert(
+        "n-aff-hop2".into(),
+        CompiledDialerBinding::ChainGroup {
+            group_id: "g-front-aff".into(),
+            group_name: "Front-Aff".into(),
+            is_select_group: true,
+        },
+    );
+    topology
+        .group_members
+        .insert("g-front-aff".into(), vec!["n-aff-hop1".into()]);
+    topology.bindings.insert(
+        "n-aff-hop1".into(),
+        CompiledDialerBinding::AffinityPreAccel("AFF-POOL-1".into()),
+    );
+
+    // Cyclic topology must terminate safely (max_depth / visited guard) and retain strikes.
+    topology.bindings.insert(
+        "n-cycle-a".into(),
+        CompiledDialerBinding::ChainNode {
+            node_id: "n-cycle-b".into(),
+            proxy_name: "n-cycle-b".into(),
+        },
+    );
+    topology.bindings.insert(
+        "n-cycle-b".into(),
+        CompiledDialerBinding::ChainNode {
+            node_id: "n-cycle-a".into(),
+            proxy_name: "n-cycle-a".into(),
+        },
+    );
+
+    let now = Instant::now();
+    let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
+    for (gid, nid) in [
+        ("g-global-3hop", "n-global-hop3"),
+        ("g-aff-3hop", "n-aff-hop3"),
+        ("g-cycle", "n-cycle-a"),
+    ] {
+        storm_strikes.insert((gid.into(), nid.into()), VecDeque::from([now]));
+    }
+
+    // Pass `nodes = None` (simulating `storage.try_lock()` contention).
+    super::runner::retain_storm_strikes_after_global_relay_mitigation(
+        &mut storm_strikes,
+        &topology,
+        None,
+        &[],
+    );
+
+    assert!(
+        !storm_strikes.contains_key(&("g-global-3hop".into(), "n-global-hop3".into())),
+        "nodes == None fallback must traverse 3-hop ChainNode -> ChainGroup -> GlobalPreAccel and clear strikes"
+    );
+    assert!(
+        storm_strikes.contains_key(&("g-aff-3hop".into(), "n-aff-hop3".into())),
+        "nodes == None fallback must retain 3-hop AffinityPreAccel chain strikes"
+    );
+    assert!(
+        storm_strikes.contains_key(&("g-cycle".into(), "n-cycle-a".into())),
+        "cyclic chain bindings must terminate safely without clearing unrelated strikes"
+    );
+}
+
+#[test]
+fn stage48_review_b_deferred_chronic_drip_and_mixed_group_chronic_hysteresis() {
+    use catcloud_core::strategy::evaluator::{EvaluatedCandidate, GroupEvaluationReport};
+    use super::runner::{
+        DeferredChronicDrip, select_chronic_hysteresis_best_candidate_score,
+    };
+    use super::storm::ChronicDialDripAlert;
+    use super::WATCHDOG_CHRONIC_DRIP_ALERT_TTL;
+
+    // 1. DeferredChronicDrip enforces TTL (120s), routing_version, active_node_id, and net epoch.
+    let t0 = Instant::now();
+    let v1 = commands::TopologyVersion {
+        core_session_id: 1,
+        topology_gen: 2,
+        route_selection_gen: 3,
+    };
+    let v2 = commands::TopologyVersion {
+        core_session_id: 1,
+        topology_gen: 2,
+        route_selection_gen: 4,
+    };
+    let deferred = DeferredChronicDrip {
+        alert: ChronicDialDripAlert {
+            group_name: "台湾多选组".into(),
+            error_count: 20,
+            distinct_minutes: 5,
+            window_secs: 600,
+            triggered_at: t0,
+        },
+        routing_version: v1,
+        active_node_id: "n-active".into(),
+        local_network_epoch: 7,
+    };
+    assert!(deferred.is_valid(v1, Some("n-active"), 7, t0 + Duration::from_secs(60)));
+    assert!(deferred.is_valid(v1, Some("n-active"), 7, t0 + WATCHDOG_CHRONIC_DRIP_ALERT_TTL));
+    assert!(!deferred.is_valid(
+        v1,
+        Some("n-active"),
+        7,
+        t0 + WATCHDOG_CHRONIC_DRIP_ALERT_TTL + Duration::from_secs(1)
+    ));
+    assert!(!deferred.is_valid(v2, Some("n-active"), 7, t0 + Duration::from_secs(10)));
+    assert!(!deferred.is_valid(v1, Some("n-other"), 7, t0 + Duration::from_secs(10)));
+    assert!(!deferred.is_valid(v1, Some("n-active"), 8, t0 + Duration::from_secs(10)));
+
+    // 2. Chronic hysteresis `best_s` filters out `!c.is_chained` in mixed groups, while retaining
+    //    chained candidates in pure-chain groups.
+    let mk_cand = |id: &str, score: f64, is_chained: bool| EvaluatedCandidate {
+        node_id: id.into(),
+        node_name: id.into(),
+        region_code: "TW".into(),
+        multiplier: 1.0,
+        ok: true,
+        passed_hard_gates: true,
+        failed_hard_gates: Vec::new(),
+        meets_thresholds: true,
+        triggered_rule_indices: Vec::new(),
+        score,
+        is_chained,
+        tested_at: None,
+    };
+    let empty_cd = HashSet::new();
+    let pool = NodeHealthPool::new();
+
+    let mixed_with_alt = GroupEvaluationReport {
+        group_id: "g-mixed".into(),
+        mode: MultiGroupMode::StickyBest,
+        pool_size: 3,
+        gate_passed: vec![
+            mk_cand("n-active", 500.0, false),
+            mk_cand("n-direct-alt", 720.0, false),
+            mk_cand("n-chain-high", 990.0, true),
+        ],
+        healthy_candidates: Vec::new(),
+        gate_rejected: Vec::new(),
+        active_assessment: None,
+        all_failed_hard_gates: false,
+        all_below_threshold: false,
+    };
+    assert_eq!(
+        select_chronic_hysteresis_best_candidate_score(
+            &mixed_with_alt,
+            "n-active",
+            &empty_cd,
+            &pool,
+            t0,
+        ),
+        Some(720.0),
+        "mixed group must ignore high-score chained landing when computing chronic hysteresis best_s"
+    );
+
+    let mixed_only_chain_backup = GroupEvaluationReport {
+        gate_passed: vec![
+            mk_cand("n-active", 500.0, false),
+            mk_cand("n-chain-high", 990.0, true),
+        ],
+        ..mixed_with_alt.clone()
+    };
+    assert_eq!(
+        select_chronic_hysteresis_best_candidate_score(
+            &mixed_only_chain_backup,
+            "n-active",
+            &empty_cd,
+            &pool,
+            t0,
+        ),
+        None,
+        "mixed group whose only backup is chained must return None for chronic hysteresis best_s"
+    );
+
+    let pure_chain = GroupEvaluationReport {
+        gate_passed: vec![
+            mk_cand("n-active-chain", 500.0, true),
+            mk_cand("n-chain-high", 990.0, true),
+        ],
+        ..mixed_with_alt
+    };
+    assert_eq!(
+        select_chronic_hysteresis_best_candidate_score(
+            &pure_chain,
+            "n-active-chain",
+            &empty_cd,
+            &pool,
+            t0,
+        ),
+        Some(990.0),
+        "pure-chain group must still compare chained backups normally"
     );
 }

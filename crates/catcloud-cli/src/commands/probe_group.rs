@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use catcloud_core::config;
 use catcloud_core::error::CatError;
 use catcloud_core::core_adapter::config_compiler::{
-    CompileInput, cascade_group_name_change_in_global_rules, compile_mihomo_config_with_tun_excludes,
+    CompileInput, cascade_group_name_change_in_global_rules,
+    compile_mihomo_config_with_tun_excludes_and_affinities,
 };
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::{
@@ -28,7 +29,7 @@ use catcloud_core::sanitize::{redact_ip_or_host, sanitize_json_value};
 use catcloud_core::storage::{Storage, normalize_affinity_host_key};
 use catcloud_core::strategy::arbiter::{ArbiterGroupMemory, decide_group_action};
 use catcloud_core::strategy::evaluator::{
-    evaluate_dynamic_filter_for_probe, evaluate_group_candidates,
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs,
 };
 use catcloud_core::strategy::formula::validate_formula;
 use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, read_watchdog_state_snapshot};
@@ -37,7 +38,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use super::args::{
     GroupCommand, GroupCreateArgs, GroupMembersArgs, GroupPolicyArgs, ProbeCommand, ProbeRunArgs,
 };
@@ -1379,7 +1380,10 @@ fn resolve_compiled_switch_targets(
         shifted: Vec::new(),
     };
     let empty_filter = HashMap::new();
-    let Ok(compiled) = compile_mihomo_config_with_tun_excludes(
+    let host_affinities = open_storage(paths)
+        .and_then(|db| db.list_host_relay_affinities().map_err(Into::into))
+        .unwrap_or_default();
+    let Ok(compiled) = compile_mihomo_config_with_tun_excludes_and_affinities(
         &CompileInput {
             config: &cfg,
             nodes,
@@ -1393,6 +1397,7 @@ fn resolve_compiled_switch_targets(
         },
         Some(&paths.runtime_dir),
         &[],
+        (!host_affinities.is_empty()).then_some(&host_affinities),
     ) else {
         return (fallback_group_name, fallback_node_name);
     };
@@ -2363,9 +2368,19 @@ fn build_group_eval_payload_at(
         .get_multi_group(group_id)?
         .with_context(|| format!("multi-group `{group_id}` not found"))?;
     let nodes = db.list_nodes()?;
+    let subs = db.list_subscriptions()?;
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let snaps = db.get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())?;
-    let eval_report = evaluate_group_candidates(&group, &nodes, &snaps)?;
+    let eval_report = evaluate_group_candidates_with_runtime_and_subs(
+        &group,
+        &nodes,
+        &snaps,
+        None,
+        Instant::now(),
+        Some(&subs),
+        Some(&nodes),
+        now_utc,
+    )?;
     let mut mem = ArbiterGroupMemory::default();
     let decision =
         decide_group_action(&group, &nodes, &snaps, None, &mut mem, now_utc.timestamp())?;

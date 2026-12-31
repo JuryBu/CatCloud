@@ -5,7 +5,7 @@ use base64::Engine as _;
 use catcloud_core::config;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes_and_affinities;
 use catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled;
 use catcloud_core::core_adapter::domestic_im_bypass::config_fake_ip_ranges;
 use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
@@ -566,7 +566,7 @@ fn validate_inline_override_yaml_compile(
         }
     }
 
-    let (nodes, groups, relays) = {
+    let (nodes, groups, relays, host_affinities) = {
         let db = state
             .storage
             .lock()
@@ -578,6 +578,7 @@ fn validate_inline_override_yaml_compile(
                 .map_err(|e| format!("读取智能多选组列表失败：{e}"))?,
             db.list_preaccel_relays(false)
                 .map_err(|e| format!("读取国内中转线路失败：{e}"))?,
+            db.list_host_relay_affinities().unwrap_or_default(),
         )
     };
 
@@ -603,10 +604,11 @@ fn validate_inline_override_yaml_compile(
 
     let im_bypass_cidrs =
         load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, candidate_cfg);
-    let compiled = compile_mihomo_config_with_tun_excludes(
+    let compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &input,
         Some(&state.paths.runtime_dir),
         &im_bypass_cidrs,
+        Some(&host_affinities),
     )
     .map_err(|e| {
                 if has_inline {

@@ -3806,3 +3806,224 @@ fn manual_mode_forbids_account_guard_auto_failover_and_single_mode_guards_indepe
     drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn sorry_captcha_unknown_google_clean_blocks_0ms_fast_pass_and_never_whitewashes_dirty_or_pollutes_risk() {
+    use super::cycle::evaluate_projected_group_consumption;
+    use super::policy::{build_target_status_from_cached_snapshot, project_report_verdict_for_services};
+    use catcloud_core::models::FallbackPolicy;
+
+    let now = Utc::now();
+    let fresh_ts = (now - chrono::Duration::minutes(2)).to_rfc3339();
+    let req = vec![
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+    ];
+    let sorry_unknown_detail = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=NONE, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512";
+    let sorry_clean_detail = "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS64512";
+
+    // 1. Historical `google_clean=Some(true)` + fresh `google_clean=NONE + sorry_captcha`:
+    //    - NOT flagged as hard risk (`evaluate_fresh_snapshot_risk` == None, `is_gemini_hard_restricted` == false)
+    //    - Does NOT mark `existing_snapshot_has_explicit_l1_risk`
+    //    - MUST NOT pass 0ms pre-switch fast path (`evaluate_pre_switch_fresh_snapshot` == None -> require live verify!)
+    //    - Cached target status degrades to `inconclusive` (neither false `risk_alert` nor false `protected`).
+    let mut snap = ProbeSnapshot {
+        node_id: "n-tw-unknown".into(),
+        ok: true,
+        google_clean: Some(true),
+        yt_gl: Some("TW".into()),
+        cf_loc: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        tested_at: fresh_ts.clone(),
+        ..Default::default()
+    };
+    snap.unlocked_sites.insert("gemini".into(), false);
+    snap.unlocked_sites.insert("claude".into(), true);
+    snap.unlocked_sites.insert("chatgpt".into(), true);
+    snap.per_probe_detail.insert(
+        AccountGuardService::Gemini.probe_id().into(),
+        sorry_unknown_detail.into(),
+    );
+    for svc in &req {
+        snap.per_probe_tested_at
+            .insert(svc.probe_id().into(), fresh_ts.clone());
+        snap.per_probe_ok.insert(
+            svc.probe_id().into(),
+            *svc != AccountGuardService::Gemini,
+        );
+    }
+
+    assert!(!snap.is_gemini_web_sorry_captcha_only());
+    assert!(!snap.is_gemini_hard_restricted());
+    assert!(evaluate_fresh_snapshot_risk(&snap, &req).is_none());
+    assert!(
+        evaluate_pre_switch_fresh_snapshot(Some(&snap), &req, 15, now).is_none(),
+        "historical google_clean=Some(true) + new google_clean=NONE sorry_captcha MUST NOT take 0ms pre-switch fast path"
+    );
+    // Even if `per_probe_ok` was omitted in a synthetic snapshot, `unlocked_sites` still blocks 0ms fast pass.
+    let mut snap_no_per_probe_ok = snap.clone();
+    snap_no_per_probe_ok.per_probe_ok.clear();
+    assert!(
+        evaluate_pre_switch_fresh_snapshot(Some(&snap_no_per_probe_ok), &req, 15, now).is_none(),
+        "unlocked_sites[gemini]=false with google_clean=NONE must still block 0ms fast path when per_probe_ok is empty"
+    );
+    assert!(
+        !super::probe_exec::existing_snapshot_has_explicit_l1_risk(Some(&snap)),
+        "google_clean=NONE sorry_captcha on non-dirty snapshot must not be treated as explicit L1 risk"
+    );
+
+    let grp = MultiGroup {
+        id: "grp-tw".into(),
+        name: "台湾组".into(),
+        member_node_ids: vec!["n-tw-unknown".into()],
+        active_node_id: Some("n-tw-unknown".into()),
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        ..Default::default()
+    };
+    let node = ProxyNode {
+        id: "n-tw-unknown".into(),
+        name: "TW-Node".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let target = GuardTargetSpec {
+        target_kind: "primary_group",
+        group: Some(grp),
+        active_node: node,
+        active_node_id_in_db: Some("n-tw-unknown".into()),
+        required_services: req.clone(),
+        prewarm_candidates: Vec::new(),
+    };
+    let cached_dto = build_target_status_from_cached_snapshot(&target, Some(&snap), "TW-Node", 15, now);
+    assert_eq!(cached_dto.state, "inconclusive");
+
+    // 2. Historical `google_clean=Some(false)` + new `google_clean=NONE + sorry_captcha`:
+    //    100% hard-blocked across every guard (NEVER whitewashed!).
+    let mut dirty_snap = snap.clone();
+    dirty_snap.google_clean = Some(false);
+    assert!(dirty_snap.is_gemini_hard_restricted());
+    assert!(evaluate_fresh_snapshot_risk(&dirty_snap, &req).is_some());
+    assert!(matches!(
+        evaluate_pre_switch_fresh_snapshot(Some(&dirty_snap), &req, 15, now),
+        Some(PreSwitchVerifyOutcome::RiskDetected { .. })
+    ));
+    assert!(
+        super::probe_exec::existing_snapshot_has_explicit_l1_risk(Some(&dirty_snap)),
+        "historical google_clean=Some(false) MUST remain blocked as explicit L1 risk"
+    );
+
+    // 3. `evaluate_projected_group_consumption` excludes soft `sorry_captcha_only` from entering
+    //    risk failover/circuit-break, classifies `google_clean=NONE + sorry_captcha` as Inconclusive
+    //    (never counted as `risk_n`), and still triggers hard failover when Google is confirmed dirty.
+    let mk_probe_rec = |pid: &str, ok: bool, gc: Option<bool>, detail: &str| ProbeResultRecord {
+        node_id: "n-tw-unknown".into(),
+        probe_id: pid.into(),
+        tested_at: fresh_ts.clone(),
+        ok,
+        google_clean: gc,
+        yt_gl: Some("TW".into()),
+        cf_loc: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        detail: Some(detail.into()),
+        ..Default::default()
+    };
+
+    // 3a: Soft `sorry_captcha + google_clean=true` -> RiskDetected advisory, enters_risk_failover_or_reject == false.
+    let soft_records = vec![
+        mk_probe_rec("builtin_google_cn", true, Some(true), "google_clean=true"),
+        mk_probe_rec("builtin_unlock_gemini", false, None, sorry_clean_detail),
+        mk_probe_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+        mk_probe_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+    ];
+    let soft_verdict = catcloud_core::probe::classify_account_guard_records(
+        &soft_records,
+        &req,
+        Some("TW"),
+        Some("clean"),
+    );
+    assert!(catcloud_core::probe::is_verdict_gemini_web_sorry_captcha_only(&soft_verdict));
+    let mut reports_soft = HashMap::new();
+    reports_soft.insert(
+        "n-tw-unknown".into(),
+        AccountGuardNodeCheckReport {
+            node_id: "n-tw-unknown".into(),
+            verdict: soft_verdict,
+            records: soft_records,
+        },
+    );
+    let soft_decisions =
+        evaluate_projected_group_consumption(std::slice::from_ref(&target), &reports_soft, true);
+    assert_eq!(soft_decisions.len(), 1);
+    assert!(
+        !soft_decisions[0].enters_risk_failover_or_reject,
+        "soft Gemini web /sorry CAPTCHA must NEVER enter risk failover or StrictCircuitBreak"
+    );
+
+    // 3b: Google timeout + `google_clean=NONE + sorry_captcha` -> projects to Inconclusive (not RiskDetected / risk_n).
+    let unknown_records = vec![
+        mk_probe_rec(
+            "builtin_google_cn",
+            false,
+            Some(false),
+            "google_clean=false, google_risk_mismatch=false, reasons=[no_google_ground_truth]",
+        ),
+        mk_probe_rec("builtin_unlock_gemini", false, None, sorry_unknown_detail),
+        mk_probe_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+        mk_probe_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+    ];
+    let unknown_verdict = catcloud_core::probe::classify_account_guard_records(
+        &unknown_records,
+        &req,
+        Some("TW"),
+        Some("clean"),
+    );
+    let unknown_report = AccountGuardNodeCheckReport {
+        node_id: "n-tw-unknown".into(),
+        verdict: unknown_verdict,
+        records: unknown_records,
+    };
+    let projected_unknown = project_report_verdict_for_services(&unknown_report, &req);
+    assert!(
+        projected_unknown.is_inconclusive(),
+        "google_clean=NONE + sorry_captcha must project to Inconclusive (never risk_n), got {projected_unknown:?}"
+    );
+    let mut reports_unknown = HashMap::new();
+    reports_unknown.insert("n-tw-unknown".into(), unknown_report);
+    let unknown_decisions =
+        evaluate_projected_group_consumption(std::slice::from_ref(&target), &reports_unknown, true);
+    assert!(!unknown_decisions[0].enters_risk_failover_or_reject);
+
+    // 3c: Same batch confirmed Google dirty (`google_redirect_to_cn`) -> hard RiskDetected & enters_risk_failover_or_reject == true.
+    let dirty_records = vec![
+        mk_probe_rec(
+            "builtin_google_cn",
+            false,
+            Some(false),
+            "google_clean=false, google_risk_mismatch=false, reasons=[google_redirect_to_cn:https://www.google.cn/]",
+        ),
+        mk_probe_rec("builtin_unlock_gemini", false, None, sorry_unknown_detail),
+        mk_probe_rec("builtin_unlock_claude", true, None, "semantic_claude: unlocked=true, reason=ok_clean"),
+        mk_probe_rec("builtin_unlock_chatgpt", true, None, "semantic_chatgpt: unlocked=true, reason=ok_clean"),
+    ];
+    let dirty_verdict = catcloud_core::probe::classify_account_guard_records(
+        &dirty_records,
+        &req,
+        Some("TW"),
+        Some("clean"),
+    );
+    let mut reports_dirty = HashMap::new();
+    reports_dirty.insert(
+        "n-tw-unknown".into(),
+        AccountGuardNodeCheckReport {
+            node_id: "n-tw-unknown".into(),
+            verdict: dirty_verdict,
+            records: dirty_records,
+        },
+    );
+    let dirty_decisions =
+        evaluate_projected_group_consumption(std::slice::from_ref(&target), &reports_dirty, true);
+    assert!(dirty_decisions[0].verdict.is_risk());
+    assert!(dirty_decisions[0].enters_risk_failover_or_reject);
+}

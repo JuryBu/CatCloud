@@ -2582,8 +2582,9 @@ fn stage40_tun_phantom_device_rotation_and_retry_guard() {
         Some(&vec!["relay-hz".to_string()])
     );
 
-    // 4. `--force` narrow-affinity unlock selector targets ONLY non-direct overseas hosts
-    //    with active narrow affinity, never touching `entry_is_cn == 2` direct hosts.
+    // 4. `--force` narrow-affinity unlock selector targets ALL hosts with active narrow affinity
+    //    (including `entry_is_cn == 2` direct-verified hosts) so hosts passing the full healthy
+    //    global relay pool can atomically unlock back to global dual-active pre-acceleration.
     use crate::commands::probes::select_narrow_affinity_hosts_for_force_unlock;
     use catcloud_core::models::{HostRelayAffinity, PreAccelRelay};
     let relays = vec![PreAccelRelay {
@@ -2595,9 +2596,9 @@ fn stage40_tun_phantom_device_rotation_and_retry_guard() {
     }];
     let existing = HashMap::from([
         (
-            "vc.fireduocc.com".to_string(),
+            "narrow-entry.example".to_string(),
             HostRelayAffinity {
-                host_key: "vc.fireduocc.com".to_string(),
+                host_key: "narrow-entry.example".to_string(),
                 relay_ids: vec!["relay-hz".to_string()],
                 tested_relay_hosts: vec!["198.51.100.10".to_string()],
                 updated_at: "2026-12-07T00:00:00Z".to_string(),
@@ -2618,7 +2619,13 @@ fn stage40_tun_phantom_device_rotation_and_retry_guard() {
         &existing,
         &relays,
     );
-    assert_eq!(unlock_targets, vec!["vc.fireduocc.com".to_string()]);
+    assert_eq!(
+        unlock_targets,
+        vec![
+            "direct-verified.example".to_string(),
+            "narrow-entry.example".to_string(),
+        ]
+    );
 }
 
 #[test]

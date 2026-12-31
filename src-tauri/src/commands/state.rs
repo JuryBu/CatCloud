@@ -2012,10 +2012,10 @@ impl AppState {
                 if planned_closes {
                     tracker.suppress_planned_closes(now);
                 }
-                let (storm, relay, early_group) =
-                    tracker.observe_log_with_signals(level, payload, now);
+                let (storm, relay, early_group, chronic_drip) =
+                    tracker.observe_log_with_all_signals(level, payload, now);
                 (
-                    storm.is_some() || relay.is_some(),
+                    storm.is_some() || relay.is_some() || chronic_drip.is_some(),
                     early_group,
                     tracker.local_network_epoch(),
                 )
@@ -2129,6 +2129,33 @@ impl AppState {
         &self,
     ) -> HashMap<String, crate::watchdog::SessionStormAlert> {
         self.drain_session_storm_alerts_with_epoch().0
+    }
+
+    /// Drain unexpired per-group 10-minute chronic slow-drip alerts along with the monotonic
+    /// `local_network_epoch` captured under the same lock.
+    pub fn drain_chronic_drip_alerts_with_epoch(
+        &self,
+    ) -> (HashMap<String, crate::watchdog::ChronicDialDripAlert>, u64) {
+        self.session_storm_tracker
+            .lock()
+            .map(|mut tracker| {
+                let now = Instant::now();
+                let alerts = tracker.drain_pending_chronic_drip_alerts(now);
+                (alerts, tracker.local_network_epoch())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Clear buffered 10-minute chronic slow-drip records and pending alerts for `group_name`
+    /// (e.g. when upstream attribution guard holds and clears strikes on a confirmed upstream fault).
+    pub fn clear_chronic_drip_for_group(&self, group_name: &str) {
+        let group_name = group_name.trim();
+        if group_name.is_empty() {
+            return;
+        }
+        if let Ok(mut tracker) = self.session_storm_tracker.lock() {
+            tracker.clear_chronic_drip_for_group(group_name);
+        }
     }
 
     /// Clear residual session-storm logs and enter a short post-switch grace window for

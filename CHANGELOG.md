@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.30] - 2026-12-31
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.30-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.30-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.30-windows-arm64-setup.exe` 或 `CatCloud-0.3.30-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.30-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.30-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 亲和组跨云容灾防黏滞、智能看门狗五大实战根修与核心守护/保号验真加固
+- **亲和组双云容灾、僵尸 `DIRECT` 精准清理、一键解锁与 Cloudflare 隧道绕过（模块 A）**：
+  - **亲和组 Fallback 纳入跨物理机健康中转备线**：当某机场入口仅绑定单条国内中转形成「`🎯 预加速亲和`」组时，不再仅以 `[亲和中转, DIRECT]` 硬跌直连；编译器与网关导出统一透传 `host_affinities`（含 `tested_relay_hosts` 证伪记录），在 `DIRECT` 之前按序补齐同机与跨物理机健康备线（严格过滤已证伪物理机、禁止嵌套组、严守 IPv6 约束），并在热重载读取亲和表失败时 fail-closed 拒绝静默丢弃。
+  - **精准清理亲和组 `DIRECT` 僵尸长连（零误杀普通直连）**：国内提速守护与控制面僵尸清理新增独立亲和组恢复核验——严格经本地控制器 `/proxies/{sel}` 历史新鲜度与实时探测双重 fail-closed 确认恢复、对候选 `DIRECT` 长连强制 RFC3339 最小存活时间门禁（`>= 2s`），并在两轮清理间二次复核当前选路，彻底清除亲和组回切后仍黏死在裸 `DIRECT` 上的 `Inner` 长连，同时确保绝不误杀普通国内直连或仍合法降级中的其他亲和组。
+  - **全通健康物理池原子解锁 `entry_is_cn = 2` 并同步回填 GeoIP**：CLI `preaccel probe-affinity --force` 与桌面端亲和探测全面对齐，当入口主机通过全部健康物理机中转验证后，在同一事务内原子解锁 `entry_is_cn = 2 -> NULL`、删除窄亲和记录并在热重载前同步回填 443 入口 GeoIP 归属，消除历史误锁与双重热重载。
+  - **Cloudflare Tunnel 边缘段默认 TUN 物理绕过**：将官方 `198.41.192.0/24` 与 `198.41.200.0/24` 纳入默认 `tun.route-exclude-address`（自动避开重叠 Fake-IP），热重载升级期间支持零断流 L2 延后对齐，同步修正 `is_effective_tun_lan_bypass_enabled` 仅针对私网段判定并兼容文件与内联覆写。
+- **智能看门狗五大实战调度根修（模块 B）**：
+  - **按归一化真实入口主机精准做同故障域避险**：统一 `normalize_relay_host_key` 识别同物理入口主机，将同订阅异入口健康主机提权至无故障域惩罚（同时以严格单调弱序 `effective_tiebreak_score` 保留 5% 跨订阅次级决胜，绝不排序成环），并同步保留 `runtime_tier` 与 24h L1 新鲜度档位不反转。
+  - **绑死链式落地退居健康单跳之后（保留跨家兜底与现役粘性）**：在策略评估、分组选路、一键切优、后台平滑换优与看门狗高速热备校验中，混合组内优先使用健康单跳落地，仅在健康单跳全灭或纯链式组中启用独立健康链式节点，同时保持健康在役链式节点粘性不无故漂移。
+  - **新增 10 分钟跨分钟慢性持续慢滴切离**：按独立分钟分桶追踪拨号超时与远端异常断连（抗高频突发挤出早期分钟桶），满足 10 分钟内 `>= 18` 次错误且跨 `>= 5` 个独立分钟、排除良性空闲关闭、通过多源进程/目标/源端校验（完整支持含空格 Windows 进程名）、通过上游中转归因护栏与 10 分钟防乒乓盾后自动切离慢性卡死节点，并在冷却期内暂存跨 tick 续办不丢信号。
+  - **根修上游归因误判与风暴计数误清滞留**：修正 `chain_attribution/evidence.rs` 过度归因 `DomesticCloud` 的误判；修正 `route_guard.rs` 在上游护栏生效时提前清零 `storm_strikes` 导致故障节点永久滞留的问题，并将切中转后风暴清零精准限定在走全局预加速组的受影响分组（兼容无节点快照时的多跳拓扑递归防环追踪）。
+  - **订阅低余量 + 高倍率连续软降权**：引入全套餐处处连续无阶跃的订阅流量稀缺软降权（阈值 `max(10%, min(15 GiB, 35%))`），对高倍率（`> 1x`）节点按剩余余量平滑降权（兼容无配额、克隆/链式前置订阅回溯及 CLI/后台维护/启动/保号全链路 `subs` 透传），在单订阅逼近见底时优先切向 1x 或充裕订阅省流保稳。
+- **核心守护高负载防误报与保号守卫复核加固（模块 C）**：
+  - **消除 Windows 高负载下核心守护 800ms 瞬态误报**：`CatCloudHelperService` 模式在 Named Pipe 600ms 状态探活偶发传输超时（仅 `Err(_)`，不含显式 `running=false` / `ok=false` / PID 失配）时，自动走无代理回环控制面 HTTP `/version` 强校验复核（兼容 `0.0.0.0` / `::` 本地监听映射）；并以单次原子 `probe_managed_liveness` 与 `[1200ms, 1800ms]` 两段早停确认彻底消灭持双锁阻塞与假掉线恢复噪音。
+  - **清零 Gemini 网页 `/sorry` 验证伴 `google_clean=NONE` 的送中混报**：当 Stage 1 谷歌纯净度未确认（`google_clean=NONE`）且 Gemini 网页端仅触发 `/sorry` 人机验证（CloudCode 401、出口与 IP 均无受限证据）时，保号守卫严格归入 `Inconclusive` 复核而非误报「检出送中/地区受限」；同时将排位降档谓词 `is_gemini_web_sorry_captcha_any` 与严格正证据谓词 `is_gemini_web_sorry_captcha_only` 彻底隔离，既保证未证实节点绝不排在完整干净节点之前，又死守切前验净零绕过底线。
+
 ## [0.3.29] - 2026-12-27
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

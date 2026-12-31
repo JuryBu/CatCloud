@@ -5420,3 +5420,119 @@ fn update_subscription_settings_upgrades_migrated_to_url_on_http_link_and_heals_
             .is_err()
     );
 }
+
+#[test]
+fn unlock_host_affinity_and_clear_direct_verified_is_atomic_and_preserves_geoip_flags() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-unlock", "Unlock Sub"))
+        .unwrap();
+
+    // Target host has:
+    // - n-direct: non-UDP with entry_is_cn = 2 (direct_verified) -> MUST clear to NULL
+    // - n-cn:     non-UDP with entry_is_cn = 1 (GeoIP CN)        -> MUST stay 1
+    // - n-os:     non-UDP with entry_is_cn = 0 (GeoIP overseas)  -> MUST stay 0
+    // - n-udp:    hysteria2 with entry_is_cn = 2                 -> MUST stay 2 (UDP excluded)
+    // Unrelated host has:
+    // - n-other:  non-UDP with entry_is_cn = 2 on other host     -> MUST stay 2
+    let mut n_direct = sample_node("n-direct", "sub-unlock", "HK", 1.0, "vless", false, &[]);
+    n_direct.server = " [Unlock.Example.Test.] ".to_string();
+    n_direct.port = 8443;
+
+    let mut n_cn = sample_node("n-cn", "sub-unlock", "HK", 1.0, "trojan", true, &[]);
+    n_cn.server = "unlock.example.test".to_string();
+    n_cn.port = 443;
+    n_cn.entry_is_cn = Some(true);
+
+    let mut n_os = sample_node("n-os", "sub-unlock", "HK", 1.0, "vmess", true, &[]);
+    n_os.server = "UNLOCK.EXAMPLE.TEST".to_string();
+    n_os.port = 443;
+    n_os.entry_is_cn = Some(false);
+
+    let mut n_udp = sample_node("n-udp", "sub-unlock", "HK", 1.0, "hysteria2", true, &[]);
+    n_udp.server = "unlock.example.test".to_string();
+    n_udp.port = 443;
+
+    let mut n_other = sample_node("n-other", "sub-unlock", "JP", 1.0, "vless", false, &[]);
+    n_other.server = "other.example.test".to_string();
+    n_other.port = 8443;
+
+    storage
+        .upsert_nodes_batch(&[n_direct, n_cn, n_os, n_udp, n_other])
+        .unwrap();
+
+    // Mark direct_verified (`entry_is_cn = 2`) for n-direct, n-other, and force raw SQL `2` on n-udp
+    // while keeping n-cn = 1 and n-os = 0.
+    storage
+        .conn
+        .execute(
+            "UPDATE nodes SET entry_is_cn = 2 WHERE id IN ('n-direct', 'n-udp', 'n-other')",
+            [],
+        )
+        .unwrap();
+    storage
+        .conn
+        .execute("UPDATE nodes SET entry_is_cn = 1 WHERE id = 'n-cn'", [])
+        .unwrap();
+    storage
+        .conn
+        .execute("UPDATE nodes SET entry_is_cn = 0 WHERE id = 'n-os'", [])
+        .unwrap();
+
+    storage
+        .upsert_host_relay_affinity(
+            "unlock.example.test",
+            &["relay-a".to_string()],
+            &["192.0.2.10".to_string()],
+        )
+        .unwrap();
+    storage
+        .upsert_host_relay_affinity(
+            "other.example.test",
+            &["relay-a".to_string()],
+            &["192.0.2.10".to_string()],
+        )
+        .unwrap();
+
+    let (aff_deleted, cleared_count) = storage
+        .unlock_host_affinity_and_clear_direct_verified("UNLOCK.EXAMPLE.TEST.")
+        .unwrap();
+    assert!(aff_deleted);
+    assert_eq!(cleared_count, 1);
+    assert!(
+        storage
+            .get_host_relay_affinity("unlock.example.test")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_host_relay_affinity("other.example.test")
+            .unwrap()
+            .is_some()
+    );
+
+    let read_raw_entry_is_cn = |id: &str| -> Option<i64> {
+        storage
+            .conn
+            .query_row(
+                "SELECT entry_is_cn FROM nodes WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(read_raw_entry_is_cn("n-direct"), None);
+    assert_eq!(read_raw_entry_is_cn("n-cn"), Some(1));
+    assert_eq!(read_raw_entry_is_cn("n-os"), Some(0));
+    assert_eq!(read_raw_entry_is_cn("n-udp"), Some(2));
+    assert_eq!(read_raw_entry_is_cn("n-other"), Some(2));
+
+    // Re-running on an already unlocked host is an idempotent no-op.
+    assert_eq!(
+        storage
+            .unlock_host_affinity_and_clear_direct_verified("unlock.example.test")
+            .unwrap(),
+        (false, 0)
+    );
+}

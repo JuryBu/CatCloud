@@ -3,14 +3,16 @@ use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use super::{
-    WATCHDOG_RELAY_DIAL_ALERT_TTL, WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS,
-    WATCHDOG_RELAY_DIAL_MAX_TIMESTAMPS, WATCHDOG_RELAY_DIAL_WINDOW, WATCHDOG_STORM_ALERT_TTL,
-    WATCHDOG_STORM_BURST_THRESHOLD, WATCHDOG_STORM_BURST_WINDOW,
-    WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD, WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
-    WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP, WATCHDOG_STORM_MAX_TRACKED_GROUPS,
-    WATCHDOG_STORM_SESSION_CREATE_THRESHOLD, WATCHDOG_STORM_SESSION_CREATE_WINDOW,
-    WATCHDOG_STORM_SUSTAINED_THRESHOLD, WATCHDOG_STORM_SUSTAINED_WINDOW,
-    WATCHDOG_STORM_WAKE_COOLDOWN,
+    WATCHDOG_CHRONIC_DRIP_ALERT_TTL, WATCHDOG_CHRONIC_DRIP_COOLDOWN,
+    WATCHDOG_CHRONIC_DRIP_MAX_RECORDS_PER_GROUP, WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES,
+    WATCHDOG_CHRONIC_DRIP_THRESHOLD, WATCHDOG_CHRONIC_DRIP_WINDOW, WATCHDOG_RELAY_DIAL_ALERT_TTL,
+    WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS, WATCHDOG_RELAY_DIAL_MAX_TIMESTAMPS,
+    WATCHDOG_RELAY_DIAL_WINDOW, WATCHDOG_STORM_ALERT_TTL, WATCHDOG_STORM_BURST_THRESHOLD,
+    WATCHDOG_STORM_BURST_WINDOW, WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD,
+    WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW, WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP,
+    WATCHDOG_STORM_MAX_TRACKED_GROUPS, WATCHDOG_STORM_SESSION_CREATE_THRESHOLD,
+    WATCHDOG_STORM_SESSION_CREATE_WINDOW, WATCHDOG_STORM_SUSTAINED_THRESHOLD,
+    WATCHDOG_STORM_SUSTAINED_WINDOW, WATCHDOG_STORM_WAKE_COOLDOWN,
 };
 
 mod transport;
@@ -96,6 +98,18 @@ pub struct SessionStormAlert {
     /// (>= 4 within 15s), distinguishing concurrent session-creation blackholes from benign
     /// idle multiplexed connection closes (`use of closed network connection`).
     pub severe_session_create: bool,
+}
+
+/// Per-group chronic slow-drip dial/session failure alert emitted when sub-storm real transport
+/// errors persist across >= 5 distinct minute buckets within a 10-minute sliding window across
+/// multiple processes or destination hosts (excluding benign local idle connection closes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChronicDialDripAlert {
+    pub group_name: String,
+    pub error_count: usize,
+    pub distinct_minutes: usize,
+    pub window_secs: u64,
+    pub triggered_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +245,56 @@ fn is_severe_session_create_payload(lower: &str) -> bool {
     lower.contains("failed to create session")
 }
 
+fn is_benign_local_idle_close_payload(
+    lower: &str,
+    transport_error: Option<TransportError<'_>>,
+) -> bool {
+    if is_severe_session_create_payload(lower) {
+        return false;
+    }
+    if transport::is_planned_io_close(lower, transport_error) {
+        return true;
+    }
+    let tail = lower
+        .rsplit_once("error:")
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(lower)
+        .trim();
+    let terminal = tail.rsplit(':').next().unwrap_or(tail).trim();
+    matches!(
+        terminal,
+        "use of closed network connection"
+            | "closed network connection"
+            | "read/write on closed pipe"
+            | "read on closed pipe"
+            | "write on closed pipe"
+            | "closed pipe"
+    )
+}
+
+fn is_chronic_drip_error_payload(
+    lower: &str,
+    transport_error: Option<TransportError<'_>>,
+) -> bool {
+    if is_benign_local_idle_close_payload(lower, transport_error) {
+        return false;
+    }
+    [
+        "failed to create session",
+        "broken pipe",
+        "connection reset by peer",
+        "connection reset",
+        "unexpected eof",
+        "error: eof",
+        "context deadline exceeded",
+        "i/o timeout",
+        "connection refused",
+        "forcibly closed by the remote host",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 fn is_proxy_session_storm_payload(lower: &str) -> bool {
     [
         "failed to create session",
@@ -312,7 +376,7 @@ fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification 
         return DialLogClassification::Ignore;
     }
 
-    if is_proxy_session_storm_payload(lower) {
+    if is_proxy_session_storm_payload(lower) || is_chronic_drip_error_payload(lower, None) {
         DialLogClassification::ProxyGroupSessionError {
             group_name: group_name.to_string(),
         }
@@ -321,20 +385,50 @@ fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification 
     }
 }
 
-/// Extract the client source `host:port` token immediately preceding ` --> ` in a Mihomo dial
-/// warning line (e.g. `127.0.0.1:52837` or `[::1]:52837`), allowing early preaccel-suspect
-/// detection to deduplicate across distinct client connections rather than firing on repeated log
-/// lines emitted by a single connection.
-pub(super) fn extract_client_source_addr(payload: &str) -> Option<String> {
-    let lower = payload.to_ascii_lowercase();
-    let lower_tail = transport::dial_log_tail(&lower)?;
-    let after_dial = &payload[payload.len() - lower_tail.len()..];
-    let arrow_pos = after_dial.find(" --> ")?;
-    let before_arrow = after_dial[..arrow_pos].trim_end();
-    let token = before_arrow
-        .split_whitespace()
-        .next_back()?
-        .trim_matches(['(', ')', ',', ';', '"', '\'']);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClientDialMetadata {
+    pub src_addr: Option<String>,
+    pub process_name: Option<String>,
+    pub dest_host: Option<String>,
+}
+
+fn strip_trailing_process_paren(before: &str) -> (&str, Option<String>) {
+    let trimmed = before.trim_end();
+    if !trimmed.ends_with(')') {
+        return (trimmed, None);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for idx in (0..bytes.len()).rev() {
+        match bytes[idx] {
+            b')' => depth += 1,
+            b'(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open_idx else {
+        return (trimmed, None);
+    };
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    if inner.is_empty() || inner.to_ascii_lowercase().starts_with("match ") {
+        return (trimmed, None);
+    }
+    let prefix = trimmed[..open].trim_end();
+    if prefix.is_empty() {
+        return (trimmed, None);
+    }
+    (prefix, Some(inner.to_ascii_lowercase()))
+}
+
+fn parse_host_port_token(raw: &str) -> Option<String> {
+    let token = raw.trim_matches(['(', ')', ',', ';', '"', '\'']);
     let (host, port) = token.rsplit_once(':')?;
     if host.is_empty()
         || port.is_empty()
@@ -344,6 +438,78 @@ pub(super) fn extract_client_source_addr(payload: &str) -> Option<String> {
         return None;
     }
     Some(token.to_ascii_lowercase())
+}
+
+fn parse_dest_host_from_after_arrow(after_arrow: &str) -> Option<String> {
+    let token = after_arrow
+        .trim_start()
+        .split_whitespace()
+        .next()?
+        .trim_matches(['(', ')', ',', ';', '"', '\'']);
+    if token.is_empty() || token.eq_ignore_ascii_case("error:") {
+        return None;
+    }
+    let raw_host = if let Some(rest) = token.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((h, p)) = token.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            token
+        }
+    } else {
+        token
+    };
+    let norm = catcloud_core::preaccel::normalize_relay_host_key(raw_host);
+    (!norm.is_empty()).then_some(norm)
+}
+
+/// Extract structured `(src_addr, process_name, dest_host)` metadata from a Mihomo dial warning
+/// line, handling Windows process names containing spaces (e.g. `127.0.0.1:52837(Microsoft Edge.exe)`).
+pub(super) fn extract_client_dial_metadata(payload: &str) -> Option<ClientDialMetadata> {
+    let lower = payload.to_ascii_lowercase();
+    let lower_tail = transport::dial_log_tail(&lower)?;
+    let after_dial = &payload[payload.len() - lower_tail.len()..];
+    let arrow_pos = after_dial.find(" --> ")?;
+    let before_arrow = after_dial[..arrow_pos].trim_end();
+    let (before_src, process_name) = strip_trailing_process_paren(before_arrow);
+    let src_addr = before_src
+        .split_whitespace()
+        .next_back()
+        .and_then(parse_host_port_token);
+    let after_arrow = &after_dial[arrow_pos + " --> ".len()..];
+    let dest_host = parse_dest_host_from_after_arrow(after_arrow);
+    if src_addr.is_none() && process_name.is_none() && dest_host.is_none() {
+        return None;
+    }
+    Some(ClientDialMetadata {
+        src_addr,
+        process_name,
+        dest_host,
+    })
+}
+
+/// Extract the client source `host:port` token immediately preceding ` --> ` in a Mihomo dial
+/// warning line (e.g. `127.0.0.1:52837`, `127.0.0.1:52837(Microsoft Edge.exe)`, or `[::1]:52837`),
+/// allowing early preaccel-suspect detection to deduplicate across distinct client connections.
+#[cfg(test)]
+pub(super) fn extract_client_source_addr(payload: &str) -> Option<String> {
+    extract_client_dial_metadata(payload).and_then(|meta| meta.src_addr)
+}
+
+const CHRONIC_DRIP_MAX_MINUTE_BUCKETS: usize = 11;
+const CHRONIC_DRIP_MAX_BUCKET_ITEMS: usize = 16;
+// Keep the module-level constant referenced after migrating chronic-drip tracking to minute buckets.
+const _: usize = WATCHDOG_CHRONIC_DRIP_MAX_RECORDS_PER_GROUP;
+
+#[derive(Debug, Clone)]
+struct ChronicMinuteBucket {
+    minute_bucket: u64,
+    last_ts: Instant,
+    count: usize,
+    procs: HashSet<String>,
+    dests: HashSet<String>,
+    src_addrs: HashSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -384,6 +550,11 @@ pub struct SessionStormTracker {
     /// (used strictly as corroboration for chronic-degradation evaluation; never emits alerts or
     /// alters existing storm thresholds).
     substorm_group_errors: HashMap<String, VecDeque<Instant>>,
+    /// Dedicated 10-minute cross-minute chronic slow-drip tracker (excludes benign local idle closes).
+    chronic_drip_epoch_base: Option<Instant>,
+    chronic_drip_errors: HashMap<String, VecDeque<ChronicMinuteBucket>>,
+    last_chronic_drip_at: HashMap<String, Instant>,
+    pending_chronic_drip_alerts: HashMap<String, ChronicDialDripAlert>,
 }
 
 impl SessionStormTracker {
@@ -404,6 +575,20 @@ impl SessionStormTracker {
     fn prune_source_deque(deque: &mut VecDeque<(Instant, String)>, now: Instant, window: Duration) {
         while let Some((front, _)) = deque.front() {
             if now.saturating_duration_since(*front) > window {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_chronic_drip_deque(
+        deque: &mut VecDeque<ChronicMinuteBucket>,
+        now: Instant,
+        window: Duration,
+    ) {
+        while let Some(front) = deque.front() {
+            if now.saturating_duration_since(front.last_ts) > window {
                 deque.pop_front();
             } else {
                 break;
@@ -438,6 +623,8 @@ impl SessionStormTracker {
         self.pending_relay_dial_alerts.clear();
         self.early_suspect_sources.clear();
         self.substorm_group_errors.clear();
+        self.chronic_drip_errors.clear();
+        self.pending_chronic_drip_alerts.clear();
     }
 
     /// Monotonic local-network transition/outage epoch for consumer-side stale-signal rejection.
@@ -495,6 +682,21 @@ impl SessionStormTracker {
         Option<RelayDialAlert>,
         Option<String>,
     ) {
+        let (storm, relay, early_group, _) = self.observe_log_with_all_signals(level, payload, now);
+        (storm, relay, early_group)
+    }
+
+    pub fn observe_log_with_all_signals(
+        &mut self,
+        level: &str,
+        payload: &str,
+        now: Instant,
+    ) -> (
+        Option<SessionStormAlert>,
+        Option<RelayDialAlert>,
+        Option<String>,
+        Option<ChronicDialDripAlert>,
+    ) {
         Self::prune_deque(
             &mut self.direct_errors,
             now,
@@ -528,23 +730,19 @@ impl SessionStormTracker {
                 self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
                 self.clear_transient_evidence();
             }
-            return (None, None, None);
+            return (None, None, None, None);
         }
 
         let Some(lower) = mihomo_warning_payload(level, payload) else {
-            return (None, None, None);
+            return (None, None, None, None);
         };
         let suppress_planned_close = self
             .planned_close_started_at
             .and_then(|started| now.checked_duration_since(started))
             .is_some_and(|elapsed| elapsed < PLANNED_CLOSE_WINDOW);
-        let transport_error = if suppress_planned_close || !self.known_relay_endpoints.is_empty() {
-            transport::innermost_error(&lower)
-        } else {
-            None
-        };
+        let transport_error = transport::innermost_error(&lower);
         if suppress_planned_close && transport::is_planned_io_close(&lower, transport_error) {
-            return (None, None, None);
+            return (None, None, None, None);
         }
 
         let classification = classify_mihomo_warning(payload, &lower);
@@ -552,7 +750,7 @@ impl SessionStormTracker {
             self.interface_grace_until = Some(now + LOCAL_INTERFACE_TRANSITION_GRACE);
             self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
             self.clear_transient_evidence();
-            return (None, None, None);
+            return (None, None, None, None);
         }
         if matches!(classification, DialLogClassification::DirectNetworkError) {
             let was_outage =
@@ -568,17 +766,17 @@ impl SessionStormTracker {
                     self.local_network_epoch = self.local_network_epoch.wrapping_add(1);
                 }
                 self.clear_transient_evidence();
-                return (None, None, None);
+                return (None, None, None, None);
             }
             if self.is_in_local_interface_grace(now) {
-                return (None, None, None);
+                return (None, None, None, None);
             }
             // Never escalate local `DIRECT` / `[DNS]` network failures into domestic relay dial alerts.
-            return (None, None, None);
+            return (None, None, None, None);
         }
 
         if self.is_in_local_interface_grace(now) {
-            return (None, None, None);
+            return (None, None, None, None);
         }
 
         let relay_alert = if is_windows_local_unreachable_error(&lower) {
@@ -587,6 +785,7 @@ impl SessionStormTracker {
             self.maybe_record_relay_dial_error(transport_error, now)
         };
         let mut early_suspect_group: Option<String> = None;
+        let mut chronic_drip_alert: Option<ChronicDialDripAlert> = None;
 
         let storm_alert = match classification {
             DialLogClassification::Ignore
@@ -594,13 +793,13 @@ impl SessionStormTracker {
             | DialLogClassification::DirectNetworkError => None,
             DialLogClassification::ProxyGroupSessionError { group_name } => {
                 if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
-                    return (None, None, None);
+                    return (None, None, None, None);
                 }
                 if self
                     .relay_failover_suppress_until
                     .is_some_and(|until| now < until)
                 {
-                    return (None, None, None);
+                    return (None, None, None, None);
                 }
                 // Drop residual tail errors during the 12-second post-trigger cooldown before
                 // pushing them into the sliding window, so trailing logs from an already-handled
@@ -612,174 +811,203 @@ impl SessionStormTracker {
                         now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
                     })
                 {
-                    return (None, relay_alert, None);
+                    return (None, relay_alert, None, None);
                 }
-
-                if !self.group_errors.contains_key(&group_name)
-                    && self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
-                {
-                    self.group_errors.retain(|_, q| {
-                        Self::prune_deque(q, now, WATCHDOG_STORM_BURST_WINDOW);
-                        !q.is_empty()
-                    });
-                    if self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
-                        if let Some(oldest_key) = self
-                            .group_errors
-                            .iter()
-                            .min_by_key(|(_, q)| q.back().copied())
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.group_errors.remove(&oldest_key);
-                            self.session_create_errors.remove(&oldest_key);
-                            self.sustained_group_errors.remove(&oldest_key);
-                        }
-                    }
-                }
-
-                // Independently prune and bound `sustained_group_errors` (180s) and
-                // `last_triggered_at` (12s cooldown) so distinct group names arriving >10s apart
-                // can never grow these maps unboundedly.
-                if !self.sustained_group_errors.contains_key(&group_name)
-                    && self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
-                {
-                    self.sustained_group_errors.retain(|_, q| {
-                        Self::prune_deque(q, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
-                        !q.is_empty()
-                    });
-                    if self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
-                        if let Some(oldest_key) = self
-                            .sustained_group_errors
-                            .iter()
-                            .min_by_key(|(_, q)| q.back().copied())
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.sustained_group_errors.remove(&oldest_key);
-                            self.group_errors.remove(&oldest_key);
-                            self.session_create_errors.remove(&oldest_key);
-                        }
-                    }
-                }
-                if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
-                    self.last_triggered_at.retain(|_, last| {
-                        now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
-                    });
-                    if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
-                        if let Some(oldest_key) = self
-                            .last_triggered_at
-                            .iter()
-                            .min_by_key(|(_, ts)| **ts)
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.last_triggered_at.remove(&oldest_key);
-                        }
-                    }
-                }
-
-                if !self.session_create_errors.contains_key(&group_name)
-                    && self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
-                {
-                    self.session_create_errors.retain(|_, q| {
-                        Self::prune_deque(q, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
-                        !q.is_empty()
-                    });
-                    if self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
-                        if let Some(oldest_key) = self
-                            .session_create_errors
-                            .iter()
-                            .min_by_key(|(_, q)| q.back().copied())
-                            .map(|(k, _)| k.clone())
-                        {
-                            self.session_create_errors.remove(&oldest_key);
-                        }
-                    }
-                }
-
-                let deque = self.group_errors.entry(group_name.clone()).or_default();
-                Self::prune_deque(deque, now, WATCHDOG_STORM_BURST_WINDOW);
-                if deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
-                    deque.pop_front();
-                }
-                deque.push_back(now);
-                let burst_count = deque.len();
 
                 let hits_known_relay = transport_error
                     .and_then(|err| err.relay_endpoint())
                     .is_some_and(|ep| self.known_relay_endpoints.contains(&ep));
 
-                let session_create_count =
-                    if is_severe_session_create_payload(&lower) && !hits_known_relay {
-                        let sc_deque = self
-                            .session_create_errors
-                            .entry(group_name.clone())
-                            .or_default();
-                        Self::prune_deque(sc_deque, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
-                        if sc_deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
-                            sc_deque.pop_front();
-                        }
-                        sc_deque.push_back(now);
-                        sc_deque.len()
-                    } else if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name) {
-                        Self::prune_deque(sc_deque, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
-                        sc_deque.len()
-                    } else {
-                        0
-                    };
-                let severe_session_create =
-                    session_create_count >= WATCHDOG_STORM_SESSION_CREATE_THRESHOLD;
+                let is_storm_line = is_proxy_session_storm_payload(&lower);
+                let is_chronic_line =
+                    is_chronic_drip_error_payload(&lower, transport_error) && !hits_known_relay;
 
-                let sustained = self
-                    .sustained_group_errors
-                    .entry(group_name.clone())
-                    .or_default();
-                Self::prune_deque(sustained, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
-                if sustained.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
-                    sustained.pop_front();
-                }
-                sustained.push_back(now);
-                let sustained_count = sustained.len();
+                let mut triggered: Option<(usize, u64)> = None;
+                let mut severe_session_create = false;
 
-                if !self.substorm_group_errors.contains_key(&group_name)
-                    && self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
-                {
-                    self.substorm_group_errors.retain(|_, q| {
-                        Self::prune_deque(q, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
-                        !q.is_empty()
-                    });
-                    if self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
-                        && let Some(oldest_key) = self
-                            .substorm_group_errors
-                            .iter()
-                            .min_by_key(|(_, q)| q.back().copied())
-                            .map(|(k, _)| k.clone())
+                if is_storm_line {
+                    if !self.group_errors.contains_key(&group_name)
+                        && self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
                     {
-                        self.substorm_group_errors.remove(&oldest_key);
+                        self.group_errors.retain(|_, q| {
+                            Self::prune_deque(q, now, WATCHDOG_STORM_BURST_WINDOW);
+                            !q.is_empty()
+                        });
+                        if self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                            if let Some(oldest_key) = self
+                                .group_errors
+                                .iter()
+                                .min_by_key(|(_, q)| q.back().copied())
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.group_errors.remove(&oldest_key);
+                                self.session_create_errors.remove(&oldest_key);
+                                self.sustained_group_errors.remove(&oldest_key);
+                            }
+                        }
                     }
-                }
-                let substorm = self
-                    .substorm_group_errors
-                    .entry(group_name.clone())
-                    .or_default();
-                Self::prune_deque(substorm, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
-                if substorm.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
-                    substorm.pop_front();
-                }
-                substorm.push_back(now);
 
-                let triggered = if burst_count >= WATCHDOG_STORM_BURST_THRESHOLD {
-                    Some((burst_count, WATCHDOG_STORM_BURST_WINDOW.as_secs()))
-                } else if sustained_count >= WATCHDOG_STORM_SUSTAINED_THRESHOLD {
-                    Some((sustained_count, WATCHDOG_STORM_SUSTAINED_WINDOW.as_secs()))
-                } else {
-                    None
-                };
+                    // Independently prune and bound `sustained_group_errors` (180s) and
+                    // `last_triggered_at` (12s cooldown) so distinct group names arriving >10s apart
+                    // can never grow these maps unboundedly.
+                    if !self.sustained_group_errors.contains_key(&group_name)
+                        && self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                    {
+                        self.sustained_group_errors.retain(|_, q| {
+                            Self::prune_deque(q, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
+                            !q.is_empty()
+                        });
+                        if self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                            if let Some(oldest_key) = self
+                                .sustained_group_errors
+                                .iter()
+                                .min_by_key(|(_, q)| q.back().copied())
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.sustained_group_errors.remove(&oldest_key);
+                                self.group_errors.remove(&oldest_key);
+                                self.session_create_errors.remove(&oldest_key);
+                            }
+                        }
+                    }
+                    if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                        self.last_triggered_at.retain(|_, last| {
+                            now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
+                        });
+                        if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                            if let Some(oldest_key) = self
+                                .last_triggered_at
+                                .iter()
+                                .min_by_key(|(_, ts)| **ts)
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.last_triggered_at.remove(&oldest_key);
+                            }
+                        }
+                    }
+
+                    if !self.session_create_errors.contains_key(&group_name)
+                        && self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                    {
+                        self.session_create_errors.retain(|_, q| {
+                            Self::prune_deque(q, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
+                            !q.is_empty()
+                        });
+                        if self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                            if let Some(oldest_key) = self
+                                .session_create_errors
+                                .iter()
+                                .min_by_key(|(_, q)| q.back().copied())
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.session_create_errors.remove(&oldest_key);
+                            }
+                        }
+                    }
+
+                    let deque = self.group_errors.entry(group_name.clone()).or_default();
+                    Self::prune_deque(deque, now, WATCHDOG_STORM_BURST_WINDOW);
+                    if deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                        deque.pop_front();
+                    }
+                    deque.push_back(now);
+                    let burst_count = deque.len();
+
+                    let session_create_count =
+                        if is_severe_session_create_payload(&lower) && !hits_known_relay {
+                            let sc_deque = self
+                                .session_create_errors
+                                .entry(group_name.clone())
+                                .or_default();
+                            Self::prune_deque(
+                                sc_deque,
+                                now,
+                                WATCHDOG_STORM_SESSION_CREATE_WINDOW,
+                            );
+                            if sc_deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                                sc_deque.pop_front();
+                            }
+                            sc_deque.push_back(now);
+                            sc_deque.len()
+                        } else if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name)
+                        {
+                            Self::prune_deque(
+                                sc_deque,
+                                now,
+                                WATCHDOG_STORM_SESSION_CREATE_WINDOW,
+                            );
+                            sc_deque.len()
+                        } else {
+                            0
+                        };
+                    severe_session_create =
+                        session_create_count >= WATCHDOG_STORM_SESSION_CREATE_THRESHOLD;
+
+                    let sustained = self
+                        .sustained_group_errors
+                        .entry(group_name.clone())
+                        .or_default();
+                    Self::prune_deque(sustained, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
+                    if sustained.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                        sustained.pop_front();
+                    }
+                    sustained.push_back(now);
+                    let sustained_count = sustained.len();
+
+                    if !self.substorm_group_errors.contains_key(&group_name)
+                        && self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                    {
+                        self.substorm_group_errors.retain(|_, q| {
+                            Self::prune_deque(q, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
+                            !q.is_empty()
+                        });
+                        if self.substorm_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                            && let Some(oldest_key) = self
+                                .substorm_group_errors
+                                .iter()
+                                .min_by_key(|(_, q)| q.back().copied())
+                                .map(|(k, _)| k.clone())
+                        {
+                            self.substorm_group_errors.remove(&oldest_key);
+                        }
+                    }
+                    let substorm = self
+                        .substorm_group_errors
+                        .entry(group_name.clone())
+                        .or_default();
+                    Self::prune_deque(substorm, now, super::WATCHDOG_SUBSTORM_DRIP_WINDOW);
+                    if substorm.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                        substorm.pop_front();
+                    }
+                    substorm.push_back(now);
+
+                    triggered = if burst_count >= WATCHDOG_STORM_BURST_THRESHOLD {
+                        Some((burst_count, WATCHDOG_STORM_BURST_WINDOW.as_secs()))
+                    } else if sustained_count >= WATCHDOG_STORM_SUSTAINED_THRESHOLD {
+                        Some((sustained_count, WATCHDOG_STORM_SUSTAINED_WINDOW.as_secs()))
+                    } else {
+                        None
+                    };
+                }
+
+                let dial_meta = extract_client_dial_metadata(payload);
+                if is_chronic_line {
+                    chronic_drip_alert = self.maybe_record_chronic_drip(
+                        &group_name,
+                        now,
+                        dial_meta.as_ref(),
+                        triggered.is_none(),
+                    );
+                }
 
                 let Some((effective_count, window_secs)) = triggered else {
                     // Below the full session-storm threshold: check if >= 4 distinct client
                     // connections (`src:port`) errored on this group within 60s to wake a
                     // rate-limited lightweight global preaccel suspect-E2E check without emitting
                     // any `SessionStormAlert`.
-                    if relay_alert.is_none()
-                        && let Some(client_src) = extract_client_source_addr(payload)
+                    if is_storm_line
+                        && relay_alert.is_none()
+                        && let Some(client_src) = dial_meta.and_then(|m| m.src_addr)
                         && self.last_early_suspect_at.get(&group_name).is_none_or(|last| {
                             now.saturating_duration_since(*last) >= EARLY_PREACCEL_SUSPECT_COOLDOWN
                         })
@@ -832,12 +1060,16 @@ impl SessionStormTracker {
                             early_suspect_group = Some(group_name);
                         }
                     }
-                    return (None, relay_alert, early_suspect_group);
+                    return (None, relay_alert, early_suspect_group, chronic_drip_alert);
                 };
 
                 self.last_triggered_at.insert(group_name.clone(), now);
-                deque.clear();
-                sustained.clear();
+                if let Some(deque) = self.group_errors.get_mut(&group_name) {
+                    deque.clear();
+                }
+                if let Some(sustained) = self.sustained_group_errors.get_mut(&group_name) {
+                    sustained.clear();
+                }
                 self.early_suspect_sources.remove(&group_name);
                 if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name) {
                     sc_deque.clear();
@@ -866,7 +1098,161 @@ impl SessionStormTracker {
                 Some(alert)
             }
         };
-        (storm_alert, relay_alert, early_suspect_group)
+        (storm_alert, relay_alert, early_suspect_group, chronic_drip_alert)
+    }
+
+    fn maybe_record_chronic_drip(
+        &mut self,
+        group_name: &str,
+        now: Instant,
+        dial_meta: Option<&ClientDialMetadata>,
+        allow_emit: bool,
+    ) -> Option<ChronicDialDripAlert> {
+        if !self.chronic_drip_errors.contains_key(group_name)
+            && self.chronic_drip_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+        {
+            self.chronic_drip_errors.retain(|_, q| {
+                Self::prune_chronic_drip_deque(q, now, WATCHDOG_CHRONIC_DRIP_WINDOW);
+                !q.is_empty()
+            });
+            if self.chronic_drip_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                && let Some(oldest_key) = self
+                    .chronic_drip_errors
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().map(|b| b.last_ts))
+                    .map(|(k, _)| k.clone())
+            {
+                self.chronic_drip_errors.remove(&oldest_key);
+                self.last_chronic_drip_at.remove(&oldest_key);
+            }
+        }
+        if self.last_chronic_drip_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+            self.last_chronic_drip_at.retain(|_, last| {
+                now.saturating_duration_since(*last) < WATCHDOG_CHRONIC_DRIP_COOLDOWN
+            });
+            if self.last_chronic_drip_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                && let Some(oldest_key) = self
+                    .last_chronic_drip_at
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_chronic_drip_at.remove(&oldest_key);
+            }
+        }
+
+        let base = *self.chronic_drip_epoch_base.get_or_insert(now);
+        let minute_bucket = now.saturating_duration_since(base).as_secs() / 60;
+        let deque = self
+            .chronic_drip_errors
+            .entry(group_name.to_string())
+            .or_default();
+        Self::prune_chronic_drip_deque(deque, now, WATCHDOG_CHRONIC_DRIP_WINDOW);
+        let insert_bounded = |set: &mut HashSet<String>, value: Option<&str>| {
+            if let Some(v) = value
+                && set.len() < CHRONIC_DRIP_MAX_BUCKET_ITEMS
+            {
+                set.insert(v.to_string());
+            }
+        };
+        let proc_name = dial_meta.and_then(|m| m.process_name.as_deref());
+        let dest_host = dial_meta.and_then(|m| m.dest_host.as_deref());
+        let src_addr = dial_meta.and_then(|m| m.src_addr.as_deref());
+        let existing_idx = deque
+            .iter()
+            .rposition(|b| b.minute_bucket == minute_bucket);
+        if let Some(idx) = existing_idx {
+            let bucket = &mut deque[idx];
+            bucket.last_ts = bucket.last_ts.max(now);
+            bucket.count = bucket.count.saturating_add(1);
+            insert_bounded(&mut bucket.procs, proc_name);
+            insert_bounded(&mut bucket.dests, dest_host);
+            insert_bounded(&mut bucket.src_addrs, src_addr);
+        } else {
+            if deque.len() >= CHRONIC_DRIP_MAX_MINUTE_BUCKETS {
+                deque.pop_front();
+            }
+            let mut procs = HashSet::new();
+            let mut dests = HashSet::new();
+            let mut src_addrs = HashSet::new();
+            insert_bounded(&mut procs, proc_name);
+            insert_bounded(&mut dests, dest_host);
+            insert_bounded(&mut src_addrs, src_addr);
+            deque.push_back(ChronicMinuteBucket {
+                minute_bucket,
+                last_ts: now,
+                count: 1,
+                procs,
+                dests,
+                src_addrs,
+            });
+        }
+
+        if !allow_emit
+            || self.last_chronic_drip_at.get(group_name).is_some_and(|last| {
+                now.saturating_duration_since(*last) < WATCHDOG_CHRONIC_DRIP_COOLDOWN
+            })
+        {
+            return None;
+        }
+
+        let error_count: usize = deque
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.count));
+        if error_count < WATCHDOG_CHRONIC_DRIP_THRESHOLD {
+            return None;
+        }
+        let distinct_minutes = deque.len();
+        if distinct_minutes < WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES {
+            return None;
+        }
+        let mut distinct_procs: HashSet<&str> = HashSet::new();
+        let mut distinct_dests: HashSet<&str> = HashSet::new();
+        let mut distinct_src_addrs: HashSet<&str> = HashSet::new();
+        for bucket in deque.iter() {
+            for p in &bucket.procs {
+                distinct_procs.insert(p.as_str());
+            }
+            for d in &bucket.dests {
+                distinct_dests.insert(d.as_str());
+            }
+            for s in &bucket.src_addrs {
+                distinct_src_addrs.insert(s.as_str());
+            }
+        }
+        let multi_source_ok = if !distinct_procs.is_empty() {
+            distinct_procs.len() >= 2 || distinct_dests.len() >= 2
+        } else {
+            distinct_dests.len() >= 2
+                && (distinct_src_addrs.is_empty() || distinct_src_addrs.len() >= 2)
+        };
+        if !multi_source_ok {
+            return None;
+        }
+
+        deque.clear();
+        self.last_chronic_drip_at
+            .insert(group_name.to_string(), now);
+        let alert = ChronicDialDripAlert {
+            group_name: group_name.to_string(),
+            error_count,
+            distinct_minutes,
+            window_secs: WATCHDOG_CHRONIC_DRIP_WINDOW.as_secs(),
+            triggered_at: now,
+        };
+        self.pending_chronic_drip_alerts
+            .entry(group_name.to_string())
+            .and_modify(|existing| {
+                if alert.error_count >= existing.error_count {
+                    existing.error_count = alert.error_count;
+                }
+                if alert.distinct_minutes >= existing.distinct_minutes {
+                    existing.distinct_minutes = alert.distinct_minutes;
+                }
+                existing.triggered_at = alert.triggered_at;
+            })
+            .or_insert_with(|| alert.clone());
+        Some(alert)
     }
 
     fn maybe_record_relay_dial_error(
@@ -963,6 +1349,28 @@ impl SessionStormTracker {
         drained
     }
 
+    /// Drain unexpired pending 10-minute chronic slow-drip alerts for watchdog consumption.
+    pub fn drain_pending_chronic_drip_alerts(
+        &mut self,
+        now: Instant,
+    ) -> HashMap<String, ChronicDialDripAlert> {
+        let mut drained = std::mem::take(&mut self.pending_chronic_drip_alerts);
+        drained.retain(|_, alert| {
+            now.saturating_duration_since(alert.triggered_at) <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+        });
+        drained
+    }
+
+    /// Clear buffered chronic slow-drip records and pending alerts for a single proxy group.
+    pub fn clear_chronic_drip_for_group(&mut self, group_name: &str) {
+        let key = group_name.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.chronic_drip_errors.remove(key);
+        self.pending_chronic_drip_alerts.remove(key);
+    }
+
     /// Clear buffered dial errors, pending alerts, and start a post-switch cooldown for
     /// `group_name` so residual `io: read/write on closed pipe` / timeout logs from a departing
     /// node's force-closed connections are never falsely attributed to the newly selected node.
@@ -977,6 +1385,8 @@ impl SessionStormTracker {
         self.pending_alerts.remove(key);
         self.early_suspect_sources.remove(key);
         self.substorm_group_errors.remove(key);
+        self.chronic_drip_errors.remove(key);
+        self.pending_chronic_drip_alerts.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
     }
 
@@ -1016,6 +1426,8 @@ impl SessionStormTracker {
         self.early_suspect_sources.clear();
         self.last_early_suspect_at.clear();
         self.substorm_group_errors.clear();
+        self.chronic_drip_errors.clear();
+        self.pending_chronic_drip_alerts.clear();
         self.relay_failover_suppress_until = Some(now + WATCHDOG_STORM_WAKE_COOLDOWN);
     }
 
@@ -1117,5 +1529,211 @@ mod local_transition_tests {
         );
         assert!(tracker.is_in_local_interface_grace(t0 + Duration::from_secs(11)));
         assert!(!tracker.is_in_local_interface_grace(t0 + Duration::from_secs(13)));
+    }
+
+    #[test]
+    fn extract_client_dial_metadata_parses_spaced_windows_process_name_and_dest_host() {
+        let line = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:52837(Microsoft Edge.exe) --> API.Example.Test.:443 error: dial tcp 198.51.100.20:443: i/o timeout";
+        let meta = extract_client_dial_metadata(line).expect("metadata");
+        assert_eq!(meta.src_addr.as_deref(), Some("127.0.0.1:52837"));
+        assert_eq!(meta.process_name.as_deref(), Some("microsoft edge.exe"));
+        assert_eq!(meta.dest_host.as_deref(), Some("api.example.test"));
+        assert_eq!(
+            extract_client_source_addr(line).as_deref(),
+            Some("127.0.0.1:52837")
+        );
+
+        let ipv6_line = "[TCP] dial 台湾多选组 (match RuleSet/ai) [::1]:60123 (Code Helper (Renderer).exe) --> [2001:db8::9]:443 error: context deadline exceeded";
+        let meta6 = extract_client_dial_metadata(ipv6_line).expect("ipv6 metadata");
+        assert_eq!(meta6.src_addr.as_deref(), Some("[::1]:60123"));
+        assert_eq!(
+            meta6.process_name.as_deref(),
+            Some("code helper (renderer).exe")
+        );
+        assert_eq!(meta6.dest_host.as_deref(), Some("2001:db8::9"));
+
+        let no_proc_line = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:53000 --> service.example.test:443 error: broken pipe";
+        let meta_np = extract_client_dial_metadata(no_proc_line).expect("no proc metadata");
+        assert_eq!(meta_np.src_addr.as_deref(), Some("127.0.0.1:53000"));
+        assert_eq!(meta_np.process_name, None);
+        assert_eq!(meta_np.dest_host.as_deref(), Some("service.example.test"));
+    }
+
+    #[test]
+    fn chronic_drip_filters_benign_idle_closes_and_single_proc_single_dest_loops() {
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+
+        // 1. Benign local idle connection closes MUST NEVER accumulate or trigger chronic drip.
+        for i in 0..24u64 {
+            let host = if i % 2 == 0 { "a.example.test" } else { "b.example.test" };
+            let proc_name = if i % 2 == 0 { "Microsoft Edge.exe" } else { "curl.exe" };
+            let line = format!(
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:{}({proc_name}) --> {host}:443 error: use of closed network connection",
+                50000 + i
+            );
+            let (_, _, _, drip) =
+                tracker.observe_log_with_all_signals("warning", &line, t0 + Duration::from_secs(i * 25));
+            assert!(drip.is_none(), "benign idle close must never trigger chronic drip");
+        }
+        assert!(tracker.drain_pending_chronic_drip_alerts(t0 + Duration::from_secs(600)).is_empty());
+
+        // 2. Single process looping on a SINGLE destination host across 6 minutes MUST NOT trigger.
+        let mut tracker_loop = SessionStormTracker::new();
+        for i in 0..24u64 {
+            let line = format!(
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:{}(Updater.exe) --> stuck.example.test:443 error: i/o timeout",
+                51000 + i
+            );
+            let (_, _, _, drip) = tracker_loop.observe_log_with_all_signals(
+                "warning",
+                &line,
+                t0 + Duration::from_secs(i * 25),
+            );
+            assert!(drip.is_none(), "single-proc single-dest retry loop must not false-trigger");
+        }
+
+        // 3. Same single process hitting >= 2 distinct destination hosts across >= 5 distinct minute
+        //    buckets with >= 18 real transport errors MUST trigger ChronicDialDripAlert without
+        //    crossing the 180s/8 sustained storm threshold (spaced 30s apart => <= 6 per 180s).
+        let mut tracker_ok = SessionStormTracker::new();
+        let mut fired = None;
+        for i in 0..20u64 {
+            let host = if i % 2 == 0 { "api1.example.test" } else { "api2.example.test" };
+            let line = format!(
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:{}(Microsoft Edge.exe) --> {host}:443 error: dial tcp 198.51.100.30:443: i/o timeout",
+                52000 + i
+            );
+            let (storm, _, _, drip) = tracker_ok.observe_log_with_all_signals(
+                "warning",
+                &line,
+                t0 + Duration::from_secs(i * 30),
+            );
+            assert!(storm.is_none(), "30s drip must remain below 180s/8 storm threshold");
+            if let Some(alert) = drip {
+                fired = Some(alert);
+                break;
+            }
+        }
+        let alert = fired.expect("expected chronic drip alert at 18th error across >= 5 minutes");
+        assert_eq!(alert.group_name, "台湾多选组");
+        assert_eq!(alert.error_count, WATCHDOG_CHRONIC_DRIP_THRESHOLD);
+        assert!(alert.distinct_minutes >= WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES);
+        assert_eq!(alert.window_secs, WATCHDOG_CHRONIC_DRIP_WINDOW.as_secs());
+
+        // 4. Independent 300s cooldown blocks immediate re-fire, and clear_chronic_drip_for_group clears pending.
+        let drained = tracker_ok.drain_pending_chronic_drip_alerts(alert.triggered_at + Duration::from_secs(10));
+        assert!(drained.contains_key("台湾多选组"));
+        tracker_ok.clear_chronic_drip_for_group("台湾多选组");
+        assert!(tracker_ok.chronic_drip_errors.get("台湾多选组").is_none());
+    }
+
+    #[test]
+    fn chronic_drip_minute_buckets_survive_high_rate_remote_close_burst_across_five_minutes() {
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+        let mut fired = None;
+
+        // 60 remote-forced-close errors per minute across 5 distinct minutes = 300 total errors
+        // (> legacy 192-record cap). Minute bucketing must preserve early minute buckets so the
+        // 5th distinct minute triggers ChronicDialDripAlert immediately.
+        'outer: for minute in 0..5u64 {
+            for seq in 0..60u64 {
+                let host = if seq % 2 == 0 {
+                    "api-a.example.test"
+                } else {
+                    "api-b.example.test"
+                };
+                let proc_name = if seq % 2 == 0 {
+                    "Microsoft Edge.exe"
+                } else {
+                    "curl.exe"
+                };
+                let line = format!(
+                    "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:{}({proc_name}) --> {host}:443 error: wsarecv: An existing connection was forcibly closed by the remote host.",
+                    53000 + minute * 100 + seq
+                );
+                let ts = t0 + Duration::from_secs(minute * 60 + seq);
+                let (storm, _, _, drip) =
+                    tracker.observe_log_with_all_signals("warning", &line, ts);
+                assert!(
+                    storm.is_none(),
+                    "forcibly closed remote host line should route via chronic drip without firing storm"
+                );
+                if let Some(alert) = drip {
+                    fired = Some(alert);
+                    break 'outer;
+                }
+            }
+        }
+
+        let alert = fired.expect(
+            "expected chronic drip alert at 5th minute despite 60 errors/min exceeding legacy 192 cap",
+        );
+        assert_eq!(alert.group_name, "台湾多选组");
+        assert_eq!(
+            alert.distinct_minutes,
+            WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES
+        );
+        assert_eq!(alert.error_count, 4 * 60 + 1);
+        assert_eq!(alert.window_secs, WATCHDOG_CHRONIC_DRIP_WINDOW.as_secs());
+    }
+
+    #[test]
+    fn chronic_drip_without_process_name_blocks_single_source_port_and_allows_distinct_sources() {
+        let t0 = Instant::now();
+
+        // 1. No process name + 2 distinct dest hosts, but ALL errors share the same src_addr:
+        //    must be blocked to avoid false-triggering on a single broken client socket/loop.
+        let mut tracker_same_src = SessionStormTracker::new();
+        for i in 0..20u64 {
+            let host = if i % 2 == 0 {
+                "api1.example.test"
+            } else {
+                "api2.example.test"
+            };
+            let line = format!(
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:54000 --> {host}:443 error: dial tcp 198.51.100.30:443: i/o timeout"
+            );
+            let (_, _, _, drip) = tracker_same_src.observe_log_with_all_signals(
+                "warning",
+                &line,
+                t0 + Duration::from_secs(i * 30),
+            );
+            assert!(
+                drip.is_none(),
+                "no-process errors from a single src_addr must NOT trigger chronic drip"
+            );
+        }
+
+        // 2. No process name + >= 2 distinct dest hosts + >= 2 distinct src_addrs:
+        //    must trigger ChronicDialDripAlert normally.
+        let mut tracker_multi_src = SessionStormTracker::new();
+        let mut fired = None;
+        for i in 0..20u64 {
+            let host = if i % 2 == 0 {
+                "api1.example.test"
+            } else {
+                "api2.example.test"
+            };
+            let line = format!(
+                "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:{} --> {host}:443 error: dial tcp 198.51.100.30:443: i/o timeout",
+                54100 + i
+            );
+            let (_, _, _, drip) = tracker_multi_src.observe_log_with_all_signals(
+                "warning",
+                &line,
+                t0 + Duration::from_secs(i * 30),
+            );
+            if let Some(alert) = drip {
+                fired = Some(alert);
+                break;
+            }
+        }
+        let alert = fired.expect(
+            "expected no-process errors across distinct dest hosts and distinct src_addrs to trigger",
+        );
+        assert_eq!(alert.error_count, WATCHDOG_CHRONIC_DRIP_THRESHOLD);
+        assert!(alert.distinct_minutes >= WATCHDOG_CHRONIC_DRIP_MIN_DISTINCT_MINUTES);
     }
 }

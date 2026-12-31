@@ -451,6 +451,40 @@ impl Storage {
         })
     }
 
+    /// Atomically delete any persisted `host_relay_affinity` row matching `host_key` and clear
+    /// probe-verified direct status (`entry_is_cn = 2`) back to `NULL` for non-UDP nodes on the
+    /// same normalized server host so GeoIP classification can re-populate cleanly.
+    ///
+    /// Strictly leaves GeoIP-classified rows (`entry_is_cn = 1` or `0`) untouched.
+    /// Returns `(affinity_deleted, nodes_cleared_count)`.
+    pub fn unlock_host_affinity_and_clear_direct_verified(
+        &self,
+        host_key: &str,
+    ) -> CatResult<(bool, usize)> {
+        let norm = normalize_server_host_key(host_key);
+        if norm.is_empty() {
+            return Ok((false, 0));
+        }
+        self.with_savepoint("unlock_host_affinity_clear_direct", |tx| {
+            let aff_deleted = tx.execute(
+                "DELETE FROM host_relay_affinity WHERE host_key = ?1",
+                params![&norm],
+            )?;
+            let nodes_cleared = tx.execute(
+                "
+                UPDATE nodes
+                SET entry_is_cn = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
+                  AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?1
+                  AND entry_is_cn = 2
+                ",
+                params![&norm],
+            )?;
+            Ok((aff_deleted > 0, nodes_cleared))
+        })
+    }
+
     /// Return all stored node IDs via a covering primary-key index scan without touching `raw_json`.
     pub fn list_node_ids(&self) -> CatResult<Vec<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT id FROM nodes ORDER BY id ASC")?;

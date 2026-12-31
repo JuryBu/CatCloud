@@ -46,7 +46,7 @@ use catcloud_core::probe::{
 };
 use catcloud_core::storage::{RELAY_FAILED_SPEED_SENTINEL_MBPS, Storage};
 use catcloud_core::strategy::evaluator::{
-    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime,
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs,
 };
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent,
@@ -1070,12 +1070,16 @@ enum PreAccelReturnGateFilter {
 ///   probing only refreshes upload/download speed probes.
 /// - Final switch commitment in [`decide_preaccel_return_smooth_switch`] always runs against real
 ///   post-probe snapshots without any synthetic lift.
+#[allow(clippy::too_many_arguments)]
 fn compute_preaccel_return_non_speed_gate_filter(
     group: &MultiGroup,
     effective_nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
     health_pool: Option<&NodeHealthPool>,
     now_inst: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    now_utc: DateTime<Utc>,
 ) -> PreAccelReturnGateFilter {
     if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
         return PreAccelReturnGateFilter::Unrestricted;
@@ -1142,12 +1146,15 @@ fn compute_preaccel_return_non_speed_gate_filter(
         }
     }
 
-    let Ok(eval) = evaluate_group_candidates_with_runtime(
+    let Ok(eval) = evaluate_group_candidates_with_runtime_and_subs(
         group,
         effective_nodes,
         &eval_snaps,
         health_pool,
         now_inst,
+        subs,
+        all_nodes,
+        now_utc,
     ) else {
         return PreAccelReturnGateFilter::EvalFailed;
     };
@@ -1390,6 +1397,9 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
             group_snaps,
             Some(&health_pool),
             now_inst,
+            Some(&subs),
+            Some(&nodes),
+            now_utc,
         );
         let has_ready_preaccel_candidate = effective_nodes.iter().any(|cnode| {
             if !is_preaccel_return_candidate_probe_eligible(
@@ -2278,6 +2288,7 @@ pub(crate) fn select_l2_maintenance_candidates(
 ///   `< 180s` DB record exists, eliminating the `0..180s` Tier-1 recovery deadlock.
 /// - Active bare-direct fallback nodes in `preaccel_return_group_ids` use a shorter 5-minute stale
 ///   threshold so download collapse (`< 2.0 Mbps`) is detected and drained promptly.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority(
     active_groups: &[(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)],
@@ -2295,6 +2306,45 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority(
     now_utc: DateTime<Utc>,
     stale_secs: i64,
     max_nodes: usize,
+) -> Vec<ProxyNode> {
+    select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
+        active_groups,
+        all_nodes,
+        topology_nodes,
+        all_groups,
+        snaps,
+        custom_snaps_by_probe_id,
+        health_pool,
+        topology,
+        preaccel_return_group_ids,
+        switch_cooldowns_by_group,
+        stale_snapshot_min,
+        now_inst,
+        now_utc,
+        stale_secs,
+        max_nodes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
+    active_groups: &[(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)],
+    all_nodes: &[ProxyNode],
+    topology_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    custom_snaps_by_probe_id: Option<&HashMap<String, HashMap<String, ProbeSnapshot>>>,
+    health_pool: Option<&NodeHealthPool>,
+    topology: Option<&CompiledRoutingTopology>,
+    preaccel_return_group_ids: &HashSet<String>,
+    switch_cooldowns_by_group: &HashMap<String, HashSet<String>>,
+    stale_snapshot_min: u32,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    stale_secs: i64,
+    max_nodes: usize,
+    subs: Option<&[SubscriptionRecord]>,
 ) -> Vec<ProxyNode> {
     if max_nodes == 0 || active_groups.is_empty() {
         return Vec::new();
@@ -2354,6 +2404,9 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority(
                 group_snaps,
                 health_pool,
                 now_inst,
+                subs,
+                Some(topology_nodes),
+                now_utc,
             ))
         } else {
             None
@@ -2642,6 +2695,7 @@ pub(crate) struct SlowSwitchDecision {
 ///   `>= 10 Mbps` and `>= 3x` download with healthy companion upload (`>= 5.0 Mbps`),
 /// should migrate to a Tier-0 freshly-verified clean standby passing all `hard_gates` and
 /// stability/transport invariants.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_slow_active_smooth_switch(
     group: &MultiGroup,
@@ -2655,6 +2709,39 @@ pub(crate) fn decide_slow_active_smooth_switch(
     switch_cooldowns: &HashSet<String>,
     now_inst: Instant,
     now_utc: DateTime<Utc>,
+) -> Option<SlowSwitchDecision> {
+    decide_slow_active_smooth_switch_with_subs(
+        group,
+        active_node,
+        all_nodes,
+        snaps,
+        fresh_samples,
+        health_pool,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_slow_active_smooth_switch_with_subs(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+    full_nodes: Option<&[ProxyNode]>,
 ) -> Option<SlowSwitchDecision> {
     if group.state == MultiGroupState::CircuitOpen
         || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
@@ -2709,9 +2796,17 @@ pub(crate) fn decide_slow_active_smooth_switch(
         if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
             None
         } else {
-        let eval =
-            evaluate_group_candidates_with_runtime(group, all_nodes, snaps, health_pool, now_inst)
-                .ok()?;
+        let eval = evaluate_group_candidates_with_runtime_and_subs(
+            group,
+            all_nodes,
+            snaps,
+            health_pool,
+            now_inst,
+            subs,
+            full_nodes,
+            now_utc,
+        )
+        .ok()?;
         Some(
             eval.healthy_candidates
                 .into_iter()
@@ -2725,7 +2820,9 @@ pub(crate) fn decide_slow_active_smooth_switch(
     let active_is_udp_only = active_node.is_udp_only_transport();
 
     for slow_direction in directions_to_try {
-        let mut best: Option<(f64, f64, Option<f64>, f64, &ProxyNode)> = None;
+        // `(is_chained, primary_rate, cand_up, cand_down, lat_ms, node)`:
+        // strictly prefer healthy direct/single-hop candidates over explicitly chained landings.
+        let mut best: Option<(bool, f64, f64, Option<f64>, f64, &ProxyNode)> = None;
 
         for cnode in all_nodes {
             if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id)
@@ -2864,21 +2961,24 @@ pub(crate) fn decide_slow_active_smooth_switch(
                 SlowSwitchDirection::Upload => cand_up,
                 SlowSwitchDirection::Download => cand_down.unwrap_or(0.0),
             };
+            let is_chained = cnode.has_effective_chain_dialer();
             let replace = match best {
                 None => true,
-                Some((best_primary, best_up, _, best_lat, _)) => {
-                    primary_rate > best_primary + 0.05
-                        || ((primary_rate - best_primary).abs() <= 0.05
-                            && (cand_up > best_up + 0.05
-                                || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))
+                Some((b_chained, best_primary, best_up, _, best_lat, _)) => {
+                    (!is_chained && b_chained)
+                        || (is_chained == b_chained
+                            && (primary_rate > best_primary + 0.05
+                                || ((primary_rate - best_primary).abs() <= 0.05
+                                    && (cand_up > best_up + 0.05
+                                        || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))))
                 }
             };
             if replace {
-                best = Some((primary_rate, cand_up, cand_down, lat, cnode));
+                best = Some((is_chained, primary_rate, cand_up, cand_down, lat, cnode));
             }
         }
 
-        if let Some((_, backup_up_mbps, backup_down_mbps, _, best_node)) = best {
+        if let Some((_, _, backup_up_mbps, backup_down_mbps, _, best_node)) = best {
             return Some(SlowSwitchDecision {
                 from_node_id: active_node.id.clone(),
                 from_node_name: active_node.name.clone(),
@@ -2912,6 +3012,7 @@ pub(crate) struct CheapReturnDecision {
 /// failover from a cheaper node), gracefully migrate new traffic back to the cheapest recovered
 /// Tier-0 clean standby that passes all `hard_gates`, has zero instability/cooldown, preserves
 /// non-UDP transport capability, and sustains `>= POOL_MAINT_CHEAP_RETURN_MIN_UP_MBPS` upload.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_cheaper_multiplier_smooth_switch(
     group: &MultiGroup,
@@ -2925,6 +3026,39 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
     switch_cooldowns: &HashSet<String>,
     now_inst: Instant,
     now_utc: DateTime<Utc>,
+) -> Option<CheapReturnDecision> {
+    decide_cheaper_multiplier_smooth_switch_with_subs(
+        group,
+        active_node,
+        all_nodes,
+        snaps,
+        fresh_samples,
+        health_pool,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+    full_nodes: Option<&[ProxyNode]>,
 ) -> Option<CheapReturnDecision> {
     if group.state == MultiGroupState::CircuitOpen
         || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
@@ -2948,12 +3082,15 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
         if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
             None
         } else {
-            let eval = evaluate_group_candidates_with_runtime(
+            let eval = evaluate_group_candidates_with_runtime_and_subs(
                 group,
                 all_nodes,
                 snaps,
                 health_pool,
                 now_inst,
+                subs,
+                full_nodes,
+                now_utc,
             )
             .ok()?;
             Some(
@@ -2967,7 +3104,9 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
         };
 
     let active_is_udp_only = active_node.is_udp_only_transport();
-    let mut best: Option<(f64, f64, f64, &ProxyNode)> = None;
+    // `(is_chained, multiplier, cand_up, lat_ms, node)`:
+    // strictly prefer healthy direct/single-hop candidates over explicitly chained landings.
+    let mut best: Option<(bool, f64, f64, f64, &ProxyNode)> = None;
 
     for cnode in all_nodes {
         if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
@@ -3078,21 +3217,25 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch(
             .or_else(|| csnap.and_then(|s| s.latency_ms))
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(9999.0);
+        let is_chained = cnode.has_effective_chain_dialer();
         let replace = match best {
             None => true,
-            Some((best_mult, best_up, best_lat, _)) => {
-                cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < best_mult
-                    || ((cnode.multiplier - best_mult).abs() <= POOL_MAINT_CHEAP_MULTIPLIER_EPS
-                        && (cand_up > best_up + 0.05
-                            || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))
+            Some((b_chained, best_mult, best_up, best_lat, _)) => {
+                (!is_chained && b_chained)
+                    || (is_chained == b_chained
+                        && (cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < best_mult
+                            || ((cnode.multiplier - best_mult).abs()
+                                <= POOL_MAINT_CHEAP_MULTIPLIER_EPS
+                                && (cand_up > best_up + 0.05
+                                    || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))))
             }
         };
         if replace {
-            best = Some((cnode.multiplier, cand_up, lat, cnode));
+            best = Some((is_chained, cnode.multiplier, cand_up, lat, cnode));
         }
     }
 
-    let (to_multiplier, to_up_mbps, _, best_node) = best?;
+    let (_, to_multiplier, to_up_mbps, _, best_node) = best?;
     Some(CheapReturnDecision {
         from_node_id: active_node.id.clone(),
         from_node_name: active_node.name.clone(),
@@ -3127,6 +3270,7 @@ pub(crate) struct PreAccelReturnDecision {
 /// - `active_is_auto_failover == false` (user intentionally pinned the bare-direct node);
 /// - the group is `CircuitOpen` or uses a `cheap_first` data-saver formula;
 /// - the active node already uses domestic pre-acceleration or has `preaccel_override == Some(false)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_preaccel_return_smooth_switch(
     group: &MultiGroup,
@@ -3145,6 +3289,47 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
     switch_cooldowns: &HashSet<String>,
     now_inst: Instant,
     now_utc: DateTime<Utc>,
+) -> Option<PreAccelReturnDecision> {
+    decide_preaccel_return_smooth_switch_with_subs(
+        group,
+        active_node,
+        all_nodes,
+        topology_nodes,
+        all_groups,
+        snaps,
+        fresh_samples,
+        health_pool,
+        topology,
+        preaccel_live_healthy,
+        active_is_auto_failover,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    topology_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    topology: &CompiledRoutingTopology,
+    preaccel_live_healthy: bool,
+    active_is_auto_failover: bool,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
 ) -> Option<PreAccelReturnDecision> {
     if !preaccel_live_healthy || !active_is_auto_failover {
         return None;
@@ -3178,8 +3363,16 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
         return None;
     }
 
-    let eval_res =
-        evaluate_group_candidates_with_runtime(group, all_nodes, snaps, health_pool, now_inst);
+    let eval_res = evaluate_group_candidates_with_runtime_and_subs(
+        group,
+        all_nodes,
+        snaps,
+        health_pool,
+        now_inst,
+        subs,
+        Some(topology_nodes),
+        now_utc,
+    );
     let (gate_passed_ids, eval_scores): (Option<HashSet<String>>, HashMap<String, f64>) =
         match eval_res {
             Ok(eval) => {
@@ -3212,9 +3405,10 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
             }
         };
 
-    // `(tier, score, up_mbps, down_mbps, lat_ms, node)` where tier 0 = zero 2h storm history,
-    // tier 1 = hard cooldown & recovery cleared + fresh-probed >= 8/8 Mbps.
-    let mut best: Option<(u8, f64, f64, f64, f64, &ProxyNode)> = None;
+    // `(tier, is_chained, score, up_mbps, down_mbps, lat_ms, node)` where tier 0 = zero 2h storm history,
+    // tier 1 = hard cooldown & recovery cleared + fresh-probed >= 8/8 Mbps, and within each tier
+    // healthy direct/single-hop candidates strictly precede explicitly chained landings.
+    let mut best: Option<(u8, bool, f64, f64, f64, f64, &ProxyNode)> = None;
 
     for cnode in all_nodes {
         if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
@@ -3354,9 +3548,10 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
             .or_else(|| csnap.and_then(|s| s.latency_ms))
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(9999.0);
+        let is_chained = cnode.has_effective_chain_dialer();
         let replace = match best {
             None => true,
-            Some((b_tier, b_score, b_up, b_down, b_lat, _)) => {
+            Some((b_tier, b_chained, b_score, b_up, b_down, b_lat, _)) => {
                 let score_better = (score.is_finite() && !b_score.is_finite())
                     || (score.is_finite() && b_score.is_finite() && score > b_score + 1e-3);
                 let score_tied = (score == b_score)
@@ -3365,21 +3560,23 @@ pub(crate) fn decide_preaccel_return_smooth_switch(
                         && (score - b_score).abs() <= 1e-3);
                 tier < b_tier
                     || (tier == b_tier
-                        && (score_better
-                            || (score_tied
-                                && (cand_up > b_up + 0.05
-                                    || ((cand_up - b_up).abs() <= 0.05
-                                        && (cand_down > b_down + 0.05
-                                            || ((cand_down - b_down).abs() <= 0.05
-                                                && lat < b_lat)))))))
+                        && ((!is_chained && b_chained)
+                            || (is_chained == b_chained
+                                && (score_better
+                                    || (score_tied
+                                        && (cand_up > b_up + 0.05
+                                            || ((cand_up - b_up).abs() <= 0.05
+                                                && (cand_down > b_down + 0.05
+                                                    || ((cand_down - b_down).abs() <= 0.05
+                                                        && lat < b_lat)))))))))
             }
         };
         if replace {
-            best = Some((tier, score, cand_up, cand_down, lat, cnode));
+            best = Some((tier, is_chained, score, cand_up, cand_down, lat, cnode));
         }
     }
 
-    let (tier, best_score, to_up_mbps, to_down_mbps, _, best_node) = best?;
+    let (tier, _, best_score, to_up_mbps, to_down_mbps, _, best_node) = best?;
     // Guard against bouncing back onto a chronically degraded `[G]` node when the currently active
     // fallback `[A]` node already beats it by the group's hysteresis margin.
     if let Some(&active_score) = eval_scores.get(&active_node.id)
@@ -5078,7 +5275,7 @@ async fn run_pool_maintenance_pass(
         &all_groups,
         now_utc,
     );
-    let target_nodes = select_l2_maintenance_candidates_with_preaccel_priority(
+    let target_nodes = select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
         &active_refs,
         &maint_nodes,
         &all_nodes,
@@ -5094,6 +5291,7 @@ async fn run_pool_maintenance_pass(
         now_utc,
         POOL_MAINT_STALE_SPEED_SECS,
         POOL_MAINT_MAX_NODES_PER_RUN,
+        Some(&all_subs),
     );
 
     let mut fresh_samples: HashMap<String, SustainedUploadSample> = HashMap::new();
@@ -5785,7 +5983,7 @@ async fn run_pool_maintenance_pass(
                 continue;
             }
             if !slow_cooldown_blocked
-                && let Some(decision) = decide_slow_active_smooth_switch(
+                && let Some(decision) = decide_slow_active_smooth_switch_with_subs(
                     group,
                     active_node,
                     &effective_switch_nodes,
@@ -5797,6 +5995,8 @@ async fn run_pool_maintenance_pass(
                     &switch_cooldowns,
                     now_switch_inst,
                     now_switch_utc,
+                    Some(&latest_subs),
+                    Some(&all_nodes),
                 )
             {
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -5939,7 +6139,7 @@ async fn run_pool_maintenance_pass(
             // gracefully migrate new traffic back to a recovered strictly-cheaper standby
             // without severing any in-flight streams (`close_old_override = Some(false)`).
             if !slow_cooldown_blocked
-                && let Some(cheap_dec) = decide_cheaper_multiplier_smooth_switch(
+                && let Some(cheap_dec) = decide_cheaper_multiplier_smooth_switch_with_subs(
                     group,
                     active_node,
                     &effective_switch_nodes,
@@ -5951,6 +6151,8 @@ async fn run_pool_maintenance_pass(
                     &switch_cooldowns,
                     now_switch_inst,
                     now_switch_utc,
+                    Some(&latest_subs),
+                    Some(&all_nodes),
                 )
             {
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -6054,7 +6256,7 @@ async fn run_pool_maintenance_pass(
                 continue;
             }
             let active_is_auto = st.is_group_active_auto_failover(&group.id, &active_node.id);
-            let Some(pre_dec) = decide_preaccel_return_smooth_switch(
+            let Some(pre_dec) = decide_preaccel_return_smooth_switch_with_subs(
                 group,
                 active_node,
                 &effective_switch_nodes,
@@ -6071,6 +6273,7 @@ async fn run_pool_maintenance_pass(
                 &switch_cooldowns,
                 now_switch_inst,
                 now_switch_utc,
+                Some(&latest_subs),
             ) else {
                 continue;
             };
@@ -12778,5 +12981,225 @@ mod tests {
         assert!(!should_notify_global_preaccel_audit_on_dirty_write(
             true, true, true, true, false, true, false
         ));
+    }
+
+    #[test]
+    fn stage48_review_b_mixed_group_smooth_switches_prefer_single_hop_over_chained() {
+        use catcloud_core::models::{ChainDialerTarget, DEFAULT_CHEAP_FIRST_FORMULA};
+
+        let now_utc = Utc::now();
+        let now_inst = Instant::now();
+        let req_services = vec![AccountGuardService::GoogleClean];
+        let empty_cd = HashSet::new();
+
+        let mut active_direct = mk_node("n-active", "Active-Direct");
+        active_direct.entry_direct_verified = true;
+        active_direct.multiplier = 3.0;
+        let front = mk_node("n-front", "Front-Relay");
+        let mut single_hop = mk_node("n-single", "Single-Hop");
+        single_hop.multiplier = 1.0;
+        let mut chained_fast = mk_node("n-chain", "Chained-Fast");
+        chained_fast.multiplier = 0.5;
+        chained_fast.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-front".into(),
+        });
+
+        let topo_nodes = vec![
+            active_direct.clone(),
+            front.clone(),
+            single_hop.clone(),
+            chained_fast.clone(),
+        ];
+        let group_nodes = vec![
+            active_direct.clone(),
+            single_hop.clone(),
+            chained_fast.clone(),
+        ];
+
+        let mut topology = CompiledRoutingTopology::default();
+        topology
+            .bindings
+            .insert("n-active".into(), CompiledDialerBinding::Direct);
+        topology
+            .bindings
+            .insert("n-front".into(), CompiledDialerBinding::GlobalPreAccel);
+        topology
+            .bindings
+            .insert("n-single".into(), CompiledDialerBinding::GlobalPreAccel);
+        topology.bindings.insert(
+            "n-chain".into(),
+            CompiledDialerBinding::ChainNode {
+                node_id: "n-front".into(),
+                proxy_name: "Front-Relay".into(),
+            },
+        );
+
+        let mut snaps = HashMap::new();
+        let mut s_active = mk_clean_fresh_snap("n-active", now_utc, Some(1));
+        s_active.up_mbps = Some(10.0);
+        s_active.down_mbps = Some(40.0);
+        s_active.latency_ms = Some(110.0);
+        snaps.insert("n-active".into(), s_active);
+
+        let mut s_single = mk_clean_fresh_snap("n-single", now_utc, Some(1));
+        s_single.up_mbps = Some(20.0);
+        s_single.down_mbps = Some(80.0);
+        s_single.latency_ms = Some(80.0);
+        snaps.insert("n-single".into(), s_single);
+
+        let mut s_chain = mk_clean_fresh_snap("n-chain", now_utc, Some(1));
+        s_chain.up_mbps = Some(80.0);
+        s_chain.down_mbps = Some(240.0);
+        s_chain.latency_ms = Some(35.0);
+        snaps.insert("n-chain".into(), s_chain);
+
+        let mut fresh_samples = HashMap::new();
+        fresh_samples.insert(
+            "n-active".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(0.8),
+                down_ok: true,
+                down_mbps: Some(40.0),
+                latency_ms: Some(110.0),
+                confirmed_slow: true,
+                confirmed_slow_down: false,
+            },
+        );
+        fresh_samples.insert(
+            "n-single".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(20.0),
+                down_ok: true,
+                down_mbps: Some(80.0),
+                latency_ms: Some(80.0),
+                confirmed_slow: false,
+                confirmed_slow_down: false,
+            },
+        );
+        fresh_samples.insert(
+            "n-chain".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(80.0),
+                down_ok: true,
+                down_mbps: Some(240.0),
+                latency_ms: Some(35.0),
+                confirmed_slow: false,
+                confirmed_slow_down: false,
+            },
+        );
+
+        let mixed_group = MultiGroup {
+            id: "g-mixed-smooth".into(),
+            name: "混合平滑组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-active".into(), "n-single".into(), "n-chain".into()],
+            active_node_id: Some("n-active".into()),
+            ..Default::default()
+        };
+
+        // 1. PreAccel return: healthy single-hop strictly beats higher-score chained landing.
+        let preaccel_dec = decide_preaccel_return_smooth_switch_with_subs(
+            &mixed_group,
+            &active_direct,
+            &group_nodes,
+            &topo_nodes,
+            std::slice::from_ref(&mixed_group),
+            &snaps,
+            &fresh_samples,
+            None,
+            &topology,
+            true,
+            true,
+            &req_services,
+            30,
+            &empty_cd,
+            now_inst,
+            now_utc,
+            None,
+        )
+        .expect("preaccel return decision");
+        assert_eq!(
+            preaccel_dec.to_node_id, "n-single",
+            "preaccel return in mixed group must strictly prefer healthy single-hop over higher-score chained"
+        );
+
+        // 2. Slow-active smooth switch: healthy single-hop strictly beats faster chained landing.
+        let slow_dec = decide_slow_active_smooth_switch_with_subs(
+            &mixed_group,
+            &active_direct,
+            &group_nodes,
+            &snaps,
+            &fresh_samples,
+            None,
+            &req_services,
+            30,
+            &empty_cd,
+            now_inst,
+            now_utc,
+            None,
+            Some(&topo_nodes),
+        )
+        .expect("slow-active smooth switch decision");
+        assert_eq!(
+            slow_dec.to_node_id, "n-single",
+            "slow-active smooth switch in mixed group must strictly prefer healthy single-hop over faster chained"
+        );
+
+        // 3. Cheaper-multiplier smooth switch: healthy 1.0x single-hop strictly beats 0.5x chained landing.
+        let cheap_group = MultiGroup {
+            formula_expr: DEFAULT_CHEAP_FIRST_FORMULA.to_string(),
+            ..mixed_group.clone()
+        };
+        let cheap_dec = decide_cheaper_multiplier_smooth_switch_with_subs(
+            &cheap_group,
+            &active_direct,
+            &group_nodes,
+            &snaps,
+            &fresh_samples,
+            None,
+            &req_services,
+            30,
+            &empty_cd,
+            now_inst,
+            now_utc,
+            None,
+            Some(&topo_nodes),
+        )
+        .expect("cheaper-multiplier smooth switch decision");
+        assert_eq!(
+            cheap_dec.to_node_id, "n-single",
+            "cheaper-multiplier smooth switch in mixed group must strictly prefer healthy single-hop over cheaper chained"
+        );
+
+        // 4. Fallback when no healthy single-hop exists: chained landing still works cleanly.
+        let chain_only_group = MultiGroup {
+            member_node_ids: vec!["n-active".into(), "n-chain".into()],
+            ..mixed_group
+        };
+        let chain_only_nodes = vec![active_direct.clone(), chained_fast];
+        let chain_fallback = decide_preaccel_return_smooth_switch_with_subs(
+            &chain_only_group,
+            &active_direct,
+            &chain_only_nodes,
+            &topo_nodes,
+            std::slice::from_ref(&chain_only_group),
+            &snaps,
+            &fresh_samples,
+            None,
+            &topology,
+            true,
+            true,
+            &req_services,
+            30,
+            &empty_cd,
+            now_inst,
+            now_utc,
+            None,
+        )
+        .expect("chained fallback must still trigger when no single-hop peer exists");
+        assert_eq!(chain_fallback.to_node_id, "n-chain");
     }
 }

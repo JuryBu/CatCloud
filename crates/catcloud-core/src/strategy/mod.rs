@@ -19,6 +19,7 @@ pub use evaluator::{
     ActiveNodeAssessment, EvaluatedCandidate, GroupEvaluationReport, TriggerRuleHit,
     build_eval_context, build_eval_context_for_probe, evaluate_dynamic_filter,
     evaluate_group_candidates, evaluate_group_candidates_with_runtime,
+    evaluate_group_candidates_with_runtime_and_subs,
 };
 pub use formula::{
     DEFAULT_CHEAP_FIRST_FORMULA, DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA,

@@ -6,7 +6,7 @@ use std::time::Duration;
 use catcloud_core::config;
 use catcloud_core::core_adapter::binary_resolver::compute_file_sha256;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes_and_affinities;
 use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::CoreAdapter;
@@ -767,6 +767,23 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
         })
     };
 
+    let mut projected_host_affinities: HashMap<String, HostRelayAffinity> = db_snapshot
+        .host_affinities
+        .iter()
+        .map(|a| {
+            let mut cloned = a.clone();
+            let norm = catcloud_core::storage::normalize_affinity_host_key(&cloned.host_key);
+            cloned.host_key = norm.clone();
+            (norm, cloned)
+        })
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    if let Some(ref affs) = validated_affinities {
+        for aff in affs {
+            projected_host_affinities.insert(aff.host_key.clone(), aff.clone());
+        }
+    }
+
     let projected_nodes = if let Some(ref affs) = validated_affinities {
         let mut aff_map: HashMap<String, Vec<String>> = db_snapshot
             .host_affinities
@@ -868,10 +885,11 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
         &state.paths.root_data_dir,
         &eff_candidate,
     );
-    let mut compiled = compile_mihomo_config_with_tun_excludes(
+    let mut compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &compile_input,
         Some(&state.paths.runtime_dir),
         &im_bypass_cidrs,
+        (!projected_host_affinities.is_empty()).then_some(&projected_host_affinities),
     )
     .map_err(|e| {
                 format!(

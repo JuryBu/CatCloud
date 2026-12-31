@@ -10,7 +10,7 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 #[cfg(target_os = "windows")]
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary_with_exe_dir;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes_and_affinities;
 use catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled;
 use catcloud_core::core_adapter::domestic_im_bypass::adopt_live_im_bypass_cidrs_with_meta;
 use catcloud_core::core_adapter::domestic_im_bypass::build_applied_tun_route_exclude_meta;
@@ -75,8 +75,8 @@ use crate::commands::state::routing::{
 use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
 use crate::commands::strategy_rank::is_valid_group_member;
-use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
-use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
+use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs;
+use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime_and_subs;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
 use crate::commands::system_proxy::can_auto_start_standalone_windivert_for_state;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
@@ -278,11 +278,12 @@ fn persist_rotated_tun_device_name(
 pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
     let cfg = state.snapshot_config();
     let rt = state.snapshot_runtime();
-    let Ok((nodes, groups, relays)) = state.storage.lock().map(|db| {
+    let Ok((nodes, groups, relays, host_affinities)) = state.storage.lock().map(|db| {
         (
             db.list_nodes().unwrap_or_default(),
             db.list_multi_groups().unwrap_or_default(),
             db.list_preaccel_relays(false).unwrap_or_default(),
+            db.list_host_relay_affinities().unwrap_or_default(),
         )
     }) else {
         return;
@@ -329,10 +330,11 @@ pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
         group_filtered_members: &empty_filter,
     };
     let im_bypass_cidrs = state.snapshot_active_im_bypass_cidrs();
-    if let Ok(compiled) = compile_mihomo_config_with_tun_excludes(
+    if let Ok(compiled) = compile_mihomo_config_with_tun_excludes_and_affinities(
         &input,
         Some(&state.paths.runtime_dir),
         &im_bypass_cidrs,
+        (!host_affinities.is_empty()).then_some(&host_affinities),
     ) {
         state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
         state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
@@ -453,11 +455,12 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         msg
     })?;
 
-    let (nodes, groups, relays, startup_switches) = {
+    let (nodes, groups, relays, host_affinities, startup_switches) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let nodes = db.list_nodes().map_err(|e| e.to_string())?;
         let mut groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let relays = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
+        let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
 
         let mut startup_switches: Vec<(String, String, String, String, Option<String>, String, bool)> =
             Vec::new();
@@ -522,41 +525,57 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         .get_probe_snapshots_batch(&node_ids, Some(probe_id.as_str()))
                         .unwrap_or_else(|_| default_snaps.clone());
                     if is_target {
-                        if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
-                            group,
-                            &effective_nodes,
-                            &group_snaps,
-                            Some(&health_pool),
-                            now,
-                        ) {
+                        if let Some(decision) =
+                            reconcile_group_best_node_in_memory_with_runtime_and_subs(
+                                group,
+                                &effective_nodes,
+                                &group_snaps,
+                                Some(&health_pool),
+                                now,
+                                Some(&subs),
+                                Some(&nodes),
+                                now_utc,
+                            )
+                        {
                             switch_reason = Some(decision.reason);
                         }
                     } else {
-                        let _ = sanitize_group_active_node_with_runtime(
+                        let _ = sanitize_group_active_node_with_runtime_and_subs(
                             group,
                             &effective_nodes,
                             &group_snaps,
                             Some(&health_pool),
                             now,
+                            Some(&subs),
+                            Some(&nodes),
+                            now_utc,
                         );
                     }
                 } else if is_target {
-                    if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
-                        group,
-                        &effective_nodes,
-                        &default_snaps,
-                        Some(&health_pool),
-                        now,
-                    ) {
+                    if let Some(decision) =
+                        reconcile_group_best_node_in_memory_with_runtime_and_subs(
+                            group,
+                            &effective_nodes,
+                            &default_snaps,
+                            Some(&health_pool),
+                            now,
+                            Some(&subs),
+                            Some(&nodes),
+                            now_utc,
+                        )
+                    {
                         switch_reason = Some(decision.reason);
                     }
                 } else {
-                    let _ = sanitize_group_active_node_with_runtime(
+                    let _ = sanitize_group_active_node_with_runtime_and_subs(
                         group,
                         &effective_nodes,
                         &default_snaps,
                         Some(&health_pool),
                         now,
+                        Some(&subs),
+                        Some(&nodes),
+                        now_utc,
                     );
                 }
                 if group.active_node_id != prev_active {
@@ -622,7 +641,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 emit_groups_updated(app);
             }
         }
-        (nodes, groups, relays, startup_switches)
+        (nodes, groups, relays, host_affinities, startup_switches)
     };
     for (gid, _, _, _, next_id, _, is_passive_failover) in startup_switches {
         if let Some(nid) = next_id {
@@ -717,10 +736,12 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         extra_fake_ip_filters: &extra_filters,
         group_filtered_members: &empty_filter,
     };
-    let mut compiled = compile_mihomo_config_with_tun_excludes(
+    let host_affinities_opt = (!host_affinities.is_empty()).then_some(&host_affinities);
+    let mut compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
         &input,
         Some(&state.paths.runtime_dir),
         &im_bypass_cidrs,
+        host_affinities_opt,
     )
     .map_err(|e| {
         let msg = format_mihomo_error_for_user(&format!("生成代理配置失败：{e}"));
@@ -843,10 +864,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 extra_fake_ip_filters: &extra_filters,
                 group_filtered_members: &empty_filter,
             };
-            let retry_ok_compiled = compile_mihomo_config_with_tun_excludes(
+            let retry_ok_compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
                 &retry_input,
                 Some(&state.paths.runtime_dir),
                 &im_bypass_cidrs,
+                host_affinities_opt,
             )
             .ok()
             .filter(|c| c.validation.ok);
@@ -936,10 +958,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                                         extra_fake_ip_filters: &extra_filters,
                                         group_filtered_members: &empty_filter,
                                     };
-                                    if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes(
+                                    if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes_and_affinities(
                                         &fallback_input,
                                         Some(&state.paths.runtime_dir),
                                         &[],
+                                        host_affinities_opt,
                                     ) {
                                         if fb_compiled.validation.ok
                                             && AppPaths::atomic_write(
@@ -1022,10 +1045,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             extra_fake_ip_filters: &extra_filters,
             group_filtered_members: &empty_filter,
         };
-        if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes(
+        if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes_and_affinities(
             &fallback_input,
             Some(&state.paths.runtime_dir),
             &[],
+            host_affinities_opt,
         ) && fb_compiled.validation.ok
         {
             routing.suppress_planned_closes();
@@ -1389,12 +1413,13 @@ pub async fn try_adopt_handoff_core_internal(
     );
     state.set_active_im_bypass_cidrs(adopted_im_cidrs.clone());
     let mut compiled_for_diff = None;
-    if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
+    if let Ok((nodes, groups, relays, host_affinities)) = (|| -> Result<_, String> {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         Ok((
             db.list_nodes().map_err(|e| e.to_string())?,
             db.list_multi_groups().map_err(|e| e.to_string())?,
             db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
+            db.list_host_relay_affinities().unwrap_or_default(),
         ))
     })() {
         let empty_filter = HashMap::new();
@@ -1409,10 +1434,11 @@ pub async fn try_adopt_handoff_core_internal(
             extra_fake_ip_filters: &extra_filters,
             group_filtered_members: &empty_filter,
         };
-        if let Ok(mut compiled) = compile_mihomo_config_with_tun_excludes(
+        if let Ok(mut compiled) = compile_mihomo_config_with_tun_excludes_and_affinities(
             &compile_input,
             Some(&state.paths.runtime_dir),
             &adopted_im_cidrs,
+            (!host_affinities.is_empty()).then_some(&host_affinities),
         ) {
             if sync_allow_tun
                 || catcloud_core::core_adapter::hot_reload::enforce_tun_disabled_on_compiled(

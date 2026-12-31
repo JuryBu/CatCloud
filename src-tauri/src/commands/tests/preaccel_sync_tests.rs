@@ -2297,3 +2297,769 @@ fn stage39_probe_affinity_merge_force_semantics_and_ipv6_domain_guard() {
     };
     assert!(is_node_eligible_for_auto_direct_retry(&dual_stack, true));
 }
+
+#[test]
+fn force_unlock_gate_and_partial_affinity_merge_enforce_multi_cloud_and_443_rules() {
+    use crate::commands::probes::{
+        can_unlock_host_to_global_pool, inspect_host_443_and_overseas_flags,
+        merge_partial_unlock_affinity_for_persist,
+    };
+
+    // 1. Multi-physical-host pool (>= 2): MUST have ALL enabled physical hosts healthy AND passed.
+    assert!(can_unlock_host_to_global_pool(2, 2, 2, true, false));
+    assert!(!can_unlock_host_to_global_pool(2, 1, 1, false, true)); // degraded physical host blocks unlock
+    assert!(!can_unlock_host_to_global_pool(2, 2, 1, false, true)); // partial pass blocks unlock
+    assert!(!can_unlock_host_to_global_pool(3, 3, 2, false, true));
+    assert!(!can_unlock_host_to_global_pool(0, 0, 0, false, true));
+
+    // 2. Single-physical-host pool (== 1): unlocks ONLY non-native-443 OR explicitly confirmed overseas.
+    assert!(can_unlock_host_to_global_pool(1, 1, 1, false, false)); // high-port non-443
+    assert!(can_unlock_host_to_global_pool(1, 1, 1, true, true)); // native :443 confirmed overseas
+    assert!(!can_unlock_host_to_global_pool(1, 1, 1, true, false)); // native :443 unconfirmed/direct
+
+    // 3. `inspect_host_443_and_overseas_flags` accurately detects native :443 and overseas flags.
+    let mut n_443_direct = ProxyNode {
+        id: "n-443-d".into(),
+        server: "edge-a.example.test".into(),
+        port: 443,
+        is_443_native: true,
+        entry_direct_verified: true,
+        entry_is_cn: Some(true),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let n_443_os = ProxyNode {
+        id: "n-443-os".into(),
+        server: "edge-b.example.test".into(),
+        port: 443,
+        is_443_native: true,
+        entry_direct_verified: false,
+        entry_is_cn: Some(false),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let n_8443 = ProxyNode {
+        id: "n-8443".into(),
+        server: "edge-c.example.test".into(),
+        port: 8443,
+        is_443_native: false,
+        entry_direct_verified: true,
+        entry_is_cn: Some(true),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let nodes = vec![n_443_direct.clone(), n_443_os, n_8443];
+    assert_eq!(
+        inspect_host_443_and_overseas_flags(&nodes, "edge-a.example.test"),
+        (true, false)
+    );
+    assert_eq!(
+        inspect_host_443_and_overseas_flags(&nodes, "edge-b.example.test"),
+        (true, true)
+    );
+    assert_eq!(
+        inspect_host_443_and_overseas_flags(&nodes, "edge-c.example.test"),
+        (false, false)
+    );
+    n_443_direct.enabled = false;
+    assert_eq!(
+        inspect_host_443_and_overseas_flags(&[n_443_direct], "edge-a.example.test"),
+        (false, false)
+    );
+
+    // 4. Partial pass merge drops failed enabled relays on tested hosts, keeps disabled/untested
+    //    relays, and appends newly passing relay IDs + tested physical hosts.
+    let existing = catcloud_core::models::HostRelayAffinity {
+        host_key: "edge-a.example.test".into(),
+        relay_ids: vec![
+            "r-failed".into(),
+            "r-disabled".into(),
+            "r-stale-deleted".into(),
+        ],
+        tested_relay_hosts: vec!["192.0.2.1".into()],
+        updated_at: String::new(),
+    };
+    let tested_hosts: HashSet<String> = ["192.0.2.1".into(), "192.0.2.2".into()].into_iter().collect();
+    let enabled_host_by_id: HashMap<&str, String> = HashMap::from([
+        ("r-failed", "192.0.2.1".to_string()),
+        ("r-passed", "192.0.2.2".to_string()),
+    ]);
+    let all_known: HashSet<String> = ["r-failed", "r-disabled", "r-passed"]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let (merged_ids, merged_tested) = merge_partial_unlock_affinity_for_persist(
+        Some(&existing),
+        &["r-passed".to_string()],
+        &tested_hosts,
+        &enabled_host_by_id,
+        &all_known,
+    );
+    assert_eq!(
+        merged_ids,
+        vec!["r-disabled".to_string(), "r-passed".to_string()]
+    );
+    assert_eq!(
+        merged_tested,
+        vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()]
+    );
+}
+
+#[test]
+fn ctrl_zombie_selector_with_affinity_recovery_targets_only_recovered_affinity_groups() {
+    use catcloud_core::core_adapter::ActiveConnection;
+    use catcloud_core::preaccel::generator::{
+        PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN, PREACCEL_FALLBACK_GROUP,
+        PREACCEL_SELECT_GROUP,
+    };
+    use crate::commands::preaccel::{
+        RecoveredAffinityGroup, select_zombie_connection_ids_for_faulty_relays_with_affinity_recovery,
+    };
+
+    let observed_at = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:10Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let old_ts = "2026-06-01T12:00:05Z"; // 5s before observed_at (< observed_at - 2s) -> ELIGIBLE
+    let boundary_ts = "2026-06-01T12:00:08Z"; // exactly observed_at - 2s -> PROTECTED
+    let fresh_ts = "2026-06-01T12:00:09Z"; // 1s before observed_at -> PROTECTED
+
+    let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+    let group_b = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-B");
+    let mk_conn = |id: &str, chains: &[&str], start: &str| ActiveConnection {
+        id: id.to_string(),
+        chains: chains.iter().map(|s| (*s).to_string()).collect(),
+        start: start.to_string(),
+        ..Default::default()
+    };
+    let conns = vec![
+        mk_conn("c-aff-a-direct-old", &["DIRECT", &group_a], old_ts),
+        mk_conn("c-aff-a-direct-boundary", &["DIRECT", &group_a], boundary_ts),
+        mk_conn("c-aff-a-direct-fresh", &["DIRECT", &group_a], fresh_ts),
+        mk_conn("c-aff-a-direct-empty-ts", &["DIRECT", &group_a], ""),
+        mk_conn("c-aff-a-direct-bad-ts", &["DIRECT", &group_a], "not-rfc3339"),
+        mk_conn("c-aff-b-direct-old", &["DIRECT", &group_b], old_ts),
+        mk_conn("c-plain-direct", &["DIRECT"], old_ts),
+        mk_conn(
+            "c-global-direct",
+            &["DIRECT", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+            "",
+        ),
+        mk_conn("c-aff-a-healthy-r2", &["Relay-B", &group_a], old_ts),
+    ];
+
+    let mut recovered: HashMap<String, RecoveredAffinityGroup> = HashMap::new();
+    recovered.insert(
+        group_a.clone(),
+        RecoveredAffinityGroup {
+            expected_relay: "Relay-A".to_string(),
+            observed_at_utc: observed_at,
+        },
+    );
+    let healthy_aff_relays: HashSet<String> = ["Relay-B".to_string()].into_iter().collect();
+    let selected = select_zombie_connection_ids_for_faulty_relays_with_affinity_recovery(
+        &conns,
+        &[PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()],
+        None,
+        &healthy_aff_relays,
+        &recovered,
+    );
+    assert_eq!(
+        selected,
+        vec!["c-aff-a-direct-old".to_string(), "c-global-direct".to_string()],
+        "must drain only stale (< observed_at - 2s) recovered affinity group A DIRECT + global degraded DIRECT, failing closed on fresh/boundary/missing/malformed timestamps, plain DIRECT, unrecovered group B, or healthy backup flow"
+    );
+}
+
+#[test]
+fn ctrl_proxy_history_healthy_is_strictly_fail_closed() {
+    let now_utc = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let fresh_ts = "2026-06-01T11:59:45Z";
+    let stale_ts = "2026-06-01T11:54:59Z"; // 301s old (> 300s max age)
+    let future_ts = "2026-06-01T12:01:01Z"; // 61s in future (> 60s max skew)
+
+    // 1. Fresh positive delay < 120ms (with alive=true or omitted) -> healthy.
+    assert!(is_controller_proxy_history_healthy_at(
+        &serde_json::json!({
+            "alive": true,
+            "history": [{"time": fresh_ts, "delay": 28}]
+        }),
+        now_utc,
+    ));
+    assert!(is_controller_proxy_history_healthy_at(
+        &serde_json::json!({
+            "history": [{"time": fresh_ts, "delay": 119}]
+        }),
+        now_utc,
+    ));
+
+    // 2. Explicit alive=false -> fail-closed even with low delay.
+    assert!(!is_controller_proxy_history_healthy_at(
+        &serde_json::json!({
+            "alive": false,
+            "history": [{"time": fresh_ts, "delay": 20}]
+        }),
+        now_utc,
+    ));
+
+    // 3. Missing/empty history, delay == 0 (dead), delay >= 120ms (faulty), missing delay,
+    //    or missing/malformed/stale/future timestamps -> ALL fail-closed false.
+    for unhealthy in [
+        serde_json::json!({}),
+        serde_json::json!({"history": []}),
+        serde_json::json!({"history": [{"time": fresh_ts, "delay": 0}]}),
+        serde_json::json!({"history": [{"time": fresh_ts, "delay": 120}]}),
+        serde_json::json!({"history": [{"time": fresh_ts}]}),
+        serde_json::json!({"history": [{"delay": 25}]}),
+        serde_json::json!({"history": [{"time": "bad-ts", "delay": 25}]}),
+        serde_json::json!({"history": [{"time": stale_ts, "delay": 25}]}),
+        serde_json::json!({"history": [{"time": future_ts, "delay": 25}]}),
+    ] {
+        assert!(
+            !is_controller_proxy_history_healthy_at(&unhealthy, now_utc),
+            "expected fail-closed false for payload: {unhealthy}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ctrl_drain_affinity_direct_rechecks_group_selection_between_pass1_and_pass2() {
+    use catcloud_core::preaccel::generator::{
+        PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN, PREACCEL_FALLBACK_GROUP,
+        PREACCEL_SELECT_GROUP,
+    };
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = generate_controller_secret();
+    let expected_auth = format!("Bearer {secret}");
+    let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+    let observed_at = Utc::now();
+    let old_ts = (observed_at - chrono::Duration::seconds(10)).to_rfc3339();
+    let fresh_ts = (observed_at - chrono::Duration::seconds(1)).to_rfc3339();
+
+    let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_srv = Arc::clone(&deleted_paths);
+    let conn_pass = Arc::new(AtomicUsize::new(0));
+    let conn_pass_srv = Arc::clone(&conn_pass);
+    let group_checks = Arc::new(AtomicUsize::new(0));
+    let group_checks_srv = Arc::clone(&group_checks);
+    let group_a_srv = group_a.clone();
+    let old_ts_srv = old_ts.clone();
+    let fresh_ts_srv = fresh_ts.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let auth = expected_auth.clone();
+            let deleted_ref = Arc::clone(&deleted_srv);
+            let pass_ref = Arc::clone(&conn_pass_srv);
+            let checks_ref = Arc::clone(&group_checks_srv);
+            let g_a = group_a_srv.clone();
+            let old = old_ts_srv.clone();
+            let fresh = fresh_ts_srv.clone();
+            tokio::spawn(async move {
+                let mut raw_bytes = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 512];
+                while !raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if raw_bytes.len() >= 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                let first_line = raw.lines().next().unwrap_or_default().to_string();
+                if !raw.contains(&auth) {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let (status, body) = if first_line.starts_with("GET /connections") {
+                    let pass = pass_ref.fetch_add(1, Ordering::SeqCst);
+                    let mut conns = vec![serde_json::json!({
+                        "id": "c-aff-pass1",
+                        "upload": 100,
+                        "download": 100,
+                        "start": &old,
+                        "chains": ["DIRECT", &g_a],
+                        "rule": "MATCH",
+                        "rulePayload": "",
+                        "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"52001","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                    })];
+                    if pass >= 1 {
+                        // In Pass 2, group_a has flapped back to DIRECT! Neither an older residual
+                        // affinity DIRECT socket nor a fresh fallback socket may be killed, while
+                        // an unrelated global degraded-DIRECT socket is still drained.
+                        conns.push(serde_json::json!({
+                            "id": "c-aff-pass2-old",
+                            "upload": 100,
+                            "download": 100,
+                            "start": &old,
+                            "chains": ["DIRECT", &g_a],
+                            "rule": "MATCH",
+                            "rulePayload": "",
+                            "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"52002","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                        }));
+                        conns.push(serde_json::json!({
+                            "id": "c-aff-pass2-new",
+                            "upload": 100,
+                            "download": 100,
+                            "start": &fresh,
+                            "chains": ["DIRECT", &g_a],
+                            "rule": "MATCH",
+                            "rulePayload": "",
+                            "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"52003","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                        }));
+                        conns.push(serde_json::json!({
+                            "id": "c-global-pass2",
+                            "upload": 100,
+                            "download": 100,
+                            "start": "",
+                            "chains": ["DIRECT", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+                            "rule": "MATCH",
+                            "rulePayload": "",
+                            "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"52004","destinationIP":"198.51.100.2","destinationPort":"443","host":"global.example.invalid","process":"","processPath":""}
+                        }));
+                    }
+                    let snap = serde_json::json!({
+                        "downloadTotal": 0,
+                        "uploadTotal": 0,
+                        "memory": 0,
+                        "connections": conns,
+                    })
+                    .to_string();
+                    ("HTTP/1.1 200 OK", snap)
+                } else if first_line.starts_with("GET /proxies/") {
+                    let check_idx = checks_ref.fetch_add(1, Ordering::SeqCst);
+                    // Pass 1 recheck returns `Relay-A`; Pass 2 recheck sees flap back to `DIRECT`!
+                    let now_val = if check_idx == 0 { "Relay-A" } else { "DIRECT" };
+                    let body = serde_json::json!({
+                        "name": &g_a,
+                        "type": "Fallback",
+                        "now": now_val,
+                        "all": ["Relay-A", "DIRECT"],
+                    })
+                    .to_string();
+                    ("HTTP/1.1 200 OK", body)
+                } else if first_line.starts_with("DELETE /connections/") {
+                    let req_path = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    deleted_ref.lock().unwrap().push(req_path);
+                    ("HTTP/1.1 204 No Content", String::new())
+                } else {
+                    ("HTTP/1.1 404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let job_guard = Arc::new(JobGuard::new().unwrap());
+    let adapter =
+        MihomoAdapter::with_controller_endpoint(job_guard, "127.0.0.1", port, secret).unwrap();
+    let mut recovered: HashMap<String, RecoveredAffinityGroup> = HashMap::new();
+    recovered.insert(
+        group_a.clone(),
+        RecoveredAffinityGroup {
+            expected_relay: "Relay-A".to_string(),
+            observed_at_utc: observed_at,
+        },
+    );
+    let empty_healthy = HashSet::new();
+    let (_, outcome) = drain_zombie_connections_detailed_with_adapter_and_shutdown(
+        &adapter,
+        &[PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()],
+        None,
+        &empty_healthy,
+        &recovered,
+        None,
+        None,
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(conn_pass.load(Ordering::SeqCst), 2);
+    assert!(
+        group_checks.load(Ordering::SeqCst) >= 2,
+        "must re-verify affinity group selection before BOTH Pass 1 and Pass 2"
+    );
+    assert_eq!(outcome.closed, 2);
+    let mut paths = deleted_paths.lock().unwrap().clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            "/connections/c-aff-pass1".to_string(),
+            "/connections/c-global-pass2".to_string(),
+        ],
+        "Pass 2 MUST skip affinity group A once it flaps back to DIRECT, never killing c-aff-pass2-old or c-aff-pass2-new"
+    );
+}
+
+#[tokio::test]
+async fn ctrl_drain_for_faulty_relays_detailed_fail_closed_on_affinity_proxy_health_and_age() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+    use catcloud_core::preaccel::generator::{
+        PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
+    };
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Copy)]
+    enum RelayHealthMode {
+        Http500,
+        EmptyHistory,
+        DelayZero,
+        HealthyFresh,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = generate_controller_secret();
+    let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Relay-A");
+    let mode: Arc<Mutex<RelayHealthMode>> = Arc::new(Mutex::new(RelayHealthMode::Http500));
+    let mode_srv = Arc::clone(&mode);
+    let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_srv = Arc::clone(&deleted_paths);
+    let group_a_srv = group_a.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_ref = Arc::clone(&mode_srv);
+            let deleted_ref = Arc::clone(&deleted_srv);
+            let g_a = group_a_srv.clone();
+            tokio::spawn(async move {
+                let mut raw_bytes = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 512];
+                while !raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if raw_bytes.len() >= 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                let first_line = raw.lines().next().unwrap_or_default().to_string();
+                let now_utc = Utc::now();
+                let fresh_hist = (now_utc - chrono::Duration::seconds(5)).to_rfc3339();
+                let old_conn = (now_utc - chrono::Duration::seconds(20)).to_rfc3339();
+                let new_conn = now_utc.to_rfc3339();
+                let (status, body) = if first_line.starts_with("GET /proxies/Relay-A ") {
+                    let cur = *mode_ref.lock().unwrap();
+                    match cur {
+                        RelayHealthMode::Http500 => ("HTTP/1.1 500 Internal Server Error", String::new()),
+                        RelayHealthMode::EmptyHistory => (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({"name": "Relay-A", "history": []}).to_string(),
+                        ),
+                        RelayHealthMode::DelayZero => (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "name": "Relay-A",
+                                "alive": false,
+                                "history": [{"time": &fresh_hist, "delay": 0}]
+                            })
+                            .to_string(),
+                        ),
+                        RelayHealthMode::HealthyFresh => (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "name": "Relay-A",
+                                "alive": true,
+                                "history": [{"time": &fresh_hist, "delay": 25}]
+                            })
+                            .to_string(),
+                        ),
+                    }
+                } else if first_line.starts_with("GET /proxies/") {
+                    let body = serde_json::json!({
+                        "name": &g_a,
+                        "type": "Fallback",
+                        "now": "Relay-A",
+                        "all": ["Relay-A", "DIRECT"],
+                    })
+                    .to_string();
+                    ("HTTP/1.1 200 OK", body)
+                } else if first_line.starts_with("GET /connections") {
+                    let body = serde_json::json!({
+                        "downloadTotal": 0,
+                        "uploadTotal": 0,
+                        "memory": 0,
+                        "connections": [
+                            {
+                                "id": "c-aff-old",
+                                "upload": 100,
+                                "download": 100,
+                                "start": &old_conn,
+                                "chains": ["DIRECT", &g_a],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"53001","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                            },
+                            {
+                                "id": "c-aff-fresh",
+                                "upload": 100,
+                                "download": 100,
+                                "start": &new_conn,
+                                "chains": ["DIRECT", &g_a],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"53002","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                            },
+                            {
+                                "id": "c-aff-no-ts",
+                                "upload": 100,
+                                "download": 100,
+                                "start": "",
+                                "chains": ["DIRECT", &g_a],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"Inner","sourceIP":"198.18.0.1","sourcePort":"53003","destinationIP":"198.51.100.1","destinationPort":"443","host":"edge.example.invalid","process":"","processPath":""}
+                            }
+                        ]
+                    })
+                    .to_string();
+                    ("HTTP/1.1 200 OK", body)
+                } else if first_line.starts_with("DELETE /connections/") {
+                    let req_path = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    deleted_ref.lock().unwrap().push(req_path);
+                    ("HTTP/1.1 204 No Content", String::new())
+                } else {
+                    ("HTTP/1.1 404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_ctrl_aff_failclosed_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_preaccel_relay(&PreAccelRelay {
+            id: "r-a".into(),
+            name: "Relay-A".into(),
+            server: "192.0.2.10".into(),
+            port: 443,
+            protocol: "anytls".into(),
+            password: "demo".into(),
+            priority: 1,
+            enabled: true,
+            last_probe_ms: Some(25.0),
+            last_up_mbps: Some(30.0),
+            last_down_mbps: Some(30.0),
+            ..Default::default()
+        })
+        .unwrap();
+    let job_guard = Arc::new(JobGuard::new().unwrap());
+    let mut state = AppState::new(paths, AppConfig::default(), storage, Arc::clone(&job_guard));
+    state.adapter = Arc::new(
+        MihomoAdapter::with_controller_endpoint(job_guard, "127.0.0.1", port, secret).unwrap(),
+    );
+    let mut topo = CompiledRoutingTopology::default();
+    topo.bindings.insert(
+        "n-aff".into(),
+        CompiledDialerBinding::AffinityPreAccel(group_a.clone()),
+    );
+    state.publish_test_topology(topo);
+
+    // Subcases 1-3: HTTP 500, empty history, and delay==0 MUST all fail closed (0 closes).
+    for fail_mode in [
+        RelayHealthMode::Http500,
+        RelayHealthMode::EmptyHistory,
+        RelayHealthMode::DelayZero,
+    ] {
+        *mode.lock().unwrap() = fail_mode;
+        let out = drain_zombie_connections_for_faulty_relays_detailed(
+            &state,
+            &[PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()],
+            None,
+            &[],
+            "test-fail-closed",
+            None,
+        )
+        .await;
+        assert_eq!(out.closed, 0, "unconfirmed/unhealthy affinity relay must never drain DIRECT");
+        assert!(deleted_paths.lock().unwrap().is_empty());
+    }
+
+    // Subcase 4: HTTP 200 with fresh delay=25ms drains ONLY `c-aff-old`, sparing `c-aff-fresh`
+    // and `c-aff-no-ts`.
+    *mode.lock().unwrap() = RelayHealthMode::HealthyFresh;
+    let out_ok = drain_zombie_connections_for_faulty_relays_detailed(
+        &state,
+        &[PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()],
+        None,
+        &[],
+        "test-healthy-fresh",
+        None,
+    )
+    .await;
+    server.abort();
+    assert_eq!(out_ok.closed, 1);
+    assert_eq!(
+        *deleted_paths.lock().unwrap(),
+        vec!["/connections/c-aff-old".to_string()]
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn probe_unlock_error_skips_writeback_and_sync_entry_geo_backfill_avoids_double_reload() {
+    use catcloud_core::CatError;
+
+    // 1. `evaluate_host_affinity_unlock_result` MUST distinguish Unlocked / AlreadyClean /
+    //    FailedSkipWriteback so SQLite errors never fall through to narrow-affinity writeback.
+    assert_eq!(
+        evaluate_host_affinity_unlock_result(Ok((true, 0)), "edge.example.invalid"),
+        HostAffinityUnlockDisposition::Unlocked
+    );
+    assert_eq!(
+        evaluate_host_affinity_unlock_result(Ok((false, 2)), "edge.example.invalid"),
+        HostAffinityUnlockDisposition::Unlocked
+    );
+    assert_eq!(
+        evaluate_host_affinity_unlock_result(Ok((false, 0)), "edge.example.invalid"),
+        HostAffinityUnlockDisposition::AlreadyClean
+    );
+    assert_eq!(
+        evaluate_host_affinity_unlock_result(
+            Err(CatError::Core("simulated sqlite busy".into())),
+            "203.0.113.44",
+        ),
+        HostAffinityUnlockDisposition::FailedSkipWriteback
+    );
+
+    // 2. Synchronous GeoIP backfill before hot reload classifies both true domestic `:443`
+    //    (`223.5.5.5` -> `Some(true)`) and overseas `:443` (`1.1.1.1` -> `Some(false)`) in place,
+    //    returning `false` (no remaining unclassified hosts -> no redundant background reload).
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_probe_sync_geo_backfill_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Storage::open_in_memory().unwrap();
+    db.upsert_subscription(&SubscriptionRecord {
+        id: "sub-geo".into(),
+        name: "Sub-Geo".into(),
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.upsert_node(&ProxyNode {
+        id: "n-cn-443".into(),
+        sub_id: "sub-geo".into(),
+        name: "CN-Entry-443".into(),
+        protocol: "vless".into(),
+        server: "223.5.5.5".into(),
+        port: 443,
+        is_443_native: true,
+        entry_is_cn: None,
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.upsert_node(&ProxyNode {
+        id: "n-os-443".into(),
+        sub_id: "sub-geo".into(),
+        name: "OS-Entry-443".into(),
+        protocol: "vless".into(),
+        server: "1.1.1.1".into(),
+        port: 443,
+        is_443_native: true,
+        entry_is_cn: None,
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let storage_mutex = Mutex::new(db);
+
+    let needs_fallback_all_known = backfill_unlocked_hosts_entry_geo_before_reload(
+        &storage_mutex,
+        &tmp,
+        &["223.5.5.5".to_string(), "1.1.1.1".to_string()],
+    )
+    .await;
+    assert!(
+        !needs_fallback_all_known,
+        "all unlocked :443 hosts classified synchronously -> must NOT spawn redundant background geo refresh"
+    );
+    {
+        let guard = storage_mutex.lock().unwrap();
+        let nodes = guard.list_nodes().unwrap();
+        let cn_node = nodes.iter().find(|n| n.id == "n-cn-443").unwrap();
+        let os_node = nodes.iter().find(|n| n.id == "n-os-443").unwrap();
+        assert_eq!(cn_node.entry_is_cn, Some(true));
+        assert_eq!(os_node.entry_is_cn, Some(false));
+    }
+
+    // 3. When an unclassified host remains (e.g. non-routable Fake-IP skipped by classifier),
+    //    returns `true` so caller triggers `spawn_refresh_443_entry_geo(&app, false)` fallback.
+    {
+        let guard = storage_mutex.lock().unwrap();
+        guard
+            .upsert_node(&ProxyNode {
+                id: "n-unclassified-443".into(),
+                sub_id: "sub-geo".into(),
+                name: "Pending-443".into(),
+                protocol: "vless".into(),
+                server: "198.18.0.67".into(),
+                port: 443,
+                is_443_native: true,
+                entry_is_cn: None,
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let needs_fallback_remaining = backfill_unlocked_hosts_entry_geo_before_reload(
+        &storage_mutex,
+        &tmp,
+        &["198.18.0.67".to_string()],
+    )
+    .await;
+    assert!(
+        needs_fallback_remaining,
+        "remaining unclassified :443 host MUST request background fallback refresh"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

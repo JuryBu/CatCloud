@@ -62,6 +62,28 @@ pub fn is_preaccel_degraded_direct_chain(chains: &[String]) -> bool {
     })
 }
 
+/// Return `true` when an active Mihomo connection's `chains` represents an overseas exit tunnel
+/// stuck on degraded `DIRECT` fallback inside the exact per-host affinity group
+/// `affinity_group_name`.
+///
+/// Strictly requires `affinity_group_name` to start with [`PREACCEL_AFFINITY_GROUP_PREFIX`] and
+/// `chains` to contain BOTH `"DIRECT"` (case-insensitive) AND an exact match for
+/// `affinity_group_name`. Ordinary domestic `DIRECT` rules and other affinity groups NEVER match.
+pub fn is_affinity_group_degraded_direct_chain(
+    chains: &[String],
+    affinity_group_name: &str,
+) -> bool {
+    let target = affinity_group_name.trim();
+    if !target.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX) {
+        return false;
+    }
+    let has_direct = chains.iter().any(|c| c.trim().eq_ignore_ascii_case("DIRECT"));
+    if !has_direct {
+        return false;
+    }
+    chains.iter().any(|c| c.trim() == target)
+}
+
 /// Human-readable display label for drained relay tokens in user-facing `[国内提速]` event logs.
 pub fn format_preaccel_drain_target_label(name: &str) -> &str {
     let trimmed = name.trim();
@@ -222,6 +244,100 @@ pub fn resolve_node_preaccel_target<'a>(
     }
 }
 
+/// Expand primary affinity relays into a 4-tier concrete relay fallback sequence (prior to the
+/// terminal Tier 5 `"DIRECT"` safety net appended by [`AffinityGroupPoolBuilder`]):
+///
+/// - **Tier 1**: original affinity relays (`primary_affinity_relays`, preserving healthy-before-degraded
+///   and `(priority ASC, id ASC)` so the head relay and default group name never change);
+/// - **Tier 2**: cross-physical-host enabled healthy relays (strictly excluding falsified physical
+///   hosts `host ∈ tested_relay_hosts && host ∉ affinity_physical_hosts`, enforcing `require_ipv6`,
+///   sorted by `(priority ASC, id ASC)`);
+/// - **Tier 3**: same-physical-host other-protocol enabled healthy relays (enforcing `require_ipv6`,
+///   sorted by `(priority ASC, id ASC)`);
+/// - **Tier 4**: remaining non-falsified enabled degraded relays (enforcing `require_ipv6`, sorted
+///   by `(priority ASC, id ASC)`).
+///
+/// Never nests `PREACCEL_LB_GROUP_NAME` or any other proxy group.
+pub fn expand_affinity_fallback_relays<'a>(
+    primary_affinity_relays: &[&'a PreAccelRelay],
+    enabled_relays: &'a [PreAccelRelay],
+    require_ipv6: bool,
+    tested_relay_hosts: Option<&[String]>,
+) -> Vec<&'a PreAccelRelay> {
+    let mut ordered: Vec<&'a PreAccelRelay> = Vec::with_capacity(enabled_relays.len().max(primary_affinity_relays.len()));
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut affinity_physical_hosts: HashSet<String> = HashSet::new();
+
+    for &relay in primary_affinity_relays {
+        if !relay.enabled {
+            continue;
+        }
+        if seen_ids.insert(relay.id.as_str()) {
+            ordered.push(relay);
+            let hk = normalize_relay_host_key(&relay.server);
+            if !hk.is_empty() {
+                affinity_physical_hosts.insert(hk);
+            }
+        }
+    }
+    if ordered.is_empty() {
+        return ordered;
+    }
+
+    let falsified_hosts: HashSet<String> = tested_relay_hosts
+        .map(|hosts| {
+            hosts
+                .iter()
+                .map(|h| normalize_relay_host_key(h))
+                .filter(|h| !h.is_empty() && !affinity_physical_hosts.contains(h))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut tier2_cross_host_healthy: Vec<&'a PreAccelRelay> = Vec::new();
+    let mut tier3_same_host_healthy: Vec<&'a PreAccelRelay> = Vec::new();
+    let mut tier4_degraded: Vec<&'a PreAccelRelay> = Vec::new();
+
+    for relay in enabled_relays {
+        if !relay.enabled || seen_ids.contains(relay.id.as_str()) {
+            continue;
+        }
+        if require_ipv6 && !relay.supports_ipv6 {
+            continue;
+        }
+        let host_key = normalize_relay_host_key(&relay.server);
+        if !host_key.is_empty() && falsified_hosts.contains(&host_key) {
+            continue;
+        }
+        if is_relay_degraded_in_pool(relay, enabled_relays) {
+            tier4_degraded.push(relay);
+        } else if !host_key.is_empty() && affinity_physical_hosts.contains(&host_key) {
+            tier3_same_host_healthy.push(relay);
+        } else {
+            tier2_cross_host_healthy.push(relay);
+        }
+    }
+
+    let sort_by_prio = |list: &mut Vec<&'a PreAccelRelay>| {
+        list.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    };
+    sort_by_prio(&mut tier2_cross_host_healthy);
+    sort_by_prio(&mut tier3_same_host_healthy);
+    sort_by_prio(&mut tier4_degraded);
+
+    for relay in tier2_cross_host_healthy
+        .into_iter()
+        .chain(tier3_same_host_healthy)
+        .chain(tier4_degraded)
+    {
+        if seen_ids.insert(relay.id.as_str()) {
+            ordered.push(relay);
+        }
+    }
+
+    ordered
+}
+
 /// Deduplicating builder for per-host affinity Mihomo `fallback` proxy groups.
 ///
 /// Callers pre-populate `reserved_names` with all user multi-group names, proxy names, and
@@ -236,6 +352,36 @@ pub struct AffinityGroupPoolBuilder {
 impl AffinityGroupPoolBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocate or reuse a deduplicated `fallback` group for `relays` expanded with 5-tier
+    /// cross-physical-host / same-host backup failover relays (strictly concrete relay proxy names
+    /// ending in `"DIRECT"`, never nesting `PREACCEL_LB_GROUP_NAME` or another proxy group).
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_group_for_relays_with_failover(
+        &mut self,
+        relays: &[&PreAccelRelay],
+        enabled_relays: &[PreAccelRelay],
+        require_ipv6: bool,
+        tested_relay_hosts: Option<&[String]>,
+        relay_id_to_name: &HashMap<String, String>,
+        probe_url: &str,
+        interval_sec: u64,
+        reserved_names: &mut HashSet<String>,
+    ) -> Option<String> {
+        let expanded = expand_affinity_fallback_relays(
+            relays,
+            enabled_relays,
+            require_ipv6,
+            tested_relay_hosts,
+        );
+        self.allocate_group_for_relays(
+            &expanded,
+            relay_id_to_name,
+            probe_url,
+            interval_sec,
+            reserved_names,
+        )
     }
 
     /// Allocate or reuse a deduplicated `fallback` group for the ordered `relays` slice.
@@ -1589,8 +1735,16 @@ pub fn build_preaccel_compile_plan_with_affinity(
     for node in nodes {
         match resolve_node_preaccel_target(node, cfg.skip_443_native, &enabled_owned, affinity_override) {
             NodePreAccelTarget::AffinityRelays(aff_relays) => {
-                if let Some(group_name) = affinity_builder.allocate_group_for_relays(
+                let host_key = normalize_relay_host_key(&node.server);
+                let tested_hosts = affinity_override
+                    .and_then(|map| map.get(&host_key))
+                    .map(|aff| aff.tested_relay_hosts.as_slice());
+                let require_ipv6 = is_ipv6_only_node(node) && node.preaccel_override != Some(true);
+                if let Some(group_name) = affinity_builder.allocate_group_for_relays_with_failover(
                     &aff_relays,
+                    &enabled_owned,
+                    require_ipv6,
+                    tested_hosts,
                     &id_to_proxy_name,
                     &plan.effective_probe_url,
                     effective_interval,
@@ -2646,8 +2800,10 @@ mod degradation_tests {
             ..Default::default()
         };
 
-        // 1. With CMCC relay enabled: both TAG nodes share ONE deduplicated affinity group,
-        //    overriding `entry_direct_verified = true` without modifying it; Shark uses global entry.
+        // 1a. With CMCC relay enabled and NO falsification record for Ali-SH: both TAG nodes share
+        //     ONE deduplicated affinity group starting with `CMCC-NJ` and including unfalsified
+        //     cross-physical-host healthy backup `Ali-SH` in Tier 2 before `DIRECT` (never nesting
+        //     `PREACCEL_LB_GROUP_NAME`), overriding `entry_direct_verified = true` without wiping it.
         let plan = build_preaccel_compile_plan(
             &cfg,
             &[r_ali.clone(), r_cm.clone()],
@@ -2673,7 +2829,43 @@ mod degradation_tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(members, vec!["CMCC-NJ", "DIRECT"]);
+        assert_eq!(members, vec!["CMCC-NJ", "Ali-SH", "DIRECT"]);
+        assert!(!members.contains(&PREACCEL_LB_GROUP_NAME));
+
+        // 1b. When `tested_relay_hosts` explicitly falsified Ali-SH (`203.0.113.10`) while keeping
+        //     CMCC-NJ (`198.51.100.20`), Ali-SH MUST be strictly excluded from Tier 2 failover.
+        let falsified_affinities = HashMap::from([(
+            "198.51.100.170".to_string(),
+            HostRelayAffinity {
+                host_key: "198.51.100.170".to_string(),
+                relay_ids: vec!["r-cm".to_string()],
+                tested_relay_hosts: vec![
+                    "203.0.113.10".to_string(),
+                    "198.51.100.20".to_string(),
+                ],
+                updated_at: "2026-12-31T00:00:00Z".to_string(),
+            },
+        )]);
+        let plan_falsified = build_preaccel_compile_plan_with_affinity(
+            &cfg,
+            &[r_ali.clone(), r_cm.clone()],
+            &[tag_1.clone(), tag_2.clone(), shark.clone()],
+            &falsified_affinities,
+        )
+        .expect("compile plan with falsified physical host");
+        assert_eq!(plan_falsified.affinity_group_names.len(), 1);
+        let emitted_falsified = plan_falsified
+            .proxy_groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(plan_falsified.affinity_group_names[0].as_str()))
+            .expect("falsified affinity proxy group emitted");
+        let members_falsified: Vec<&str> = emitted_falsified["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members_falsified, vec!["CMCC-NJ", "DIRECT"]);
 
         // 2. When CMCC relay is disabled: TAG nodes safely fall back to bare direct (because
         //    `entry_direct_verified = true` was never wiped!) and zero empty affinity groups exist.
@@ -3030,5 +3222,170 @@ mod degradation_tests {
         let mut legacy_e2e_ref = legacy_direct_row.clone();
         legacy_e2e_ref.last_speed_ref_node = Some("TW-05".into());
         assert!(!is_relay_throughput_degraded(&legacy_e2e_ref));
+    }
+
+    #[test]
+    fn affinity_fallback_five_tier_ordering_respects_cross_host_priority_ipv6_and_dedup() {
+        let mut r_aff_primary = mk_relay("r-aff-a", "Aff-AnyTLS", "198.51.100.10", "anytls", 10);
+        r_aff_primary.last_probe_ms = Some(20.0);
+        r_aff_primary.supports_ipv6 = true;
+
+        // Same physical host, higher numeric priority (better) than cross-host, MUST still be Tier 3
+        // behind Tier 2 cross-physical-host healthy backups!
+        let mut r_same_host_hy2 = mk_relay("r-aff-hy2", "Aff-Hy2", "198.51.100.10", "hysteria2", 1);
+        r_same_host_hy2.last_probe_ms = Some(19.0);
+        r_same_host_hy2.supports_ipv6 = true;
+
+        // Cross-physical-host healthy backup (IPv4 only) -> Tier 2 for IPv4, excluded for IPv6-only.
+        let mut r_cross_v4 = mk_relay("r-cross-v4", "Cross-V4", "203.0.113.20", "anytls", 5);
+        r_cross_v4.last_probe_ms = Some(22.0);
+        r_cross_v4.supports_ipv6 = false;
+
+        // Cross-physical-host healthy backup (IPv6 capable) -> Tier 2 for both IPv4 & IPv6-only.
+        let mut r_cross_v6 = mk_relay("r-cross-v6", "Cross-V6", "203.0.113.30", "anytls", 8);
+        r_cross_v6.last_probe_ms = Some(24.0);
+        r_cross_v6.supports_ipv6 = true;
+
+        // Falsified physical host (present in tested_relay_hosts, not in affinity hosts) -> excluded.
+        let mut r_falsified = mk_relay("r-falsified", "Falsified-Host", "192.0.2.40", "anytls", 2);
+        r_falsified.last_probe_ms = Some(18.0);
+        r_falsified.supports_ipv6 = true;
+
+        // Non-falsified degraded relay -> Tier 4 (behind Tier 3 same-host healthy).
+        let mut r_degraded = mk_relay("r-deg", "Degraded-Host", "203.0.113.50", "anytls", 3);
+        r_degraded.last_probe_ms = Some(21.0);
+        r_degraded.last_up_mbps = Some(0.5);
+        r_degraded.supports_ipv6 = true;
+
+        let enabled = vec![
+            r_aff_primary.clone(),
+            r_same_host_hy2.clone(),
+            r_cross_v4.clone(),
+            r_cross_v6.clone(),
+            r_falsified.clone(),
+            r_degraded.clone(),
+        ];
+        let tested = vec![
+            "198.51.100.10".to_string(),
+            "192.0.2.40".to_string(),
+        ];
+
+        // IPv4 node: Tier 1 (r-aff-a) -> Tier 2 cross-host healthy (r-cross-v4, r-cross-v6)
+        // -> Tier 3 same-host healthy (r-aff-hy2) -> Tier 4 degraded (r-deg); falsified excluded!
+        let expanded_v4 = expand_affinity_fallback_relays(
+            &[&r_aff_primary],
+            &enabled,
+            false,
+            Some(&tested),
+        );
+        let ids_v4: Vec<&str> = expanded_v4.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids_v4,
+            vec!["r-aff-a", "r-cross-v4", "r-cross-v6", "r-aff-hy2", "r-deg"]
+        );
+
+        // IPv6-only node: `r-cross-v4` (supports_ipv6=false) MUST be omitted across Tiers 2-4.
+        let expanded_v6 = expand_affinity_fallback_relays(
+            &[&r_aff_primary],
+            &enabled,
+            true,
+            Some(&tested),
+        );
+        let ids_v6: Vec<&str> = expanded_v6.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids_v6,
+            vec!["r-aff-a", "r-cross-v6", "r-aff-hy2", "r-deg"]
+        );
+
+        // Builder deduplicates by FULL final `ordered_ids` (different final backup sets get distinct groups).
+        let id_to_name = build_compiled_relay_id_to_proxy_name(&enabled);
+        let mut reserved: HashSet<String> = HashSet::new();
+        let mut builder = AffinityGroupPoolBuilder::new();
+        let g1 = builder
+            .allocate_group_for_relays_with_failover(
+                &[&r_aff_primary],
+                &enabled,
+                false,
+                Some(&tested),
+                &id_to_name,
+                DEFAULT_DOMESTIC_204_PRIMARY,
+                30,
+                &mut reserved,
+            )
+            .expect("group 1");
+        let g1_dup = builder
+            .allocate_group_for_relays_with_failover(
+                &[&r_aff_primary],
+                &enabled,
+                false,
+                Some(&tested),
+                &id_to_name,
+                DEFAULT_DOMESTIC_204_PRIMARY,
+                30,
+                &mut reserved,
+            )
+            .expect("group 1 dedup");
+        let g2_v6 = builder
+            .allocate_group_for_relays_with_failover(
+                &[&r_aff_primary],
+                &enabled,
+                true,
+                Some(&tested),
+                &id_to_name,
+                DEFAULT_DOMESTIC_204_PRIMARY,
+                30,
+                &mut reserved,
+            )
+            .expect("group 2 ipv6");
+        assert_eq!(g1, format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Aff-AnyTLS"));
+        assert_eq!(g1_dup, g1);
+        assert_ne!(g2_v6, g1);
+        assert_eq!(g2_v6, format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Aff-AnyTLS (2)"));
+    }
+
+    #[test]
+    fn affinity_group_degraded_direct_chain_predicate_isolates_exact_group_only() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let group_a = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}CMCC-NJ");
+        let group_b = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Ali-SH");
+
+        assert!(is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", &group_a]),
+            &group_a
+        ));
+        assert!(is_affinity_group_degraded_direct_chain(
+            &s(&["direct", &group_a, "TW-01"]),
+            &group_a
+        ));
+
+        // Negative: different affinity group, ordinary DIRECT, global preaccel, healthy relay, non-affinity prefix.
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", &group_b]),
+            &group_a
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT"]),
+            &group_a
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", "Match"]),
+            &group_a
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", PREACCEL_SELECT_GROUP]),
+            &group_a
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["CMCC-NJ", &group_a]),
+            &group_a
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", PREACCEL_SELECT_GROUP]),
+            PREACCEL_SELECT_GROUP
+        ));
+        assert!(!is_affinity_group_degraded_direct_chain(
+            &s(&["DIRECT", "DIRECT"]),
+            "DIRECT"
+        ));
     }
 }

@@ -1275,6 +1275,14 @@ const TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
     "fe80::/10",
 ];
 
+/// Official Cloudflare Tunnel (`cloudflared`) edge IPv4 prefixes excluded from TUN routing by
+/// default so local `cloudflared` connectors bypass Wintun directly over the physical NIC instead
+/// of looping or stalling inside TUN.
+pub const TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
+    "198.41.192.0/24",
+    "198.41.200.0/24",
+];
+
 fn parse_cidr_range(cidr: &str) -> Option<(IpAddr, u8)> {
     let trimmed = cidr.trim();
     if trimmed.is_empty() {
@@ -1434,6 +1442,7 @@ pub fn build_tun_route_exclude_addresses_for_ranges(fake_ip_ranges: &[&str]) -> 
         .collect();
     TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS
         .iter()
+        .chain(TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS.iter())
         .copied()
         .filter(|cidr| !active_ranges.iter().any(|range| cidrs_overlap(cidr, range)))
         .collect()
@@ -1520,7 +1529,7 @@ pub fn build_tun_route_exclude_addresses(fake_ip_range: &str) -> Vec<&'static st
 }
 
 /// Evaluate whether effective TUN LAN private-CIDR bypass is active for diagnostics reporting,
-/// honoring `tun_active`, `cfg.tun.auto_route`, and any explicit `inline_override_yaml` override
+/// honoring `tun_active`, `cfg.tun.auto_route`, and any explicit merge/inline override YAML
 /// for `tun.route-exclude-address` or `dns.fake-ip-range`/`fake-ip-range6`.
 pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) -> bool {
     if !tun_active || !cfg.tun.auto_route {
@@ -1528,21 +1537,26 @@ pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) ->
     }
     let mut v4_range = cfg.dns.fake_ip_range.trim().to_string();
     let mut v6_range: Option<String> = None;
-    if let Some(inline_yaml) = cfg
-        .rules_override
-        .inline_override_yaml
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let clean = inline_yaml.strip_prefix('\u{feff}').unwrap_or(inline_yaml);
+    let mut explicit_private_lan_bypass: Option<bool> = None;
+
+    let mut inspect_override_yaml = |raw_yaml: &str| {
+        let clean = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
         if let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(clean) {
             let _ = parsed.apply_merge();
             if let Some(tun_map) = parsed.get("tun").and_then(Value::as_mapping) {
                 if let Some(explicit) = tun_map.get("route-exclude-address") {
-                    return explicit
-                        .as_sequence()
-                        .is_some_and(|seq| !seq.is_empty());
+                    let covers_private_lan = explicit.as_sequence().is_some_and(|seq| {
+                        seq.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .any(|cidr| {
+                                TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS
+                                    .iter()
+                                    .any(|priv_cidr| cidrs_overlap(cidr, priv_cidr))
+                            })
+                    });
+                    explicit_private_lan_bypass = Some(covers_private_lan);
                 }
             }
             if let Some(dns_map) = parsed.get("dns").and_then(Value::as_mapping) {
@@ -1557,7 +1571,40 @@ pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) ->
                 }
             }
         }
+    };
+
+    // Mirror compiler.rs precedence: `override_merge_path` (when MergePatch | Both) first,
+    // then `inline_override_yaml` so inline overrides always take final precedence.
+    if matches!(
+        cfg.rules_override.override_mode,
+        crate::models::OverrideMode::MergePatch | crate::models::OverrideMode::Both
+    ) {
+        if let Some(merge_path) = cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(raw) = std::fs::read_to_string(merge_path) {
+                inspect_override_yaml(&raw);
+            }
+        }
     }
+    if let Some(inline_yaml) = cfg
+        .rules_override
+        .inline_override_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        inspect_override_yaml(inline_yaml);
+    }
+
+    if let Some(explicit) = explicit_private_lan_bypass {
+        return explicit;
+    }
+
     let mut ranges: Vec<&str> = Vec::with_capacity(2);
     if !v4_range.is_empty() {
         ranges.push(v4_range.as_str());
@@ -1565,7 +1612,9 @@ pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) ->
     if let Some(ref v6) = v6_range {
         ranges.push(v6.as_str());
     }
-    !build_tun_route_exclude_addresses_for_ranges(&ranges).is_empty()
+    TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS
+        .iter()
+        .any(|cidr| !ranges.iter().any(|range| cidrs_overlap(cidr, range)))
 }
 
 /// Resolve all effective own TUN adapter names (including user override / live `runtime.yaml`

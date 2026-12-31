@@ -10,7 +10,8 @@ use catcloud_core::models::{
     AppConfig, MultiGroup, MultiGroupMode, NodeInstabilityEventKind, NodeSummary, ProxyMode,
     RouteTargetMode,
 };
-use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
+use catcloud_core::strategy::evaluator::GroupEvaluationReport;
+use catcloud_core::strategy::health_pool::{NodeHealthPool, WatchdogDecisionEvent};
 use tauri::{Emitter, Manager};
 
 use crate::commands::{self, AppState, TopologyVersion};
@@ -22,17 +23,18 @@ use super::policy::{
     WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW, WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW,
     WatchdogFailoverTrigger, WatchdogTickDecision, WatchdogTraceContext,
     active_receipt_is_chronically_slow, build_watchdog_backoff_entries,
-    build_watchdog_candidate_traces_with_context, build_watchdog_cooldown_entries_with_topology,
-    candidate_passes_chronic_live_contrast, choose_verified_candidate_from_probes,
-    collect_enabled_group_member_ids_from_summaries, count_recent_bad_backup_escapes,
-    disambiguate_node_display_name, dual_health_to_runtime,
+    build_watchdog_candidate_traces_with_context_and_subs,
+    build_watchdog_cooldown_entries_with_topology, candidate_passes_chronic_live_contrast,
+    choose_verified_candidate_from_probes, collect_enabled_group_member_ids_from_summaries,
+    count_recent_bad_backup_escapes, disambiguate_node_display_name, dual_health_to_runtime,
     evaluate_pre_switch_gate_for_trigger_with_strict,
     evaluate_storm_assisted_tick_with_context, evaluate_watchdog_active_health_tick,
-    filter_l1_stall_failover_candidates, format_dual_probe_summary, format_trigger_reason,
-    format_watchdog_decision_log_line, group_allows_disconnect_cooldown_bypass,
-    group_required_consecutive_failures, has_verified_fast_clean_standby_with_topology,
+    filter_chronic_drip_independent_candidates, filter_l1_stall_failover_candidates,
+    format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
+    group_allows_disconnect_cooldown_bypass, group_required_consecutive_failures,
+    has_verified_fast_clean_standby_with_topology_and_subs,
     is_severe_first_silent_drop_for_full_healthy, is_watchdog_high_throughput,
-    is_watchdog_uplink_quiescent_for_chronic_eval,
+    is_watchdog_uplink_quiescent_for_chronic_eval, node_uses_global_domestic_preaccel,
     prioritize_with_topology_and_pool_and_scores_and_departures,
     resolve_chronic_degradation_override_trigger,
     resolve_effective_watchdog_cooldown_elapsed_with_policy,
@@ -62,7 +64,8 @@ use super::probes::{
 use super::{
     WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS, WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS,
     WATCHDOG_CHRONIC_CORROBORATED_ROUNDS, WATCHDOG_CHRONIC_DEPARTURE_SHIELD_TTL,
-    WATCHDOG_CHRONIC_L2_HINT_TTL, WATCHDOG_CHRONIC_MIN_COOLDOWN_SECS, WATCHDOG_INTERVAL_SECS,
+    WATCHDOG_CHRONIC_DRIP_ALERT_TTL, WATCHDOG_CHRONIC_L2_HINT_TTL,
+    WATCHDOG_CHRONIC_MIN_COOLDOWN_SECS, WATCHDOG_INTERVAL_SECS,
     WATCHDOG_MAX_FAILOVER_CANDIDATES, WATCHDOG_RECENT_FAILOVER_DEPARTURE_TTL,
     WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_LONG_STRIKE_THRESHOLD,
     WATCHDOG_STORM_LONG_STRIKE_WINDOW, WATCHDOG_STORM_STRIKE_THRESHOLD,
@@ -434,6 +437,65 @@ const PARKED_L1_STALL_TTL: Duration = Duration::from_secs(90);
 const PARKED_L1_STALL_MAX_REPLAYS: u8 = 2;
 
 #[derive(Debug, Clone)]
+pub(super) struct DeferredChronicDrip {
+    pub alert: super::storm::ChronicDialDripAlert,
+    pub routing_version: TopologyVersion,
+    pub active_node_id: String,
+    pub local_network_epoch: u64,
+}
+
+impl DeferredChronicDrip {
+    pub(super) fn is_valid(
+        &self,
+        current_routing_version: TopologyVersion,
+        current_active_node_id: Option<&str>,
+        current_net_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        self.routing_version == current_routing_version
+            && self.local_network_epoch == current_net_epoch
+            && now.saturating_duration_since(self.alert.triggered_at)
+                <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+            && current_active_node_id.is_none_or(|aid| aid == self.active_node_id)
+    }
+}
+
+/// Select the best healthy backup score for chronic-degradation hysteresis comparison:
+/// in a mixed group (containing at least one non-chained effective member), explicitly chained
+/// landings (`c.is_chained`) are excluded so chronic hysteresis never pulls traffic off a
+/// single-hop peer onto a high-score chained landing; pure-chain groups compare all candidates.
+pub(super) fn select_chronic_hysteresis_best_candidate_score(
+    eval: &GroupEvaluationReport,
+    active_node_id: &str,
+    switch_out_cd: &HashSet<String>,
+    pool_snap: &NodeHealthPool,
+    check_now: Instant,
+) -> Option<f64> {
+    let is_mixed_group = eval
+        .gate_passed
+        .iter()
+        .chain(eval.gate_rejected.iter())
+        .any(|c| !c.is_chained);
+    eval.gate_passed
+        .iter()
+        .filter(|c| {
+            c.node_id != active_node_id
+                && c.ok
+                && c.passed_hard_gates
+                && c.score.is_finite()
+                && (!is_mixed_group || !c.is_chained)
+                && !switch_out_cd.contains(&c.node_id)
+                && !pool_snap.get(&c.node_id).is_some_and(|h| {
+                    h.is_in_cooldown(check_now)
+                        || h.is_in_l1_stall_cooldown(check_now)
+                        || h.needs_recovery_attention()
+                })
+        })
+        .map(|c| c.score)
+        .fold(None::<f64>, |acc, s| Some(acc.map_or(s, |a| a.max(s))))
+}
+
+#[derive(Debug, Clone)]
 struct ParkedL1Stall {
     cloud_id: String,
     node_id: String,
@@ -613,6 +675,136 @@ impl DeferredCrossCloudSlot {
     }
 }
 
+/// Pure in-memory bounded traversal (`max_depth = 8`, cycle-safe) over `topology.bindings` +
+/// `topology.group_members` used when `storage.try_lock()` is contended (`nodes == None`),
+/// ensuring multi-hop chains riding `GlobalPreAccel` still have their `storm_strikes` cleared
+/// while affinity-preaccel and direct chains remain untouched.
+fn topology_node_uses_global_preaccel(
+    node_id: &str,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> bool {
+    const MAX_DEPTH: usize = 8;
+
+    fn walk<'a>(
+        nid: &'a str,
+        topology: &'a CompiledRoutingTopology,
+        groups: &'a [MultiGroup],
+        depth: usize,
+        visiting_nodes: &mut HashSet<&'a str>,
+        visiting_groups: &mut HashSet<&'a str>,
+    ) -> bool {
+        if depth > MAX_DEPTH || !visiting_nodes.insert(nid) {
+            return false;
+        }
+        let uses_global = match topology.bindings.get(nid) {
+            Some(CompiledDialerBinding::GlobalPreAccel) => true,
+            Some(CompiledDialerBinding::ChainNode {
+                node_id: front_id, ..
+            }) => walk(
+                front_id.as_str(),
+                topology,
+                groups,
+                depth + 1,
+                visiting_nodes,
+                visiting_groups,
+            ),
+            Some(CompiledDialerBinding::ChainGroup {
+                group_id,
+                is_select_group,
+                ..
+            }) => {
+                let gid = group_id.trim();
+                if gid.is_empty() || !visiting_groups.insert(gid) {
+                    false
+                } else {
+                    let members = topology.group_members.get(group_id).map(Vec::as_slice);
+                    let group_hit = if let Some(members) = members.filter(|m| !m.is_empty()) {
+                        if *is_select_group
+                            && let Some(active_id) = groups
+                                .iter()
+                                .find(|g| g.id == *group_id)
+                                .and_then(|g| g.active_node_id.as_deref())
+                                .map(str::trim)
+                                .filter(|aid| !aid.is_empty() && members.iter().any(|m| m == aid))
+                        {
+                            walk(
+                                active_id,
+                                topology,
+                                groups,
+                                depth + 1,
+                                visiting_nodes,
+                                visiting_groups,
+                            )
+                        } else {
+                            members.iter().any(|mid| {
+                                walk(
+                                    mid.as_str(),
+                                    topology,
+                                    groups,
+                                    depth + 1,
+                                    visiting_nodes,
+                                    visiting_groups,
+                                )
+                            })
+                        }
+                    } else {
+                        false
+                    };
+                    visiting_groups.remove(gid);
+                    group_hit
+                }
+            }
+            Some(
+                CompiledDialerBinding::Direct
+                | CompiledDialerBinding::AffinityPreAccel(_)
+                | CompiledDialerBinding::Unresolved { .. },
+            )
+            | None => false,
+        };
+        visiting_nodes.remove(nid);
+        uses_global
+    }
+
+    if topology.bindings.is_empty() {
+        return false;
+    }
+    let mut visiting_nodes = HashSet::new();
+    let mut visiting_groups = HashSet::new();
+    walk(
+        node_id,
+        topology,
+        groups,
+        0,
+        &mut visiting_nodes,
+        &mut visiting_groups,
+    )
+}
+
+/// Precisely clear `storm_strikes` ONLY for nodes that traverse the global domestic
+/// pre-acceleration domain (`GlobalPreAccel`), preserving accumulated strikes on affinity-preaccel
+/// and direct groups when global relay mitigation / grace fires (B4).
+pub(super) fn retain_storm_strikes_after_global_relay_mitigation(
+    storm_strikes: &mut HashMap<(String, String), VecDeque<Instant>>,
+    topology: &CompiledRoutingTopology,
+    nodes: Option<&[catcloud_core::models::ProxyNode]>,
+    groups: &[MultiGroup],
+) {
+    let node_by_id: HashMap<&str, &catcloud_core::models::ProxyNode> = nodes
+        .unwrap_or(&[])
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    storm_strikes.retain(|(_gid, nid), _| {
+        let uses_global = if let Some(node) = node_by_id.get(nid.as_str()).copied() {
+            node_uses_global_domestic_preaccel(node, &node_by_id, topology, groups)
+        } else {
+            topology_node_uses_global_preaccel(nid.as_str(), topology, groups)
+        };
+        !uses_global
+    });
+}
+
 pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -650,6 +842,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut cloud_review_parked_silent_drops: HashMap<String, (String, SilentDropHit)> =
             HashMap::new();
         let mut cloud_review_parked_l1_stalls: HashMap<String, ParkedL1Stall> = HashMap::new();
+        let mut deferred_chronic_drips: HashMap<String, DeferredChronicDrip> = HashMap::new();
         let start_now = Instant::now();
         let mut next_routine_tick_at = start_now + Duration::from_secs(WATCHDOG_INTERVAL_SECS);
         let mut next_silent_drop_sample_at = start_now + SILENT_DROP_POLL_INTERVAL;
@@ -798,6 +991,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         && now_pause <= p.expires_at
                         && p.replays_remaining > 0
                 });
+                deferred_chronic_drips.retain(|_, d| {
+                    !pause_net_suppressed
+                        && st.is_routing_version(d.routing_version)
+                        && d.local_network_epoch == pause_net_epoch
+                        && now_pause.saturating_duration_since(d.alert.triggered_at)
+                            <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+                });
                 continue;
             }
 
@@ -808,6 +1008,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         now_after_wake + Duration::from_secs(WATCHDOG_INTERVAL_SECS);
                 }
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_chronic_drip_alerts_with_epoch();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_l1_verify_only_alerts();
                 let _ = st.drain_relay_dial_alerts();
@@ -836,6 +1037,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 pending_silent_drop_first_strikes.clear();
                 cloud_review_parked_silent_drops.clear();
                 cloud_review_parked_l1_stalls.clear();
+                deferred_chronic_drips.clear();
                 st.clear_all_silent_drop_first_strikes();
                 st.chain_runtime.clear_relay_health();
                 continue;
@@ -847,6 +1049,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         now_after_wake + Duration::from_secs(WATCHDOG_INTERVAL_SECS);
                 }
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_chronic_drip_alerts_with_epoch();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_l1_verify_only_alerts();
                 let _ = st.drain_relay_dial_alerts();
@@ -875,6 +1078,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 pending_silent_drop_first_strikes.clear();
                 cloud_review_parked_silent_drops.clear();
                 cloud_review_parked_l1_stalls.clear();
+                deferred_chronic_drips.clear();
                 st.clear_all_silent_drop_first_strikes();
                 st.chain_runtime.clear_relay_health();
                 continue;
@@ -886,6 +1090,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         now_after_wake + Duration::from_secs(WATCHDOG_INTERVAL_SECS);
                 }
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_chronic_drip_alerts_with_epoch();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_l1_verify_only_alerts();
                 let _ = st.drain_relay_dial_alerts();
@@ -914,6 +1119,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 pending_silent_drop_first_strikes.clear();
                 cloud_review_parked_silent_drops.clear();
                 cloud_review_parked_l1_stalls.clear();
+                deferred_chronic_drips.clear();
                 st.clear_all_silent_drop_first_strikes();
                 st.chain_runtime.clear_relay_health();
                 continue;
@@ -965,6 +1171,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 st.is_routing_version(hit.routing_version)
                     && hit.sampled_at.elapsed() <= SILENT_DROP_HIT_MAX_AGE
             });
+            let net_epoch_after_sample = st.local_network_epoch();
+            let net_suppressed_after_sample = st.has_local_network_suppression();
+            deferred_chronic_drips.retain(|_, d| {
+                !net_suppressed_after_sample
+                    && d.is_valid(
+                        cur_version_after_sample,
+                        None,
+                        net_epoch_after_sample,
+                        now_after_sample,
+                    )
+            });
             let high_throughput_after_sample = is_watchdog_high_throughput(&st);
             let wave_ticket_ready_now = !high_throughput_after_sample
                 && relay_wave_book.has_due_ticket(now_after_sample, cur_version_after_sample);
@@ -987,6 +1204,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 && pending_silent_drop_first_strikes.is_empty()
                 && cloud_review_parked_silent_drops.is_empty()
                 && cloud_review_parked_l1_stalls.is_empty()
+                && deferred_chronic_drips.is_empty()
                 && !suspect_e2e_ready_now
                 && !wave_ticket_ready_now
             {
@@ -994,6 +1212,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
 
             let (mut pending_storms, storms_epoch) = st.drain_session_storm_alerts_with_epoch();
+            let (mut pending_chronic_drips, chronic_drips_epoch) =
+                st.drain_chronic_drip_alerts_with_epoch();
             let mut pending_l1_stalls = st.drain_l1_stall_alerts();
             let mut pending_l1_verify_only = st.drain_l1_verify_only_alerts();
             let start_version = st.routing_snapshot().0;
@@ -1008,6 +1228,18 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let local_net_suppressed = st.has_local_network_suppression();
             if local_net_suppressed || storms_epoch != tick_net_epoch {
                 pending_storms.clear();
+            }
+            if local_net_suppressed {
+                pending_chronic_drips.clear();
+                deferred_chronic_drips.clear();
+            } else {
+                if chronic_drips_epoch != tick_net_epoch {
+                    pending_chronic_drips.clear();
+                }
+                let now_drip_prune = Instant::now();
+                deferred_chronic_drips.retain(|_, d| {
+                    d.is_valid(start_version, None, tick_net_epoch, now_drip_prune)
+                });
             }
             if local_net_suppressed || relay_dial_epoch != tick_net_epoch {
                 pending_relay_dial_alerts.clear();
@@ -1132,6 +1364,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
             let high_throughput = is_watchdog_high_throughput(&st);
             let mut has_pending_storms = !pending_storms.is_empty();
+            let mut has_pending_chronic_drips =
+                !pending_chronic_drips.is_empty() || !deferred_chronic_drips.is_empty();
             let mut has_pending_l1_stalls = !pending_l1_stalls.is_empty();
             let mut has_pending_l1_verify_only = !pending_l1_verify_only.is_empty();
             let mut has_pending_silent_drops =
@@ -1140,6 +1374,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // Keep overseas urgent alerts strictly decoupled from domestic relay-dial alerts so
             // a one-off relay dial timeout never bypasses Guard #1 for overseas probing.
             let mut has_urgent_alerts = has_pending_storms
+                || has_pending_chronic_drips
                 || has_pending_l1_stalls
                 || has_pending_l1_verify_only
                 || has_pending_silent_drops;
@@ -1393,6 +1628,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     }
                 }
                 if relay_mitigated_or_grace {
+                    let (_, mitigation_topology) = st.routing_snapshot();
+                    let mitigation_db = st.storage.try_lock().ok().and_then(|db| {
+                        Some((db.list_nodes().ok()?, db.list_multi_groups().ok()?))
+                    });
+                    retain_storm_strikes_after_global_relay_mitigation(
+                        &mut storm_strikes,
+                        &mitigation_topology,
+                        mitigation_db.as_ref().map(|(ns, _)| ns.as_slice()),
+                        mitigation_db.as_ref().map_or(&[], |(_, gs)| gs.as_slice()),
+                    );
                     st.chain_runtime.revoke_all_repeat_reviews();
                     cloud_review_parked_l1_stalls.clear();
                     relay_wave_book.clear_all_preaccel();
@@ -1497,6 +1742,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     has_pending_l1_stalls = !pending_l1_stalls.is_empty();
                     has_pending_l1_verify_only = !pending_l1_verify_only.is_empty();
                     has_urgent_alerts = has_pending_storms
+                        || has_pending_chronic_drips
                         || has_pending_l1_stalls
                         || has_pending_l1_verify_only
                         || has_pending_silent_drops;
@@ -1525,6 +1771,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
                 if relay_mitigated_or_grace
                     && (!pending_storms.is_empty()
+                        || !pending_chronic_drips.is_empty()
+                        || !deferred_chronic_drips.is_empty()
                         || !pending_silent_drops.is_empty()
                         || !pending_silent_drop_first_strikes.is_empty())
                 {
@@ -1559,6 +1807,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         };
                         !st.chain_runtime.was_reset(resolved, alert.triggered_at)
                     });
+                    pending_chronic_drips.retain(|name, alert| {
+                        let resolved = match name.as_str() {
+                            "GLOBAL" | "PROXY" => primary.map(String::as_str).unwrap_or(name),
+                            _ => name.as_str(),
+                        };
+                        !st.chain_runtime.was_reset(resolved, alert.triggered_at)
+                    });
+                    deferred_chronic_drips.retain(|gid, deferred| {
+                        let resolved = topology
+                            .group_names
+                            .get(gid)
+                            .map(String::as_str)
+                            .unwrap_or(gid.as_str());
+                        !st.chain_runtime.was_reset(resolved, deferred.alert.triggered_at)
+                    });
                     // Clear ONLY silent-drop hits for groups that actually traverse global domestic
                     // pre-acceleration; never wipe direct or independent affinity-relay groups.
                     let mut cleared_silent_keys: Vec<(String, String)> = Vec::new();
@@ -1591,9 +1854,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         st.clear_silent_drop_first_strike(&gid, &nid);
                     }
                     has_pending_storms = !pending_storms.is_empty();
+                    has_pending_chronic_drips =
+                        !pending_chronic_drips.is_empty() || !deferred_chronic_drips.is_empty();
                     has_pending_silent_drops = !pending_silent_drops.is_empty()
                         || !pending_silent_drop_first_strikes.is_empty();
                     has_urgent_alerts = has_pending_storms
+                        || has_pending_chronic_drips
                         || has_pending_l1_stalls
                         || has_pending_l1_verify_only
                         || has_pending_silent_drops;
@@ -1698,6 +1964,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             has_pending_silent_drops = !pending_silent_drops.is_empty()
                                 || !pending_silent_drop_first_strikes.is_empty();
                             has_urgent_alerts = has_pending_storms
+                                || has_pending_chronic_drips
                                 || has_pending_l1_stalls
                                 || has_pending_l1_verify_only
                                 || has_pending_silent_drops;
@@ -1755,6 +2022,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             has_pending_silent_drops = !pending_silent_drops.is_empty()
                                 || !pending_silent_drop_first_strikes.is_empty();
                             has_urgent_alerts = has_pending_storms
+                                || has_pending_chronic_drips
                                 || has_pending_l1_stalls
                                 || has_pending_l1_verify_only
                                 || has_pending_silent_drops;
@@ -1816,6 +2084,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     has_pending_l1_stalls = !pending_l1_stalls.is_empty();
                     has_pending_l1_verify_only = !pending_l1_verify_only.is_empty();
                     has_urgent_alerts = has_pending_storms
+                        || has_pending_chronic_drips
                         || has_pending_l1_stalls
                         || has_pending_l1_verify_only
                         || has_pending_silent_drops;
@@ -1850,7 +2119,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 || midpoint_silent_drop_tick
                                 || has_due_wave_ticket
                                 || has_suspect_e2e_request),
-                        has_pending_storms || has_pending_silent_drops,
+                        has_pending_storms || has_pending_silent_drops || has_pending_chronic_drips,
                         has_pending_l1_stalls || has_pending_l1_verify_only,
                         relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
                             && !has_urgent_alerts,
@@ -2251,6 +2520,26 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         None
                     }
                 });
+                let mut chronic_drip_alert = pending_chronic_drips.remove(g_proxy_name).or_else(|| {
+                    if is_primary_group {
+                        pending_chronic_drips
+                            .remove("PROXY")
+                            .or_else(|| pending_chronic_drips.remove("GLOBAL"))
+                    } else {
+                        None
+                    }
+                });
+                let deferred_chronic_drip = deferred_chronic_drips.remove(&group.id);
+                if chronic_drip_alert.is_none() {
+                    let active_id_hint =
+                        commands::resolve_valid_group_active_node_summary(&group, &nodes)
+                            .map(|n| n.id.as_str());
+                    if let Some(deferred) = deferred_chronic_drip.filter(|d| {
+                        d.is_valid(round_version, active_id_hint, tick_net_epoch, Instant::now())
+                    }) {
+                        chronic_drip_alert = Some(deferred.alert);
+                    }
+                }
                 let l1_stall_active_id = pending_l1_stalls.remove(&group.id);
                 let mut l1_verify_only_alert = pending_l1_verify_only
                     .remove(&group.id)
@@ -2285,6 +2574,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let has_silent_drop_for_group =
                     silent_drop_hit.is_some() || first_silent_drop_hit.is_some();
                 let has_urgent_for_group = storm_alert.is_some()
+                    || chronic_drip_alert.is_some()
                     || has_l1_stall_for_group
                     || has_l1_verify_only_for_group
                     || has_silent_drop_for_group;
@@ -2296,6 +2586,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
                 if !has_urgent_for_group && !has_sub_reconcile && is_watchdog_high_throughput(&st) {
                     if pending_storms.is_empty()
+                        && pending_chronic_drips.is_empty()
+                        && deferred_chronic_drips.is_empty()
                         && pending_l1_stalls.is_empty()
                         && pending_l1_verify_only.is_empty()
                         && pending_silent_drops.is_empty()
@@ -2419,6 +2711,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     has_l1_stall_for_group || has_l1_verify_only_for_group,
                 )
                     || storm_alert.is_some()
+                    || chronic_drip_alert.is_some()
                     || has_silent_drop_for_group
                 {
                     let compiled_proxy =
@@ -2471,6 +2764,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         {
                             pending_silent_drop_first_strikes.insert(group.id.clone(), hit);
                         }
+                        if let Some(drip) = chronic_drip_alert
+                            && st.is_routing_version(round_version)
+                            && st.local_network_epoch() == tick_net_epoch
+                            && drip.triggered_at.elapsed() <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+                        {
+                            deferred_chronic_drips.insert(
+                                group.id.clone(),
+                                DeferredChronicDrip {
+                                    alert: drip,
+                                    routing_version: round_version,
+                                    active_node_id: active_node.id.clone(),
+                                    local_network_epoch: tick_net_epoch,
+                                },
+                            );
+                        }
                         return_unconsumed_l1_alerts_on_pause(
                             &st,
                             std::mem::take(&mut pending_l1_stalls),
@@ -2489,6 +2797,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             "group strategy watchdog aborted penalty/failover: high-throughput transfer active"
                         );
                         if pending_storms.is_empty()
+                            && pending_chronic_drips.is_empty()
+                            && deferred_chronic_drips.is_empty()
                             && pending_l1_stalls.is_empty()
                             && pending_l1_verify_only.is_empty()
                             && pending_silent_drops.is_empty()
@@ -2551,6 +2861,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         || st.is_in_local_interface_grace()
                     {
                         storm_alert = None;
+                        chronic_drip_alert = None;
                         silent_drop_hit = None;
                         first_silent_drop_hit = None;
                         l1_verify_only_alert = None;
@@ -2660,6 +2971,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         && !severe_first_silent_drop_active
                         && !confirmed_silent_drop
                         && storm_alert.is_none()
+                        && chronic_drip_alert.is_none()
                         && !l1_stall_matches_active
                         && !l1_verify_only_matches_active
                         && matches!(health, DualProbeHealth::FullHealthy(_));
@@ -2683,7 +2995,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         repeat_review_proof,
                         awaiting_cloud_review_for_l1,
                         attribution_id,
-                    } = route_guard::evaluate_active_with_origin(
+                    } = route_guard::evaluate_active_with_origin_and_drip(
                         &app_h,
                         &st,
                         &active_node.id,
@@ -2698,6 +3010,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         Some(&group.id),
                         Some(group_origin_kind),
                         true,
+                        chronic_drip_alert.is_some(),
                     )
                     .await;
                     if !gate.may_recover()
@@ -2914,6 +3227,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 && route_guard::same_switch(round_version, st.routing_snapshot().0));
                         if clear_storm_strikes_on_hold || routing_changed_beyond_pending {
                             storm_strikes.remove(&(group.id.clone(), active_node.id.clone()));
+                            st.clear_chronic_drip_for_group(g_proxy_name);
+                            if is_primary_group {
+                                st.clear_chronic_drip_for_group("PROXY");
+                                st.clear_chronic_drip_for_group("GLOBAL");
+                            }
+                            deferred_chronic_drips.remove(&group.id);
                             silent_drop_detector.clear_strikes_for(&group.id, &active_node.id);
                             st.clear_silent_drop_first_strike(&group.id, &active_node.id);
                             relay_wave_book.clear_for_group_node(&group.id, &active_node.id);
@@ -3214,7 +3533,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 latest_group.primary_probe_id.as_deref(),
                                             )
                                             .unwrap_or_default();
-                                        Some(has_verified_fast_clean_standby_with_topology(
+                                        Some(has_verified_fast_clean_standby_with_topology_and_subs(
                                             &latest_group,
                                             &active_node.id,
                                             &effective_nodes,
@@ -3230,6 +3549,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             &groups,
                                             check_now,
                                             now_utc,
+                                            Some(&latest_subs),
                                         ))
                                     })
                                     .unwrap_or(false)
@@ -3394,7 +3714,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 latest_group.primary_probe_id.as_deref(),
                                             )
                                             .unwrap_or_default();
-                                        Some(has_verified_fast_clean_standby_with_topology(
+                                        Some(has_verified_fast_clean_standby_with_topology_and_subs(
                                             &latest_group,
                                             &active_node.id,
                                             &effective_nodes,
@@ -3410,6 +3730,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             &groups,
                                             check_now,
                                             now_utc,
+                                            Some(&latest_subs),
                                         ))
                                     })
                                     .unwrap_or(false)
@@ -3513,6 +3834,56 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             }
                         }
                         if resolved.is_none()
+                            && let Some(ref drip) = chronic_drip_alert
+                        {
+                            if cooldown_elapsed {
+                                st.log_app_event(
+                                    "warning",
+                                    "自动切优",
+                                    &format!(
+                                        "分组「{}」现役节点「{}」在 {} 分钟内跨 {} 个独立分钟累计 {} 次真实拨号/会话失败（实时双源：{}），启动无责严格验净异域切离复核",
+                                        group.name,
+                                        compiled_proxy,
+                                        (drip.window_secs / 60).max(1),
+                                        drip.distinct_minutes,
+                                        drip.error_count,
+                                        format_dual_probe_summary(health)
+                                    ),
+                                );
+                                resolved = Some(WatchdogFailoverTrigger::ChronicDialDrip {
+                                    error_count: drip.error_count,
+                                    distinct_minutes: drip.distinct_minutes,
+                                    window_secs: drip.window_secs,
+                                });
+                            } else if st.is_routing_version(round_version)
+                                && st.local_network_epoch() == tick_net_epoch
+                                && drip.triggered_at.elapsed() <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+                            {
+                                deferred_chronic_drips.insert(
+                                    group.id.clone(),
+                                    DeferredChronicDrip {
+                                        alert: drip.clone(),
+                                        routing_version: round_version,
+                                        active_node_id: active_node.id.clone(),
+                                        local_network_epoch: tick_net_epoch,
+                                    },
+                                );
+                                tracing::info!(
+                                    group = %group.name,
+                                    node = %active_node.name,
+                                    error_count = drip.error_count,
+                                    distinct_minutes = drip.distinct_minutes,
+                                    "chronic-drip failover deferred within alert TTL while group switch cooldown is active"
+                                );
+                            } else {
+                                tracing::info!(
+                                    group = %group.name,
+                                    node = %active_node.name,
+                                    "chronic-drip alert expired or route changed during group switch cooldown; requiring fresh evidence"
+                                );
+                            }
+                        }
+                        if resolved.is_none()
                             && !has_urgent_for_group
                             && !in_group_backoff
                             && matches!(
@@ -3602,12 +3973,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     latest_group.primary_probe_id.as_deref(),
                                                 )
                                                 .unwrap_or_default();
-                                            let eval = catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime(
+                                            let eval = catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs(
                                                 &latest_group,
                                                 &effective_nodes,
                                                 &snaps,
                                                 Some(&pool_snap),
                                                 check_now,
+                                                Some(&latest_subs),
+                                                Some(&latest_nodes),
+                                                now_utc,
                                             )
                                             .ok()?;
                                             let act_s = eval
@@ -3615,29 +3989,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 .as_ref()
                                                 .and_then(|a| a.score)
                                                 .filter(|s| s.is_finite());
-                                            let best_s = eval
-                                                .gate_passed
-                                                .iter()
-                                                .filter(|c| {
-                                                    c.node_id != active_node.id
-                                                        && c.ok
-                                                        && c.passed_hard_gates
-                                                        && c.score.is_finite()
-                                                        && !switch_out_cd.contains(&c.node_id)
-                                                        && !pool_snap.get(&c.node_id).is_some_and(
-                                                            |h| {
-                                                                h.is_in_cooldown(check_now)
-                                                                    || h.is_in_l1_stall_cooldown(
-                                                                        check_now,
-                                                                    )
-                                                                    || h.needs_recovery_attention()
-                                                            },
-                                                        )
-                                                })
-                                                .map(|c| c.score)
-                                                .fold(None::<f64>, |acc, s| {
-                                                    Some(acc.map_or(s, |a| a.max(s)))
-                                                });
+                                            let best_s =
+                                                select_chronic_hysteresis_best_candidate_score(
+                                                    &eval,
+                                                    &active_node.id,
+                                                    &switch_out_cd,
+                                                    &pool_snap,
+                                                    check_now,
+                                                );
                                             Some((act_s, best_s))
                                         })
                                         .unwrap_or((None, None))
@@ -3670,11 +4029,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             trigger,
                             WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. }
                         );
+                        let is_chronic_drip_trigger = matches!(
+                            trigger,
+                            WatchdogFailoverTrigger::ChronicDialDrip { .. }
+                        );
                         // Relay-reviewed silent-drop promotions, repeat-review short-ticket escapes,
-                        // L1VerifyOnly accelerated recoveries, and chronic-degradation hysteresis
-                        // default strictly to `RecoveryOnly` (`effective_charge_exit = false`):
-                        // they may migrate traffic to a verified clean dual-204 backup, but never
-                        // write 24h SQLite taint, 900s node strong cooldown, or strict REJECT.
+                        // L1VerifyOnly accelerated recoveries, chronic-degradation hysteresis, and
+                        // chronic dial-drip escapes default strictly to `RecoveryOnly`
+                        // (`effective_charge_exit = false`): they may migrate traffic to a verified
+                        // clean dual-204 backup, but never write 24h SQLite taint, 900s node strong
+                        // cooldown, or strict REJECT.
                         let repeat_review_recovery_only =
                             repeat_review_proof != super::chain_runtime::RepeatReviewProof::None;
                         let relay_reviewed_only_trigger = (matches!(
@@ -3689,7 +4053,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             || l1_verify_only_triggered;
                         let effective_charge_exit = charge_exit
                             && !strict_recovery_only_trigger
-                            && !is_chronic_hysteresis_trigger;
+                            && !is_chronic_hysteresis_trigger
+                            && !is_chronic_drip_trigger;
                         // Confirmed RepeatedSessionStorm / SilentDropStorm (already gated against
                         // local DIRECT outage and verified with >= 1 reachable probe origin so it
                         // is not a local full-network disconnect): immediately persist 24h SQLite
@@ -3771,6 +4136,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 return CandidatePlanOutcome::Unavailable;
                             };
                             let latest_subs = db.list_subscriptions().unwrap_or_default();
+                            let plan_now_utc = chrono::Utc::now();
                             let Some(latest_active) = commands::resolve_valid_group_active_node(
                                 &latest_group,
                                 &latest_nodes,
@@ -3786,7 +4152,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     &latest_nodes,
                                     &latest_subs,
                                     &groups,
-                                    chrono::Utc::now(),
+                                    plan_now_utc,
                                 );
                             let node_ids: Vec<String> =
                                 latest_nodes.iter().map(|n| n.id.clone()).collect();
@@ -3803,7 +4169,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             };
                             let preaccel_active = cfg.preaccel.enabled && !enabled_relays.is_empty();
                             let mut full_ranked_bucketed =
-                                commands::pick_group_candidates_with_buckets_and_runtime(
+                                commands::pick_group_candidates_with_buckets_and_runtime_and_subs(
                                     &latest_group,
                                     &effective_nodes,
                                     &snaps,
@@ -3812,6 +4178,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     Some(&health_pool_snap),
                                     rank_now,
                                     effective_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
+                                    Some(&latest_subs),
+                                    Some(&latest_nodes),
+                                    plan_now_utc,
                                 );
                             if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
                                 full_ranked_bucketed = filter_l1_stall_failover_candidates(
@@ -3823,18 +4192,30 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                 );
                             }
+                            if matches!(trigger, WatchdogFailoverTrigger::ChronicDialDrip { .. }) {
+                                full_ranked_bucketed = filter_chronic_drip_independent_candidates(
+                                    full_ranked_bucketed,
+                                    &latest_active,
+                                    &latest_nodes,
+                                    &topology,
+                                    &groups,
+                                );
+                            }
                             let effective_node_ids: HashSet<String> =
                                 effective_nodes.iter().map(|n| n.id.clone()).collect();
                             let ranked_buckets: HashMap<String, u8> =
                                 full_ranked_bucketed.iter().cloned().collect();
                             full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
                             let candidate_scores: HashMap<String, f64> =
-                                catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime(
+                                catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs(
                                     &latest_group,
                                     &effective_nodes,
                                     &snaps,
                                     Some(&health_pool_snap),
                                     rank_now,
+                                    Some(&latest_subs),
+                                    Some(&latest_nodes),
+                                    plan_now_utc,
                                 )
                                 .ok()
                                 .map(|rep| {
@@ -3869,6 +4250,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 return CandidatePlanOutcome::Ready((
                                     latest_group,
                                     latest_nodes,
+                                    latest_subs,
                                     snaps,
                                     enabled_relays,
                                     preaccel_active,
@@ -3898,6 +4280,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             CandidatePlanOutcome::Ready((
                                 latest_group,
                                 latest_nodes,
+                                latest_subs,
                                 snaps,
                                 enabled_relays,
                                 preaccel_active,
@@ -3911,6 +4294,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         let (
                             latest_group,
                             latest_nodes,
+                            latest_subs,
                             latest_snaps,
                             latest_enabled_relays,
                             latest_preaccel_active,
@@ -3978,6 +4362,22 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     pending_silent_drop_first_strikes
                                         .entry(group.id.clone())
                                         .or_insert(hit);
+                                }
+                                if let Some(drip) = chronic_drip_alert
+                                    && st.is_routing_version(round_version)
+                                    && st.local_network_epoch() == tick_net_epoch
+                                    && drip.triggered_at.elapsed()
+                                        <= WATCHDOG_CHRONIC_DRIP_ALERT_TTL
+                                {
+                                    deferred_chronic_drips.insert(
+                                        group.id.clone(),
+                                        DeferredChronicDrip {
+                                            alert: drip,
+                                            routing_version: round_version,
+                                            active_node_id: active_node.id.clone(),
+                                            local_network_epoch: tick_net_epoch,
+                                        },
+                                    );
                                 }
                                 continue;
                             }
@@ -4192,9 +4592,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole);
                             let require_strict_clean = is_l1_stall_trigger
                                 || strict_recovery_only_trigger
-                                || is_chronic_hysteresis_trigger;
+                                || is_chronic_hysteresis_trigger
+                                || is_chronic_drip_trigger;
                             let mut bypass_ht_guard = storm_alert.is_some()
                                 || silent_drop_matches_active
+                                || is_chronic_drip_trigger
                                 || matches!(
                                     trigger,
                                     WatchdogFailoverTrigger::TotalOutage { .. }
@@ -4214,6 +4616,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     Duration::from_secs(26)
                                 } else if strict_recovery_only_trigger
                                     || is_chronic_hysteresis_trigger
+                                    || is_chronic_drip_trigger
                                 {
                                     Duration::from_secs(16)
                                 } else {
@@ -4333,6 +4736,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             rem.min(Duration::from_secs(10))
                                         } else if strict_recovery_only_trigger
                                             || is_chronic_hysteresis_trigger
+                                            || is_chronic_drip_trigger
                                         {
                                             rem.min(Duration::from_secs(8))
                                         } else {
@@ -4874,6 +5278,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     }
                                     if blocked_by_ht {
                                         if pending_storms.is_empty()
+                                            && pending_chronic_drips.is_empty()
+                                            && deferred_chronic_drips.is_empty()
                                             && pending_l1_stalls.is_empty()
                                             && pending_l1_verify_only.is_empty()
                                             && pending_silent_drops.is_empty()
@@ -4894,6 +5300,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 trigger,
                                                 WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
                                                     | WatchdogFailoverTrigger::SilentDropStorm { .. }
+                                                    | WatchdogFailoverTrigger::ChronicDialDrip { .. }
                                             ) || repeat_review_recovery_only
                                                 || l1_verify_only_triggered))
                                     {
@@ -5063,11 +5470,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         // SwitchMode (draining stale connections under
                                         // ForceCloseOld even during high-throughput retries).
                                         let (close_old_override, keep_existing_connections) =
-                                            resolve_effective_watchdog_switch_close_policy(
-                                                trigger,
-                                                &latest_group.switch_mode,
-                                                ht_now,
-                                            );
+                                            if is_chronic_drip_trigger
+                                                && matches!(health, DualProbeHealth::FullHealthy(_))
+                                            {
+                                                (Some(false), true)
+                                            } else {
+                                                resolve_effective_watchdog_switch_close_policy(
+                                                    trigger,
+                                                    &latest_group.switch_mode,
+                                                    ht_now,
+                                                )
+                                            };
                                         let expected_active = latest_group.active_node_id.as_deref();
                                         let switch_res =
                                             commands::switch_watchdog_route_checked(
@@ -5182,6 +5595,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 }
                                                 if this_switch || same_session_and_topology {
                                                     let depart_shield = if is_chronic_hysteresis_trigger
+                                                        || is_chronic_drip_trigger
                                                     {
                                                         cooldown.max(
                                                             WATCHDOG_CHRONIC_DEPARTURE_SHIELD_TTL,
@@ -5200,6 +5614,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                             | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
                                                             | WatchdogFailoverTrigger::SilentDropStorm { .. }
                                                             | WatchdogFailoverTrigger::L1StallBlackhole
+                                                            | WatchdogFailoverTrigger::ChronicDialDrip { .. }
                                                     ) {
                                                         st.record_recent_failover_departure(
                                                             &gid,
@@ -5317,10 +5732,20 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                             "原节点在低上行静默态下连续 {degraded_rounds} 轮双源高延迟（{active_delay_ms} ms）且落后验净热备 +{gain_pct:.1}%，同轮实测对比确认热备更快，已平滑切优（{verified_delay_ms} ms，{conn_action_note}）"
                                                         )
                                                     }
+                                                    WatchdogFailoverTrigger::ChronicDialDrip {
+                                                        error_count,
+                                                        distinct_minutes,
+                                                        window_secs,
+                                                    } => {
+                                                        let mins = (window_secs / 60).max(1);
+                                                        format!(
+                                                            "原节点在 {mins} 分钟内跨 {distinct_minutes} 个独立分钟累计 {error_count} 次真实拨号/会话失败，已平滑切换至异域双绿验净热备节点（{verified_delay_ms} ms，{conn_action_note}）"
+                                                        )
+                                                    }
                                                 };
 
                                                 let updated_pool = st.snapshot_node_health_pool();
-                                                let candidate_traces = build_watchdog_candidate_traces_with_context(
+                                                let candidate_traces = build_watchdog_candidate_traces_with_context_and_subs(
                                                     &latest_group,
                                                     &latest_nodes,
                                                     &latest_snaps,
@@ -5332,6 +5757,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     Some(&rejected_dirty_backup_ids),
                                                     Some(&next_id),
                                                     Some(&trace_ctx),
+                                                    Some(&latest_subs),
+                                                    Some(&latest_nodes),
+                                                    now_utc,
                                                 );
                                                 let next_recheck_at = (now_utc
                                                     + chrono::Duration::seconds(
@@ -5623,7 +6051,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     commands::refresh_tray(&app_h, &st);
 
                                     let updated_pool = st.snapshot_node_health_pool();
-                                    let candidate_traces = build_watchdog_candidate_traces_with_context(
+                                    let candidate_traces = build_watchdog_candidate_traces_with_context_and_subs(
                                         &latest_group,
                                         &latest_nodes,
                                         &latest_snaps,
@@ -5635,6 +6063,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         Some(&rejected_dirty_backup_ids),
                                         None,
                                         Some(&trace_ctx),
+                                        Some(&latest_subs),
+                                        Some(&latest_nodes),
+                                        now_utc,
                                     );
                                     let next_recheck_at = (now_utc
                                         + chrono::Duration::seconds(
@@ -5777,6 +6208,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
                 if is_watchdog_high_throughput(&st) {
                     if pending_storms.is_empty()
+                        && pending_chronic_drips.is_empty()
+                        && deferred_chronic_drips.is_empty()
                         && pending_l1_stalls.is_empty()
                         && pending_l1_verify_only.is_empty()
                         && pending_silent_drops.is_empty()
@@ -5847,6 +6280,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
                 if is_watchdog_high_throughput(&st) {
                     if pending_storms.is_empty()
+                        && pending_chronic_drips.is_empty()
+                        && deferred_chronic_drips.is_empty()
                         && pending_l1_stalls.is_empty()
                         && pending_l1_verify_only.is_empty()
                         && pending_silent_drops.is_empty()
@@ -6987,7 +7422,8 @@ pub(super) fn commit_same_upstream_positive_control_penalties_with_escape(
                 any_recorded = true;
             }
             WatchdogFailoverTrigger::L1StallBlackhole
-            | WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. } => {}
+            | WatchdogFailoverTrigger::ChronicDegradedHysteresis { .. }
+            | WatchdogFailoverTrigger::ChronicDialDrip { .. } => {}
         }
     }
 

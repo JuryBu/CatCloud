@@ -18,6 +18,7 @@ use catcloud_core::platform::{
     PortListenerOwner, default_platform, get_process_start_time_unix, list_listening_port_owners,
 };
 use catcloud_core::preaccel::campus::{CampusBypassTracker, probe_campus_portal};
+use catcloud_core::preaccel::classify_443_hosts_is_cn;
 use catcloud_core::preaccel::generator::{
     NodePreAccelTarget, RelayBatchSpeedObservation, build_preaccel_compile_plan_with_affinity,
     evaluate_relay_batch_reference_health, is_likely_upstream_http_status_error,
@@ -1533,6 +1534,103 @@ fn pick_representative_node_for_host<'a>(
     best
 }
 
+fn inspect_host_443_and_overseas_flags(all_nodes: &[ProxyNode], host_key: &str) -> (bool, bool) {
+    let mut has_native_443 = false;
+    let mut saw_any = false;
+    let mut all_confirmed_overseas = true;
+    for node in all_nodes {
+        if !node.enabled
+            || node.has_effective_chain_dialer()
+            || node.is_udp_only_transport()
+            || node.preaccel_override == Some(false)
+        {
+            continue;
+        }
+        if normalize_affinity_host_key(&node.server) != host_key {
+            continue;
+        }
+        saw_any = true;
+        if node.is_443_native {
+            has_native_443 = true;
+        }
+        if node.entry_direct_verified || node.entry_is_cn != Some(false) {
+            all_confirmed_overseas = false;
+        }
+    }
+    (has_native_443, saw_any && all_confirmed_overseas)
+}
+
+fn can_unlock_host_to_global_pool_cli(
+    distinct_enabled_physical_hosts: usize,
+    healthy_physical_hosts_count: usize,
+    passed_physical_hosts_count: usize,
+    host_has_native_443: bool,
+    host_confirmed_overseas: bool,
+) -> bool {
+    if distinct_enabled_physical_hosts == 0
+        || healthy_physical_hosts_count < distinct_enabled_physical_hosts
+        || passed_physical_hosts_count < distinct_enabled_physical_hosts
+    {
+        return false;
+    }
+    if distinct_enabled_physical_hosts >= 2 {
+        true
+    } else {
+        !host_has_native_443 || host_confirmed_overseas
+    }
+}
+
+/// Merge partial-pass `--force` unlock probe results back into `host_relay_affinity`:
+/// drops enabled relays belonging to tested physical hosts that failed this probe while retaining
+/// still-existing disabled/untested relay IDs and appending all newly verified passing `relay_ids`.
+fn merge_partial_unlock_affinity_for_persist(
+    existing: Option<&HostRelayAffinity>,
+    passed_relay_ids: &[String],
+    tested_physical_hosts: &HashSet<String>,
+    enabled_relay_host_by_id: &HashMap<&str, String>,
+    all_existing_relay_ids: &HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut merged_relay_ids: Vec<String> = Vec::new();
+    let mut seen_relays: HashSet<String> = HashSet::new();
+    if let Some(prev) = existing {
+        for rid in &prev.relay_ids {
+            let trimmed = rid.trim();
+            if trimmed.is_empty() || !all_existing_relay_ids.contains(trimmed) {
+                continue;
+            }
+            let covered_by_probe = enabled_relay_host_by_id
+                .get(trimmed)
+                .is_some_and(|hk| tested_physical_hosts.contains(hk));
+            if !covered_by_probe && seen_relays.insert(trimmed.to_string()) {
+                merged_relay_ids.push(trimmed.to_string());
+            }
+        }
+    }
+    for rid in passed_relay_ids {
+        let trimmed = rid.trim();
+        if !trimmed.is_empty() && seen_relays.insert(trimmed.to_string()) {
+            merged_relay_ids.push(trimmed.to_string());
+        }
+    }
+
+    let mut tested_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(prev) = existing {
+        for h in &prev.tested_relay_hosts {
+            let norm = normalize_relay_host_key(h);
+            if !norm.is_empty() {
+                tested_set.insert(norm);
+            }
+        }
+    }
+    for h in tested_physical_hosts {
+        let norm = normalize_relay_host_key(h);
+        if !norm.is_empty() {
+            tested_set.insert(norm);
+        }
+    }
+    (merged_relay_ids, tested_set.into_iter().collect())
+}
+
 async fn execute_preaccel_probe_affinity(
     paths: &AppPaths,
     as_json: bool,
@@ -1554,10 +1652,10 @@ async fn execute_preaccel_probe_affinity(
         .filter(|r| r.enabled)
         .map(|r| r.id.as_str())
         .collect();
-    let direct_host_set: HashSet<String> = direct_hosts
+    let enabled_relay_host_by_id: HashMap<&str, String> = enabled_relays
         .iter()
-        .map(|h| normalize_affinity_host_key(h))
-        .filter(|h| !h.is_empty())
+        .filter(|r| r.enabled)
+        .map(|r| (r.id.as_str(), normalize_relay_host_key(&r.server)))
         .collect();
 
     let target_hosts: Vec<String> = if force {
@@ -1582,15 +1680,15 @@ async fn execute_preaccel_probe_affinity(
         list_direct_hosts_eligible_for_relay_reprobe(&direct_hosts, &affinities, &enabled_relays)
     };
 
-    // When `--force` is requested, also inspect non-direct (`!entry_is_cn == 2`) hosts bound to
-    // narrow single-relay affinities so stale jitter locks can be unlocked back to the global pool
-    // once the default primary / multi-cloud relays are healthy again.
+    // When `--force` is requested, re-check EVERY host currently bound to an active narrow
+    // affinity (including `entry_is_cn == 2` hosts) so hosts that now pass the full healthy
+    // global relay pool can atomically unlock (`DELETE host_relay_affinity` + clear `entry_is_cn = 2`).
     let narrow_unlock_hosts: Vec<String> = if force {
         let mut out: Vec<String> = affinities
             .iter()
             .filter_map(|(hk, aff)| {
                 let norm = normalize_affinity_host_key(hk);
-                if norm.is_empty() || direct_host_set.contains(&norm) {
+                if norm.is_empty() {
                     return None;
                 }
                 let has_active = aff
@@ -1608,17 +1706,7 @@ async fn execute_preaccel_probe_affinity(
     };
 
     let host_sel = select_physical_host_relays(&enabled_relays);
-    let has_valid_active_relay = cfg
-        .preaccel
-        .active_relay_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|aid| enabled_relays.iter().any(|r| r.id == aid && r.enabled));
-    let pool_lb_active = host_sel.distinct_host_count >= 2
-        && (cfg.preaccel.dispatch_strategy == PreAccelDispatchStrategy::LoadBalance
-            || (cfg.preaccel.dispatch_strategy == PreAccelDispatchStrategy::Auto
-                && !has_valid_active_relay));
+    let distinct_enabled_physical_hosts = host_sel.distinct_host_count;
     let healthy_physical_relays: Vec<PreAccelRelay> = {
         let healthy: Vec<PreAccelRelay> = enabled_relays
             .iter()
@@ -1627,24 +1715,18 @@ async fn execute_preaccel_probe_affinity(
             .collect();
         select_physical_host_relays(&healthy).primary_host_relays
     };
-    let unlock_check_relays: Vec<PreAccelRelay> = if pool_lb_active {
+    let unlock_check_relays: Vec<PreAccelRelay> = healthy_physical_relays.clone();
+
+    let candidate_relays = if force {
         healthy_physical_relays.clone()
     } else {
-        enabled_relays
-            .iter()
-            .find(|r| !is_relay_degraded_in_pool(r, &enabled_relays))
-            .or_else(|| enabled_relays.first())
-            .cloned()
-            .into_iter()
-            .collect()
+        select_candidate_relays_for_affinity_reprobe(
+            &enabled_relays,
+            &target_hosts,
+            &affinities,
+            false,
+        )
     };
-
-    let candidate_relays = select_candidate_relays_for_affinity_reprobe(
-        &enabled_relays,
-        &target_hosts,
-        &affinities,
-        force,
-    );
 
     let has_direct_work = !target_hosts.is_empty() && !candidate_relays.is_empty();
     let has_unlock_work = force && !narrow_unlock_hosts.is_empty() && !unlock_check_relays.is_empty();
@@ -1747,7 +1829,7 @@ async fn execute_preaccel_probe_affinity(
     let probe_temp_dir = paths.runtime_dir.join("probe-tmp");
     std::fs::create_dir_all(&probe_temp_dir)?;
 
-    let mut matched_relay_by_host: HashMap<String, PreAccelRelay> = HashMap::new();
+    let mut matched_relays_by_host: HashMap<String, Vec<PreAccelRelay>> = HashMap::new();
     let mut newly_tested_relay_hosts: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut actually_checked_hosts: HashSet<String> = HashSet::new();
 
@@ -1759,7 +1841,7 @@ async fn execute_preaccel_probe_affinity(
         let hosts_for_relay: Vec<String> = ordered_check_hosts
             .iter()
             .filter(|host_key| {
-                if matched_relay_by_host.contains_key(*host_key) {
+                if !force && matched_relays_by_host.contains_key(*host_key) {
                     return false;
                 }
                 let Some(rep) = rep_by_host.get(*host_key) else {
@@ -1814,20 +1896,30 @@ async fn execute_preaccel_probe_affinity(
 
             for node_id in passed_ids {
                 if let Some(host_key) = host_by_node_id.get(&node_id) {
-                    matched_relay_by_host
-                        .entry(host_key.clone())
-                        .or_insert_with(|| relay.clone());
+                    let entry = matched_relays_by_host.entry(host_key.clone()).or_default();
+                    if !entry.iter().any(|r| r.id == relay.id) {
+                        entry.push(relay.clone());
+                    }
                 }
             }
         }
     }
 
-    // Re-check narrow-affinity ordinary overseas hosts under `--force` and unlock any host
-    // that passes all required primary/LB healthy relays back to the global relay pool.
+    // Re-check narrow-affinity hosts (including `entry_is_cn == 2`) under `--force`:
+    // - Unlock atomically (`DELETE host_relay_affinity` + clear `entry_is_cn = 2 -> NULL`) ONLY
+    //   when the strict global pool unlock gate passes;
+    // - On partial pass, persist the actually reachable `relay_ids` back into `host_relay_affinity`
+    //   while strictly preserving `entry_is_cn = 2`.
     let mut unlocked_hosts: Vec<String> = Vec::new();
+    let mut unlock_updated_bindings: Vec<(String, PreAccelRelay)> = Vec::new();
     if !ordered_unlock_hosts.is_empty() && !unlock_check_relays.is_empty() {
-        let mut unlock_pass_counts: HashMap<String, usize> = HashMap::new();
+        let mut unlock_passed_relays: HashMap<String, Vec<PreAccelRelay>> = HashMap::new();
+        let mut unlock_tested_hosts: HashMap<String, HashSet<String>> = HashMap::new();
         for relay in &unlock_check_relays {
+            let relay_host_key = normalize_relay_host_key(&relay.server);
+            if relay_host_key.is_empty() {
+                continue;
+            }
             let hosts_for_relay: Vec<String> = ordered_unlock_hosts
                 .iter()
                 .filter(|host_key| {
@@ -1844,6 +1936,10 @@ async fn execute_preaccel_probe_affinity(
                     if let Some(rep) = unlock_rep_by_host.get(host_key) {
                         batch_reps.push(rep.clone());
                         host_by_node_id.insert(rep.id.clone(), host_key.clone());
+                        unlock_tested_hosts
+                            .entry(host_key.clone())
+                            .or_default()
+                            .insert(relay_host_key.clone());
                     }
                 }
                 if batch_reps.is_empty() {
@@ -1861,18 +1957,61 @@ async fn execute_preaccel_probe_affinity(
                 {
                     for node_id in passed_ids {
                         if let Some(host_key) = host_by_node_id.get(&node_id) {
-                            *unlock_pass_counts.entry(host_key.clone()).or_insert(0) += 1;
+                            let entry = unlock_passed_relays.entry(host_key.clone()).or_default();
+                            if !entry.iter().any(|r| r.id == relay.id) {
+                                entry.push(relay.clone());
+                            }
                         }
                     }
                 }
             }
         }
-        let required_passes = unlock_check_relays.len();
         for host_key in &ordered_unlock_hosts {
-            if unlock_pass_counts.get(host_key).copied().unwrap_or(0) >= required_passes
-                && db.delete_host_relay_affinity(host_key).unwrap_or(false)
-            {
-                unlocked_hosts.push(host_key.clone());
+            let passed_relays = unlock_passed_relays
+                .get(host_key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let passed_phys: HashSet<String> = passed_relays
+                .iter()
+                .map(|r| normalize_relay_host_key(&r.server))
+                .filter(|h| !h.is_empty())
+                .collect();
+            let (host_has_native_443, host_confirmed_overseas) =
+                inspect_host_443_and_overseas_flags(&all_nodes, host_key);
+            if can_unlock_host_to_global_pool_cli(
+                distinct_enabled_physical_hosts,
+                healthy_physical_relays.len(),
+                passed_phys.len(),
+                host_has_native_443,
+                host_confirmed_overseas,
+            ) {
+                let (deleted, cleared) = db
+                    .unlock_host_affinity_and_clear_direct_verified(host_key)
+                    .unwrap_or((false, 0));
+                if deleted || cleared > 0 {
+                    unlocked_hosts.push(host_key.clone());
+                }
+            } else if !passed_relays.is_empty() {
+                let passed_ids: Vec<String> = passed_relays.iter().map(|r| r.id.clone()).collect();
+                let tested_hosts = unlock_tested_hosts
+                    .get(host_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let (updated_ids, updated_tested) = merge_partial_unlock_affinity_for_persist(
+                    affinities.get(host_key),
+                    &passed_ids,
+                    &tested_hosts,
+                    &enabled_relay_host_by_id,
+                    &all_existing_relay_ids,
+                );
+                let prev = affinities.get(host_key);
+                let changed = prev.is_none_or(|p| {
+                    p.relay_ids != updated_ids || p.tested_relay_hosts != updated_tested
+                });
+                if changed {
+                    db.upsert_host_relay_affinity(host_key, &updated_ids, &updated_tested)?;
+                    unlock_updated_bindings.push((host_key.clone(), passed_relays[0].clone()));
+                }
             }
         }
     }
@@ -1883,18 +2022,54 @@ async fn execute_preaccel_probe_affinity(
     let mut still_direct_hosts: Vec<String> = Vec::new();
     let mut bindings: Vec<Value> = Vec::new();
 
+    for (host_key, rep_relay) in &unlock_updated_bindings {
+        matched_hosts.push(host_key.clone());
+        bindings.push(json!({
+            "host": redact_ip_or_host(host_key),
+            "relay_id": &rep_relay.id,
+            "relay_name": &rep_relay.name,
+        }));
+    }
+
     for host_key in &ordered_check_hosts {
         if !actually_checked_hosts.contains(host_key) {
             continue;
         }
         let new_tested_hosts = newly_tested_relay_hosts.remove(host_key).unwrap_or_default();
-        let new_relays: Vec<String> = matched_relay_by_host
+        let passed_relays = matched_relays_by_host
             .get(host_key)
-            .map(|r| vec![r.id.clone()])
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let passed_phys: HashSet<String> = passed_relays
+            .iter()
+            .map(|r| normalize_relay_host_key(&r.server))
+            .filter(|h| !h.is_empty())
+            .collect();
+        let (host_has_native_443, host_confirmed_overseas) =
+            inspect_host_443_and_overseas_flags(&all_nodes, host_key);
+
+        if force
+            && can_unlock_host_to_global_pool_cli(
+                distinct_enabled_physical_hosts,
+                healthy_physical_relays.len(),
+                passed_phys.len(),
+                host_has_native_443,
+                host_confirmed_overseas,
+            )
+        {
+            let (deleted, cleared) = db
+                .unlock_host_affinity_and_clear_direct_verified(host_key)
+                .unwrap_or((false, 0));
+            if deleted || cleared > 0 {
+                unlocked_hosts.push(host_key.clone());
+                continue;
+            }
+        }
+
+        let new_relays: Vec<String> = passed_relays.iter().map(|r| r.id.clone()).collect();
         // Retain previously verified affinity relay IDs still present in `preaccel_relays`
         // (including temporarily disabled relays) plus newly verified passing IDs, and NEVER
-        // wipe `entry_is_cn = 2` so disabling relays cleanly falls back to direct.
+        // wipe `entry_is_cn = 2` on partial pass so disabling relays cleanly falls back to direct.
         let (merged_relay_ids, merged_tested) = merge_host_relay_affinity_for_persist(
             affinities.get(host_key),
             &new_relays,
@@ -1903,7 +2078,7 @@ async fn execute_preaccel_probe_affinity(
         );
         db.upsert_host_relay_affinity(host_key, &merged_relay_ids, &merged_tested)?;
 
-        if let Some(matched_relay) = matched_relay_by_host.get(host_key) {
+        if let Some(matched_relay) = passed_relays.first() {
             matched_hosts.push(host_key.clone());
             bindings.push(json!({
                 "host": redact_ip_or_host(host_key),
@@ -1915,6 +2090,20 @@ async fn execute_preaccel_probe_affinity(
         }
     }
     drop(db);
+
+    // Synchronously backfill GeoIP `entry_is_cn` (`0`/`1`) for unlocked hosts before hot reload.
+    if !unlocked_hosts.is_empty() {
+        let mmdb_path = ["Country.mmdb", "country.mmdb"]
+            .iter()
+            .map(|name| paths.runtime_dir.join(name))
+            .find(|p| p.is_file());
+        let classified = classify_443_hosts_is_cn(&unlocked_hosts, mmdb_path.as_deref()).await;
+        if !classified.is_empty() {
+            if let Ok(geo_db) = open_storage(paths) {
+                let _ = geo_db.update_nodes_entry_is_cn_by_server(&classified);
+            }
+        }
+    }
 
     let mut reloaded = false;
     let mut reload_warning: Option<String> = None;
@@ -1999,7 +2188,16 @@ async fn execute_preaccel_probe_affinity(
 
     let mut lines = vec![message];
     for host_key in &matched_hosts {
-        if let Some(relay) = matched_relay_by_host.get(host_key) {
+        let matched_opt = matched_relays_by_host
+            .get(host_key)
+            .and_then(|list| list.first())
+            .or_else(|| {
+                unlock_updated_bindings
+                    .iter()
+                    .find(|(hk, _)| hk == host_key)
+                    .map(|(_, r)| r)
+            });
+        if let Some(relay) = matched_opt {
             lines.push(format!(
                 "- {} -> {} ({})",
                 redact_ip_or_host(host_key),

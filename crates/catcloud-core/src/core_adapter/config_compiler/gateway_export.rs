@@ -10,19 +10,20 @@ use super::types::{
 use super::rules::resolve_default_fallback_group_name;
 use super::proxies_net::{build_node_proxy_mapping, strip_dangling_dialer_proxies};
 use super::validation::{format_static_validation_summary_zh, validate_compiled_yaml};
-use super::compiler::compile_mihomo_config_with_runtime_dir;
+use super::compiler::compile_mihomo_config_with_tun_excludes_and_affinities;
 use super::gateway_redact::redact_gateway_yaml;
 use crate::core_adapter::format_host_port;
 use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    AppConfig, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProxyNode,
-    is_info_proxy_node,
+    AppConfig, HostRelayAffinity, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay,
+    ProxyNode, is_info_proxy_node, is_ipv6_only_node,
 };
 use crate::preaccel::generator::{
     AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_compile_plan,
     host_to_fake_ip_filter, resolve_node_preaccel_target,
 };
+use crate::preaccel::schema::normalize_relay_host_key;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -37,15 +38,35 @@ pub fn export_gateway_yaml(
     runtime_dir: Option<&Path>,
     opts: &GatewayExportOptions,
 ) -> CatResult<GatewayExportOutput> {
+    export_gateway_yaml_with_affinities(cfg, nodes, groups, relays, runtime_dir, opts, None)
+}
+
+/// Export standardized Mihomo YAML with explicit persisted per-host relay affinity metadata
+/// (`tested_relay_hosts`) so affinity fallback groups preserve falsified-host exclusions.
+pub fn export_gateway_yaml_with_affinities(
+    cfg: &AppConfig,
+    nodes: &[ProxyNode],
+    groups: &[MultiGroup],
+    relays: &[PreAccelRelay],
+    runtime_dir: Option<&Path>,
+    opts: &GatewayExportOptions,
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
+) -> CatResult<GatewayExportOutput> {
     match opts.profile {
         GatewayExportProfile::RelayFragment => {
             export_gateway_relay_fragment(cfg, relays, opts)
         }
-        GatewayExportProfile::TransparentGateway => {
-            export_gateway_transparent_full(cfg, nodes, groups, relays, runtime_dir, opts)
-        }
+        GatewayExportProfile::TransparentGateway => export_gateway_transparent_full(
+            cfg,
+            nodes,
+            groups,
+            relays,
+            runtime_dir,
+            opts,
+            host_affinities,
+        ),
         GatewayExportProfile::PreferredNodes => {
-            export_gateway_preferred_nodes(cfg, nodes, groups, relays, opts)
+            export_gateway_preferred_nodes(cfg, nodes, groups, relays, opts, host_affinities)
         }
     }
 }
@@ -167,6 +188,7 @@ fn export_gateway_transparent_full(
     relays: &[PreAccelRelay],
     _runtime_dir: Option<&Path>,
     opts: &GatewayExportOptions,
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
 ) -> CatResult<GatewayExportOutput> {
     if opts.tproxy_port == 0 || opts.redir_port == 0 || opts.dns_listen_port == 0 {
         return Err(CatError::Validation(
@@ -301,7 +323,12 @@ fn export_gateway_transparent_full(
     // Decouple exported router config from the desktop's local GeoData files (`runtime_dir = None`)
     // so OpenWrt/soft-router instances without `geosite.dat`/`Country.mmdb` never fail to load
     // `GEOSITE,cn`/`GEOIP,CN` and always retain conservative domestic direct fallback rules.
-    let mut compiled = compile_mihomo_config_with_runtime_dir(&compile_input, None)?;
+    let mut compiled = compile_mihomo_config_with_tun_excludes_and_affinities(
+        &compile_input,
+        None,
+        &[],
+        host_affinities,
+    )?;
 
     // Post-merge gateway contract lock: prevent `override_merge_path` / `inline_override_yaml`
     // from silently turning desktop TUN back on or hijacking TPROXY/REDIR/DNS/LAN bindings.
@@ -426,6 +453,7 @@ fn export_gateway_preferred_nodes(
     groups: &[MultiGroup],
     relays: &[PreAccelRelay],
     opts: &GatewayExportOptions,
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
 ) -> CatResult<GatewayExportOutput> {
     let preferred_nodes = rank_preferred_nodes_for_gateway(cfg, nodes, groups);
     let mut warnings: Vec<String> = Vec::new();
@@ -527,20 +555,32 @@ fn export_gateway_preferred_nodes(
         }
 
         if preaccel_plan.active {
+            let effective_affinities = host_affinities.filter(|map| !map.is_empty());
             match resolve_node_preaccel_target(
                 node,
                 effective_preaccel_cfg.skip_443_native,
                 &enabled_owned,
-                None,
+                effective_affinities,
             ) {
                 NodePreAccelTarget::AffinityRelays(aff_relays) => {
-                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
-                        &aff_relays,
-                        &relay_id_to_name,
-                        &preaccel_plan.effective_probe_url,
-                        preaccel_plan.effective_probe_interval_sec,
-                        &mut affinity_reserved_names,
-                    ) {
+                    let node_host_key = normalize_relay_host_key(&node.server);
+                    let tested_hosts = effective_affinities
+                        .and_then(|map| map.get(&node_host_key))
+                        .map(|aff| aff.tested_relay_hosts.as_slice());
+                    let require_ipv6 =
+                        is_ipv6_only_node(node) && node.preaccel_override != Some(true);
+                    if let Some(group_name) =
+                        affinity_builder.allocate_group_for_relays_with_failover(
+                            &aff_relays,
+                            &enabled_owned,
+                            require_ipv6,
+                            tested_hosts,
+                            &relay_id_to_name,
+                            &preaccel_plan.effective_probe_url,
+                            preaccel_plan.effective_probe_interval_sec,
+                            &mut affinity_reserved_names,
+                        )
+                    {
                         used_names.insert(group_name.clone());
                         insert_str(&mut proxy_map, "dialer-proxy", &group_name);
                     } else if proxy_map

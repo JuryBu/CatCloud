@@ -80,6 +80,15 @@ pub(super) fn classify(
             .iter()
             .find(|trial| trial.full_path.is_healthy())
         {
+            if !affinity && evidence.cloud.is_healthy() && evidence.reference_on_current_entry {
+                let mut result = Decision::new(
+                    Outcome::Inconclusive,
+                    recovery_action(None, evidence),
+                    "现行国内云单跳与同入口参照均健康，备选云偶通不足以直接归责国内云",
+                );
+                result.cloud = Some(&alternate.id);
+                return result;
+            }
             let action = if affinity {
                 Action::RefreshAffinityCloud
             } else {
