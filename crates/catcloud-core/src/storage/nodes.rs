@@ -2,7 +2,7 @@ use super::{
     ChainDialerRollbackSnapshot, LegacyChainBackfillReport, ReplaceSubscriptionNodesReport, Storage,
 };
 use super::helpers::{
-    backfill_legacy_chain_dialers_in_tx, bool_to_int,
+    MULTI_GROUPS_SELECT_COLUMNS, backfill_legacy_chain_dialers_in_tx, bool_to_int,
     clear_dangling_chain_dialers_detailed_in_tx, load_all_multi_groups_in_tx,
     load_all_node_ids_in_tx, load_all_nodes_in_tx, load_cleared_chain_dialer_ids_for_sub_in_tx,
     load_locked_ordinary_sub_ids_in_tx, load_nodes_for_subscription_in_tx, make_placeholders,
@@ -825,18 +825,9 @@ impl Storage {
         self.with_savepoint("rollback_delete_node", |tx| {
             upsert_node_with_conn(tx, old_node)?;
             {
-                let mut get_group_stmt = tx.prepare(
-                    "
-                    SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                           dynamic_filter_json, primary_probe_id, hard_gates_json,
-                           trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                           escalated_since, recover_probe_interval_sec, switch_mode,
-                           cooldown_sec, hysteresis_pct, active_node_id, state,
-                           independent_routing
-                    FROM multi_groups
-                    WHERE id = ?1
-                    ",
-                )?;
+                let get_group_sql =
+                    format!("SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups WHERE id = ?1");
+                let mut get_group_stmt = tx.prepare(&get_group_sql)?;
                 for prev_group in prev_affected_groups {
                     let current: Option<MultiGroup> = get_group_stmt
                         .query_row(params![&prev_group.id], row_to_multi_group)
@@ -860,6 +851,18 @@ impl Storage {
                         current_group
                             .member_node_ids
                             .insert(insert_at, old_node.id.clone());
+                        changed = true;
+                    }
+                    if prev_group.is_fallback_member(&old_node.id)
+                        && !current_group.is_fallback_member(&old_node.id)
+                        && current_group
+                            .member_node_ids
+                            .iter()
+                            .any(|m| m == &old_node.id)
+                    {
+                        current_group
+                            .fallback_member_node_ids
+                            .push(old_node.id.clone());
                         changed = true;
                     }
                     if prev_group.active_node_id.as_deref() == Some(old_node.id.as_str())

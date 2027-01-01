@@ -5321,6 +5321,7 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
     let grp_no_active = MultiGroup {
         id: "grp-sel".into(),
         name: "手动前置组".into(),
+        mode: MultiGroupMode::Manual,
         member_node_ids: vec![
             "front-first".into(),
             "front-second".into(),
@@ -5355,9 +5356,14 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
 
     // 2. When `active_node_id` explicitly points to an enabled in-group member (`front-first`),
     //    only that confirmed active member's host (`first-diff.example.test`) is used -> truly
-    //    independent (`penalty = 0`). Independent direct standbys still rank ahead of chained
-    //    fallback `chain-sel`, while `chain-sel` strictly beats a same-fault-domain direct peer
-    //    (`same-host-direct`), proving `grp_with_active` cleared the fault-domain overlap.
+    //    independent (`penalty = 0`).
+    //    - Under `Manual` front mode (no automatic front failover), independent direct standbys
+    //      still rank ahead of chained fallback `chain-sel`, while `chain-sel` strictly beats a
+    //      same-fault-domain direct peer (`same-host-direct`), proving `grp_with_active` cleared
+    //      the fault-domain overlap.
+    //    - Upgrading the same 2-active-front group to auto-failover (`StickyBest`) earns Stage 49
+    //      multi-front pooled parity with `truly-indep` (same 900.0 cross-sub score) and beats
+    //      `same-sub-diff-host` (5% same-sub tiebreak penalty).
     let mut grp_with_active = grp_no_active.clone();
     grp_with_active.active_node_id = Some("front-first".into());
     let ordered_with_active = prioritize_with_topology_and_pool_and_scores(
@@ -5382,6 +5388,31 @@ fn select_front_group_without_active_node_uses_all_enabled_members_not_first() {
     assert_eq!(
         ordered_with_active,
         vec!["truly-indep", "same-sub-diff-host", "chain-sel"]
+    );
+    let mut grp_sticky_with_active = grp_with_active.clone();
+    grp_sticky_with_active.mode = MultiGroupMode::StickyBest;
+    let ordered_sticky_with_active = prioritize_with_topology_and_pool_and_scores(
+        vec![
+            ("chain-sel".into(), 0u8),
+            ("same-sub-diff-host".into(), 0u8),
+            ("truly-indep".into(), 0u8),
+        ],
+        &active,
+        &nodes,
+        &snaps,
+        &[],
+        storm,
+        true,
+        6,
+        &topology,
+        std::slice::from_ref(&grp_sticky_with_active),
+        None,
+        Instant::now(),
+        Some(&scores),
+    );
+    assert_eq!(
+        ordered_sticky_with_active,
+        vec!["chain-sel", "truly-indep", "same-sub-diff-host"]
     );
     let mut nodes_with_same_host = nodes.clone();
     let same_host_direct =
@@ -8189,6 +8220,8 @@ fn stage48_review_b_deferred_chronic_drip_and_mixed_group_chronic_hysteresis() {
         triggered_rule_indices: Vec::new(),
         score,
         is_chained,
+        is_pooled_chain: false,
+        is_fallback_member: false,
         tested_at: None,
     };
     let empty_cd = HashSet::new();

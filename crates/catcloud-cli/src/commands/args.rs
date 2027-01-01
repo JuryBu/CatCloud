@@ -627,6 +627,12 @@ pub struct GroupCreateArgs {
     pub switch_mode: Option<String>,
     #[arg(long)]
     pub nodes: Option<String>,
+    /// Comma-separated in-group fallback seat node IDs (auto-merged into members; used only when primaries fail)
+    #[arg(long = "fallback-nodes", conflicts_with = "clear_fallback_nodes")]
+    pub fallback_nodes: Option<String>,
+    /// Clear all in-group fallback seat designations (cross-shell safe replacement for empty `--fallback-nodes ""`)
+    #[arg(long = "clear-fallback-nodes", default_value_t = false, conflicts_with = "fallback_nodes")]
+    pub clear_fallback_nodes: bool,
     /// Enable or disable parallel independent routing for this group
     #[arg(long)]
     pub independent_routing: Option<bool>,
@@ -649,9 +655,15 @@ pub struct GroupMembersArgs {
     /// Member mutation operation: add | remove | set
     #[arg(value_parser = ["add", "remove", "set"])]
     pub action: String,
-    /// Comma-separated node IDs
-    #[arg(long)]
-    pub nodes: String,
+    /// Comma-separated node IDs (omit when using `set --clear`)
+    #[arg(long, required_unless_present = "clear")]
+    pub nodes: Option<String>,
+    /// Clear target list on `set` (cross-shell safe in PowerShell 5.1 where `--nodes ""` is stripped)
+    #[arg(long, default_value_t = false)]
+    pub clear: bool,
+    /// Mutate in-group fallback seats instead of regular group membership (`add` also ensures membership; `remove` promotes back to primary without removing from group)
+    #[arg(long, default_value_t = false)]
+    pub fallback: bool,
 }
 
 #[derive(Args, Debug)]

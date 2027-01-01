@@ -535,6 +535,7 @@ export interface MultiGroup {
   independent_routing?: boolean;
   match_rules: string[];
   member_node_ids: string[];
+  fallback_member_node_ids?: string[];
   dynamic_filter: DynamicFilterSpec | Record<string, unknown> | string | null;
   primary_probe_id: string | null;
   hard_gates: string[];
@@ -1111,6 +1112,9 @@ export interface EvaluatedCandidate {
   meets_thresholds: boolean;
   triggered_rule_indices: number[];
   score: number;
+  is_chained?: boolean;
+  is_pooled_chain?: boolean;
+  is_fallback_member?: boolean;
 }
 
 export interface ActiveNodeAssessment {

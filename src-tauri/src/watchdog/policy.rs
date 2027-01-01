@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use catcloud_core::models::{
-    MultiGroup, MultiGroupMode, NodeSummary, PreAccelRelay, ProbeSnapshot, ProxyNode,
-    SubscriptionRecord, SwitchMode, node_instability_tier,
+    ChainFrontResilienceIndex, MultiGroup, MultiGroupMode, NodeSummary, PreAccelRelay,
+    ProbeSnapshot, ProxyNode, SubscriptionRecord, SwitchMode, node_instability_tier,
 };
 use catcloud_core::preaccel::{normalize_relay_host_key, resolve_effective_affinity_relays};
 use catcloud_core::core_adapter::config_compiler::{CompiledDialerBinding, CompiledRoutingTopology};
 use catcloud_core::probe::account_guard::AccountGuardService;
-use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs;
+use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs_and_groups;
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, SESSION_STORM_ESCALATION_WINDOW_SECS,
     WatchdogCandidateTrace, WatchdogCooldownNodeEntry, WatchdogDecisionEvent,
@@ -978,7 +978,7 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
 ) -> bool {
     let required_services =
         AccountGuardService::collect_from_tokens_and_gates(protected_services, &group.hard_gates);
-    let ranked_bucketed = commands::pick_group_candidates_with_buckets_and_runtime_and_subs(
+    let ranked_bucketed = commands::pick_group_candidates_with_buckets_and_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -989,6 +989,7 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
         nodes.len(),
         subs,
         Some(all_nodes),
+        Some(groups),
         now_utc,
     );
     let node_by_id: HashMap<&str, &ProxyNode> =
@@ -998,6 +999,25 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
     for n in nodes {
         all_node_by_id.entry(n.id.as_str()).or_insert(n);
     }
+    let chain_resilience = ChainFrontResilienceIndex::build_with_compiled_group_members(
+        all_nodes,
+        groups,
+        subs,
+        now_utc,
+        Some(&topology.group_members),
+    );
+    let is_demoted_chain = |n: &ProxyNode| {
+        is_chain_candidate(n, topology) && chain_resilience.is_single_front_demoted(n)
+    };
+    let effective_fallback_split = {
+        let pool_ids: HashSet<&str> = nodes
+            .iter()
+            .filter(|n| n.enabled && commands::is_valid_group_member(group, &n.id, nodes))
+            .map(|n| n.id.as_str())
+            .collect();
+        group.has_effective_fallback_split(&pool_ids)
+    };
+    let active_is_fallback = effective_fallback_split && group.is_fallback_member(active_node_id);
     let Some(active_id) = all_node_by_id
         .get(active_node_id)
         .copied()
@@ -1008,10 +1028,14 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
     if !active_id.entry_domain.domain_known {
         return false;
     }
-    let has_non_chained_member = nodes.iter().any(|n| {
+    let active_potential_domain = all_node_by_id
+        .get(active_node_id)
+        .copied()
+        .map(|active| resolve_all_possible_route_entry_domain(active, &all_node_by_id, topology, groups));
+    let has_non_demoted_member = nodes.iter().any(|n| {
         n.enabled
             && commands::is_valid_group_member(group, &n.id, nodes)
-            && !is_chain_candidate(n, topology)
+            && !is_demoted_chain(n)
     });
     for (cid, rank_bucket) in ranked_bucketed {
         if rank_bucket != 0 {
@@ -1025,15 +1049,20 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
         {
             continue;
         }
+        // When the active node is a primary seat, an in-group fallback seat MUST NOT qualify as a
+        // fast clean hot-standby that triggers early skipping of the observation window.
+        if !active_is_fallback && effective_fallback_split && group.is_fallback_member(&cid) {
+            continue;
+        }
         let Some(cand) = node_by_id.get(cid.as_str()).copied() else {
             continue;
         };
         if !cand.enabled || cand.is_udp_only_transport() {
             continue;
         }
-        // In mixed (non-chain-only) groups, explicitly chained landings serve only as last-resort
-        // fallbacks and must not qualify as fast clean hot-standbys that trigger early switches.
-        if has_non_chained_member && is_chain_candidate(cand, topology) {
+        // In mixed groups, single-front demoted chains serve only as fallbacks and must not
+        // trigger early switches; healthy multi-front pooled chains qualify alongside single-hop primaries.
+        if has_non_demoted_member && is_demoted_chain(cand) {
             continue;
         }
         let (_, cand_entry_domain) =
@@ -1042,6 +1071,20 @@ pub(super) fn has_verified_fast_clean_standby_with_topology_and_subs(
             || evaluate_same_fault_domain(&active_id, cand, &cand_entry_domain).0
         {
             continue;
+        }
+        // Conservative union overlap check across all potential chain-group front hosts so two
+        // select-front pools whose standby members share an entry host are not treated as fully
+        // independent fast standbys.
+        if let Some(ref active_union) = active_potential_domain {
+            let cand_union =
+                resolve_all_possible_route_entry_domain(cand, &all_node_by_id, topology, groups);
+            if !active_union.entry_hosts.is_disjoint(&cand_union.entry_hosts)
+                || !active_union
+                    .front_group_ids
+                    .is_disjoint(&cand_union.front_group_ids)
+            {
+                continue;
+            }
         }
         let Some(snap) = snaps.get(&cid) else {
             continue;
@@ -1333,6 +1376,108 @@ fn resolve_route_entry_identity<'a>(
     );
     domain.domain_known = resolved_ok && !domain.entry_hosts.is_empty();
     (single_entry, domain)
+}
+
+/// Conservative union of ALL potential physical entry hosts and front groups reachable through
+/// `candidate` (traversing every enabled static/compiled member of any `ChainGroup`, even for
+/// `select` front groups) without altering the current-path diagnostics of
+/// [`resolve_route_entry_identity`].
+fn resolve_all_possible_route_entry_domain<'a>(
+    candidate: &'a ProxyNode,
+    nodes: &HashMap<&str, &'a ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> RouteEntryFaultDomain {
+    fn walk<'a>(
+        node: &'a ProxyNode,
+        nodes: &HashMap<&str, &'a ProxyNode>,
+        topology: &CompiledRoutingTopology,
+        groups: &[MultiGroup],
+        depth: usize,
+        visiting_nodes: &mut HashSet<&'a str>,
+        visiting_groups: &mut HashSet<String>,
+        domain: &mut RouteEntryFaultDomain,
+    ) {
+        if depth > catcloud_core::models::MAX_EXPLICIT_CHAIN_DIALER_HOPS
+            || !visiting_nodes.insert(node.id.as_str())
+        {
+            return;
+        }
+        match topology.bindings.get(&node.id) {
+            Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
+                if let Some(next) = nodes.get(node_id.as_str()).copied().filter(|n| n.enabled) {
+                    walk(
+                        next,
+                        nodes,
+                        topology,
+                        groups,
+                        depth + 1,
+                        visiting_nodes,
+                        visiting_groups,
+                        domain,
+                    );
+                }
+            }
+            Some(CompiledDialerBinding::ChainGroup { group_id, .. }) => {
+                let gid = group_id.trim();
+                if !gid.is_empty() && visiting_groups.insert(gid.to_string()) {
+                    domain.front_group_ids.insert(gid.to_string());
+                    let group_opt = groups.iter().find(|g| g.id == *group_id);
+                    let members: Option<&[String]> = topology
+                        .group_members
+                        .get(group_id)
+                        .map(Vec::as_slice)
+                        .or_else(|| {
+                            group_opt
+                                .filter(|g| !g.member_node_ids.is_empty())
+                                .map(|g| g.member_node_ids.as_slice())
+                        });
+                    if let Some(list) = members {
+                        for mid in list {
+                            if let Some(member) =
+                                nodes.get(mid.as_str()).copied().filter(|n| n.enabled)
+                            {
+                                walk(
+                                    member,
+                                    nodes,
+                                    topology,
+                                    groups,
+                                    depth + 1,
+                                    visiting_nodes,
+                                    visiting_groups,
+                                    domain,
+                                );
+                            }
+                        }
+                    }
+                    visiting_groups.remove(gid);
+                }
+            }
+            _ => {
+                let host = normalize_relay_host_key(&node.server);
+                if !host.is_empty() {
+                    domain.entry_hosts.insert(host);
+                }
+            }
+        }
+        visiting_nodes.remove(node.id.as_str());
+    }
+
+    let mut domain = RouteEntryFaultDomain::default();
+    let mut visiting_nodes = HashSet::new();
+    let mut visiting_groups = HashSet::new();
+    walk(
+        candidate,
+        nodes,
+        topology,
+        groups,
+        0,
+        &mut visiting_nodes,
+        &mut visiting_groups,
+        &mut domain,
+    );
+    domain.domain_known = !domain.entry_hosts.is_empty();
+    domain
 }
 
 /// Topology-aware attribution path for the silent-drop detector on a given active business node.
@@ -1906,6 +2051,8 @@ const WATCHDOG_TOP_SCORE_ANCHOR_SLOTS: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct OuterSafetyStratum {
     gate_stratum: u8,
+    hard_dirty: bool,
+    is_fallback_member: bool,
     purity_tier: u8,
     web_captcha: bool,
     udp_only: bool,
@@ -1998,6 +2145,13 @@ fn evaluate_same_fault_domain(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidatePriorityKey {
     gate_stratum: u8,
+    /// Hard Google/AI risk (`purity_tier >= 2`) placed strictly ahead of `is_fallback_member` so
+    /// compliant in-group fallback seats immediately take over if every primary is hard-dirty.
+    hard_dirty: bool,
+    /// In-group fallback seat stratification (`false` primary < `true` fallback) placed strictly
+    /// ahead of soft purity/captcha/instability/score tiers so compliant primaries always take
+    /// precedence during normal operation (and degrades cleanly when `effective_fallback_split == false`).
+    is_fallback_member: bool,
     purity_tier: u8,
     web_captcha: bool,
     udp_only: bool,
@@ -2012,22 +2166,9 @@ struct CandidatePriorityKey {
     upload_tier: u8,
     rank_bucket: u8,
     forced_bare_direct: bool,
-    /// Unified ordering tier combining provider/fault-domain avoidance with group-scoped 10m
-    /// recent failover departure tie-breaking (when all peers share the same `recently_departed_soft`
-    /// state):
-    /// - 0: un-departed verified independent physical entry domain meeting diversify fast-pass (`provider_penalty == 0`)
-    /// - 1: un-departed unknown entry domain meeting diversify fast-pass (`provider_penalty == 1`; `same_sub` is only a secondary 5% tie-breaker)
-    /// - 2: un-departed healthy verified-independent peer soft-demoted solely for score/chain floor (`provider_penalty == 2`)
-    /// - 3: recently departed (10m) independent-entry peer (`provider_penalty <= 2`, still beats same physical fault domain when all peers are departed)
-    /// - 4: confirmed same physical entry / fault domain (`provider_penalty == 3`), un-departed
-    /// - 5: confirmed same physical entry / fault domain (`provider_penalty == 3`), recently departed
-    /// - 6: hard-demoted unstable / NaN / unverified-demoted candidate (`provider_penalty >= 4`)
     provider_and_departure_tier: u8,
     provider_penalty: u8,
-    /// Explicitly chained landings rank strictly AFTER `provider_and_departure_tier` /
-    /// `provider_penalty` so when `diversify=true`:
-    /// `independent healthy direct > independent healthy chain > soft-demoted independent > same-fault-domain direct`,
-    /// and when `diversify=false`: `healthy direct > healthy chain`.
+    /// Single-front demoted chain flag (false for direct nodes AND proven multi-front pooled chains).
     is_chained: bool,
 }
 
@@ -2046,6 +2187,8 @@ impl CandidatePriorityKey {
     fn outer_stratum(self) -> OuterSafetyStratum {
         OuterSafetyStratum {
             gate_stratum: self.gate_stratum,
+            hard_dirty: self.hard_dirty,
+            is_fallback_member: self.is_fallback_member,
             purity_tier: self.purity_tier,
             web_captcha: self.web_captcha,
             udp_only: self.udp_only,
@@ -2173,6 +2316,17 @@ fn is_chain_candidate(cand: &ProxyNode, topology: &CompiledRoutingTopology) -> b
         )
 }
 
+fn is_demoted_chain_candidate(
+    cand: &ProxyNode,
+    topology: &CompiledRoutingTopology,
+    chain_resilience: Option<&ChainFrontResilienceIndex>,
+) -> bool {
+    if !is_chain_candidate(cand, topology) {
+        return false;
+    }
+    chain_resilience.map_or(true, |idx| idx.is_single_front_demoted(cand))
+}
+
 fn compute_outer_safety_stratum(
     cid: &str,
     rank_bucket: u8,
@@ -2180,9 +2334,11 @@ fn compute_outer_safety_stratum(
     snap: Option<&ProbeSnapshot>,
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
+    is_fallback_member: bool,
 ) -> OuterSafetyStratum {
     let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
     let purity_tier = commands::google_purity_tier(snap);
+    let hard_dirty = purity_tier >= 2;
     let web_captcha =
         purity_tier == 0 && snap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_any);
     let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
@@ -2191,6 +2347,8 @@ fn compute_outer_safety_stratum(
     let instability_tier = node_instability_tier(snap).max(runtime_instability);
     OuterSafetyStratum {
         gate_stratum,
+        hard_dirty,
+        is_fallback_member,
         purity_tier,
         web_captcha,
         udp_only,
@@ -2231,6 +2389,9 @@ fn build_stratum_benchmarks<'a>(
     now_utc: DateTime<Utc>,
     score_map: Option<&HashMap<String, f64>>,
     recent_failover_departures: Option<&HashSet<String>>,
+    current_group: Option<&MultiGroup>,
+    effective_fallback_split: bool,
+    chain_resilience: Option<&ChainFrontResilienceIndex>,
 ) -> HashMap<OuterSafetyStratum, StratumBenchmark> {
     let mut benchmarks: HashMap<OuterSafetyStratum, StratumBenchmark> = HashMap::new();
     for (cid, rank_bucket) in candidates {
@@ -2248,8 +2409,10 @@ fn build_stratum_benchmarks<'a>(
             }
         }
         let snap = snaps.get(cid);
+        let is_fb = effective_fallback_split
+            && current_group.is_some_and(|g| g.is_fallback_member(cid));
         let stratum =
-            compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
+            compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now, is_fb);
         let entry = benchmarks.entry(stratum).or_default();
         let recent_instability =
             has_recent_instability_or_observation(health_pool, cid, snap, now);
@@ -2278,8 +2441,9 @@ fn build_stratum_benchmarks<'a>(
                 );
             }
         }
-        let is_chain = cand.is_some_and(|n| is_chain_candidate(n, topology));
-        if !is_chain && !recent_instability && upload_tier == 0 {
+        let is_demoted_chain =
+            cand.is_some_and(|n| is_demoted_chain_candidate(n, topology, chain_resilience));
+        if !is_demoted_chain && !recent_instability && upload_tier == 0 {
             entry.has_tested_healthy_non_chain = true;
         }
     }
@@ -2292,6 +2456,7 @@ fn evaluate_diversify_demotion(
     cand: Option<&ProxyNode>,
     snap: Option<&ProbeSnapshot>,
     topology: &CompiledRoutingTopology,
+    chain_resilience: Option<&ChainFrontResilienceIndex>,
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
     now_utc: DateTime<Utc>,
@@ -2303,7 +2468,8 @@ fn evaluate_diversify_demotion(
         return Some(DiversifyDemotionReason::RecentInstabilityOrObservation);
     }
 
-    let is_chain = cand.is_some_and(|n| is_chain_candidate(n, topology));
+    let is_chain =
+        cand.is_some_and(|n| is_demoted_chain_candidate(n, topology, chain_resilience));
     let finite_score = cand_score.filter(|v| v.is_finite());
     let best_pos_score = stratum_bench
         .effective_best_score()
@@ -2407,10 +2573,16 @@ fn compute_candidate_priority_key_with_detail(
     score_map: Option<&HashMap<String, f64>>,
     stratum_benchmarks: &HashMap<OuterSafetyStratum, StratumBenchmark>,
     recent_failover_departures: Option<&HashSet<String>>,
+    current_group: Option<&MultiGroup>,
+    effective_fallback_split: bool,
+    chain_resilience: Option<&ChainFrontResilienceIndex>,
 ) -> CandidatePriorityEvaluation {
     let cand = node_by_id.get(cid).copied();
     let snap = snaps.get(cid);
-    let stratum = compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now);
+    let is_fb = effective_fallback_split
+        && current_group.is_some_and(|g| g.is_fallback_member(cid));
+    let stratum =
+        compute_outer_safety_stratum(cid, rank_bucket, cand, snap, health_pool, now, is_fb);
     let soft_observation = is_runtime_soft_observation(health_pool, cid, now);
     let recently_departed_soft = recent_failover_departures.is_some_and(|set| set.contains(cid));
     let upload_tier = sustained_upload_tier_at(snap, now_utc);
@@ -2492,6 +2664,7 @@ fn compute_candidate_priority_key_with_detail(
             cand,
             snap,
             topology,
+            chain_resilience,
             health_pool,
             now,
             now_utc,
@@ -2510,7 +2683,8 @@ fn compute_candidate_priority_key_with_detail(
             base_provider_penalty
         }
     };
-    let is_chained = cand.is_some_and(|n| is_chain_candidate(n, topology));
+    let is_chained =
+        cand.is_some_and(|n| is_demoted_chain_candidate(n, topology, chain_resilience));
 
     let provider_and_departure_tier =
         compute_provider_and_departure_tier(provider_penalty, recently_departed_soft);
@@ -2518,6 +2692,8 @@ fn compute_candidate_priority_key_with_detail(
     CandidatePriorityEvaluation {
         key: CandidatePriorityKey {
             gate_stratum: stratum.gate_stratum,
+            hard_dirty: stratum.hard_dirty,
+            is_fallback_member: stratum.is_fallback_member,
             purity_tier: stratum.purity_tier,
             web_captcha: stratum.web_captcha,
             udp_only: stratum.udp_only,
@@ -2638,6 +2814,7 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -2655,6 +2832,45 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
     score_map: Option<&HashMap<String, f64>>,
     recent_failover_departures: Option<&HashSet<String>>,
 ) -> Vec<String> {
+    prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+        ranked_bucketed_ids,
+        active_node,
+        nodes,
+        snaps,
+        enabled_relays,
+        trigger,
+        preaccel_active,
+        max_candidates,
+        topology,
+        groups,
+        health_pool,
+        now,
+        score_map,
+        recent_failover_departures,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    score_map: Option<&HashMap<String, f64>>,
+    recent_failover_departures: Option<&HashSet<String>>,
+    current_group: Option<&MultiGroup>,
+    subs: Option<&[SubscriptionRecord]>,
+) -> Vec<String> {
     if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
         return Vec::new();
     }
@@ -2663,6 +2879,26 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
     let active_identity =
         ActiveEntryIdentity::from_node(active_node, &node_by_id, topology, groups);
     let diversify_provider = trigger_diversifies_provider(trigger);
+    let chain_resilience = (!groups.is_empty()).then(|| {
+        ChainFrontResilienceIndex::build_with_compiled_group_members(
+            nodes,
+            groups,
+            subs,
+            now_utc,
+            Some(&topology.group_members),
+        )
+    });
+    let effective_fallback_split = current_group.is_some_and(|g| {
+        if g.fallback_member_node_ids.is_empty() {
+            return false;
+        }
+        let mut pool_ids: HashSet<&str> = ranked_bucketed_ids
+            .iter()
+            .map(|(cid, _)| cid.as_str())
+            .collect();
+        pool_ids.insert(active_node.id.as_str());
+        g.has_effective_fallback_split(&pool_ids)
+    });
     let stratum_benchmarks = build_stratum_benchmarks(
         ranked_bucketed_ids
             .iter()
@@ -2678,6 +2914,9 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
         now_utc,
         score_map,
         recent_failover_departures,
+        current_group,
+        effective_fallback_split,
+        chain_resilience.as_ref(),
     );
 
     struct RankedCandidate {
@@ -2714,6 +2953,9 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
                 score_map,
                 &stratum_benchmarks,
                 recent_failover_departures,
+                current_group,
+                effective_fallback_split,
+                chain_resilience.as_ref(),
             );
             let runtime_tier = candidate_runtime_ranking_tier(health_pool, &cid, now);
             let l1_freshness_tier =
@@ -2922,6 +3164,129 @@ pub(super) fn prioritize_with_topology_and_pool_and_scores_and_departures(
             }
         }
 
+        // In-group fallback lifeline anchor seat: when every shortlisted candidate is a primary
+        // seat yet a compliant healthy fallback seat was truncated beyond `max_candidates`, reserve
+        // one trailing seat for the best fallback candidate so a simultaneous primary outage never
+        // starves fallback rescue. Protect any sole verified independent-fault-domain primary
+        // (whether it ranked naturally at the tail OR was just promoted) by evicting a redundant
+        // non-protected primary and appending the fallback seat at the tail so primaries always
+        // precede fallback seats in probe order.
+        if effective_fallback_split
+            && selected_indices.len() >= 2
+            && selected_indices
+                .iter()
+                .all(|&idx| !ordered[idx].key.is_fallback_member)
+        {
+            let selected_set: HashSet<usize> = selected_indices.iter().copied().collect();
+            let best_fallback_idx = ordered
+                .iter()
+                .enumerate()
+                .filter(|(idx, item)| {
+                    !selected_set.contains(idx)
+                        && item.key.is_fallback_member
+                        && item.key.gate_stratum == 0
+                        && !item.key.hard_dirty
+                        && !item.key.soft_observation
+                        && item.key.upload_tier < 2
+                })
+                .min_by(|&(a, item_a), &(b, item_b)| {
+                    let indep_a = !(diversify_provider
+                        && item_a.base_provider_penalty < 2
+                        && item_a.entry_domain_known);
+                    let indep_b = !(diversify_provider
+                        && item_b.base_provider_penalty < 2
+                        && item_b.entry_domain_known);
+                    (
+                        indep_a,
+                        item_a.key.recently_departed_soft,
+                        item_a.key.purity_tier,
+                        item_a.key.udp_only,
+                        item_a.key.instability_tier,
+                        item_a.key.upload_tier,
+                        item_a.key.rank_bucket,
+                    )
+                        .cmp(&(
+                            indep_b,
+                            item_b.key.recently_departed_soft,
+                            item_b.key.purity_tier,
+                            item_b.key.udp_only,
+                            item_b.key.instability_tier,
+                            item_b.key.upload_tier,
+                            item_b.key.rank_bucket,
+                        ))
+                        .then_with(|| match (item_a.score, item_b.score) {
+                            (Some(va), Some(vb)) => vb.total_cmp(&va),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| item_a.orig_idx.cmp(&item_b.orig_idx))
+                        .then_with(|| a.cmp(&b))
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(fb_idx) = best_fallback_idx {
+                let indep_positions: Vec<usize> = selected_indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &idx)| {
+                        diversify_provider
+                            && ordered[idx].base_provider_penalty < 2
+                            && ordered[idx].entry_domain_known
+                    })
+                    .map(|(pos, _)| pos)
+                    .collect();
+                let protected_indep_pos = if indep_positions.len() == 1 {
+                    Some(indep_positions[0])
+                } else {
+                    None
+                };
+                // Prefer evicting the trailing non-protected primary after slot #0 (first prefer
+                // same-fault-domain duplicates, then any non-protected non-#0 primary), and append
+                // `fb_idx` at the tail so all kept primaries precede the fallback lifeline seat.
+                let evict_pos = (1..selected_indices.len())
+                    .rev()
+                    .find(|&pos| {
+                        Some(pos) != protected_indep_pos
+                            && (ordered[selected_indices[pos]].base_provider_penalty >= 2
+                                || !ordered[selected_indices[pos]].entry_domain_known)
+                    })
+                    .or_else(|| {
+                        (1..selected_indices.len())
+                            .rev()
+                            .find(|&pos| Some(pos) != protected_indep_pos)
+                    });
+                if let Some(pos) = evict_pos {
+                    selected_indices.remove(pos);
+                    selected_indices.push(fb_idx);
+                }
+            }
+        }
+
+        return selected_indices
+            .into_iter()
+            .map(|idx| ordered[idx].id.clone())
+            .collect();
+    }
+
+    // For `max_candidates == 2` with truncation: keep the #1 primary intact and reserve slot #2
+    // for the best compliant truncated fallback seat when both slots would otherwise be primaries.
+    if ordered.len() > max_candidates && max_candidates == 2 && effective_fallback_split {
+        let mut selected_indices: Vec<usize> = vec![0, 1];
+        if selected_indices
+            .iter()
+            .all(|&idx| !ordered[idx].key.is_fallback_member)
+        {
+            if let Some((fb_idx, _)) = ordered.iter().enumerate().skip(2).find(|(_, item)| {
+                item.key.is_fallback_member
+                    && item.key.gate_stratum == 0
+                    && !item.key.hard_dirty
+                    && !item.key.soft_observation
+                    && item.key.upload_tier < 2
+            }) {
+                selected_indices[1] = fb_idx;
+            }
+        }
         return selected_indices
             .into_iter()
             .map(|idx| ordered[idx].id.clone())
@@ -3059,7 +3424,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context_and_subs(
     now_utc: DateTime<Utc>,
 ) -> Vec<WatchdogCandidateTrace> {
     let member_ids = collect_enabled_group_member_ids(group, nodes);
-    let eval_report = evaluate_group_candidates_with_runtime_and_subs(
+    let eval_report = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -3067,6 +3432,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context_and_subs(
         now,
         subs,
         all_nodes,
+        ctx.map(|c| c.groups),
         now_utc,
     )
     .ok();
@@ -3256,6 +3622,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context_and_subs(
                 format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
             } else if let Some(sel_id) = selected_node_id {
                 explain_skipped_unprobed_reason(
+                    group,
                     &mid,
                     sel_id,
                     active_node_id,
@@ -3265,6 +3632,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context_and_subs(
                     now,
                     trace_ctx,
                     (!numeric_scores.is_empty()).then_some(&numeric_scores),
+                    subs,
                 )
             } else {
                 format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
@@ -3290,6 +3658,7 @@ pub(super) fn build_watchdog_candidate_traces_with_context_and_subs(
 
 #[allow(clippy::too_many_arguments)]
 fn explain_skipped_unprobed_reason(
+    group: &MultiGroup,
     cand_id: &str,
     selected_id: &str,
     active_node_id: &str,
@@ -3299,6 +3668,7 @@ fn explain_skipped_unprobed_reason(
     now: Instant,
     ctx: &WatchdogTraceContext<'_>,
     score_map: Option<&HashMap<String, f64>>,
+    subs: Option<&[SubscriptionRecord]>,
 ) -> String {
     let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let Some(active_node) = node_by_id.get(active_node_id).copied() else {
@@ -3314,6 +3684,20 @@ fn explain_skipped_unprobed_reason(
     let active_identity =
         ActiveEntryIdentity::from_node(active_node, &node_by_id, ctx.topology, ctx.groups);
     let diversify = trigger_diversifies_provider(ctx.trigger);
+    let chain_resilience = (!ctx.groups.is_empty()).then(|| {
+        ChainFrontResilienceIndex::build_with_compiled_group_members(
+            nodes,
+            ctx.groups,
+            subs,
+            now_utc,
+            Some(&ctx.topology.group_members),
+        )
+    });
+    let effective_fallback_split = {
+        let mut pool_ids: HashSet<&str> = ctx.ranked_buckets.keys().map(String::as_str).collect();
+        pool_ids.insert(active_node_id);
+        group.has_effective_fallback_split(&pool_ids)
+    };
     let stratum_benchmarks = build_stratum_benchmarks(
         ctx.ranked_buckets
             .iter()
@@ -3334,6 +3718,9 @@ fn explain_skipped_unprobed_reason(
         now_utc,
         score_map,
         ctx.recent_failover_departures,
+        Some(group),
+        effective_fallback_split,
+        chain_resilience.as_ref(),
     );
     let cand_eval = compute_candidate_priority_key_with_detail(
         cand_id,
@@ -3352,6 +3739,9 @@ fn explain_skipped_unprobed_reason(
         score_map,
         &stratum_benchmarks,
         ctx.recent_failover_departures,
+        Some(group),
+        effective_fallback_split,
+        chain_resilience.as_ref(),
     );
     let sel_eval = compute_candidate_priority_key_with_detail(
         selected_id,
@@ -3370,18 +3760,31 @@ fn explain_skipped_unprobed_reason(
         score_map,
         &stratum_benchmarks,
         ctx.recent_failover_departures,
+        Some(group),
+        effective_fallback_split,
+        chain_resilience.as_ref(),
     );
     let cand_key = cand_eval.key;
     let cand_demotion = cand_eval.demotion_reason;
     let sel_key = sel_eval.key;
 
-    // Inspect the exact candidate ordering dimensions (13-field `CandidatePriorityKey`, followed
-    // by `runtime_tier`, `l1_freshness_tier`, and secondary 5% `same_sub` tie-break) in priority
-    // order and stop at the FIRST differing key. If `cand` actually ranked better on that key
-    // (`cand < sel`), fall back to the neutral message rather than misattributing a lower-precedence factor.
     if cand_key.gate_stratum != sel_key.gate_stratum {
         return if cand_key.gate_stratum > sel_key.gate_stratum {
             "顺位靠后（健康/门槛层级低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.hard_dirty != sel_key.hard_dirty {
+        return if cand_key.hard_dirty {
+            "顺位靠后（当前存在硬风控/送中风险），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.is_fallback_member != sel_key.is_fallback_member {
+        return if cand_key.is_fallback_member {
+            "属于组内保底席（仅主力席均不可用时兜底），主力席已实测通过".to_string()
         } else {
             "顺位靠后，更高顺位备用已实测通过".to_string()
         };
@@ -5512,5 +5915,260 @@ mod tests {
         )
         .expect("Degraded after 1st silent drop must still accelerate immediately");
         assert!(!fast_skip_deg);
+    }
+
+    #[test]
+    fn stage49_watchdog_fallback_anchor_and_fast_standby_boundaries() {
+        let now = Instant::now();
+        let now_utc = Utc::now();
+        let mk_node = |id: &str, sub: &str, host: &str| ProxyNode {
+            id: id.into(),
+            sub_id: sub.into(),
+            name: id.into(),
+            protocol: "trojan".into(),
+            server: host.into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let mk_snap = |id: &str, up: f64, dirty_24h: u32, clean: Option<bool>| {
+            let mut s = ProbeSnapshot {
+                node_id: id.into(),
+                tested_at: now_utc.to_rfc3339(),
+                ok: true,
+                latency_ms: Some(70.0),
+                up_mbps: Some(up),
+                down_mbps: Some(up),
+                google_clean: clean,
+                yt_gl: Some("TW".into()),
+                cf_loc: Some("TW".into()),
+                recent_google_dirty_count: dirty_24h,
+                ..Default::default()
+            };
+            s.per_probe_ok.insert("builtin_upload".into(), true);
+            s.per_probe_tested_at
+                .insert("builtin_upload".into(), now_utc.to_rfc3339());
+            s
+        };
+
+        let active = mk_node("p-act", "sub-a", "same.entry.invalid");
+        let p1 = mk_node("p-1", "sub-a", "same.entry.invalid");
+        let p2 = mk_node("p-2", "sub-a", "same.entry.invalid");
+        let p3 = mk_node("p-3", "sub-a", "same.entry.invalid");
+        let p4 = mk_node("p-4", "sub-a", "same.entry.invalid");
+        let p5 = mk_node("p-5", "sub-b", "indep.entry.invalid");
+        let fb = mk_node("fb-jp", "sub-c", "jp.entry.invalid");
+
+        let nodes = vec![
+            active.clone(),
+            p1.clone(),
+            p2.clone(),
+            p3.clone(),
+            p4.clone(),
+            p5.clone(),
+            fb.clone(),
+        ];
+        let mut snaps = HashMap::new();
+        for n in &nodes {
+            snaps.insert(n.id.clone(), mk_snap(&n.id, 20.0, 0, Some(true)));
+        }
+        let group = MultiGroup {
+            id: "g-tw".into(),
+            name: "TW".into(),
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            fallback_member_node_ids: vec!["fb-jp".into()],
+            active_node_id: Some("p-act".into()),
+            ..Default::default()
+        };
+        let ranked = vec![
+            ("p-1".into(), 0u8),
+            ("p-2".into(), 0u8),
+            ("p-3".into(), 0u8),
+            ("p-4".into(), 0u8),
+            ("p-5".into(), 0u8),
+            ("fb-jp".into(), 0u8),
+        ];
+        let scores: HashMap<String, f64> = [
+            ("p-1".into(), 900.0),
+            ("p-2".into(), 880.0),
+            ("p-3".into(), 860.0),
+            ("p-4".into(), 840.0),
+            ("p-5".into(), 100.0), // low score triggers diversify soft demotion, still independent
+            ("fb-jp".into(), 1500.0),
+        ]
+        .into_iter()
+        .collect();
+        let topo = CompiledRoutingTopology::default();
+        let groups = vec![group.clone()];
+
+        // 1. max_candidates=0 -> empty; max_candidates=1 -> keeps primary, never replaced by fallback.
+        assert!(
+            prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+                ranked.clone(),
+                &active,
+                &nodes,
+                &snaps,
+                &[],
+                WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+                false,
+                0,
+                &topo,
+                &groups,
+                None,
+                now,
+                Some(&scores),
+                None,
+                Some(&group),
+                None,
+            )
+            .is_empty()
+        );
+        let cap1 = prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+            ranked.clone(),
+            &active,
+            &nodes,
+            &snaps,
+            &[],
+            WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+            false,
+            1,
+            &topo,
+            &groups,
+            None,
+            now,
+            Some(&scores),
+            None,
+            Some(&group),
+            None,
+        );
+        assert_eq!(cap1.len(), 1);
+        assert_ne!(cap1[0], "fb-jp");
+
+        // 2. max_candidates=2 -> slot #1 primary, slot #2 fallback lifeline anchor.
+        let cap2 = prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+            ranked.clone(),
+            &active,
+            &nodes,
+            &snaps,
+            &[],
+            WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+            false,
+            2,
+            &topo,
+            &groups,
+            None,
+            now,
+            Some(&scores),
+            None,
+            Some(&group),
+            None,
+        );
+        assert_eq!(cap2.len(), 2);
+        assert_ne!(cap2[0], "fb-jp");
+        assert_eq!(cap2[1], "fb-jp");
+
+        // 3. max_candidates=4 -> ALL primaries (including independent `p-5`) strictly precede
+        //    fallback lifeline `fb-jp` at the tail, AND `p-5` is never clobbered whether it
+        //    ranked naturally or was promoted.
+        let cap4 = prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+            ranked.clone(),
+            &active,
+            &nodes,
+            &snaps,
+            &[],
+            WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+            false,
+            4,
+            &topo,
+            &groups,
+            None,
+            now,
+            Some(&scores),
+            None,
+            Some(&group),
+            None,
+        );
+        assert_eq!(cap4.len(), 4);
+        assert!(cap4.contains(&"p-5".to_string()));
+        assert_eq!(cap4.last().map(String::as_str), Some("fb-jp"));
+        assert!(
+            cap4.iter().position(|id| id == "p-5").unwrap()
+                < cap4.iter().position(|id| id == "fb-jp").unwrap(),
+            "independent primary p-5 MUST precede fallback fb-jp in probe order: {cap4:?}"
+        );
+
+        // 3b. When independent primary `p-5` naturally occupies the 4th seat (no promotion needed),
+        //     inserting `fb-jp` MUST protect `p-5`, evict a redundant same-domain primary, and
+        //     keep `fb-jp` strictly at the tail!
+        let natural_tail_nodes = vec![
+            active.clone(),
+            p1.clone(),
+            p2.clone(),
+            p3.clone(),
+            p5.clone(),
+            fb.clone(),
+        ];
+        let natural_tail_ranked = vec![
+            ("p-1".into(), 0u8),
+            ("p-2".into(), 0u8),
+            ("p-3".into(), 0u8),
+            ("p-5".into(), 0u8),
+            ("fb-jp".into(), 0u8),
+        ];
+        let cap4_natural = prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
+            natural_tail_ranked,
+            &active,
+            &natural_tail_nodes,
+            &snaps,
+            &[],
+            WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+            false,
+            4,
+            &topo,
+            &groups,
+            None,
+            now,
+            Some(&scores),
+            None,
+            Some(&group),
+            None,
+        );
+        assert_eq!(cap4_natural.len(), 4);
+        assert!(
+            cap4_natural.contains(&"p-5".to_string()),
+            "naturally-selected sole independent primary p-5 must NOT be overwritten by fallback anchor: {cap4_natural:?}"
+        );
+        assert_eq!(cap4_natural.last().map(String::as_str), Some("fb-jp"));
+
+        // 4. Active primary with ONLY a fallback standby MUST NOT satisfy fast-clean-standby
+        //    early observation-window skip!
+        let only_fb_nodes = vec![active.clone(), fb.clone()];
+        let only_fb_group = MultiGroup {
+            id: "g-only-fb".into(),
+            name: "OnlyFB".into(),
+            member_node_ids: vec!["p-act".into(), "fb-jp".into()],
+            fallback_member_node_ids: vec!["fb-jp".into()],
+            active_node_id: Some("p-act".into()),
+            ..Default::default()
+        };
+        let pool = NodeHealthPool::new();
+        let empty_cd = HashSet::new();
+        assert!(!has_verified_fast_clean_standby_with_topology_and_subs(
+            &only_fb_group,
+            "p-act",
+            &only_fb_nodes,
+            &only_fb_nodes,
+            &snaps,
+            &[],
+            1440,
+            &empty_cd,
+            None,
+            &pool,
+            &topo,
+            &[only_fb_group.clone()],
+            now,
+            now_utc,
+            None,
+        ));
     }
 }

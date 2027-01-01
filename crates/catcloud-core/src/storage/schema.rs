@@ -221,6 +221,44 @@ impl Storage {
             if current < 11 {
                 ensure_column_exists(tx, "nodes", "chain_dialer_target", "TEXT")?;
             }
+            // Ensure v13 `multi_groups.fallback_member_node_ids_json` exists BEFORE v12 legacy
+            // chain backfill runs `load_all_multi_groups_in_tx`, so skip-version upgrades
+            // (e.g. v2..v5 or v11 -> v13) never fail with `no such table` or `no such column`.
+            if current < 13 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS multi_groups (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        match_rules_json TEXT NOT NULL DEFAULT '[]',
+                        member_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                        dynamic_filter_json TEXT,
+                        primary_probe_id TEXT,
+                        hard_gates_json TEXT NOT NULL DEFAULT '[]',
+                        trigger_rules_json TEXT NOT NULL DEFAULT '[]',
+                        formula_expr TEXT NOT NULL,
+                        fallback_policy TEXT NOT NULL,
+                        fallback_pool_id TEXT,
+                        escalated_since TEXT,
+                        recover_probe_interval_sec INTEGER NOT NULL DEFAULT 120,
+                        switch_mode TEXT NOT NULL,
+                        cooldown_sec INTEGER NOT NULL DEFAULT 60,
+                        hysteresis_pct REAL NOT NULL DEFAULT 20.0,
+                        active_node_id TEXT,
+                        state TEXT NOT NULL DEFAULT 'idle',
+                        independent_routing INTEGER NOT NULL DEFAULT 0,
+                        fallback_member_node_ids_json TEXT NOT NULL DEFAULT '[]'
+                    );
+                    ",
+                )?;
+                ensure_column_exists(
+                    tx,
+                    "multi_groups",
+                    "fallback_member_node_ids_json",
+                    "TEXT NOT NULL DEFAULT '[]'",
+                )?;
+            }
             if current < 12 {
                 let _ = backfill_legacy_chain_dialers_in_tx(tx, None)?;
             }
@@ -483,7 +521,8 @@ CREATE TABLE IF NOT EXISTS multi_groups (
     hysteresis_pct REAL NOT NULL DEFAULT 20.0,
     active_node_id TEXT,
     state TEXT NOT NULL DEFAULT 'idle',
-    independent_routing INTEGER NOT NULL DEFAULT 0
+    independent_routing INTEGER NOT NULL DEFAULT 0,
+    fallback_member_node_ids_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS preaccel_relays (

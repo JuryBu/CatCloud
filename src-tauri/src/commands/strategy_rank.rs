@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Instant;
 use catcloud_core::core_adapter::TrafficTick;
+use catcloud_core::models::ChainFrontResilienceIndex;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::NodeSummary;
@@ -16,7 +17,7 @@ use catcloud_core::models::node_instability_tier;
 use chrono::{DateTime, Utc};
 use catcloud_core::strategy::evaluator::TriggerRuleHit;
 use catcloud_core::strategy::evaluator::build_eval_context_for_probe;
-use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs;
+use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs_and_groups;
 use catcloud_core::strategy::formula::EvalContext;
 use catcloud_core::strategy::formula::FormulaExpr;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
@@ -614,10 +615,41 @@ pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
     now: Instant,
     max_candidates: usize,
 ) -> Vec<String> {
+    pick_strictly_clean_group_candidates_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        exclude_node_id,
+        cooldowns,
+        health_pool,
+        now,
+        max_candidates,
+        None,
+        None,
+        None,
+        Utc::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_strictly_clean_group_candidates_with_runtime_and_subs_and_groups(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    exclude_node_id: Option<&str>,
+    cooldowns: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    max_candidates: usize,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Vec<String> {
     if max_candidates == 0 {
         return Vec::new();
     }
-    let ranked = pick_group_candidates_with_cooldown_and_runtime(
+    let ranked = pick_group_candidates_with_cooldown_and_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -626,6 +658,10 @@ pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
         health_pool,
         now,
         nodes.len().max(max_candidates),
+        subs,
+        all_nodes,
+        all_groups,
+        now_utc,
     );
     ranked
         .into_iter()
@@ -666,6 +702,49 @@ pub fn pick_best_group_candidate_with_runtime(
     )
 }
 
+/// Return ordered `(want_fallback, purity_tier)` passes unifying outer compliance & fallback
+/// seat stratification:
+/// - When `effective_fallback_split` is active (pool has both primary and fallback members):
+///   compliant non-hard-dirty (`purity_tier < 2`) primaries (`0 -> 1`) strictly precede compliant
+///   fallbacks (`0 -> 1`), which strictly precede hard-dirty (`purity_tier == 2`) primaries and
+///   fallbacks. Thus a compliant `purity_tier == 1` primary is never displaced by a fallback seat,
+///   while a healthy fallback seat immediately takes over once every primary is hard-dirty/failed.
+/// - When `effective_fallback_split` is false (no fallback seats or all members marked fallback):
+///   degrades seamlessly to the legacy `[0, 1, 2]` pass order without deadlocking.
+pub(in crate::commands) fn fallback_and_purity_passes(
+    effective_fallback_split: bool,
+) -> &'static [(bool, u8)] {
+    const SPLIT_PASSES: &[(bool, u8)] = &[
+        (false, 0),
+        (false, 1),
+        (true, 0),
+        (true, 1),
+        (false, 2),
+        (true, 2),
+    ];
+    const PLAIN_PASSES: &[(bool, u8)] = &[(false, 0), (false, 1), (false, 2)];
+    if effective_fallback_split {
+        SPLIT_PASSES
+    } else {
+        PLAIN_PASSES
+    }
+}
+
+pub(in crate::commands) fn group_has_effective_fallback_split_for_nodes(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+) -> bool {
+    if group.fallback_member_node_ids.is_empty() {
+        return false;
+    }
+    let enabled_pool: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| n.enabled && is_valid_group_member(group, &n.id, nodes))
+        .map(|n| n.id.as_str())
+        .collect();
+    group.has_effective_fallback_split(&enabled_pool)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pick_best_group_candidate_with_runtime_and_subs(
     group: &MultiGroup,
@@ -678,6 +757,33 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> Option<String> {
+    pick_best_group_candidate_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        exclude_node_id,
+        health_pool,
+        now,
+        subs,
+        all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pick_best_group_candidate_with_runtime_and_subs_and_groups(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    exclude_node_id: Option<&str>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Option<String> {
     let excluded = exclude_node_id.map(str::trim).filter(|s| !s.is_empty());
     let node_udp_only: HashMap<&str, bool> = nodes
         .iter()
@@ -688,13 +794,26 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
         .iter()
         .map(|n| (n.id.as_str(), n.has_effective_chain_dialer()))
         .collect();
-    let is_chained = |id: &str| node_chained.get(id).copied().unwrap_or(false);
+    let chain_resilience = all_groups.map(|gs| {
+        ChainFrontResilienceIndex::build(all_nodes.unwrap_or(nodes), gs, subs, now_utc)
+    });
+    let is_demoted_chain = |id: &str| {
+        let has_chain = node_chained.get(id).copied().unwrap_or(false);
+        chain_resilience
+            .as_ref()
+            .map_or(has_chain, |idx| idx.is_single_front_demoted_by_id(id, has_chain))
+    };
+    let effective_fallback_split = group_has_effective_fallback_split_for_nodes(group, nodes);
+    let fallback_matches = |id: &str, want_fallback: bool| {
+        !effective_fallback_split || group.is_fallback_member(id) == want_fallback
+    };
+    let passes = fallback_and_purity_passes(effective_fallback_split);
     let allowed = |id: &str| excluded != Some(id) && is_valid_group_member(group, id, nodes);
     let fallback_allowed = |id: &str| {
         allowed(id) && !is_explicitly_google_or_gemini_restricted(group, snaps.get(id))
     };
 
-    if let Ok(report) = evaluate_group_candidates_with_runtime_and_subs(
+    if let Ok(report) = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -702,18 +821,10 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
         now,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     ) {
-        // Outer-layer stratification across reachable gate-passing candidates:
-        // `(google_purity_tier, is_udp_only, node_instability_tier, freshness, web_captcha, is_chained, bucket_0_to_1, score DESC)`:
-        // 1. A whitewashed Tier 1 purity node can NEVER displace a reachable gate-passing Tier 0 node;
-        // 2. Within the same purity tier, a UDP-only (unaccelerated) node can NEVER jump ahead of
-        //    any reachable gate-passing non-UDP-only node;
-        // 3. Within the same purity + transport stratum, stable `instability_tier == 0` nodes
-        //    STRICTLY precede `instability_tier == 1` nodes (recent 6h storm or >= 2 24h events),
-        //    and `want_chained` is evaluated strictly AFTER `target_instability` so an unstable
-        //    direct node NEVER displaces a stable chained node.
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
@@ -725,6 +836,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                 if let Some(best) = report.healthy_candidates.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     c.ok && fallback_allowed(&c.node_id)
+                                        && fallback_matches(&c.node_id, want_fallback)
                                         && google_purity_tier(snap) == target_tier
                                         && is_udp_only(&c.node_id) == want_udp_only
                                         && effective_node_instability_tier(
@@ -739,7 +851,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                                 && snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) == want_web_captcha))
-                                        && is_chained(&c.node_id) == want_chained
+                                        && is_demoted_chain(&c.node_id) == want_chained
                                 }) {
                                     return Some(best.node_id.clone());
                                 }
@@ -752,6 +864,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                 if let Some(best) = report.gate_passed.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     c.ok && fallback_allowed(&c.node_id)
+                                        && fallback_matches(&c.node_id, want_fallback)
                                         && google_purity_tier(snap) == target_tier
                                         && is_udp_only(&c.node_id) == want_udp_only
                                         && effective_node_instability_tier(
@@ -766,7 +879,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                                 && snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) == want_web_captcha))
-                                        && is_chained(&c.node_id) == want_chained
+                                        && is_demoted_chain(&c.node_id) == want_chained
                                 }) {
                                     return Some(best.node_id.clone());
                                 }
@@ -777,7 +890,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
             }
         }
         if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for target_tier in [0u8, 1u8, 2u8] {
+            for &(want_fallback, target_tier) in passes {
                 let captcha_passes: &[bool] =
                     if target_tier == 0 { &[false, true] } else { &[false] };
                 for &want_web_captcha in captcha_passes {
@@ -787,6 +900,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                 if let Some(best) = report.gate_passed.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     fallback_allowed(&c.node_id)
+                                        && fallback_matches(&c.node_id, want_fallback)
                                         && google_purity_tier(snap) == target_tier
                                         && (target_tier != 0
                                             || snap.is_some_and(
@@ -799,7 +913,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                             &c.node_id,
                                             now,
                                         ) == target_instability
-                                        && is_chained(&c.node_id) == want_chained
+                                        && is_demoted_chain(&c.node_id) == want_chained
                                 }) {
                                     return Some(best.node_id.clone());
                                 }
@@ -809,11 +923,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                 }
             }
         }
-        // Fallback when all candidates failed hard gates (e.g. unprobed `keepalive_ok == 1`):
-        // never re-admit nodes explicitly proven Google-dirty or Gemini-restricted against the
-        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2 (non-UDP-only
-        // first, then stable `instability_tier == 0` before `1`, then direct before chained).
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
@@ -825,6 +935,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                 if let Some(best) = report.gate_rejected.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     c.ok && fallback_allowed(&c.node_id)
+                                        && fallback_matches(&c.node_id, want_fallback)
                                         && google_purity_tier(snap) == target_tier
                                         && is_udp_only(&c.node_id) == want_udp_only
                                         && effective_node_instability_tier(
@@ -839,7 +950,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                                 && snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) == want_web_captcha))
-                                        && is_chained(&c.node_id) == want_chained
+                                        && is_demoted_chain(&c.node_id) == want_chained
                                 }) {
                                     return Some(best.node_id.clone());
                                 }
@@ -854,7 +965,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
             .iter()
             .filter(|c| fallback_allowed(&c.node_id))
             .collect();
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     for want_chained in [false, true] {
@@ -862,11 +973,12 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                             let snap = snaps.get(&c.node_id);
                             snap.is_some_and(ProbeSnapshot::has_real_probe_data)
                                 && c.score.is_finite()
+                                && fallback_matches(&c.node_id, want_fallback)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
                                 && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
                                     == target_instability
-                                && is_chained(&c.node_id) == want_chained
+                                && is_demoted_chain(&c.node_id) == want_chained
                         }) {
                             return Some(best.node_id.clone());
                         }
@@ -878,13 +990,14 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
-                for target_tier in [0u8, 1u8, 2u8] {
+                for &(want_fallback, target_tier) in passes {
                     for want_udp_only in [false, true] {
                         for target_instability in [0u8, 1u8] {
                             for want_chained in [false, true] {
                                 if let Some(best) = allowed_rejected.iter().find(|c| {
                                     let snap = snaps.get(&c.node_id);
                                     c.score.is_finite()
+                                        && fallback_matches(&c.node_id, want_fallback)
                                         && google_purity_tier(snap) == target_tier
                                         && is_udp_only(&c.node_id) == want_udp_only
                                         && effective_node_instability_tier(
@@ -893,7 +1006,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                                             &c.node_id,
                                             now,
                                         ) == target_instability
-                                        && is_chained(&c.node_id) == want_chained
+                                        && is_demoted_chain(&c.node_id) == want_chained
                                 }) {
                                     return Some(best.node_id.clone());
                                 }
@@ -931,13 +1044,13 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
         .and_then(|ex| enabled_members.iter().position(|&id| id == ex))
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
-    for target_tier in [0u8, 1u8, 2u8] {
+    for &(want_fallback, target_tier) in passes {
         for want_udp_only in [false, true] {
             for target_instability in [0u8, 1u8] {
                 for want_chained in [false, true] {
                     for offset in 0..enabled_members.len() {
                         let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-                        if !fallback_allowed(id) {
+                        if !fallback_allowed(id) || !fallback_matches(id, want_fallback) {
                             continue;
                         }
                         let snap = snaps.get(id);
@@ -945,7 +1058,7 @@ pub fn pick_best_group_candidate_with_runtime_and_subs(
                             || is_udp_only(id) != want_udp_only
                             || effective_node_instability_tier(snap, health_pool, id, now)
                                 != target_instability
-                            || is_chained(id) != want_chained
+                            || is_demoted_chain(id) != want_chained
                         {
                             continue;
                         }
@@ -1007,6 +1120,7 @@ fn collect_ranked_group_candidates_with_buckets(
     max_candidates: usize,
     subs: Option<&[SubscriptionRecord]>,
     all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
     now_utc: DateTime<Utc>,
 ) -> Vec<(String, u8)> {
     if max_candidates == 0 {
@@ -1022,7 +1136,20 @@ fn collect_ranked_group_candidates_with_buckets(
         .iter()
         .map(|n| (n.id.as_str(), n.has_effective_chain_dialer()))
         .collect();
-    let is_chained = |id: &str| node_chained.get(id).copied().unwrap_or(false);
+    let chain_resilience = all_groups.map(|gs| {
+        ChainFrontResilienceIndex::build(all_nodes.unwrap_or(nodes), gs, subs, now_utc)
+    });
+    let is_demoted_chain = |id: &str| {
+        let has_chain = node_chained.get(id).copied().unwrap_or(false);
+        chain_resilience
+            .as_ref()
+            .map_or(has_chain, |idx| idx.is_single_front_demoted_by_id(id, has_chain))
+    };
+    let effective_fallback_split = group_has_effective_fallback_split_for_nodes(group, nodes);
+    let fallback_matches = |id: &str, want_fallback: bool| {
+        !effective_fallback_split || group.is_fallback_member(id) == want_fallback
+    };
+    let passes = fallback_and_purity_passes(effective_fallback_split);
     let allowed = |id: &str| {
         active_trimmed != Some(id)
             && !cooldown_node_ids.contains(id)
@@ -1053,7 +1180,7 @@ fn collect_ranked_group_candidates_with_buckets(
         out.len() >= max_candidates
     };
 
-    if let Ok(report) = evaluate_group_candidates_with_runtime_and_subs(
+    if let Ok(report) = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -1061,12 +1188,10 @@ fn collect_ranked_group_candidates_with_buckets(
         now,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     ) {
-        // Outer-layer stratification `(google_purity_tier, is_udp_only, node_instability_tier, freshness, web_captcha, is_chained)`
-        // across reachable gate-passing candidates (`healthy_candidates` bucket 0 ->
-        // `gate_passed` with `c.ok` bucket 1).
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
@@ -1077,7 +1202,8 @@ fn collect_ranked_group_candidates_with_buckets(
                             for want_chained in [false, true] {
                                 for c in report.healthy_candidates.iter().filter(|c| c.ok) {
                                     let snap = snaps.get(&c.node_id);
-                                    if google_purity_tier(snap) != target_tier
+                                    if !fallback_matches(&c.node_id, want_fallback)
+                                        || google_purity_tier(snap) != target_tier
                                         || is_udp_only(&c.node_id) != want_udp_only
                                         || effective_node_instability_tier(
                                             snap,
@@ -1091,7 +1217,7 @@ fn collect_ranked_group_candidates_with_buckets(
                                                 || snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) != want_web_captcha))
-                                        || is_chained(&c.node_id) != want_chained
+                                        || is_demoted_chain(&c.node_id) != want_chained
                                     {
                                         continue;
                                     }
@@ -1107,7 +1233,8 @@ fn collect_ranked_group_candidates_with_buckets(
                             for want_chained in [false, true] {
                                 for c in report.gate_passed.iter().filter(|c| c.ok) {
                                     let snap = snaps.get(&c.node_id);
-                                    if google_purity_tier(snap) != target_tier
+                                    if !fallback_matches(&c.node_id, want_fallback)
+                                        || google_purity_tier(snap) != target_tier
                                         || is_udp_only(&c.node_id) != want_udp_only
                                         || effective_node_instability_tier(
                                             snap,
@@ -1121,7 +1248,7 @@ fn collect_ranked_group_candidates_with_buckets(
                                                 || snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) != want_web_captcha))
-                                        || is_chained(&c.node_id) != want_chained
+                                        || is_demoted_chain(&c.node_id) != want_chained
                                     {
                                         continue;
                                     }
@@ -1135,10 +1262,8 @@ fn collect_ranked_group_candidates_with_buckets(
                 }
             }
         }
-        // Remaining gate-passing candidates (bucket 2) when static hard gates are configured
-        // or a runtime health pool is active (preserving shortest-cooldown fallback order).
         if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for target_tier in [0u8, 1u8, 2u8] {
+            for &(want_fallback, target_tier) in passes {
                 let captcha_passes: &[bool] =
                     if target_tier == 0 { &[false, true] } else { &[false] };
                 for &want_web_captcha in captcha_passes {
@@ -1147,7 +1272,8 @@ fn collect_ranked_group_candidates_with_buckets(
                             for want_chained in [false, true] {
                                 for c in &report.gate_passed {
                                     let snap = snaps.get(&c.node_id);
-                                    if google_purity_tier(snap) != target_tier
+                                    if !fallback_matches(&c.node_id, want_fallback)
+                                        || google_purity_tier(snap) != target_tier
                                         || (target_tier == 0
                                             && snap.is_some_and(
                                                 ProbeSnapshot::is_gemini_web_sorry_captcha_any,
@@ -1159,7 +1285,7 @@ fn collect_ranked_group_candidates_with_buckets(
                                             &c.node_id,
                                             now,
                                         ) != target_instability
-                                        || is_chained(&c.node_id) != want_chained
+                                        || is_demoted_chain(&c.node_id) != want_chained
                                     {
                                         continue;
                                     }
@@ -1173,10 +1299,7 @@ fn collect_ranked_group_candidates_with_buckets(
                 }
             }
         }
-        // Gate-rejected candidates (buckets 3-4) preserving ok -> probed finite score -> distinct
-        // score order, strictly stratified by `(purity_tier, is_udp_only, instability_tier, is_chained)`
-        // while excluding explicit gate violations.
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
@@ -1187,7 +1310,8 @@ fn collect_ranked_group_candidates_with_buckets(
                             for want_chained in [false, true] {
                                 for c in report.gate_rejected.iter().filter(|c| c.ok) {
                                     let snap = snaps.get(&c.node_id);
-                                    if google_purity_tier(snap) != target_tier
+                                    if !fallback_matches(&c.node_id, want_fallback)
+                                        || google_purity_tier(snap) != target_tier
                                         || is_udp_only(&c.node_id) != want_udp_only
                                         || effective_node_instability_tier(
                                             snap,
@@ -1201,7 +1325,7 @@ fn collect_ranked_group_candidates_with_buckets(
                                                 || snap.is_some_and(
                                                     ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                 ) != want_web_captcha))
-                                        || is_chained(&c.node_id) != want_chained
+                                        || is_demoted_chain(&c.node_id) != want_chained
                                     {
                                         continue;
                                     }
@@ -1220,7 +1344,7 @@ fn collect_ranked_group_candidates_with_buckets(
             .iter()
             .filter(|c| fallback_allowed(&c.node_id))
             .collect();
-        for target_tier in [0u8, 1u8, 2u8] {
+        for &(want_fallback, target_tier) in passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
                     for want_chained in [false, true] {
@@ -1231,11 +1355,12 @@ fn collect_ranked_group_candidates_with_buckets(
                                 && c.score.is_finite()
                         }) {
                             let snap = snaps.get(&c.node_id);
-                            if google_purity_tier(snap) != target_tier
+                            if !fallback_matches(&c.node_id, want_fallback)
+                                || google_purity_tier(snap) != target_tier
                                 || is_udp_only(&c.node_id) != want_udp_only
                                 || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
                                     != target_instability
-                                || is_chained(&c.node_id) != want_chained
+                                || is_demoted_chain(&c.node_id) != want_chained
                             {
                                 continue;
                             }
@@ -1251,7 +1376,7 @@ fn collect_ranked_group_candidates_with_buckets(
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
-                for target_tier in [0u8, 1u8, 2u8] {
+                for &(want_fallback, target_tier) in passes {
                     for want_udp_only in [false, true] {
                         for target_instability in [0u8, 1u8] {
                             for want_chained in [false, true] {
@@ -1260,7 +1385,8 @@ fn collect_ranked_group_candidates_with_buckets(
                                         continue;
                                     }
                                     let snap = snaps.get(&c.node_id);
-                                    if google_purity_tier(snap) != target_tier
+                                    if !fallback_matches(&c.node_id, want_fallback)
+                                        || google_purity_tier(snap) != target_tier
                                         || is_udp_only(&c.node_id) != want_udp_only
                                         || effective_node_instability_tier(
                                             snap,
@@ -1268,7 +1394,7 @@ fn collect_ranked_group_candidates_with_buckets(
                                             &c.node_id,
                                             now,
                                         ) != target_instability
-                                        || is_chained(&c.node_id) != want_chained
+                                        || is_demoted_chain(&c.node_id) != want_chained
                                     {
                                         continue;
                                     }
@@ -1284,8 +1410,6 @@ fn collect_ranked_group_candidates_with_buckets(
         }
     }
 
-    // Fallback to enabled member order (bucket 5) starting right after `active_node_id`, respecting
-    // explicit Google/Gemini gate restrictions and stratifying by `(purity_tier, is_udp_only, instability_tier, is_chained)`.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -1312,18 +1436,21 @@ fn collect_ranked_group_candidates_with_buckets(
         .and_then(|aid| enabled_members.iter().position(|&id| id == aid))
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
-    for target_tier in [0u8, 1u8, 2u8] {
+    for &(want_fallback, target_tier) in passes {
         for want_udp_only in [false, true] {
             for target_instability in [0u8, 1u8] {
                 for want_chained in [false, true] {
                     for offset in 0..enabled_members.len() {
                         let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+                        if !fallback_matches(id, want_fallback) {
+                            continue;
+                        }
                         let snap = snaps.get(id);
                         if google_purity_tier(snap) != target_tier
                             || is_udp_only(id) != want_udp_only
                             || effective_node_instability_tier(snap, health_pool, id, now)
                                 != target_instability
-                            || is_chained(id) != want_chained
+                            || is_demoted_chain(id) != want_chained
                         {
                             continue;
                         }
@@ -1385,6 +1512,37 @@ pub(crate) fn pick_group_candidates_with_buckets_and_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> Vec<(String, u8)> {
+    pick_group_candidates_with_buckets_and_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        active_node_id,
+        cooldown_node_ids,
+        health_pool,
+        now,
+        max_candidates,
+        subs,
+        all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_group_candidates_with_buckets_and_runtime_and_subs_and_groups(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    active_node_id: Option<&str>,
+    cooldown_node_ids: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    max_candidates: usize,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Vec<(String, u8)> {
     let ranked = collect_ranked_group_candidates_with_buckets(
         group,
         nodes,
@@ -1397,6 +1555,7 @@ pub(crate) fn pick_group_candidates_with_buckets_and_runtime_and_subs(
         max_candidates,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     );
     if !ranked.is_empty() {
@@ -1420,6 +1579,7 @@ pub(crate) fn pick_group_candidates_with_buckets_and_runtime_and_subs(
         max_candidates,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     )
 }
@@ -1470,7 +1630,7 @@ pub(crate) fn pick_group_candidates_with_cooldown_and_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> Vec<String> {
-    pick_group_candidates_with_buckets_and_runtime_and_subs(
+    pick_group_candidates_with_cooldown_and_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -1481,6 +1641,38 @@ pub(crate) fn pick_group_candidates_with_cooldown_and_runtime_and_subs(
         max_candidates,
         subs,
         all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_group_candidates_with_cooldown_and_runtime_and_subs_and_groups(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    active_node_id: Option<&str>,
+    cooldown_node_ids: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    max_candidates: usize,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Vec<String> {
+    pick_group_candidates_with_buckets_and_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        active_node_id,
+        cooldown_node_ids,
+        health_pool,
+        now,
+        max_candidates,
+        subs,
+        all_nodes,
+        all_groups,
         now_utc,
     )
     .into_iter()
@@ -1748,6 +1940,31 @@ pub fn sanitize_group_active_node_with_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> bool {
+    sanitize_group_active_node_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        health_pool,
+        now,
+        subs,
+        all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sanitize_group_active_node_with_runtime_and_subs_and_groups(
+    group: &mut MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> bool {
     if !group.member_node_ids.is_empty() {
         let current_valid = group
             .active_node_id
@@ -1756,7 +1973,7 @@ pub fn sanitize_group_active_node_with_runtime_and_subs(
         if current_valid {
             return false;
         }
-        let next = pick_best_group_candidate_with_runtime_and_subs(
+        let next = pick_best_group_candidate_with_runtime_and_subs_and_groups(
             group,
             nodes,
             snaps,
@@ -1765,6 +1982,7 @@ pub fn sanitize_group_active_node_with_runtime_and_subs(
             now,
             subs,
             all_nodes,
+            all_groups,
             now_utc,
         );
         let mut modified = false;
@@ -1789,7 +2007,7 @@ pub fn sanitize_group_active_node_with_runtime_and_subs(
     // Even for dynamic/empty-member groups, clear stale references to deleted or disabled nodes.
     if let Some(active_id) = group.active_node_id.as_deref() {
         if !is_valid_group_member(group, active_id, nodes) {
-            let next = pick_best_group_candidate_with_runtime_and_subs(
+            let next = pick_best_group_candidate_with_runtime_and_subs_and_groups(
                 group,
                 nodes,
                 snaps,
@@ -1798,6 +2016,7 @@ pub fn sanitize_group_active_node_with_runtime_and_subs(
                 now,
                 subs,
                 all_nodes,
+                all_groups,
                 now_utc,
             );
             if group.active_node_id != next {
@@ -1868,6 +2087,31 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> Option<ReconcileSwitchDecision> {
+    reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snaps,
+        health_pool,
+        now,
+        subs,
+        all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
+    group: &mut MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Option<ReconcileSwitchDecision> {
     let prev_id = group.active_node_id.clone();
     let prev_name = prev_id
         .as_deref()
@@ -1881,7 +2125,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
         .is_some_and(|id| is_valid_group_member(group, id, nodes));
 
     if !current_valid {
-        sanitize_group_active_node_with_runtime_and_subs(
+        sanitize_group_active_node_with_runtime_and_subs_and_groups(
             group,
             nodes,
             snaps,
@@ -1889,6 +2133,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
             now,
             subs,
             all_nodes,
+            all_groups,
             now_utc,
         );
         if let Some(to_id) = group.active_node_id.clone() {
@@ -1918,7 +2163,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
     }
 
     let cur_id = prev_id.as_deref()?;
-    let Ok(report) = evaluate_group_candidates_with_runtime_and_subs(
+    let Ok(report) = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -1926,6 +2171,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
         now,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     ) else {
         return None;
@@ -1940,11 +2186,25 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
         .iter()
         .map(|n| (n.id.as_str(), n.has_effective_chain_dialer()))
         .collect();
-    let is_chained = |id: &str| node_chained.get(id).copied().unwrap_or(false);
+    let chain_resilience = all_groups.map(|gs| {
+        ChainFrontResilienceIndex::build(all_nodes.unwrap_or(nodes), gs, subs, now_utc)
+    });
+    let is_demoted_chain = |id: &str| {
+        let has_chain = node_chained.get(id).copied().unwrap_or(false);
+        chain_resilience
+            .as_ref()
+            .map_or(has_chain, |idx| idx.is_single_front_demoted_by_id(id, has_chain))
+    };
+    let effective_fallback_split = group_has_effective_fallback_split_for_nodes(group, nodes);
+    let fallback_matches = |id: &str, want_fallback: bool| {
+        !effective_fallback_split || group.is_fallback_member(id) == want_fallback
+    };
+    let passes = fallback_and_purity_passes(effective_fallback_split);
 
-    let best = [0u8, 1u8, 2u8]
-        .into_iter()
-        .find_map(|target_tier| {
+    let best = passes
+        .iter()
+        .copied()
+        .find_map(|(want_fallback, target_tier)| {
             [false, true].into_iter().find_map(|want_udp_only| {
                 [0u8, 1u8].into_iter().find_map(|target_instability| {
                     let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
@@ -1965,6 +2225,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
                                             && !is_explicitly_google_or_gemini_restricted(
                                                 group, snap,
                                             )
+                                            && fallback_matches(&c.node_id, want_fallback)
                                             && google_purity_tier(snap) == target_tier
                                             && is_udp_only(&c.node_id) == want_udp_only
                                             && effective_node_instability_tier(
@@ -1979,7 +2240,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
                                                     && snap.is_some_and(
                                                         ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                     ) == want_web_captcha))
-                                            && is_chained(&c.node_id) == want_chained
+                                            && is_demoted_chain(&c.node_id) == want_chained
                                     })
                                 })
                             })
@@ -1997,6 +2258,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
                                                 && !is_explicitly_google_or_gemini_restricted(
                                                     group, snap,
                                                 )
+                                                && fallback_matches(&c.node_id, want_fallback)
                                                 && google_purity_tier(snap) == target_tier
                                                 && is_udp_only(&c.node_id) == want_udp_only
                                                 && effective_node_instability_tier(
@@ -2011,7 +2273,7 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
                                                         && snap.is_some_and(
                                                             ProbeSnapshot::is_gemini_web_sorry_captcha_any,
                                                         ) == want_web_captcha))
-                                                && is_chained(&c.node_id) == want_chained
+                                                && is_demoted_chain(&c.node_id) == want_chained
                                         })
                                     })
                                 })
@@ -2021,47 +2283,51 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
             })
         })
         .or_else(|| {
-            [0u8, 1u8, 2u8].into_iter().find_map(|target_tier| {
-                [false, true].into_iter().find_map(|want_udp_only| {
-                    [0u8, 1u8].into_iter().find_map(|target_instability| {
-                        let freshness_passes: &[u8] =
-                            if target_tier == 0 { &[0, 1, 2] } else { &[0] };
-                        let captcha_passes: &[bool] =
-                            if target_tier == 0 { &[false, true] } else { &[false] };
-                        freshness_passes.iter().copied().find_map(|want_freshness| {
-                            captcha_passes.iter().copied().find_map(|want_web_captcha| {
-                                [false, true].into_iter().find_map(|want_chained| {
-                                    report.gate_rejected.iter().find(|c| {
-                                        let snap = snaps.get(&c.node_id);
-                                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                            && !health_pool.is_some_and(|p| {
-                                                p.is_in_l1_stall_cooldown(&c.node_id, now)
-                                            })
-                                            && !is_explicitly_google_or_gemini_restricted(
-                                                group, snap,
-                                            )
-                                            && google_purity_tier(snap) == target_tier
-                                            && is_udp_only(&c.node_id) == want_udp_only
-                                            && effective_node_instability_tier(
-                                                snap,
-                                                health_pool,
-                                                &c.node_id,
-                                                now,
-                                            ) == target_instability
-                                            && (target_tier != 0
-                                                || (l1_freshness_tier_for_group(snap, group)
-                                                    == want_freshness
-                                                    && snap.is_some_and(
-                                                        ProbeSnapshot::is_gemini_web_sorry_captcha_any,
-                                                    ) == want_web_captcha))
-                                            && is_chained(&c.node_id) == want_chained
+            passes
+                .iter()
+                .copied()
+                .find_map(|(want_fallback, target_tier)| {
+                    [false, true].into_iter().find_map(|want_udp_only| {
+                        [0u8, 1u8].into_iter().find_map(|target_instability| {
+                            let freshness_passes: &[u8] =
+                                if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                            let captcha_passes: &[bool] =
+                                if target_tier == 0 { &[false, true] } else { &[false] };
+                            freshness_passes.iter().copied().find_map(|want_freshness| {
+                                captcha_passes.iter().copied().find_map(|want_web_captcha| {
+                                    [false, true].into_iter().find_map(|want_chained| {
+                                        report.gate_rejected.iter().find(|c| {
+                                            let snap = snaps.get(&c.node_id);
+                                            c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                                && !health_pool.is_some_and(|p| {
+                                                    p.is_in_l1_stall_cooldown(&c.node_id, now)
+                                                })
+                                                && !is_explicitly_google_or_gemini_restricted(
+                                                    group, snap,
+                                                )
+                                                && fallback_matches(&c.node_id, want_fallback)
+                                                && google_purity_tier(snap) == target_tier
+                                                && is_udp_only(&c.node_id) == want_udp_only
+                                                && effective_node_instability_tier(
+                                                    snap,
+                                                    health_pool,
+                                                    &c.node_id,
+                                                    now,
+                                                ) == target_instability
+                                                && (target_tier != 0
+                                                    || (l1_freshness_tier_for_group(snap, group)
+                                                        == want_freshness
+                                                        && snap.is_some_and(
+                                                            ProbeSnapshot::is_gemini_web_sorry_captcha_any,
+                                                        ) == want_web_captcha))
+                                                && is_demoted_chain(&c.node_id) == want_chained
+                                        })
                                     })
                                 })
                             })
                         })
                     })
                 })
-            })
         })?;
 
     if best.node_id == cur_id {
@@ -2086,24 +2352,23 @@ pub(crate) fn reconcile_group_best_node_in_memory_with_runtime_and_subs(
     let best_instability_tier =
         effective_node_instability_tier(snaps.get(&best.node_id), health_pool, &best.node_id, now);
     let cur_is_explicitly_restricted = is_explicitly_google_or_gemini_restricted(group, cur_snap);
-    // Core-start / reconcile protection:
-    // 1. When the active node is a valid enabled member that is not failed and not explicitly
-    //    Google/AI/proxy-risk restricted at purity Tier 0, NEVER downgrade it to a Tier 1/2
-    //    purity node merely due to triggered rules or non-purity hard-gate/score gaps.
-    // 2. Similarly, NEVER downgrade a stable `instability_tier == 0` active node onto an
-    //    unstable `instability_tier == 1` node (recent 6h session storm or >= 2 24h events)
-    //    unless the active node is disconnected or explicitly restricted.
-    // 3. Symmetrically, allow core-start/reconcile to evict an `instability_tier == 1` active
-    //    node onto a healthy `instability_tier == 0` peer of equal or better purity tier.
+    let cur_is_fallback = effective_fallback_split && group.is_fallback_member(cur_id);
+    let best_is_fallback = effective_fallback_split && group.is_fallback_member(&best.node_id);
     let block_tier0_downgrade = cur_tier == 0 && !cur_is_explicitly_restricted && best_tier > 0;
     let block_instability_downgrade =
         cur_instability_tier == 0 && !cur_is_explicitly_restricted && best_instability_tier > 0;
-    let block_quality_downgrade = block_tier0_downgrade || block_instability_downgrade;
+    // Never downgrade a compliant, non-disconnected primary seat onto an in-group fallback seat
+    // merely due to non-purity gate/trigger/score gaps.
+    let block_fallback_downgrade =
+        !cur_is_fallback && best_is_fallback && !cur_is_explicitly_restricted && cur_tier < 2;
+    let block_quality_downgrade =
+        block_tier0_downgrade || block_instability_downgrade || block_fallback_downgrade;
     let cur_passed_hard_gates = assessment.is_some_and(|a| a.passed_hard_gates);
     let best_matches_gate_level = best.passed_hard_gates || !cur_passed_hard_gates;
     let cur_needs_instability_eviction = cur_instability_tier > 0
         && best_instability_tier == 0
         && best_tier <= cur_tier
+        && !block_fallback_downgrade
         && best.ok
         && best_matches_gate_level;
     let cur_has_real_probe = cur_snap.is_some_and(ProbeSnapshot::has_real_probe_data);
@@ -3940,6 +4205,197 @@ mod tests {
             now_utc,
         );
         assert_eq!(ranked, vec!["n-clean", "n-captcha-unknown"]);
+    }
+
+    #[test]
+    fn stage49_fallback_seat_and_multi_front_pool_ranking_invariants() {
+        let now_inst = Instant::now();
+        let now_utc = DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sub_ok = SubscriptionRecord {
+            id: "sub-ok".into(),
+            name: "OK".into(),
+            traffic_used_bytes: 10,
+            traffic_total_bytes: 100,
+            ..Default::default()
+        };
+        let sub_exh = SubscriptionRecord {
+            id: "sub-exh".into(),
+            name: "EXH".into(),
+            traffic_used_bytes: 100,
+            traffic_total_bytes: 100,
+            ..Default::default()
+        };
+        let subs = vec![sub_ok, sub_exh];
+
+        let mut f1 = mk_node("f-1", "HK1");
+        f1.sub_id = "sub-ok".into();
+        let mut f2 = mk_node("f-2", "HK2");
+        f2.sub_id = "sub-ok".into();
+        let mut f_exh = mk_node("f-exh", "HK-Exh");
+        f_exh.sub_id = "sub-exh".into();
+
+        let mut tw_direct = mk_node("tw-direct", "TW-Direct");
+        tw_direct.sub_id = "sub-ok".into();
+
+        let mut tw_pooled = mk_node("tw-pooled", "TW-Pooled");
+        tw_pooled.sub_id = "sub-ok".into();
+        tw_pooled.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Group {
+            group_id: "g-hk-2ok".into(),
+        });
+
+        let mut tw_mixed_pool = mk_node("tw-mixed", "TW-Mixed");
+        tw_mixed_pool.sub_id = "sub-ok".into();
+        tw_mixed_pool.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Group {
+            group_id: "g-hk-1ok-1exh".into(),
+        });
+
+        let mut jp_fb = mk_node("jp-fb", "JP-Fallback");
+        jp_fb.sub_id = "sub-ok".into();
+
+        let g_hk_2ok = MultiGroup {
+            id: "g-hk-2ok".into(),
+            name: "HK2".into(),
+            member_node_ids: vec!["f-1".into(), "f-2".into()],
+            ..Default::default()
+        };
+        let g_hk_mixed = MultiGroup {
+            id: "g-hk-1ok-1exh".into(),
+            name: "HKMixed".into(),
+            member_node_ids: vec!["f-1".into(), "f-exh".into()],
+            ..Default::default()
+        };
+        let tw_group = MultiGroup {
+            id: "g-tw".into(),
+            name: "TW".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "tw-direct".into(),
+                "tw-pooled".into(),
+                "tw-mixed".into(),
+                "jp-fb".into(),
+            ],
+            fallback_member_node_ids: vec!["jp-fb".into()],
+            formula_expr: "up_mbps * 10".into(),
+            ..Default::default()
+        };
+        let all_nodes = vec![
+            f1,
+            f2,
+            f_exh,
+            tw_direct.clone(),
+            tw_pooled.clone(),
+            tw_mixed_pool.clone(),
+            jp_fb.clone(),
+        ];
+        let all_groups = vec![g_hk_2ok, g_hk_mixed, tw_group.clone()];
+        let group_nodes = vec![tw_direct, tw_pooled, tw_mixed_pool, jp_fb];
+
+        let mk_clean_snap = |id: &str, up: f64, dirty_24h: u32, clean: Option<bool>| ProbeSnapshot {
+            node_id: id.into(),
+            tested_at: now_utc.to_rfc3339(),
+            ok: true,
+            latency_ms: Some(60.0),
+            up_mbps: Some(up),
+            down_mbps: Some(up),
+            google_clean: clean,
+            yt_gl: Some("TW".into()),
+            cf_loc: Some("TW".into()),
+            recent_google_dirty_count: dirty_24h,
+            ..Default::default()
+        };
+
+        // 1. Multi-front pooled chain (2 healthy fronts, 20M) beats direct (12M),
+        //    while 1-healthy + 1-exhausted mixed pool (30M) stays demoted behind direct,
+        //    and high-speed fallback `jp-fb` (80M) stays strictly behind ALL compliant primaries.
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-direct".into(), mk_clean_snap("tw-direct", 12.0, 0, Some(true)));
+        snaps.insert("tw-pooled".into(), mk_clean_snap("tw-pooled", 20.0, 0, Some(true)));
+        snaps.insert("tw-mixed".into(), mk_clean_snap("tw-mixed", 30.0, 0, Some(true)));
+        snaps.insert("jp-fb".into(), mk_clean_snap("jp-fb", 80.0, 0, Some(true)));
+
+        let empty_cd = HashSet::new();
+        let ranked = pick_group_candidates_with_buckets_and_runtime_and_subs_and_groups(
+            &tw_group,
+            &group_nodes,
+            &snaps,
+            None,
+            &empty_cd,
+            None,
+            now_inst,
+            10,
+            Some(&subs),
+            Some(&all_nodes),
+            Some(&all_groups),
+            now_utc,
+        );
+        let ranked_ids: Vec<&str> = ranked.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ranked_ids, vec!["tw-pooled", "tw-direct", "tw-mixed", "jp-fb"]);
+
+        // 2. Review A P1-3 counterexample: compliant `purity_tier == 1` primary (flaky 24h, not
+        //    currently hard-dirty) MUST still beat `purity_tier == 0` fallback seat;
+        //    whereas once ALL primaries become `purity_tier == 2` hard-dirty, healthy fallback takes #1.
+        snaps.insert("tw-direct".into(), mk_clean_snap("tw-direct", 12.0, 1, Some(true)));
+        snaps.insert("tw-pooled".into(), mk_clean_snap("tw-pooled", 20.0, 1, Some(true)));
+        snaps.insert("tw-mixed".into(), mk_clean_snap("tw-mixed", 30.0, 1, Some(true)));
+        assert_eq!(
+            pick_best_group_candidate_with_runtime_and_subs_and_groups(
+                &tw_group,
+                &group_nodes,
+                &snaps,
+                None,
+                None,
+                now_inst,
+                Some(&subs),
+                Some(&all_nodes),
+                Some(&all_groups),
+                now_utc,
+            )
+            .as_deref(),
+            Some("tw-pooled")
+        );
+
+        // Now mark all 3 primaries hard-dirty (`google_clean = Some(false)` -> purity_tier == 2).
+        snaps.insert("tw-direct".into(), mk_clean_snap("tw-direct", 12.0, 1, Some(false)));
+        snaps.insert("tw-pooled".into(), mk_clean_snap("tw-pooled", 20.0, 1, Some(false)));
+        snaps.insert("tw-mixed".into(), mk_clean_snap("tw-mixed", 30.0, 1, Some(false)));
+        assert_eq!(
+            pick_best_group_candidate_with_runtime_and_subs_and_groups(
+                &tw_group,
+                &group_nodes,
+                &snaps,
+                None,
+                None,
+                now_inst,
+                Some(&subs),
+                Some(&all_nodes),
+                Some(&all_groups),
+                now_utc,
+            )
+            .as_deref(),
+            Some("jp-fb")
+        );
+
+        // 3. All members marked fallback degrades cleanly without deadlocking.
+        let mut all_fb_group = tw_group.clone();
+        all_fb_group.fallback_member_node_ids = all_fb_group.member_node_ids.clone();
+        assert_eq!(
+            pick_best_group_candidate_with_runtime_and_subs_and_groups(
+                &all_fb_group,
+                &group_nodes,
+                &snaps,
+                None,
+                None,
+                now_inst,
+                Some(&subs),
+                Some(&all_nodes),
+                Some(&all_groups),
+                now_utc,
+            )
+            .as_deref(),
+            Some("jp-fb")
+        );
     }
 }
 

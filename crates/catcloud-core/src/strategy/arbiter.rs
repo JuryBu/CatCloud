@@ -5,16 +5,18 @@
 use crate::error::CatResult;
 use crate::models::{
     FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState, ProbeSnapshot, ProxyNode,
-    SwitchMode,
+    SubscriptionRecord, SwitchMode,
 };
 use crate::strategy::evaluator::{
     EvaluatedCandidate, GroupEvaluationReport, build_eval_context_for_probe,
-    evaluate_group_candidates, evaluate_hard_gates, score_node_with_group_formula,
+    evaluate_group_candidates, evaluate_group_candidates_with_runtime_and_subs_and_groups,
+    evaluate_hard_gates, score_node_with_group_formula,
 };
 use crate::strategy::formula::FormulaExpr;
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// Built-in circuit-breaker target slot name wired into Mihomo group compilation.
 pub const BUILTIN_REJECT_TARGET: &str = "REJECT";
@@ -185,8 +187,9 @@ pub fn format_rfc3339_ts(epoch_sec: i64) -> String {
         .unwrap_or_else(|| Utc::now().to_rfc3339())
 }
 
-/// Convenience wrapper around [`decide_group_action`] that resolves `group.fallback_pool_id`
-/// from `all_groups` (ignoring self-references).
+/// Convenience wrapper around [`decide_group_action_with_groups`] that resolves
+/// `group.fallback_pool_id` from `all_groups` (ignoring self-references) and passes `all_groups`
+/// into multi-front chain resilience evaluation.
 pub fn decide_group_action_with_registry(
     group: &MultiGroup,
     all_groups: &[MultiGroup],
@@ -202,7 +205,15 @@ pub fn decide_group_action_with_registry(
         .filter(|fid| !fid.is_empty() && *fid != group.id.as_str())
         .and_then(|fid| all_groups.iter().find(|g| g.id == fid));
 
-    decide_group_action(group, nodes, snapshots, fallback_group, memory, now_unix_sec)
+    decide_group_action_with_groups(
+        group,
+        Some(all_groups),
+        nodes,
+        snapshots,
+        fallback_group,
+        memory,
+        now_unix_sec,
+    )
 }
 
 /// Core arbitration entry point for a single [`MultiGroup`].
@@ -219,6 +230,65 @@ pub fn decide_group_action(
     memory: &mut ArbiterGroupMemory,
     now_unix_sec: i64,
 ) -> CatResult<ArbiterDecision> {
+    decide_group_action_with_groups(
+        group,
+        None,
+        nodes,
+        snapshots,
+        fallback_group,
+        memory,
+        now_unix_sec,
+    )
+}
+
+/// Core arbitration entry point that also accepts `all_groups` so multi-front pooled chain
+/// resilience and in-group fallback-seat stratification stay 100% consistent with
+/// [`evaluate_group_candidates_with_runtime_and_subs_and_groups`].
+pub fn decide_group_action_with_groups(
+    group: &MultiGroup,
+    all_groups: Option<&[MultiGroup]>,
+    nodes: &[ProxyNode],
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    fallback_group: Option<&MultiGroup>,
+    memory: &mut ArbiterGroupMemory,
+    now_unix_sec: i64,
+) -> CatResult<ArbiterDecision> {
+    decide_group_action_with_context(
+        group,
+        all_groups,
+        None,
+        nodes,
+        snapshots,
+        fallback_group,
+        memory,
+        now_unix_sec,
+    )
+}
+
+/// Unified context-aware arbitration entry point accepting both `all_groups` and `subs`
+/// (and resolving `group.fallback_pool_id` from `all_groups` whenever `fallback_group` is `None`),
+/// guaranteeing `cli group eval` evaluation and arbiter decision consume identical evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_group_action_with_context(
+    group: &MultiGroup,
+    all_groups: Option<&[MultiGroup]>,
+    subs: Option<&[SubscriptionRecord]>,
+    nodes: &[ProxyNode],
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    fallback_group: Option<&MultiGroup>,
+    memory: &mut ArbiterGroupMemory,
+    now_unix_sec: i64,
+) -> CatResult<ArbiterDecision> {
+    let resolved_fallback_group = fallback_group.or_else(|| {
+        let groups_slice = all_groups?;
+        let fid = group
+            .fallback_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != group.id.as_str())?;
+        groups_slice.iter().find(|g| g.id == fid)
+    });
+
     // Rehydrate escalation timestamp after restart when persisted group state is `Escalated`.
     if group.state == MultiGroupState::Escalated && memory.escalated_since.is_none() {
         memory.escalated_since = group
@@ -239,7 +309,21 @@ pub fn decide_group_action(
         return Ok(decide_manual_mode(group, snapshots, memory));
     }
 
-    let report = evaluate_group_candidates(group, nodes, snapshots)?;
+    let now_utc = Utc
+        .timestamp_opt(now_unix_sec, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let report = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snapshots,
+        None,
+        Instant::now(),
+        subs,
+        Some(nodes),
+        all_groups,
+        now_utc,
+    )?;
 
     match group.mode {
         MultiGroupMode::Manual => Ok(decide_manual_mode(group, snapshots, memory)),
@@ -249,7 +333,7 @@ pub fn decide_group_action(
                 &report,
                 nodes,
                 snapshots,
-                fallback_group,
+                resolved_fallback_group,
                 memory,
                 now_unix_sec,
             )
@@ -259,7 +343,7 @@ pub fn decide_group_action(
             &report,
             nodes,
             snapshots,
-            fallback_group,
+            resolved_fallback_group,
             memory,
             now_unix_sec,
         ),
@@ -788,8 +872,15 @@ fn decide_sticky_mode(
     }
 
     // Another healthy candidate has a higher score -> enforce hysteresis and cooldown.
+    // Exception: returning from an in-group fallback seat back to a healthy primary seat crosses
+    // stratification tiers, so primary recovery bypasses score hysteresis (while still honoring
+    // group cooldown).
+    let active_is_fallback_returning_to_primary =
+        group.is_fallback_member(&active.node_id) && !best.is_fallback_member;
     let current_score = active.score.unwrap_or(f64::NEG_INFINITY);
-    if !exceeds_hysteresis(best.score, current_score, group.hysteresis_pct) {
+    if !active_is_fallback_returning_to_primary
+        && !exceeds_hysteresis(best.score, current_score, group.hysteresis_pct)
+    {
         return Ok(keep_current_decision(
             group,
             MultiGroupState::Healthy,
@@ -1958,5 +2049,57 @@ mod tests {
         assert_eq!(d_empty.action, ArbiterAction::KeepCurrent);
         assert_eq!(d_empty.target_node_id, None);
         assert_eq!(d_empty.next_state, MultiGroupState::Idle);
+    }
+
+    #[test]
+    fn arbiter_with_groups_returns_from_fallback_seat_to_primary_and_promotes_pooled_chain() {
+        use crate::models::ChainDialerTarget;
+
+        let f1 = test_node("hk-1", 1.0);
+        let f2 = test_node("hk-2", 1.0);
+        let mut pooled_primary = test_node("tw-pooled", 1.0);
+        pooled_primary.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "grp-hk".into(),
+        });
+        let jp_fallback = test_node("jp-fb", 1.0);
+        let nodes = vec![f1, f2, pooled_primary, jp_fallback];
+
+        let mut snaps = HashMap::new();
+        // Give fallback seat a slightly HIGHER score than the recovered primary to verify that
+        // returning from fallback seat to healthy primary is NOT blocked by hysteresis.
+        snaps.insert("tw-pooled".into(), test_snap("tw-pooled", true, 120.0, true));
+        snaps.insert("jp-fb".into(), test_snap("jp-fb", true, 30.0, true));
+
+        let front_group = MultiGroup {
+            id: "grp-hk".into(),
+            name: "HK-Front".into(),
+            member_node_ids: vec!["hk-1".into(), "hk-2".into()],
+            ..Default::default()
+        };
+        let main_group = MultiGroup {
+            id: "grp-tw".into(),
+            name: "TW-Main".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["tw-pooled".into(), "jp-fb".into()],
+            fallback_member_node_ids: vec!["jp-fb".into()],
+            active_node_id: Some("jp-fb".into()),
+            hysteresis_pct: 50.0,
+            ..Default::default()
+        };
+        let all_groups = vec![front_group, main_group.clone()];
+
+        let mut mem = ArbiterGroupMemory::default();
+        let dec = decide_group_action_with_groups(
+            &main_group,
+            Some(&all_groups),
+            &nodes,
+            &snaps,
+            None,
+            &mut mem,
+            2000,
+        )
+        .unwrap();
+        assert_eq!(dec.action, ArbiterAction::SwitchNode);
+        assert_eq!(dec.target_node_id.as_deref(), Some("tw-pooled"));
     }
 }

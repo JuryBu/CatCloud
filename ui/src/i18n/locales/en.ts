@@ -928,6 +928,19 @@ export const en: DeepStringDict<TranslationDict> = {
     indepPopoverGroupModeTip:
       "Independent routing group (automatically takes over matched traffic)",
     indepBadge: "Independent",
+    fallbackActiveBadge: "Fallback Active",
+    fallbackActiveTip:
+      "Currently routing via an in-group fallback seat; when auto-failed-over, CatCloud returns smoothly once a primary recovers",
+    headerMembersWithFallback: "{total} nodes ({fallback} fallback)",
+    cardFallbackBtn: "Fallback",
+    cardSetFallbackTip: "Mark as in-group fallback seat (used only when all primaries fail)",
+    cardPromotePrimaryTip: "In-group fallback seat · click to promote back to primary",
+    fallbackSectionTitle: "Fallback Seats ({count})",
+    fallbackSectionHint: "Used only when all primaries fail",
+    fallbackPromotedToast: "Promoted to primary: {name}",
+    fallbackDemotedToast: "Marked as fallback seat: {name}",
+    fallbackDemotedSwitchedToast: "Marked {name} as fallback seat and switched to a healthy primary",
+    fallbackUpdateFailedToast: "Failed to update fallback seats: {error}",
   },
   rules: {
     geoMissingTitle:

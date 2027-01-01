@@ -85,7 +85,7 @@ pub use probes::is_confirmed_google_dirty_record;
 pub use subscriptions::is_valid_http_subscription_url;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 /// Summary returned by automatic legacy `raw_config["dialer-proxy"]` backfill routines.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

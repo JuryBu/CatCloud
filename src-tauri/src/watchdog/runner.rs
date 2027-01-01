@@ -35,7 +35,7 @@ use super::policy::{
     has_verified_fast_clean_standby_with_topology_and_subs,
     is_severe_first_silent_drop_for_full_healthy, is_watchdog_high_throughput,
     is_watchdog_uplink_quiescent_for_chronic_eval, node_uses_global_domestic_preaccel,
-    prioritize_with_topology_and_pool_and_scores_and_departures,
+    prioritize_with_topology_and_pool_and_scores_and_departures_and_group,
     resolve_chronic_degradation_override_trigger,
     resolve_effective_watchdog_cooldown_elapsed_with_policy,
     resolve_effective_watchdog_switch_close_policy,
@@ -4207,7 +4207,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 full_ranked_bucketed.iter().cloned().collect();
                             full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
                             let candidate_scores: HashMap<String, f64> =
-                                catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs(
+                                catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs_and_groups(
                                     &latest_group,
                                     &effective_nodes,
                                     &snaps,
@@ -4215,6 +4215,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                     Some(&latest_subs),
                                     Some(&latest_nodes),
+                                    Some(&groups),
                                     plan_now_utc,
                                 )
                                 .ok()
@@ -4227,7 +4228,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let candidate_ids = prioritize_with_topology_and_pool_and_scores_and_departures(
+                            let candidate_ids = prioritize_with_topology_and_pool_and_scores_and_departures_and_group(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
@@ -4243,6 +4244,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 (!candidate_scores.is_empty()).then_some(&candidate_scores),
                                 (!recent_failover_departures.is_empty())
                                     .then_some(&recent_failover_departures),
+                                Some(&latest_group),
+                                Some(&latest_subs),
                             );
                             let shortlisted_candidate_ids: HashSet<String> =
                                 candidate_ids.iter().cloned().collect();
@@ -5744,6 +5747,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     }
                                                 };
 
+                                                let fallback_seat_note = if latest_group
+                                                    .is_fallback_member(&next_id)
+                                                    && !latest_group.primary_member_ids().is_empty()
+                                                {
+                                                    "；本轮探测窗内候选主力均未通过，临时切入组内保底席，待主力恢复后自动平滑回切"
+                                                } else {
+                                                    ""
+                                                };
+                                                let reason = format!("{reason}{fallback_seat_note}");
                                                 let updated_pool = st.snapshot_node_health_pool();
                                                 let candidate_traces = build_watchdog_candidate_traces_with_context_and_subs(
                                                     &latest_group,

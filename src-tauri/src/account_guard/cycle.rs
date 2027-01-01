@@ -1659,19 +1659,21 @@ pub(super) fn collect_active_guard_targets(
                 Vec::new()
             } else {
             let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
-            let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime_and_subs(
-                g,
-                &effective_nodes,
-                &snaps,
-                Some(&active_node.id),
-                &cooldowns,
-                Some(&health_pool),
-                now_inst,
-                ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX.saturating_add(4),
-                Some(&subs),
-                Some(&nodes),
-                now_utc,
-            );
+            let ranked_ids =
+                commands::pick_group_candidates_with_cooldown_and_runtime_and_subs_and_groups(
+                    g,
+                    &effective_nodes,
+                    &snaps,
+                    Some(&active_node.id),
+                    &cooldowns,
+                    Some(&health_pool),
+                    now_inst,
+                    ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX.saturating_add(4),
+                    Some(&subs),
+                    Some(&nodes),
+                    Some(&groups),
+                    now_utc,
+                );
             select_pool_sweep_candidates(
                 g,
                 &effective_nodes,

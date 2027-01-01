@@ -130,6 +130,9 @@ export interface GroupNodeCardProps {
   isChainOnlyGroup?: boolean;
   isIndependentGroup?: boolean;
   isMember: boolean;
+  isFallbackMember?: boolean;
+  canToggleFallback?: boolean;
+  isTogglingFallback?: boolean;
   isProbing: boolean;
   isSelecting: boolean;
   isProbeEngineBusy: boolean;
@@ -148,6 +151,7 @@ export interface GroupNodeCardProps {
   lang: UiLanguage;
   dict: ReturnType<typeof useUiDict>;
   onToggleMembership: (node: ProxyNode) => void;
+  onToggleFallback?: (node: ProxyNode) => void;
   onProbeSingleNode: (node: ProxyNode) => void;
   onUseNode: (node: ProxyNode) => void;
   onTogglePreAccelOverride?: (node: ProxyNode) => void;
@@ -164,6 +168,9 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   isChainOnlyGroup = false,
   isIndependentGroup = false,
   isMember,
+  isFallbackMember = false,
+  canToggleFallback = false,
+  isTogglingFallback = false,
   isProbing,
   isSelecting,
   isProbeEngineBusy,
@@ -182,6 +189,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   lang,
   dict,
   onToggleMembership,
+  onToggleFallback,
   onProbeSingleNode,
   onUseNode,
   onTogglePreAccelOverride,
@@ -227,14 +235,16 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   const isHighMult = node.multiplier > 1.05;
   const isLowMult = node.multiplier < 0.95;
 
-  // Distinct visual framing: Live active (emerald thick border) > Group-selected (soft emerald) > Member (warm-gold thick border) > Non-member (subtle gray)
+  // Distinct visual framing: Live active (emerald thick border) > Group-selected (soft emerald) > Primary member (warm-gold thick border) > Fallback member (1px dashed amber border, neutral surface) > Non-member (subtle gray)
   const cardClass = isLiveActive
     ? "border-2 border-[var(--green)] bg-[var(--green-soft)] shadow-sm"
     : isActive
       ? "border-2 border-[var(--green)]/60 bg-[var(--green-soft)]/45 hover:border-[var(--green)]"
-      : isMember
-        ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] hover:shadow-xs"
-        : "border border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)]";
+      : isMember && isFallbackMember
+        ? "border border-dashed border-[var(--amber)]/55 bg-[var(--card)] hover:border-[var(--amber)]"
+        : isMember
+          ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] hover:shadow-xs"
+          : "border border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)]";
 
   const isSecondaryGroupActive = (isChainOnlyGroup || isIndependentGroup) && isActive;
   const isCardAlreadyActive = isLiveActive || isSecondaryGroupActive;
@@ -250,6 +260,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
       data-testid="group-node-card"
       data-node-id={node.id}
       data-member={isMember ? "true" : "false"}
+      data-fallback={isMember && isFallbackMember ? "true" : "false"}
       data-active={isActive ? "true" : "false"}
       onClick={handleCardUse}
       onKeyDown={(ev) => handleCardKeyDown(ev, handleCardUse)}
@@ -644,6 +655,31 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           onClick={(ev) => ev.stopPropagation()}
           onKeyDown={(ev) => ev.stopPropagation()}
         >
+          {isMember && canToggleFallback && onToggleFallback && (
+            <button
+              type="button"
+              data-testid="group-card-fallback-toggle"
+              data-fallback={isFallbackMember ? "true" : "false"}
+              disabled={isTogglingFallback}
+              onClick={() => onToggleFallback(node)}
+              title={
+                isFallbackMember
+                  ? dict.groups.cardPromotePrimaryTip
+                  : dict.groups.cardSetFallbackTip
+              }
+              className={`inline-flex items-center gap-0.5 whitespace-nowrap rounded-lg border px-1.5 py-1 text-[10.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                isFallbackMember
+                  ? "border-[var(--amber)]/55 bg-[var(--amber-soft)] font-semibold text-[var(--amber)] hover:border-[var(--amber)]"
+                  : "border-[var(--line)] bg-[var(--card)] font-medium text-[var(--muted)] hover:border-[var(--amber)]/55 hover:text-[var(--amber)]"
+              }`}
+            >
+              {isTogglingFallback ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              ) : null}
+              <span>{dict.groups.cardFallbackBtn}</span>
+            </button>
+          )}
+
           <button
             type="button"
             disabled={isProbing || isProbeEngineBusy}

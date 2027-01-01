@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.31] - 2027-01-02
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.31-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.31-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.31-windows-arm64-setup.exe` 或 `CatCloud-0.3.31-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.31-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.31-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 组内保底席三步闭环、多活前置池链式平权、AI Agent 一等 CLI 能力与零晕字克制界面
+- **组内保底席（In-Group Fallback Seats）完整三步闭环（模块 1 & 2）**：
+  - **SQLite v12 → v13 跳级安全迁移与跨机分享兼容**：为 `multi_groups` 新增 `fallback_member_node_ids_json` 列与原子窄写接口（并发修改保底席零覆写现役运行态）；极旧数据库跳级迁移前自动幂等补全 `multi_groups` 建表；订阅合并发生多对一重映射冲突时始终保全既有主力身份不误降级；`.zip` 分享包三态同步键完整保留保底席并在同名合并时保护目标端既有主力。
+  - **平时严锁主力、全挂自动顶保底、主力恢复 3 分钟加速无感回切**：在 `sticky_best` 与 `conditional_pool` 组内，健康及软风控（tier-1）主力严格优先于保底席，仅当全部主力故障、冷却、不可用或触发硬风控（tier-2 确认送中/高危）时自动顶入保底席保连通（同时在看门狗候选 shortlist 末席留好保底救生锚，不挤压独立故障域主力）；一旦主力恢复（兼容共享/家宽出口仅网页 `/sorry/index` 验证但核心与账号完全干净的节点），3 分钟加速周期自动不断流平滑回切主力，四路维护统一守护用户手选保底/主力不被误覆写。
+- **多活前置池链式落地平权提权（模块 2）**：
+  - 当链式落地绑定到具备自动容灾能力（非 `manual`）且稳态有效前置主力 `>= 2` 的前置多选组时，在策略评估、分组选路与看门狗排位中与健康单跳节点平权按分竞争；绑死单前置节点或退化至 `< 2` 有效前置（含前置组本身拆出保底席后仅剩 1 主力、或在线编译拓扑未达 2 席）仍严格保持单前置降权，彻底消除单点脆弱链路误吸。
+- **AI Agent 一等友好 CLI、Tauri 命令与四语文档（模块 3）**：
+  - 新增 `catcloud group members --id <G> <add|remove|set> --nodes <csv> [--fallback] [--clear] --json` 与 `catcloud group create --fallback-nodes <csv> [--clear-fallback-nodes]`，支持按角色无损增删、清空与自动入组；`group list`、`group eval` 与 `net doctor` 统一透出上下文感知的 `primary_member_ids`、`fallback_member_node_ids` 与 `in_fallback_mode`（`manual` / `load_balance_*` 不误报保底态），`group eval` 与 `arbiter` 统一透传全局组与订阅上下文。
+  - 新增 `update_group_fallback_members` 桌面端命令：将现役节点降为保底席时先校验控制器热切至健康主力后再窄写 CAS，若无可用主力则转入 `AutoFailover` 防永久滞留；四语（`zh-CN / en / ja / ru`）AI 助手内置文档与单测同步对齐。
+- **零晕字克制界面（模块 4）**：
+  - 严守首屏总览、模式切换栏与右侧策略抽屉 **0 新增文字/开关**；仅在启用组内保底席的多选组里按需展示琥珀态「保底运行中」胶囊、成员卡底栏右侧轻切换「保底」按钮（1px 琥珀虚线边框，保证对比度清晰）与列表底部可折叠保底区；彻底消除草稿覆盖、650ms 成员防抖窗内反悔加回闪烁及并发保存竞态。
+
 ## [0.3.30] - 2026-12-31
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

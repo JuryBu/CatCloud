@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::core_adapter::config_compiler::{CompiledDialerBinding, CompiledRoutingTopology};
 use catcloud_core::models::{
-    AppConfig, MultiGroup, MultiGroupMode, MultiGroupState, PreAccelDispatchStrategy,
-    PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, ProxyMode,
-    ProxyNode, RouteTargetMode, SubscriptionRecord, SwitchMode,
+    AppConfig, ChainFrontResilienceIndex, MultiGroup, MultiGroupMode, MultiGroupState,
+    PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord,
+    ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode, SubscriptionRecord, SwitchMode,
     is_cheap_multiplier_priority_formula, is_ipv6_only_node, node_instability_tier,
     node_instability_tier_at,
 };
@@ -46,7 +46,7 @@ use catcloud_core::probe::{
 };
 use catcloud_core::storage::{RELAY_FAILED_SPEED_SENTINEL_MBPS, Storage};
 use catcloud_core::strategy::evaluator::{
-    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs,
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs_and_groups,
 };
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent,
@@ -136,6 +136,19 @@ const POOL_MAINT_PREACCEL_RETURN_INTERVAL_SECS: u64 = 180;
 /// Minimum anti-ping-pong cooldown (3 minutes) before gracefully returning from an auto-failover
 /// bare-direct fallback back onto a healthy domestic pre-accelerated primary.
 const POOL_MAINT_PREACCEL_RETURN_COOLDOWN_SECS: u64 = 180;
+/// Accelerated off-peak check interval (3 minutes) used when an active group was auto-failed-over
+/// onto an in-group fallback seat (`fallback_member_node_ids`) and at least one primary member has
+/// exited cooldown / departure guards.
+const POOL_MAINT_FALLBACK_RETURN_INTERVAL_SECS: u64 = 180;
+/// Minimum anti-ping-pong cooldown (3 minutes) before gracefully returning from an auto-failover
+/// in-group fallback seat back onto a recovered primary seat.
+const POOL_MAINT_FALLBACK_RETURN_COOLDOWN_SECS: u64 = 180;
+/// Minimum sustained upload/download (Mbps) for Tier-0 primary recovery return from fallback seat.
+const POOL_MAINT_FALLBACK_RETURN_MIN_UP_MBPS: f64 = 5.0;
+const POOL_MAINT_FALLBACK_RETURN_MIN_DOWN_MBPS: f64 = 4.0;
+/// Stricter fresh bidirectional floor (Mbps) for Tier-1 (2h instability window) primary return.
+const POOL_MAINT_FALLBACK_RECOVERY_MIN_UP_MBPS: f64 = 8.0;
+const POOL_MAINT_FALLBACK_RECOVERY_MIN_DOWN_MBPS: f64 = 8.0;
 /// Base interval (3 minutes) for expedited domestic relay throughput recovery checks when EVERY
 /// enabled domestic relay is currently flagged throughput-degraded (breaking the 30-minute deadlock).
 const POOL_MAINT_FAST_RELAY_RECOVERY_BASE_SECS: u64 = 180;
@@ -1146,7 +1159,7 @@ fn compute_preaccel_return_non_speed_gate_filter(
         }
     }
 
-    let Ok(eval) = evaluate_group_candidates_with_runtime_and_subs(
+    let Ok(eval) = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         effective_nodes,
         &eval_snaps,
@@ -1154,6 +1167,7 @@ fn compute_preaccel_return_non_speed_gate_filter(
         now_inst,
         subs,
         all_nodes,
+        None,
         now_utc,
     ) else {
         return PreAccelReturnGateFilter::EvalFailed;
@@ -1448,6 +1462,252 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
             true
         });
         if has_ready_preaccel_candidate {
+            out.insert(g.id.clone());
+        }
+    }
+    out
+}
+
+/// Shared role/provenance admission guard across all four background maintenance branches:
+/// returns `true` when `active_id` is an effective in-group fallback seat selected manually by
+/// the user (`!active_is_auto_failover`), in which case slow-speed, cheap-first, preaccel-return,
+/// and fallback-return switches MUST ALL refuse to displace the user's manual fallback choice.
+pub(crate) fn is_group_active_manual_fallback(
+    group: &MultiGroup,
+    active_id: &str,
+    active_is_auto_failover: bool,
+) -> bool {
+    !active_is_auto_failover
+        && group.is_fallback_member(active_id)
+        && !group.primary_member_ids().is_empty()
+}
+
+/// Shared role guard preventing non-emergency smooth maintenance switches (slow-active,
+/// cheap-multiplier, preaccel-return) from ever demoting an active primary member onto an
+/// in-group fallback seat.
+pub(crate) fn is_candidate_disallowed_fallback_for_primary_active(
+    group: &MultiGroup,
+    active_id: &str,
+    candidate_id: &str,
+) -> bool {
+    !group.is_fallback_member(active_id) && group.is_fallback_member(candidate_id)
+}
+
+/// Single-source-of-truth eligibility predicate for both fallback-return wake detection
+/// (`collect_pending_fallback_return_group_ids`) and L2 probe-slot prioritization
+/// (`select_l2_maintenance_candidates_with_return_priorities_with_subs`):
+/// strictly targets non-fallback primary members that are enabled, non-cooling, not inside the
+/// 10-minute recent failover departure shield, compliant with non-speed hard gates / dynamic
+/// filter, and L1-Clean (allowing clean residential primaries that only trigger web `/sorry/index`).
+#[allow(clippy::too_many_arguments)]
+fn is_fallback_return_candidate_probe_eligible(
+    group: &MultiGroup,
+    active_id: &str,
+    cnode: &ProxyNode,
+    effective_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    gate_filter: &PreAccelReturnGateFilter,
+    req_svcs: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    recent_departures: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    if !cnode.enabled
+        || cnode.id == active_id
+        || group.is_fallback_member(&cnode.id)
+        || switch_cooldowns.contains(&cnode.id)
+        || recent_departures.contains(&cnode.id)
+        || !commands::is_valid_group_member(group, &cnode.id, effective_nodes)
+    {
+        return false;
+    }
+    match gate_filter {
+        PreAccelReturnGateFilter::Unrestricted => {}
+        PreAccelReturnGateFilter::Allowed(allowed) => {
+            if !allowed.contains(&cnode.id) {
+                return false;
+            }
+        }
+        PreAccelReturnGateFilter::EvalFailed => return false,
+    }
+    let hp_entry = health_pool.and_then(|pool| pool.get(&cnode.id));
+    if hp_entry.is_some_and(|h| {
+        h.is_in_cooldown(now_inst)
+            || h.is_in_l1_stall_cooldown(now_inst)
+            || h.needs_recovery_attention()
+            || h.ewma_latency_ms.is_some_and(|ewma| {
+                ewma.is_finite() && ewma >= crate::watchdog::WATCHDOG_CHRONIC_EWMA_DELAY_MS
+            })
+            || matches!(
+                h.last_health,
+                Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+            )
+    }) {
+        return false;
+    }
+    let Some(csnap) = snaps.get(&cnode.id) else {
+        return false;
+    };
+    if csnap.per_probe_ok.get("builtin_latency") == Some(&false) {
+        return false;
+    }
+    if !csnap.ok {
+        let runtime_recovered_healthy = hp_entry
+            .is_some_and(|h| matches!(h.last_health, Some(RuntimeDualHealth::FullHealthy)));
+        if !runtime_recovered_healthy {
+            return false;
+        }
+    }
+    if node_instability_tier(Some(csnap)) > 0 || commands::google_purity_tier(Some(csnap)) != 0 {
+        return false;
+    }
+    matches!(
+        evaluate_pre_switch_fresh_snapshot(Some(csnap), req_svcs, stale_snapshot_min, now_utc),
+        Some(PreSwitchVerifyOutcome::Clean)
+    )
+}
+
+/// Inspect active multi-groups (read-only) and return IDs of non-circuit-open `StickyBest` /
+/// `ConditionalPool` groups currently running on an auto-failed-over in-group fallback seat while
+/// at least one clean primary member has exited cooldown & 10m departure shields and is ready to
+/// verify for graceful return. Completely independent of domestic pre-acceleration state and
+/// cheap-first billing formulas, while strictly excluding pure chain-front groups and `Manual`.
+pub(crate) fn collect_pending_fallback_return_group_ids(
+    st: &AppState,
+    cfg: &AppConfig,
+    last_fallback_return_by_group: &HashMap<String, Instant>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if !st.has_any_auto_failover_group() {
+        return out;
+    }
+    let (_, topology) = st.routing_snapshot();
+    let (groups, nodes, subs, default_snaps, custom_snaps) = {
+        let Ok(db) = st.storage.lock() else {
+            return out;
+        };
+        let groups = db.list_multi_groups().unwrap_or_default();
+        let nodes = db.list_nodes().unwrap_or_default();
+        let subs = db.list_subscriptions().unwrap_or_default();
+        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let default_snaps = db
+            .get_probe_snapshots_batch(&node_ids, None)
+            .unwrap_or_default();
+        let custom_snaps = load_custom_primary_probe_snaps(&db, &node_ids, &groups);
+        (groups, nodes, subs, default_snaps, custom_snaps)
+    };
+    let primary_gid = resolve_primary_non_chain_group_id(cfg, &groups, &nodes, &topology);
+    let health_pool = st.snapshot_node_health_pool();
+    let mut seen_gids = HashSet::new();
+
+    for g in &groups {
+        let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+        if !(is_primary || g.independent_routing) || !seen_gids.insert(g.id.as_str()) {
+            continue;
+        }
+        if topology.chain_only_group_ids.contains(&g.id)
+            || topology.chain_group_dependents.contains_key(&g.id)
+        {
+            continue;
+        }
+        if g.state == MultiGroupState::CircuitOpen
+            || !matches!(
+                g.mode,
+                MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+            )
+            || !g.is_active_in_fallback_mode()
+        {
+            continue;
+        }
+        let Some(active) = commands::resolve_valid_group_active_node(g, &nodes) else {
+            continue;
+        };
+        if g.active_node_id.as_deref().map(str::trim) != Some(active.id.as_str()) {
+            continue;
+        }
+        if !st.is_group_active_auto_failover(&g.id, &active.id) {
+            continue;
+        }
+        let cool_dur = Duration::from_secs(
+            g.cooldown_sec
+                .max(POOL_MAINT_FALLBACK_RETURN_COOLDOWN_SECS),
+        );
+        if last_fallback_return_by_group
+            .get(&g.id)
+            .is_some_and(|t| now_inst.saturating_duration_since(*t) < cool_dur)
+            || st
+                .group_last_auto_switch_elapsed(&g.id)
+                .is_some_and(|elapsed| elapsed < cool_dur)
+        {
+            continue;
+        }
+
+        let switch_cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
+        let recent_departures = st.active_recent_failover_departures_for_group(&g.id, now_inst);
+        let (effective_nodes, exclusion) =
+            commands::effective_nodes_for_group_selection(g, &nodes, &subs, &groups, now_utc);
+        if exclusion.all_excluded_fallback {
+            continue;
+        }
+        let req_svcs =
+            resolve_pool_group_required_services(is_primary, g, &cfg.account_guard.protected_services);
+        let group_snaps = snaps_for_group(g, &default_snaps, &custom_snaps);
+        let gate_filter = compute_preaccel_return_non_speed_gate_filter(
+            g,
+            &effective_nodes,
+            group_snaps,
+            Some(&health_pool),
+            now_inst,
+            Some(&subs),
+            Some(&nodes),
+            now_utc,
+        );
+        let has_ready_primary = effective_nodes.iter().any(|cnode| {
+            if !is_fallback_return_candidate_probe_eligible(
+                g,
+                &active.id,
+                cnode,
+                &effective_nodes,
+                group_snaps,
+                Some(&health_pool),
+                &gate_filter,
+                &req_svcs,
+                cfg.account_guard.stale_snapshot_min,
+                &switch_cooldowns,
+                &recent_departures,
+                now_inst,
+                now_utc,
+            ) {
+                return false;
+            }
+            let rt_instability = health_pool.runtime_instability_tier(&cnode.id, now_inst);
+            if rt_instability == 0
+                && let Some(csnap) = group_snaps.get(&cnode.id)
+                && csnap.ok
+                && csnap.per_probe_ok.get("builtin_upload") == Some(&true)
+                && csnap.per_probe_ok.get("builtin_download") == Some(&true)
+                && let Some(oldest_l2) = oldest_l2_speed_tested_at(Some(csnap))
+                && now_utc.signed_duration_since(oldest_l2).num_seconds()
+                    < POOL_MAINT_FALLBACK_RETURN_INTERVAL_SECS as i64
+            {
+                let up_ok = csnap
+                    .up_mbps
+                    .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_FALLBACK_RETURN_MIN_UP_MBPS);
+                let down_ok = csnap.down_mbps.is_some_and(|v| {
+                    v.is_finite() && v >= POOL_MAINT_FALLBACK_RETURN_MIN_DOWN_MBPS
+                });
+                if !up_ok || !down_ok {
+                    return false;
+                }
+            }
+            true
+        });
+        if has_ready_primary {
             out.insert(g.id.clone());
         }
     }
@@ -1788,11 +2048,17 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
         // `AutoFailover`, switches to a different active node, or completes a return switch.
         let mut fast_return_backoff_by_group: HashMap<String, (String, Instant, u32)> =
             HashMap::new();
+        // Independent per-group backoff for in-group fallback-seat return passes (3m -> 6m -> 12m
+        // -> 24m -> 30m cap), strictly decoupled from preaccel-return backoff so neither starves
+        // or pollutes the other.
+        let mut fallback_return_backoff_by_group: HashMap<String, (String, Instant, u32)> =
+            HashMap::new();
         let mut last_relay_recovery_attempt_at: Option<Instant> = None;
         let mut fast_relay_recovery_streak: u32 = 0;
         let mut active_relay_audit_backoff_by_id: HashMap<String, (Instant, u32)> = HashMap::new();
         let mut last_slow_switch_by_group: HashMap<String, Instant> = HashMap::new();
         let mut last_preaccel_return_by_group: HashMap<String, Instant> = HashMap::new();
+        let mut last_fallback_return_by_group: HashMap<String, Instant> = HashMap::new();
         let mut relay_cursor: usize = 0;
 
         loop {
@@ -1917,44 +2183,77 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
             };
             let active_relay_audit_due = active_relay_audit_seq.is_some();
 
-            let fast_return_gids = if !full_due && !fast_relay_recovery_due && !active_relay_audit_due
-            {
-                if !st.has_any_auto_failover_group() {
-                    fast_return_backoff_by_group.clear();
-                    HashSet::new()
-                } else {
-                    // Only retire backoff entries whose group left `AutoFailover` or changed its
-                    // active fallback node — transient relay/L1 hiccups must NOT reset backoff.
-                    let live_auto_nodes = st.auto_failover_group_nodes();
-                    fast_return_backoff_by_group.retain(|gid, (recorded_nid, _, _)| {
-                        live_auto_nodes
-                            .get(gid)
-                            .is_some_and(|cur_nid| cur_nid == recorded_nid)
-                    });
-                    let pending = collect_pending_preaccel_return_group_ids(
-                        &st,
-                        &cfg,
-                        &last_preaccel_return_by_group,
-                        now_inst,
-                        Utc::now(),
-                    );
-                    pending
-                        .into_iter()
-                        .filter(|gid| {
-                            fast_return_backoff_by_group
+            let (fast_preaccel_gids, fast_fallback_gids) =
+                if !full_due && !fast_relay_recovery_due && !active_relay_audit_due {
+                    if !st.has_any_auto_failover_group() {
+                        fast_return_backoff_by_group.clear();
+                        fallback_return_backoff_by_group.clear();
+                        (HashSet::new(), HashSet::new())
+                    } else {
+                        // Only retire backoff entries whose group left `AutoFailover` or changed its
+                        // active fallback node — transient relay/L1 hiccups must NOT reset backoff.
+                        let live_auto_nodes = st.auto_failover_group_nodes();
+                        fast_return_backoff_by_group.retain(|gid, (recorded_nid, _, _)| {
+                            live_auto_nodes
                                 .get(gid)
-                                .is_none_or(|(_, last, streak)| {
-                                    let backoff = Duration::from_secs(
-                                        compute_fast_preaccel_return_interval_secs(*streak),
-                                    );
-                                    now_inst.saturating_duration_since(*last) >= backoff
-                                })
-                        })
-                        .collect()
-                }
-            } else {
-                HashSet::new()
-            };
+                                .is_some_and(|cur_nid| cur_nid == recorded_nid)
+                        });
+                        fallback_return_backoff_by_group.retain(|gid, (recorded_nid, _, _)| {
+                            live_auto_nodes
+                                .get(gid)
+                                .is_some_and(|cur_nid| cur_nid == recorded_nid)
+                        });
+                        let now_utc_tick = Utc::now();
+                        let pending_preaccel: HashSet<String> =
+                            collect_pending_preaccel_return_group_ids(
+                                &st,
+                                &cfg,
+                                &last_preaccel_return_by_group,
+                                now_inst,
+                                now_utc_tick,
+                            )
+                            .into_iter()
+                            .filter(|gid| {
+                                fast_return_backoff_by_group
+                                    .get(gid)
+                                    .is_none_or(|(_, last, streak)| {
+                                        let backoff = Duration::from_secs(
+                                            compute_fast_preaccel_return_interval_secs(*streak),
+                                        );
+                                        now_inst.saturating_duration_since(*last) >= backoff
+                                    })
+                            })
+                            .collect();
+                        let pending_fallback: HashSet<String> =
+                            collect_pending_fallback_return_group_ids(
+                                &st,
+                                &cfg,
+                                &last_fallback_return_by_group,
+                                now_inst,
+                                now_utc_tick,
+                            )
+                            .into_iter()
+                            .filter(|gid| {
+                                fallback_return_backoff_by_group
+                                    .get(gid)
+                                    .is_none_or(|(_, last, streak)| {
+                                        let backoff = Duration::from_secs(
+                                            compute_fast_preaccel_return_interval_secs(*streak),
+                                        );
+                                        now_inst.saturating_duration_since(*last) >= backoff
+                                    })
+                            })
+                            .collect();
+                        (pending_preaccel, pending_fallback)
+                    }
+                } else {
+                    (HashSet::new(), HashSet::new())
+                };
+            let fast_return_gids: HashSet<String> = fast_preaccel_gids
+                .iter()
+                .chain(fast_fallback_gids.iter())
+                .cloned()
+                .collect();
             let fast_due = !full_due
                 && !fast_relay_recovery_due
                 && !active_relay_audit_due
@@ -2143,6 +2442,7 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 &st,
                 &mut last_slow_switch_by_group,
                 &mut last_preaccel_return_by_group,
+                &mut last_fallback_return_by_group,
                 &mut relay_cursor,
                 fast_filter,
             )
@@ -2188,16 +2488,19 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                         fast_relay_recovery_streak = 0;
                     }
                     fast_return_backoff_by_group.clear();
+                    fallback_return_backoff_by_group.clear();
                     // Seed a fresh 180s baseline (`streak = 0`) for any AutoFailover group that
                     // was just evaluated during the full pass without switching so the next 30s
                     // loop tick does not immediately fire a redundant `fast_due` pass.
                     for (gid, active_nid) in live_auto_nodes {
                         if !switched_gids.contains(&gid) {
-                            fast_return_backoff_by_group.insert(gid, (active_nid, done_at, 0));
+                            fast_return_backoff_by_group
+                                .insert(gid.clone(), (active_nid.clone(), done_at, 0));
+                            fallback_return_backoff_by_group.insert(gid, (active_nid, done_at, 0));
                         }
                     }
                 } else {
-                    for gid in &fast_return_gids {
+                    for gid in &fast_preaccel_gids {
                         if switched_gids.contains(gid) {
                             fast_return_backoff_by_group.remove(gid);
                         } else if let Some(active_nid) = live_auto_nodes.get(gid) {
@@ -2209,6 +2512,20 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                                 .insert(gid.clone(), (active_nid.clone(), done_at, next_streak));
                         } else {
                             fast_return_backoff_by_group.remove(gid);
+                        }
+                    }
+                    for gid in &fast_fallback_gids {
+                        if switched_gids.contains(gid) {
+                            fallback_return_backoff_by_group.remove(gid);
+                        } else if let Some(active_nid) = live_auto_nodes.get(gid) {
+                            let next_streak = fallback_return_backoff_by_group
+                                .get(gid)
+                                .filter(|(prev_nid, _, _)| prev_nid == active_nid)
+                                .map_or(1, |(_, _, s)| s.saturating_add(1));
+                            fallback_return_backoff_by_group
+                                .insert(gid.clone(), (active_nid.clone(), done_at, next_streak));
+                        } else {
+                            fallback_return_backoff_by_group.remove(gid);
                         }
                     }
                 }
@@ -2346,6 +2663,51 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
     max_nodes: usize,
     subs: Option<&[SubscriptionRecord]>,
 ) -> Vec<ProxyNode> {
+    let empty_fallback_gids = HashSet::new();
+    let empty_departures = HashMap::new();
+    select_l2_maintenance_candidates_with_return_priorities_with_subs(
+        active_groups,
+        all_nodes,
+        topology_nodes,
+        all_groups,
+        snaps,
+        custom_snaps_by_probe_id,
+        health_pool,
+        topology,
+        preaccel_return_group_ids,
+        &empty_fallback_gids,
+        switch_cooldowns_by_group,
+        &empty_departures,
+        stale_snapshot_min,
+        now_inst,
+        now_utc,
+        stale_secs,
+        max_nodes,
+        subs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_l2_maintenance_candidates_with_return_priorities_with_subs(
+    active_groups: &[(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)],
+    all_nodes: &[ProxyNode],
+    topology_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    custom_snaps_by_probe_id: Option<&HashMap<String, HashMap<String, ProbeSnapshot>>>,
+    health_pool: Option<&NodeHealthPool>,
+    topology: Option<&CompiledRoutingTopology>,
+    preaccel_return_group_ids: &HashSet<String>,
+    fallback_return_group_ids: &HashSet<String>,
+    switch_cooldowns_by_group: &HashMap<String, HashSet<String>>,
+    recent_departures_by_group: &HashMap<String, HashSet<String>>,
+    stale_snapshot_min: u32,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    stale_secs: i64,
+    max_nodes: usize,
+    subs: Option<&[SubscriptionRecord]>,
+) -> Vec<ProxyNode> {
     if max_nodes == 0 || active_groups.is_empty() {
         return Vec::new();
     }
@@ -2353,6 +2715,7 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
     let empty_custom_snaps: HashMap<String, HashMap<String, ProbeSnapshot>> = HashMap::new();
     let custom_snaps_map = custom_snaps_by_probe_id.unwrap_or(&empty_custom_snaps);
     let empty_switch_cool: HashSet<String> = HashSet::new();
+    let empty_departures: HashSet<String> = HashSet::new();
     let topo_node_by_id: HashMap<&str, &ProxyNode> = topology_nodes
         .iter()
         .map(|n| (n.id.as_str(), n))
@@ -2392,12 +2755,16 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
         let group_switch_cool = switch_cooldowns_by_group
             .get(&group.id)
             .unwrap_or(&empty_switch_cool);
+        let group_recent_departures = recent_departures_by_group
+            .get(&group.id)
+            .unwrap_or(&empty_departures);
         let cheap_first_group = is_cheap_multiplier_priority_formula(&group.formula_expr)
             && active_node.multiplier.is_finite()
             && active_node.multiplier > 0.0;
         let preaccel_return_group =
             !cheap_first_group && preaccel_return_group_ids.contains(&group.id);
-        let preaccel_gate_filter = if preaccel_return_group {
+        let fallback_return_group = fallback_return_group_ids.contains(&group.id);
+        let return_gate_filter = if preaccel_return_group || fallback_return_group {
             Some(compute_preaccel_return_non_speed_gate_filter(
                 group,
                 all_nodes,
@@ -2444,7 +2811,7 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
             }
             let is_preaccel_eligible = preaccel_return_group
                 && topology.is_some_and(|topo| {
-                    preaccel_gate_filter.as_ref().is_some_and(|gate_filter| {
+                    return_gate_filter.as_ref().is_some_and(|gate_filter| {
                         is_preaccel_return_candidate_probe_eligible(
                             group,
                             &active_node.id,
@@ -2464,7 +2831,26 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
                         )
                     })
                 });
-            if !is_preaccel_eligible
+            let is_fallback_return_eligible = fallback_return_group
+                && return_gate_filter.as_ref().is_some_and(|gate_filter| {
+                    is_fallback_return_candidate_probe_eligible(
+                        group,
+                        &active_node.id,
+                        node,
+                        all_nodes,
+                        group_snaps,
+                        health_pool,
+                        gate_filter,
+                        req_svcs,
+                        stale_snapshot_min,
+                        group_switch_cool,
+                        group_recent_departures,
+                        now_inst,
+                        now_utc,
+                    )
+                });
+            let is_expedited_return_eligible = is_preaccel_eligible || is_fallback_return_eligible;
+            if !is_expedited_return_eligible
                 && let Some(ref filter) = group.dynamic_filter
                 && !evaluate_dynamic_filter_for_probe(
                     node,
@@ -2505,25 +2891,30 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
 
             let is_cheap_return_priority = cheap_first_group
                 && !group_switch_cool.contains(&node.id)
+                && !is_candidate_disallowed_fallback_for_primary_active(
+                    group,
+                    &active_node.id,
+                    &node.id,
+                )
                 && node.multiplier.is_finite()
                 && node.multiplier >= 0.0
                 && node.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < active_node.multiplier;
-            let is_return_priority = is_cheap_return_priority || is_preaccel_eligible;
+            let is_return_priority = is_cheap_return_priority || is_expedited_return_eligible;
             let oldest_l2 = oldest_l2_speed_tested_at(csnap);
-            let l2_failed_needs_fresh = is_preaccel_eligible
+            let l2_failed_needs_fresh = is_expedited_return_eligible
                 && csnap.is_some_and(|s| {
                     oldest_l2.is_some()
                         && (!s.ok
                             || s.per_probe_ok.get("builtin_upload") == Some(&false)
                             || s.per_probe_ok.get("builtin_download") == Some(&false))
                 });
-            let force_unconditional = is_preaccel_eligible
+            let force_unconditional = is_expedited_return_eligible
                 && (health_pool.is_some_and(|p| p.runtime_instability_tier(&node.id, now_inst) > 0)
                     || l2_failed_needs_fresh);
             let eff_stale_secs = if is_global_active && preaccel_return_group {
                 stale_secs.min(POOL_MAINT_PREACCEL_ACTIVE_RECHECK_SECS)
-            } else if !is_global_active && is_preaccel_eligible {
-                stale_secs.min(POOL_MAINT_PREACCEL_RETURN_INTERVAL_SECS as i64)
+            } else if !is_global_active && is_expedited_return_eligible {
+                stale_secs.min(POOL_MAINT_FALLBACK_RETURN_INTERVAL_SECS as i64)
             } else {
                 stale_secs
             };
@@ -2545,7 +2936,7 @@ pub(crate) fn select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
             } else {
                 1u8
             };
-            let missing_rank = if !is_global_active && is_preaccel_eligible {
+            let missing_rank = if !is_global_active && is_expedited_return_eligible {
                 if oldest_l2.is_some() || force_unconditional {
                     0u8
                 } else {
@@ -2743,6 +3134,45 @@ pub(crate) fn decide_slow_active_smooth_switch_with_subs(
     subs: Option<&[SubscriptionRecord]>,
     full_nodes: Option<&[ProxyNode]>,
 ) -> Option<SlowSwitchDecision> {
+    decide_slow_active_smooth_switch_with_subs_and_groups_and_origin(
+        group,
+        active_node,
+        all_nodes,
+        snaps,
+        fresh_samples,
+        health_pool,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        subs,
+        full_nodes,
+        None,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_slow_active_smooth_switch_with_subs_and_groups_and_origin(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+    full_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    active_is_auto_failover: bool,
+    blocked_or_failed_ids: Option<&HashSet<String>>,
+) -> Option<SlowSwitchDecision> {
     if group.state == MultiGroupState::CircuitOpen
         || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
     {
@@ -2752,6 +3182,9 @@ pub(crate) fn decide_slow_active_smooth_switch_with_subs(
         group.mode,
         MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
     ) {
+        return None;
+    }
+    if is_group_active_manual_fallback(group, &active_node.id, active_is_auto_failover) {
         return None;
     }
     let active_sample = fresh_samples.get(&active_node.id)?;
@@ -2796,37 +3229,53 @@ pub(crate) fn decide_slow_active_smooth_switch_with_subs(
         if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
             None
         } else {
-        let eval = evaluate_group_candidates_with_runtime_and_subs(
-            group,
-            all_nodes,
-            snaps,
-            health_pool,
-            now_inst,
-            subs,
-            full_nodes,
-            now_utc,
-        )
-        .ok()?;
-        Some(
-            eval.healthy_candidates
-                .into_iter()
-                .chain(eval.gate_passed.into_iter())
-                .filter(|c| c.ok && c.passed_hard_gates)
-                .map(|c| c.node_id)
-                .collect(),
-        )
-    };
+            let eval = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+                group,
+                all_nodes,
+                snaps,
+                health_pool,
+                now_inst,
+                subs,
+                full_nodes,
+                all_groups,
+                now_utc,
+            )
+            .ok()?;
+            Some(
+                eval.healthy_candidates
+                    .into_iter()
+                    .chain(eval.gate_passed.into_iter())
+                    .filter(|c| c.ok && c.passed_hard_gates)
+                    .map(|c| c.node_id)
+                    .collect(),
+            )
+        };
 
+    let chain_resilience = all_groups.map(|groups| {
+        ChainFrontResilienceIndex::build(full_nodes.unwrap_or(all_nodes), groups, subs, now_utc)
+    });
     let active_is_udp_only = active_node.is_udp_only_transport();
 
     for slow_direction in directions_to_try {
-        // `(is_chained, primary_rate, cand_up, cand_down, lat_ms, node)`:
-        // strictly prefer healthy direct/single-hop candidates over explicitly chained landings.
-        let mut best: Option<(bool, f64, f64, Option<f64>, f64, &ProxyNode)> = None;
+        // `(is_fallback, is_single_front_demoted, primary_rate, cand_up, cand_down, lat_ms, node)`:
+        // when active is primary, fallback seats are completely skipped; when active is already an
+        // auto-failed-over fallback seat, healthy primaries strictly precede fallback peers, and
+        // multi-front pooled chains compete on equal footing with single-hop nodes.
+        let mut best: Option<(bool, bool, f64, f64, Option<f64>, f64, &ProxyNode)> = None;
 
         for cnode in all_nodes {
-            if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id)
+            if !cnode.enabled
+                || cnode.id == active_node.id
+                || switch_cooldowns.contains(&cnode.id)
+                || blocked_or_failed_ids.is_some_and(|s| s.contains(&cnode.id))
             {
+                continue;
+            }
+            if is_candidate_disallowed_fallback_for_primary_active(
+                group,
+                &active_node.id,
+                &cnode.id,
+            ) {
                 continue;
             }
             if !commands::is_valid_group_member(group, &cnode.id, all_nodes) {
@@ -2961,24 +3410,39 @@ pub(crate) fn decide_slow_active_smooth_switch_with_subs(
                 SlowSwitchDirection::Upload => cand_up,
                 SlowSwitchDirection::Download => cand_down.unwrap_or(0.0),
             };
-            let is_chained = cnode.has_effective_chain_dialer();
+            let is_fallback = group.is_fallback_member(&cnode.id);
+            let is_single_front_demoted = chain_resilience.as_ref().map_or_else(
+                || cnode.has_effective_chain_dialer(),
+                |idx| idx.is_single_front_demoted(cnode),
+            );
             let replace = match best {
                 None => true,
-                Some((b_chained, best_primary, best_up, _, best_lat, _)) => {
-                    (!is_chained && b_chained)
-                        || (is_chained == b_chained
-                            && (primary_rate > best_primary + 0.05
-                                || ((primary_rate - best_primary).abs() <= 0.05
-                                    && (cand_up > best_up + 0.05
-                                        || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))))
+                Some((b_fb, b_demoted, best_primary, best_up, _, best_lat, _)) => {
+                    (!is_fallback && b_fb)
+                        || (is_fallback == b_fb
+                            && ((!is_single_front_demoted && b_demoted)
+                                || (is_single_front_demoted == b_demoted
+                                    && (primary_rate > best_primary + 0.05
+                                        || ((primary_rate - best_primary).abs() <= 0.05
+                                            && (cand_up > best_up + 0.05
+                                                || ((cand_up - best_up).abs() <= 0.05
+                                                    && lat < best_lat)))))))
                 }
             };
             if replace {
-                best = Some((is_chained, primary_rate, cand_up, cand_down, lat, cnode));
+                best = Some((
+                    is_fallback,
+                    is_single_front_demoted,
+                    primary_rate,
+                    cand_up,
+                    cand_down,
+                    lat,
+                    cnode,
+                ));
             }
         }
 
-        if let Some((_, _, backup_up_mbps, backup_down_mbps, _, best_node)) = best {
+        if let Some((_, _, _, backup_up_mbps, backup_down_mbps, _, best_node)) = best {
             return Some(SlowSwitchDecision {
                 from_node_id: active_node.id.clone(),
                 from_node_name: active_node.name.clone(),
@@ -3060,6 +3524,45 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
     subs: Option<&[SubscriptionRecord]>,
     full_nodes: Option<&[ProxyNode]>,
 ) -> Option<CheapReturnDecision> {
+    decide_cheaper_multiplier_smooth_switch_with_subs_and_groups_and_origin(
+        group,
+        active_node,
+        all_nodes,
+        snaps,
+        fresh_samples,
+        health_pool,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        subs,
+        full_nodes,
+        None,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs_and_groups_and_origin(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+    full_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    active_is_auto_failover: bool,
+    blocked_or_failed_ids: Option<&HashSet<String>>,
+) -> Option<CheapReturnDecision> {
     if group.state == MultiGroupState::CircuitOpen
         || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
     {
@@ -3069,6 +3572,9 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
         group.mode,
         MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
     ) {
+        return None;
+    }
+    if is_group_active_manual_fallback(group, &active_node.id, active_is_auto_failover) {
         return None;
     }
     if !is_cheap_multiplier_priority_formula(&group.formula_expr) {
@@ -3082,7 +3588,7 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
         if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
             None
         } else {
-            let eval = evaluate_group_candidates_with_runtime_and_subs(
+            let eval = evaluate_group_candidates_with_runtime_and_subs_and_groups(
                 group,
                 all_nodes,
                 snaps,
@@ -3090,6 +3596,7 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
                 now_inst,
                 subs,
                 full_nodes,
+                all_groups,
                 now_utc,
             )
             .ok()?;
@@ -3103,13 +3610,27 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
             )
         };
 
+    let chain_resilience = all_groups.map(|groups| {
+        ChainFrontResilienceIndex::build(full_nodes.unwrap_or(all_nodes), groups, subs, now_utc)
+    });
     let active_is_udp_only = active_node.is_udp_only_transport();
-    // `(is_chained, multiplier, cand_up, lat_ms, node)`:
-    // strictly prefer healthy direct/single-hop candidates over explicitly chained landings.
-    let mut best: Option<(bool, f64, f64, f64, &ProxyNode)> = None;
+    // `(is_fallback, is_single_front_demoted, multiplier, cand_up, lat_ms, node)`:
+    // never demote a primary active onto a fallback seat; multi-front pooled chains compete equally.
+    let mut best: Option<(bool, bool, f64, f64, f64, &ProxyNode)> = None;
 
     for cnode in all_nodes {
-        if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
+        if !cnode.enabled
+            || cnode.id == active_node.id
+            || switch_cooldowns.contains(&cnode.id)
+            || blocked_or_failed_ids.is_some_and(|s| s.contains(&cnode.id))
+        {
+            continue;
+        }
+        if is_candidate_disallowed_fallback_for_primary_active(
+            group,
+            &active_node.id,
+            &cnode.id,
+        ) {
             continue;
         }
         if !cnode.multiplier.is_finite()
@@ -3217,25 +3738,39 @@ pub(crate) fn decide_cheaper_multiplier_smooth_switch_with_subs(
             .or_else(|| csnap.and_then(|s| s.latency_ms))
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(9999.0);
-        let is_chained = cnode.has_effective_chain_dialer();
+        let is_fallback = group.is_fallback_member(&cnode.id);
+        let is_single_front_demoted = chain_resilience.as_ref().map_or_else(
+            || cnode.has_effective_chain_dialer(),
+            |idx| idx.is_single_front_demoted(cnode),
+        );
         let replace = match best {
             None => true,
-            Some((b_chained, best_mult, best_up, best_lat, _)) => {
-                (!is_chained && b_chained)
-                    || (is_chained == b_chained
-                        && (cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < best_mult
-                            || ((cnode.multiplier - best_mult).abs()
-                                <= POOL_MAINT_CHEAP_MULTIPLIER_EPS
-                                && (cand_up > best_up + 0.05
-                                    || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))))
+            Some((b_fb, b_demoted, best_mult, best_up, best_lat, _)) => {
+                (!is_fallback && b_fb)
+                    || (is_fallback == b_fb
+                        && ((!is_single_front_demoted && b_demoted)
+                            || (is_single_front_demoted == b_demoted
+                                && (cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < best_mult
+                                    || ((cnode.multiplier - best_mult).abs()
+                                        <= POOL_MAINT_CHEAP_MULTIPLIER_EPS
+                                        && (cand_up > best_up + 0.05
+                                            || ((cand_up - best_up).abs() <= 0.05
+                                                && lat < best_lat)))))))
             }
         };
         if replace {
-            best = Some((is_chained, cnode.multiplier, cand_up, lat, cnode));
+            best = Some((
+                is_fallback,
+                is_single_front_demoted,
+                cnode.multiplier,
+                cand_up,
+                lat,
+                cnode,
+            ));
         }
     }
 
-    let (_, to_multiplier, to_up_mbps, _, best_node) = best?;
+    let (_, _, to_multiplier, to_up_mbps, _, best_node) = best?;
     Some(CheapReturnDecision {
         from_node_id: active_node.id.clone(),
         from_node_name: active_node.name.clone(),
@@ -3331,6 +3866,49 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
     now_utc: DateTime<Utc>,
     subs: Option<&[SubscriptionRecord]>,
 ) -> Option<PreAccelReturnDecision> {
+    decide_preaccel_return_smooth_switch_with_subs_and_blocked(
+        group,
+        active_node,
+        all_nodes,
+        topology_nodes,
+        all_groups,
+        snaps,
+        fresh_samples,
+        health_pool,
+        topology,
+        preaccel_live_healthy,
+        active_is_auto_failover,
+        required_services,
+        stale_snapshot_min,
+        switch_cooldowns,
+        now_inst,
+        now_utc,
+        subs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_preaccel_return_smooth_switch_with_subs_and_blocked(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    topology_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    topology: &CompiledRoutingTopology,
+    preaccel_live_healthy: bool,
+    active_is_auto_failover: bool,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+    blocked_or_failed_ids: Option<&HashSet<String>>,
+) -> Option<PreAccelReturnDecision> {
     if !preaccel_live_healthy || !active_is_auto_failover {
         return None;
     }
@@ -3343,6 +3921,9 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
         group.mode,
         MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
     ) {
+        return None;
+    }
+    if is_group_active_manual_fallback(group, &active_node.id, active_is_auto_failover) {
         return None;
     }
     if is_cheap_multiplier_priority_formula(&group.formula_expr) {
@@ -3363,7 +3944,7 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
         return None;
     }
 
-    let eval_res = evaluate_group_candidates_with_runtime_and_subs(
+    let eval_res = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         all_nodes,
         snaps,
@@ -3371,6 +3952,7 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
         now_inst,
         subs,
         Some(topology_nodes),
+        Some(all_groups),
         now_utc,
     );
     let (gate_passed_ids, eval_scores): (Option<HashSet<String>>, HashMap<String, f64>) =
@@ -3405,13 +3987,24 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
             }
         };
 
-    // `(tier, is_chained, score, up_mbps, down_mbps, lat_ms, node)` where tier 0 = zero 2h storm history,
-    // tier 1 = hard cooldown & recovery cleared + fresh-probed >= 8/8 Mbps, and within each tier
-    // healthy direct/single-hop candidates strictly precede explicitly chained landings.
-    let mut best: Option<(u8, bool, f64, f64, f64, f64, &ProxyNode)> = None;
+    let chain_resilience =
+        ChainFrontResilienceIndex::build(topology_nodes, all_groups, subs, now_utc);
+    // `(is_fallback, tier, is_single_front_demoted, score, up_mbps, down_mbps, lat_ms, node)`
+    let mut best: Option<(bool, u8, bool, f64, f64, f64, f64, &ProxyNode)> = None;
 
     for cnode in all_nodes {
-        if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
+        if !cnode.enabled
+            || cnode.id == active_node.id
+            || switch_cooldowns.contains(&cnode.id)
+            || blocked_or_failed_ids.is_some_and(|s| s.contains(&cnode.id))
+        {
+            continue;
+        }
+        if is_candidate_disallowed_fallback_for_primary_active(
+            group,
+            &active_node.id,
+            &cnode.id,
+        ) {
             continue;
         }
         if cnode.is_udp_only_transport() {
@@ -3548,35 +4141,47 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
             .or_else(|| csnap.and_then(|s| s.latency_ms))
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(9999.0);
-        let is_chained = cnode.has_effective_chain_dialer();
+        let is_fallback = group.is_fallback_member(&cnode.id);
+        let is_single_front_demoted = chain_resilience.is_single_front_demoted(cnode);
         let replace = match best {
             None => true,
-            Some((b_tier, b_chained, b_score, b_up, b_down, b_lat, _)) => {
+            Some((b_fb, b_tier, b_demoted, b_score, b_up, b_down, b_lat, _)) => {
                 let score_better = (score.is_finite() && !b_score.is_finite())
                     || (score.is_finite() && b_score.is_finite() && score > b_score + 1e-3);
                 let score_tied = (score == b_score)
                     || (score.is_finite()
                         && b_score.is_finite()
                         && (score - b_score).abs() <= 1e-3);
-                tier < b_tier
-                    || (tier == b_tier
-                        && ((!is_chained && b_chained)
-                            || (is_chained == b_chained
-                                && (score_better
-                                    || (score_tied
-                                        && (cand_up > b_up + 0.05
-                                            || ((cand_up - b_up).abs() <= 0.05
-                                                && (cand_down > b_down + 0.05
-                                                    || ((cand_down - b_down).abs() <= 0.05
-                                                        && lat < b_lat)))))))))
+                (!is_fallback && b_fb)
+                    || (is_fallback == b_fb
+                        && (tier < b_tier
+                            || (tier == b_tier
+                                && ((!is_single_front_demoted && b_demoted)
+                                    || (is_single_front_demoted == b_demoted
+                                        && (score_better
+                                            || (score_tied
+                                                && (cand_up > b_up + 0.05
+                                                    || ((cand_up - b_up).abs() <= 0.05
+                                                        && (cand_down > b_down + 0.05
+                                                            || ((cand_down - b_down).abs() <= 0.05
+                                                                && lat < b_lat)))))))))))
             }
         };
         if replace {
-            best = Some((tier, is_chained, score, cand_up, cand_down, lat, cnode));
+            best = Some((
+                is_fallback,
+                tier,
+                is_single_front_demoted,
+                score,
+                cand_up,
+                cand_down,
+                lat,
+                cnode,
+            ));
         }
     }
 
-    let (tier, _, best_score, to_up_mbps, to_down_mbps, _, best_node) = best?;
+    let (_, tier, _, best_score, to_up_mbps, to_down_mbps, _, best_node) = best?;
     // Guard against bouncing back onto a chronically degraded `[G]` node when the currently active
     // fallback `[A]` node already beats it by the group's hysteresis margin.
     if let Some(&active_score) = eval_scores.get(&active_node.id)
@@ -3598,6 +4203,295 @@ pub(crate) fn decide_preaccel_return_smooth_switch_with_subs(
         to_up_mbps,
         to_down_mbps,
         recovered_from_recent_storm: tier > 0,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FallbackMemberReturnDecision {
+    pub from_node_id: String,
+    pub from_node_name: String,
+    pub to_node_id: String,
+    pub to_node_name: String,
+    pub to_up_mbps: f64,
+    pub to_down_mbps: f64,
+    pub recovered_from_recent_storm: bool,
+    pub target_web_captcha_only: bool,
+}
+
+/// Pure decision function for automatic graceful return from an in-group fallback seat
+/// (`fallback_member_node_ids`) back to a recovered primary seat (`!is_fallback_member`):
+/// - Runs strictly when `active_is_auto_failover == true`, `group.is_active_in_fallback_mode()`,
+///   `group.state != CircuitOpen`, and `group.mode` is `StickyBest | ConditionalPool`.
+/// - Completely independent of domestic pre-acceleration state and cheap-first billing formulas.
+/// - Respects cooldowns, 10-minute `recent_failover_departures`, and `blocked_or_failed_ids`
+///   (nodes whose dirty/preempted L2 samples were aborted this round can never whitewash via old DB).
+/// - Clean residential primaries that only hit web `/sorry/index` CAPTCHA are permitted to pull
+///   traffic back off an emergency out-of-region fallback seat, while strictly ranking behind
+///   zero-CAPTCHA clean primaries when both are healthy.
+/// - Multi-front pooled chain primaries compete on equal footing with single-hop primaries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_fallback_member_return_smooth_switch_with_subs(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    topology_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    active_is_auto_failover: bool,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    recent_failover_departures: &HashSet<String>,
+    blocked_or_failed_ids: Option<&HashSet<String>>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    subs: Option<&[SubscriptionRecord]>,
+) -> Option<FallbackMemberReturnDecision> {
+    if !active_is_auto_failover
+        || group.state == MultiGroupState::CircuitOpen
+        || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
+        || !group.is_active_in_fallback_mode()
+    {
+        return None;
+    }
+    if !matches!(
+        group.mode,
+        MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+    ) {
+        return None;
+    }
+
+    let eval_res = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+        group,
+        all_nodes,
+        snaps,
+        health_pool,
+        now_inst,
+        subs,
+        Some(topology_nodes),
+        Some(all_groups),
+        now_utc,
+    );
+    let (gate_passed_ids, eval_scores): (Option<HashSet<String>>, HashMap<String, f64>) =
+        match eval_res {
+            Ok(eval) => {
+                let mut allowed = HashSet::new();
+                let mut scores = HashMap::new();
+                for c in eval
+                    .healthy_candidates
+                    .into_iter()
+                    .chain(eval.gate_passed.into_iter())
+                {
+                    if c.ok && c.passed_hard_gates {
+                        allowed.insert(c.node_id.clone());
+                    }
+                    if c.score.is_finite() {
+                        scores.entry(c.node_id).or_insert(c.score);
+                    }
+                }
+                let gate_set = if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
+                    None
+                } else {
+                    Some(allowed)
+                };
+                (gate_set, scores)
+            }
+            Err(_) => {
+                if !group.hard_gates.is_empty() || group.dynamic_filter.is_some() {
+                    return None;
+                }
+                (None, HashMap::new())
+            }
+        };
+
+    let chain_resilience =
+        ChainFrontResilienceIndex::build(topology_nodes, all_groups, subs, now_utc);
+    // `(tier, web_captcha_only, is_single_front_demoted, score, up_mbps, down_mbps, lat_ms, node)`
+    let mut best: Option<(u8, bool, bool, f64, f64, f64, f64, &ProxyNode)> = None;
+
+    for cnode in all_nodes {
+        if !cnode.enabled
+            || cnode.id == active_node.id
+            || group.is_fallback_member(&cnode.id)
+            || switch_cooldowns.contains(&cnode.id)
+            || recent_failover_departures.contains(&cnode.id)
+            || blocked_or_failed_ids.is_some_and(|s| s.contains(&cnode.id))
+        {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &cnode.id, all_nodes) {
+            continue;
+        }
+        if let Some(ref allowed) = gate_passed_ids
+            && !allowed.contains(&cnode.id)
+        {
+            continue;
+        }
+        if health_pool.and_then(|pool| pool.get(&cnode.id)).is_some_and(|h| {
+            h.is_in_cooldown(now_inst)
+                || h.is_in_l1_stall_cooldown(now_inst)
+                || h.needs_recovery_attention()
+                || h.ewma_latency_ms.is_some_and(|ewma| {
+                    ewma.is_finite() && ewma >= crate::watchdog::WATCHDOG_CHRONIC_EWMA_DELAY_MS
+                })
+                || matches!(
+                    h.last_health,
+                    Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+                )
+        }) {
+            continue;
+        }
+
+        let csnap = snaps.get(&cnode.id);
+        if csnap.is_some_and(|s| !s.ok || s.per_probe_ok.get("builtin_latency") == Some(&false)) {
+            continue;
+        }
+        if node_instability_tier(csnap) > 0 {
+            continue;
+        }
+        if commands::google_purity_tier(csnap) != 0 {
+            continue;
+        }
+        if !matches!(
+            evaluate_pre_switch_fresh_snapshot(csnap, required_services, stale_snapshot_min, now_utc),
+            Some(PreSwitchVerifyOutcome::Clean)
+        ) {
+            continue;
+        }
+
+        let rt_instability =
+            health_pool.map_or(0, |p| p.runtime_instability_tier(&cnode.id, now_inst));
+        let (tier, cand_up, cand_down, cand_lat) = if rt_instability > 0 {
+            let Some(sample) = fresh_samples.get(&cnode.id) else {
+                continue;
+            };
+            if !sample.ok || !sample.down_ok {
+                continue;
+            }
+            let Some(up) = sample
+                .up_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RECOVERY_MIN_UP_MBPS)
+            else {
+                continue;
+            };
+            let Some(down) = sample
+                .down_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RECOVERY_MIN_DOWN_MBPS)
+            else {
+                continue;
+            };
+            (1u8, up, down, sample.latency_ms)
+        } else if let Some(sample) = fresh_samples.get(&cnode.id) {
+            if !sample.ok || !sample.down_ok {
+                continue;
+            }
+            let Some(up) = sample
+                .up_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RETURN_MIN_UP_MBPS)
+            else {
+                continue;
+            };
+            let Some(down) = sample
+                .down_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RETURN_MIN_DOWN_MBPS)
+            else {
+                continue;
+            };
+            (0u8, up, down, sample.latency_ms)
+        } else {
+            let Some(snap) = csnap else {
+                continue;
+            };
+            let Some(oldest_l2) = oldest_l2_speed_tested_at(Some(snap)) else {
+                continue;
+            };
+            if now_utc.signed_duration_since(oldest_l2).num_seconds()
+                >= POOL_MAINT_FALLBACK_RETURN_INTERVAL_SECS as i64
+            {
+                continue;
+            }
+            if snap.per_probe_ok.get("builtin_upload") != Some(&true)
+                || snap.per_probe_ok.get("builtin_download") != Some(&true)
+            {
+                continue;
+            }
+            let Some(up) = snap
+                .up_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RETURN_MIN_UP_MBPS)
+            else {
+                continue;
+            };
+            let Some(down) = snap
+                .down_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_FALLBACK_RETURN_MIN_DOWN_MBPS)
+            else {
+                continue;
+            };
+            (0u8, up, down, snap.latency_ms)
+        };
+
+        let web_captcha_only =
+            csnap.is_some_and(ProbeSnapshot::is_gemini_web_sorry_captcha_only);
+        let is_single_front_demoted = chain_resilience.is_single_front_demoted(cnode);
+        let score = eval_scores
+            .get(&cnode.id)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NEG_INFINITY);
+        let lat = cand_lat
+            .or_else(|| csnap.and_then(|s| s.latency_ms))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(9999.0);
+        let replace = match best {
+            None => true,
+            Some((b_tier, b_captcha, b_demoted, b_score, b_up, b_down, b_lat, _)) => {
+                let score_better = (score.is_finite() && !b_score.is_finite())
+                    || (score.is_finite() && b_score.is_finite() && score > b_score + 1e-3);
+                let score_tied = (score == b_score)
+                    || (score.is_finite()
+                        && b_score.is_finite()
+                        && (score - b_score).abs() <= 1e-3);
+                tier < b_tier
+                    || (tier == b_tier
+                        && ((!web_captcha_only && b_captcha)
+                            || (web_captcha_only == b_captcha
+                                && ((!is_single_front_demoted && b_demoted)
+                                    || (is_single_front_demoted == b_demoted
+                                        && (score_better
+                                            || (score_tied
+                                                && (cand_up > b_up + 0.05
+                                                    || ((cand_up - b_up).abs() <= 0.05
+                                                        && (cand_down > b_down + 0.05
+                                                            || ((cand_down - b_down).abs() <= 0.05
+                                                                && lat < b_lat)))))))))))
+            }
+        };
+        if replace {
+            best = Some((
+                tier,
+                web_captcha_only,
+                is_single_front_demoted,
+                score,
+                cand_up,
+                cand_down,
+                lat,
+                cnode,
+            ));
+        }
+    }
+
+    let (tier, web_captcha_only, _, _, to_up_mbps, to_down_mbps, _, best_node) = best?;
+    Some(FallbackMemberReturnDecision {
+        from_node_id: active_node.id.clone(),
+        from_node_name: active_node.name.clone(),
+        to_node_id: best_node.id.clone(),
+        to_node_name: best_node.name.clone(),
+        to_up_mbps,
+        to_down_mbps,
+        recovered_from_recent_storm: tier > 0,
+        target_web_captcha_only: web_captcha_only,
     })
 }
 
@@ -5126,6 +6020,7 @@ async fn run_pool_maintenance_pass(
     st: &AppState,
     last_slow_switch_by_group: &mut HashMap<String, Instant>,
     last_preaccel_return_by_group: &mut HashMap<String, Instant>,
+    last_fallback_return_by_group: &mut HashMap<String, Instant>,
     relay_cursor: &mut usize,
     fast_preaccel_return_filter: Option<&HashSet<String>>,
 ) -> (bool, HashSet<String>) {
@@ -5241,12 +6136,37 @@ async fn run_pool_maintenance_pass(
         HashSet::new()
     };
 
+    let fallback_return_group_ids: HashSet<String> = active_group_specs
+        .iter()
+        .filter(|(g, active, _)| {
+            !live_topology.chain_only_group_ids.contains(&g.id)
+                && !live_topology.chain_group_dependents.contains_key(&g.id)
+                && matches!(
+                    g.mode,
+                    MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+                )
+                && g.active_node_id.as_deref().map(str::trim) == Some(active.id.as_str())
+                && g.is_active_in_fallback_mode()
+                && st.is_group_active_auto_failover(&g.id, &active.id)
+        })
+        .map(|(g, _, _)| g.id.clone())
+        .collect();
+
     let switch_cooldowns_by_group: HashMap<String, HashSet<String>> = active_group_specs
         .iter()
         .map(|(g, _, _)| {
             (
                 g.id.clone(),
                 st.active_recently_switched_out_for_group(&g.id, now_inst),
+            )
+        })
+        .collect();
+    let recent_departures_by_group: HashMap<String, HashSet<String>> = active_group_specs
+        .iter()
+        .map(|(g, _, _)| {
+            (
+                g.id.clone(),
+                st.active_recent_failover_departures_for_group(&g.id, now_inst),
             )
         })
         .collect();
@@ -5275,7 +6195,7 @@ async fn run_pool_maintenance_pass(
         &all_groups,
         now_utc,
     );
-    let target_nodes = select_l2_maintenance_candidates_with_preaccel_priority_with_subs(
+    let target_nodes = select_l2_maintenance_candidates_with_return_priorities_with_subs(
         &active_refs,
         &maint_nodes,
         &all_nodes,
@@ -5285,7 +6205,9 @@ async fn run_pool_maintenance_pass(
         Some(&health_pool),
         Some(&live_topology),
         &preaccel_return_group_ids,
+        &fallback_return_group_ids,
         &switch_cooldowns_by_group,
+        &recent_departures_by_group,
         cfg.account_guard.stale_snapshot_min,
         now_inst,
         now_utc,
@@ -5295,6 +6217,7 @@ async fn run_pool_maintenance_pass(
     );
 
     let mut fresh_samples: HashMap<String, SustainedUploadSample> = HashMap::new();
+    let mut blocked_l2_node_ids: HashSet<String> = HashSet::new();
     let mut yielded_early = false;
     let mut switched_group_ids: HashSet<String> = HashSet::new();
 
@@ -5775,6 +6698,9 @@ async fn run_pool_maintenance_pass(
                     .map(|p| p.obs.clone())
                     .collect();
                 if should_abort_dirty_preaccel_node_speed_writes(&obs_batch) {
+                    for pending in &pending_preaccel_writes {
+                        blocked_l2_node_ids.insert(pending.node_id.clone());
+                    }
                     let distinct_hosts: HashSet<String> = obs_batch
                         .iter()
                         .map(|o| o.entry_host.trim().to_ascii_lowercase())
@@ -5831,6 +6757,7 @@ async fn run_pool_maintenance_pass(
                             &obs_batch,
                             &pending.obs,
                         ) {
+                            blocked_l2_node_ids.insert(pending.node_id.clone());
                             skipped_preempted.push(pending.summary_entry);
                         } else {
                             kept_writes.push(pending);
@@ -5920,30 +6847,78 @@ async fn run_pool_maintenance_pass(
     // `GracefulNewOnly` preserves them) and never checks main-core `/traffic` right
     // after our own probe just pushed 2 MiB through TUN-DIRECT.
     if !yielded_early && !active_group_specs.is_empty() {
-        let (latest_snaps, latest_custom_snaps, latest_subs) = st
-            .storage
-            .lock()
-            .ok()
-            .map(|db| {
-                let ids: Vec<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
-                let default_s = db.get_probe_snapshots_batch(&ids, None).unwrap_or_default();
-                let custom_s = load_custom_primary_probe_snaps(&db, &ids, &all_groups);
-                let subs_s = db.list_subscriptions().unwrap_or_else(|_| all_subs.clone());
-                (default_s, custom_s, subs_s)
-            })
-            .unwrap_or((all_snaps, custom_snaps, all_subs));
+        let refreshed_state = st.storage.lock().ok().and_then(|db| {
+            let groups_s = db.list_multi_groups().ok()?;
+            let nodes_s = db.list_nodes().ok()?;
+            let ids: Vec<String> = nodes_s.iter().map(|n| n.id.clone()).collect();
+            let default_s = db.get_probe_snapshots_batch(&ids, None).ok()?;
+            let custom_s = load_custom_primary_probe_snaps(&db, &ids, &groups_s);
+            let subs_s = db.list_subscriptions().ok()?;
+            Some((groups_s, nodes_s, default_s, custom_s, subs_s))
+        });
+        let Some((latest_groups, latest_nodes, latest_snaps, latest_custom_snaps, latest_subs)) =
+            refreshed_state
+        else {
+            tracing::warn!(
+                "pool maintenance failed to reload fresh storage state after async L2 probing; skipping automatic switches for this pass"
+            );
+            return (false, switched_group_ids);
+        };
+        let latest_node_by_id: HashMap<&str, &ProxyNode> =
+            latest_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let latest_group_by_id: HashMap<&str, &MultiGroup> =
+            latest_groups.iter().map(|g| (g.id.as_str(), g)).collect();
         let latest_pool = st.snapshot_node_health_pool();
         let (_, latest_topology) = st.routing_snapshot();
         let latest_preaccel_cfg = st.snapshot_config();
+        let latest_primary_gid = resolve_primary_non_chain_group_id(
+            &latest_preaccel_cfg,
+            &latest_groups,
+            &latest_nodes,
+            &latest_topology,
+        );
         let latest_preaccel_healthy = is_domestic_preaccel_live_healthy(st, &latest_preaccel_cfg);
         let now_switch_inst = Instant::now();
         let now_switch_utc = Utc::now();
+        let blocked_ref = (!blocked_l2_node_ids.is_empty()).then_some(&blocked_l2_node_ids);
 
-        for (group, active_node, required_services) in &active_group_specs {
-            // Manual-pinned groups never undergo automatic slow, cheap, or preaccel-return switches.
-            if group.mode == MultiGroupMode::Manual {
+        for (initial_group, initial_active_node, _initial_required_services) in &active_group_specs {
+            // Re-read the freshest group, routing scope, required services, and active node after
+            // async L2 probing so user edits mid-probe (including toggling `independent_routing`,
+            // mode, active node, or fallback roles) are immediately honored.
+            let Some(&group) = latest_group_by_id.get(initial_group.id.as_str()) else {
+                continue;
+            };
+            let latest_is_primary = latest_primary_gid.as_deref() == Some(group.id.as_str());
+            if !should_include_group_in_l2_maintenance(
+                group,
+                latest_is_primary,
+                &latest_nodes,
+                Some(&latest_topology),
+            ) {
                 continue;
             }
+            if group.mode == MultiGroupMode::Manual
+                || group.state == MultiGroupState::CircuitOpen
+            {
+                continue;
+            }
+            let latest_required_services = resolve_pool_group_required_services(
+                latest_is_primary,
+                group,
+                &latest_preaccel_cfg.account_guard.protected_services,
+            );
+            let required_services = &latest_required_services;
+            let Some(active_node) = group
+                .active_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s == initial_active_node.id.as_str())
+                .and_then(|aid| latest_node_by_id.get(aid).copied())
+                .filter(|n| n.enabled)
+            else {
+                continue;
+            };
             let group_snaps = snaps_for_group(group, &latest_snaps, &latest_custom_snaps);
             let slow_cool_dur = Duration::from_secs(
                 group
@@ -5955,6 +6930,11 @@ async fn run_pool_maintenance_pass(
                     .cooldown_sec
                     .max(POOL_MAINT_PREACCEL_RETURN_COOLDOWN_SECS),
             );
+            let fallback_cool_dur = Duration::from_secs(
+                group
+                    .cooldown_sec
+                    .max(POOL_MAINT_FALLBACK_RETURN_COOLDOWN_SECS),
+            );
             let auto_elapsed = st.group_last_auto_switch_elapsed(&group.id);
             let slow_cooldown_blocked = last_slow_switch_by_group
                 .get(&group.id)
@@ -5964,39 +6944,65 @@ async fn run_pool_maintenance_pass(
                 .get(&group.id)
                 .is_some_and(|t| now_switch_inst.saturating_duration_since(*t) < preaccel_cool_dur)
                 || auto_elapsed.is_some_and(|elapsed| elapsed < preaccel_cool_dur);
-            if slow_cooldown_blocked && preaccel_cooldown_blocked {
+            let fallback_cooldown_blocked = last_fallback_return_by_group
+                .get(&group.id)
+                .is_some_and(|t| now_switch_inst.saturating_duration_since(*t) < fallback_cool_dur)
+                || auto_elapsed.is_some_and(|elapsed| elapsed < fallback_cool_dur);
+            if slow_cooldown_blocked && preaccel_cooldown_blocked && fallback_cooldown_blocked {
                 continue;
             }
             let switch_cooldowns =
                 st.active_recently_switched_out_for_group(&group.id, now_switch_inst);
+            let recent_departures =
+                st.active_recent_failover_departures_for_group(&group.id, now_switch_inst);
             let (effective_switch_nodes, exclusion) = commands::effective_nodes_for_group_selection(
                 group,
-                &all_nodes,
+                &latest_nodes,
                 &latest_subs,
-                &all_groups,
+                &latest_groups,
                 now_switch_utc,
             );
             // Enforce the all-excluded fallback gate BEFORE EVERY automatic switch branch (#12):
             // when every member's subscription is exhausted/expired or chain-broken, never use the
-            // all-excluded fallback list as evidence to perform automatic slow/cheap/preaccel switches.
+            // all-excluded fallback list as evidence to perform automatic switches.
             if exclusion.all_excluded_fallback {
                 continue;
             }
-            if !slow_cooldown_blocked
-                && let Some(decision) = decide_slow_active_smooth_switch_with_subs(
+
+            let active_is_auto = st.is_group_active_auto_failover(&group.id, &active_node.id);
+            let active_is_fallback = group.is_fallback_member(&active_node.id);
+            // Respect user-selected fallback seat across ALL four maintenance branches.
+            if is_group_active_manual_fallback(group, &active_node.id, active_is_auto) {
+                continue;
+            }
+
+            // Branch 0 (highest priority when active sits on an auto-failed-over in-group fallback
+            // seat): gracefully migrate new traffic back to a recovered primary seat without
+            // severing existing streams (`close_old_override = Some(false)`).
+            if !fallback_cooldown_blocked
+                && active_is_fallback
+                && !latest_topology.chain_only_group_ids.contains(&group.id)
+                && !latest_topology
+                    .chain_group_dependents
+                    .contains_key(&group.id)
+                && let Some(fb_dec) = decide_fallback_member_return_smooth_switch_with_subs(
                     group,
                     active_node,
                     &effective_switch_nodes,
+                    &latest_nodes,
+                    &latest_groups,
                     group_snaps,
                     &fresh_samples,
                     Some(&latest_pool),
+                    active_is_auto,
                     required_services,
                     cfg.account_guard.stale_snapshot_min,
                     &switch_cooldowns,
+                    &recent_departures,
+                    blocked_ref,
                     now_switch_inst,
                     now_switch_utc,
                     Some(&latest_subs),
-                    Some(&all_nodes),
                 )
             {
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -6005,40 +7011,179 @@ async fn run_pool_maintenance_pass(
                 {
                     break;
                 }
+                let guard = commands::GroupAutoSwitchGuard {
+                    require_non_circuit_open: true,
+                    require_active_auto_failover: true,
+                    expected_active_is_fallback: Some(true),
+                    expected_target_is_fallback: Some(false),
+                };
+                let switch_res =
+                    commands::select_group_node_in_place_checked_with_origin_and_guard_internal(
+                        app,
+                        st,
+                        group.id.clone(),
+                        fb_dec.to_node_id.clone(),
+                        Some(false),
+                        Some(fb_dec.from_node_name.clone()),
+                        group.active_node_id.as_deref(),
+                        commands::SwitchOriginIntent::AutoReturnManual,
+                        guard,
+                    )
+                    .await;
+                match switch_res {
+                    Ok(_) => {
+                        switched_group_ids.insert(group.id.clone());
+                        last_fallback_return_by_group.insert(group.id.clone(), Instant::now());
+                        st.record_group_auto_switch(&group.id);
+                        let extra_note = if fb_dec.recovered_from_recent_storm {
+                            "，已通过新鲜双向满血复核"
+                        } else if fb_dec.target_web_captcha_only {
+                            "，干净家宽主力仅网页验证码"
+                        } else {
+                            ""
+                        };
+                        let msg = format!(
+                            "分组「{}」保底回归主力：主力节点「{}」（↑{:.2}M / ↓{:.2}M{extra_note}）已恢复健康，已从组内保底席「{}」温和平滑回切（不断开存量连接）",
+                            group.name,
+                            fb_dec.to_node_name,
+                            fb_dec.to_up_mbps,
+                            fb_dec.to_down_mbps,
+                            fb_dec.from_node_name,
+                        );
+                        st.log_app_event("info", "自动切优", &msg);
+                        let wd_event = WatchdogDecisionEvent {
+                            timestamp: Utc::now().to_rfc3339(),
+                            group_id: group.id.clone(),
+                            group_name: group.name.clone(),
+                            trigger_reason: format!(
+                                "主力席已恢复健康，自动离开组内保底席「{}」",
+                                fb_dec.from_node_name
+                            ),
+                            action: "background_fallback_member_return".to_string(),
+                            from_node_id: Some(fb_dec.from_node_id.clone()),
+                            from_node_name: Some(fb_dec.from_node_name.clone()),
+                            to_node_id: Some(fb_dec.to_node_id.clone()),
+                            to_node_name: Some(fb_dec.to_node_name.clone()),
+                            current_probe_summary: format!(
+                                "保底席 -> 主力席（↑{:.2}M / ↓{:.2}M，温和不踢断旧连）",
+                                fb_dec.to_up_mbps, fb_dec.to_down_mbps
+                            ),
+                            candidates: Vec::new(),
+                            next_recheck_at: None,
+                            keep_existing_connections: true,
+                        };
+                        let _ = st.record_watchdog_decision_event(wd_event, None, None);
+                        let _ = app.emit(
+                            EVENT_STRATEGY_SWITCH,
+                            serde_json::json!({
+                                "group_name": group.name,
+                                "from_node": fb_dec.from_node_name,
+                                "to_node": fb_dec.to_node_name,
+                                "reason": format!(
+                                    "主力节点已恢复（↑{:.1}M / ↓{:.1}M），已温和离开组内保底席（不断开存量连接）",
+                                    fb_dec.to_up_mbps, fb_dec.to_down_mbps
+                                ),
+                            }),
+                        );
+                    }
+                    Err(err)
+                        if err.starts_with("ACTIVE_NODE_CHANGED")
+                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH")
+                            || err.starts_with("ACTIVE_ORIGIN_CHANGED")
+                            || err.starts_with("FALLBACK_ROLE_CHANGED")
+                            || err.starts_with("GROUP_CIRCUIT_OPEN") =>
+                    {
+                        st.log_app_event(
+                            "info",
+                            "自动切优",
+                            &format!("分组「{}」在提交前状态/角色已变更，跳过组内保底席回切主力", group.name),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!("pool maintenance fallback-return smooth switch failed: {err}");
+                    }
+                }
+                continue;
+            }
 
-                let was_auto_failover =
-                    st.is_group_active_auto_failover(&group.id, &active_node.id);
+            if !slow_cooldown_blocked
+                && let Some(decision) =
+                    decide_slow_active_smooth_switch_with_subs_and_groups_and_origin(
+                        group,
+                        active_node,
+                        &effective_switch_nodes,
+                        group_snaps,
+                        &fresh_samples,
+                        Some(&latest_pool),
+                        required_services,
+                        cfg.account_guard.stale_snapshot_min,
+                        &switch_cooldowns,
+                        now_switch_inst,
+                        now_switch_utc,
+                        Some(&latest_subs),
+                        Some(&latest_nodes),
+                        Some(&latest_groups),
+                        active_is_auto,
+                        blocked_ref,
+                    )
+            {
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                    || st.account_guard_running.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+
+                let target_is_fallback = group.is_fallback_member(&decision.to_node_id);
                 // Preserve `AutoFailover` provenance atomically inside `config_transition_lock`
-                // if rescuing an auto-failed-over group onto another unaccelerated fallback node.
-                let still_unaccel_fallback = was_auto_failover
-                    && all_node_by_id
+                // if rescuing an auto-failed-over group onto another unaccelerated fallback OR
+                // another in-group fallback seat so primary return remains armed.
+                let still_unaccel_fallback = active_is_auto
+                    && latest_node_by_id
                         .get(decision.to_node_id.as_str())
                         .is_some_and(|to_node| {
                             is_unaccelerated_fallback_active(
                                 to_node,
-                                &all_node_by_id,
+                                &latest_node_by_id,
                                 &latest_topology,
-                                &all_groups,
+                                &latest_groups,
                                 latest_preaccel_healthy,
                             )
                         });
-                let slow_origin_intent = if still_unaccel_fallback {
-                    commands::SwitchOriginIntent::AutoFailover
-                } else {
-                    commands::SwitchOriginIntent::AutoReturnManual
+                let slow_origin_intent =
+                    if active_is_auto && (still_unaccel_fallback || target_is_fallback) {
+                        commands::SwitchOriginIntent::AutoFailover
+                    } else {
+                        commands::SwitchOriginIntent::AutoReturnManual
+                    };
+                let guard = commands::GroupAutoSwitchGuard {
+                    require_non_circuit_open: true,
+                    require_active_auto_failover: active_is_fallback,
+                    expected_active_is_fallback: Some(active_is_fallback),
+                    expected_target_is_fallback: Some(target_is_fallback),
                 };
-                let keep_existing = matches!(group.switch_mode, SwitchMode::GracefulNewOnly);
-                let switch_res = commands::select_group_node_in_place_checked_with_origin_internal(
-                    app,
-                    st,
-                    group.id.clone(),
-                    decision.to_node_id.clone(),
-                    None, // Honor group switch_mode (ForceCloseOld drains slow legacy connections on the demoted node).
-                    Some(decision.from_node_name.clone()),
-                    group.active_node_id.as_deref(),
-                    slow_origin_intent,
-                )
-                .await;
+                let close_old_override = if active_is_fallback && !target_is_fallback {
+                    // Returning from an in-group fallback seat to a primary seat stays smooth
+                    // without tearing down live streams even if the slow-active branch picked it.
+                    Some(false)
+                } else {
+                    None
+                };
+                let keep_existing = matches!(close_old_override, Some(false))
+                    || matches!(group.switch_mode, SwitchMode::GracefulNewOnly);
+                let switch_res =
+                    commands::select_group_node_in_place_checked_with_origin_and_guard_internal(
+                        app,
+                        st,
+                        group.id.clone(),
+                        decision.to_node_id.clone(),
+                        close_old_override,
+                        Some(decision.from_node_name.clone()),
+                        group.active_node_id.as_deref(),
+                        slow_origin_intent,
+                        guard,
+                    )
+                    .await;
 
                 match switch_res {
                     Ok(_) => {
@@ -6120,12 +7265,15 @@ async fn run_pool_maintenance_pass(
                     }
                     Err(err)
                         if err.starts_with("ACTIVE_NODE_CHANGED")
-                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH")
+                            || err.starts_with("ACTIVE_ORIGIN_CHANGED")
+                            || err.starts_with("FALLBACK_ROLE_CHANGED")
+                            || err.starts_with("GROUP_CIRCUIT_OPEN") =>
                     {
                         st.log_app_event(
                             "info",
                             "后台体检",
-                            &format!("分组「{}」已手动切线或切为手动固定模式，跳过后台慢速平滑切优", group.name),
+                            &format!("分组「{}」已手动切线、改角色或切为手动固定模式，跳过后台慢速平滑切优", group.name),
                         );
                     }
                     Err(err) => {
@@ -6139,21 +7287,25 @@ async fn run_pool_maintenance_pass(
             // gracefully migrate new traffic back to a recovered strictly-cheaper standby
             // without severing any in-flight streams (`close_old_override = Some(false)`).
             if !slow_cooldown_blocked
-                && let Some(cheap_dec) = decide_cheaper_multiplier_smooth_switch_with_subs(
-                    group,
-                    active_node,
-                    &effective_switch_nodes,
-                    group_snaps,
-                    &fresh_samples,
-                    Some(&latest_pool),
-                    required_services,
-                    cfg.account_guard.stale_snapshot_min,
-                    &switch_cooldowns,
-                    now_switch_inst,
-                    now_switch_utc,
-                    Some(&latest_subs),
-                    Some(&all_nodes),
-                )
+                && let Some(cheap_dec) =
+                    decide_cheaper_multiplier_smooth_switch_with_subs_and_groups_and_origin(
+                        group,
+                        active_node,
+                        &effective_switch_nodes,
+                        group_snaps,
+                        &fresh_samples,
+                        Some(&latest_pool),
+                        required_services,
+                        cfg.account_guard.stale_snapshot_min,
+                        &switch_cooldowns,
+                        now_switch_inst,
+                        now_switch_utc,
+                        Some(&latest_subs),
+                        Some(&latest_nodes),
+                        Some(&latest_groups),
+                        active_is_auto,
+                        blocked_ref,
+                    )
             {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
@@ -6162,17 +7314,31 @@ async fn run_pool_maintenance_pass(
                     break;
                 }
 
-                let switch_res = commands::select_group_node_in_place_checked_with_origin_internal(
-                    app,
-                    st,
-                    group.id.clone(),
-                    cheap_dec.to_node_id.clone(),
-                    Some(false), // Graceful new-only: never disrupt active streams when returning to cheaper node.
-                    Some(cheap_dec.from_node_name.clone()),
-                    group.active_node_id.as_deref(),
-                    commands::SwitchOriginIntent::AutoReturnManual,
-                )
-                .await;
+                let target_is_fallback = group.is_fallback_member(&cheap_dec.to_node_id);
+                let cheap_origin_intent = if active_is_auto && target_is_fallback {
+                    commands::SwitchOriginIntent::AutoFailover
+                } else {
+                    commands::SwitchOriginIntent::AutoReturnManual
+                };
+                let guard = commands::GroupAutoSwitchGuard {
+                    require_non_circuit_open: true,
+                    require_active_auto_failover: active_is_fallback,
+                    expected_active_is_fallback: Some(active_is_fallback),
+                    expected_target_is_fallback: Some(target_is_fallback),
+                };
+                let switch_res =
+                    commands::select_group_node_in_place_checked_with_origin_and_guard_internal(
+                        app,
+                        st,
+                        group.id.clone(),
+                        cheap_dec.to_node_id.clone(),
+                        Some(false), // Graceful new-only: never disrupt active streams when returning to cheaper node.
+                        Some(cheap_dec.from_node_name.clone()),
+                        group.active_node_id.as_deref(),
+                        cheap_origin_intent,
+                        guard,
+                    )
+                    .await;
 
                 match switch_res {
                     Ok(_) => {
@@ -6228,12 +7394,15 @@ async fn run_pool_maintenance_pass(
                     }
                     Err(err)
                         if err.starts_with("ACTIVE_NODE_CHANGED")
-                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                            || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH")
+                            || err.starts_with("ACTIVE_ORIGIN_CHANGED")
+                            || err.starts_with("FALLBACK_ROLE_CHANGED")
+                            || err.starts_with("GROUP_CIRCUIT_OPEN") =>
                     {
                         st.log_app_event(
                             "info",
                             "省流切优",
-                            &format!("分组「{}」已手动切线或切为手动固定模式，跳过省流低倍率回切", group.name),
+                            &format!("分组「{}」已手动切线、改角色或切为手动固定模式，跳过省流低倍率回切", group.name),
                         );
                     }
                     Err(err) => {
@@ -6255,13 +7424,12 @@ async fn run_pool_maintenance_pass(
             {
                 continue;
             }
-            let active_is_auto = st.is_group_active_auto_failover(&group.id, &active_node.id);
-            let Some(pre_dec) = decide_preaccel_return_smooth_switch_with_subs(
+            let Some(pre_dec) = decide_preaccel_return_smooth_switch_with_subs_and_blocked(
                 group,
                 active_node,
                 &effective_switch_nodes,
-                &all_nodes,
-                &all_groups,
+                &latest_nodes,
+                &latest_groups,
                 group_snaps,
                 &fresh_samples,
                 Some(&latest_pool),
@@ -6274,6 +7442,7 @@ async fn run_pool_maintenance_pass(
                 now_switch_inst,
                 now_switch_utc,
                 Some(&latest_subs),
+                blocked_ref,
             ) else {
                 continue;
             };
@@ -6288,7 +7457,7 @@ async fn run_pool_maintenance_pass(
             // Live fail-closed controller readback immediately prior to commit: verifies the
             // target node's actual domestic pre-acceleration binding (`GlobalPreAccel` or
             // `AffinityPreAccel`) is NOT currently pointing to `DIRECT`, `REJECT`, or a dead relay.
-            let Some(target_pre_node) = all_node_by_id.get(pre_dec.to_node_id.as_str()).copied()
+            let Some(target_pre_node) = latest_node_by_id.get(pre_dec.to_node_id.as_str()).copied()
             else {
                 continue;
             };
@@ -6296,9 +7465,9 @@ async fn run_pool_maintenance_pass(
                 st,
                 &latest_preaccel_cfg,
                 target_pre_node,
-                &all_node_by_id,
+                &latest_node_by_id,
                 &latest_topology,
-                &all_groups,
+                &latest_groups,
             )
             .await
             {
@@ -6310,17 +7479,31 @@ async fn run_pool_maintenance_pass(
                 continue;
             }
 
-            let switch_res = commands::select_group_node_in_place_checked_with_origin_internal(
-                app,
-                st,
-                group.id.clone(),
-                pre_dec.to_node_id.clone(),
-                Some(false), // Graceful new-only: never disrupt active streams when returning to preaccel primary.
-                Some(pre_dec.from_node_name.clone()),
-                group.active_node_id.as_deref(),
-                commands::SwitchOriginIntent::AutoReturnManual,
-            )
-            .await;
+            let target_is_fallback = group.is_fallback_member(&pre_dec.to_node_id);
+            let pre_origin_intent = if active_is_auto && target_is_fallback {
+                commands::SwitchOriginIntent::AutoFailover
+            } else {
+                commands::SwitchOriginIntent::AutoReturnManual
+            };
+            let guard = commands::GroupAutoSwitchGuard {
+                require_non_circuit_open: true,
+                require_active_auto_failover: true,
+                expected_active_is_fallback: Some(active_is_fallback),
+                expected_target_is_fallback: Some(target_is_fallback),
+            };
+            let switch_res =
+                commands::select_group_node_in_place_checked_with_origin_and_guard_internal(
+                    app,
+                    st,
+                    group.id.clone(),
+                    pre_dec.to_node_id.clone(),
+                    Some(false), // Graceful new-only: never disrupt active streams when returning to preaccel primary.
+                    Some(pre_dec.from_node_name.clone()),
+                    group.active_node_id.as_deref(),
+                    pre_origin_intent,
+                    guard,
+                )
+                .await;
 
             match switch_res {
                 Ok(_) => {
@@ -6378,12 +7561,15 @@ async fn run_pool_maintenance_pass(
                 }
                 Err(err)
                     if err.starts_with("ACTIVE_NODE_CHANGED")
-                        || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH") =>
+                        || err.starts_with("MANUAL_GROUP_NO_AUTO_SWITCH")
+                        || err.starts_with("ACTIVE_ORIGIN_CHANGED")
+                        || err.starts_with("FALLBACK_ROLE_CHANGED")
+                        || err.starts_with("GROUP_CIRCUIT_OPEN") =>
                 {
                     st.log_app_event(
                         "info",
                         "自动切优",
-                        &format!("分组「{}」已手动切线或切为手动固定模式，跳过预加速主力温和回切", group.name),
+                        &format!("分组「{}」已手动切线、改角色或切为手动固定模式，跳过预加速主力温和回切", group.name),
                     );
                 }
                 Err(err) => {
@@ -13201,5 +14387,346 @@ mod tests {
         )
         .expect("chained fallback must still trigger when no single-hop peer exists");
         assert_eq!(chain_fallback.to_node_id, "n-chain");
+    }
+
+    #[test]
+    fn stage49_fallback_return_and_four_branch_role_guards_hold() {
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+        let recent_iso = (now_utc - chrono::Duration::seconds(30)).to_rfc3339();
+        let req_services = vec![AccountGuardService::GoogleClean];
+        let empty_cd = HashSet::new();
+        let empty_dep = HashSet::new();
+
+        let make_node = |id: &str, name: &str, mult: f64| ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: name.to_string(),
+            protocol: "anytls".to_string(),
+            server: format!("{id}.example.com"),
+            port: 443,
+            enabled: true,
+            multiplier: mult,
+            ..Default::default()
+        };
+        let make_clean_snap = |id: &str, up: f64, down: f64, web_captcha_only: bool| {
+            let mut per_ok = HashMap::new();
+            per_ok.insert("builtin_latency".to_string(), true);
+            per_ok.insert("builtin_upload".to_string(), true);
+            per_ok.insert("builtin_download".to_string(), true);
+            per_ok.insert("builtin_google_cn".to_string(), true);
+            per_ok.insert("builtin_unlock_gemini".to_string(), !web_captcha_only);
+            let mut per_tested = HashMap::new();
+            per_tested.insert("builtin_upload".to_string(), recent_iso.clone());
+            per_tested.insert("builtin_download".to_string(), recent_iso.clone());
+            per_tested.insert("builtin_google_cn".to_string(), recent_iso.clone());
+            per_tested.insert("builtin_unlock_gemini".to_string(), recent_iso.clone());
+            let mut unlocked = HashMap::new();
+            unlocked.insert("gemini".to_string(), !web_captcha_only);
+            let mut details = HashMap::new();
+            if web_captcha_only {
+                details.insert(
+                    "builtin_unlock_gemini".to_string(),
+                    "semantic_gemini: unlocked=false, reason=gemini_or_antigravity_blocked, app=blocked(status=302,url=true,body=false), app_redirect_kind=sorry_captcha, cloudcode=ok(status=401), google_clean=true, yt_gl=TW, cf_loc=TW, ip_risk=clean, flags=[], asn=AS3462".to_string(),
+                );
+            }
+            ProbeSnapshot {
+                node_id: id.to_string(),
+                ok: true,
+                latency_ms: Some(90.0),
+                up_mbps: Some(up),
+                down_mbps: Some(down),
+                tested_at: recent_iso.clone(),
+                google_clean: Some(true),
+                unlocked_sites: unlocked,
+                per_probe_detail: details,
+                per_probe_ok: per_ok,
+                per_probe_tested_at: per_tested,
+                ..Default::default()
+            }
+        };
+
+        let front1 = make_node("f1", "HK1", 1.0);
+        let front2 = make_node("f2", "HK2", 1.0);
+        let mut tw_pooled = make_node("tw-pool", "TW-HiNet-Pool", 1.0);
+        tw_pooled.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Group {
+            group_id: "g-front".to_string(),
+        });
+        let tw_captcha = make_node("tw-cap", "TW-Home-Captcha", 1.0);
+        let jp_fb_a = make_node("jp-fb-a", "JP-Fallback-A", 1.0);
+        let jp_fb_b = make_node("jp-fb-b", "JP-Fallback-B", 0.5);
+
+        let front_group = MultiGroup {
+            id: "g-front".to_string(),
+            name: "HKFront".to_string(),
+            member_node_ids: vec!["f1".into(), "f2".into()],
+            ..Default::default()
+        };
+        let mut main_group = MultiGroup {
+            id: "g-main".to_string(),
+            name: "TWMain".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "tw-pool".into(),
+                "tw-cap".into(),
+                "jp-fb-a".into(),
+                "jp-fb-b".into(),
+            ],
+            fallback_member_node_ids: vec!["jp-fb-a".into(), "jp-fb-b".into()],
+            active_node_id: Some("jp-fb-a".into()),
+            ..Default::default()
+        };
+        let all_nodes = vec![
+            front1.clone(),
+            front2.clone(),
+            tw_pooled.clone(),
+            tw_captcha.clone(),
+            jp_fb_a.clone(),
+            jp_fb_b.clone(),
+        ];
+        let group_nodes = vec![
+            tw_pooled.clone(),
+            tw_captcha.clone(),
+            jp_fb_a.clone(),
+            jp_fb_b.clone(),
+        ];
+        let all_groups = vec![front_group, main_group.clone()];
+
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-pool".into(), make_clean_snap("tw-pool", 18.0, 20.0, false));
+        snaps.insert("tw-cap".into(), make_clean_snap("tw-cap", 16.0, 18.0, true));
+        snaps.insert("jp-fb-a".into(), make_clean_snap("jp-fb-a", 1.0, 1.0, false));
+        snaps.insert("jp-fb-b".into(), make_clean_snap("jp-fb-b", 30.0, 30.0, false));
+
+        let mut fresh_samples = HashMap::new();
+        fresh_samples.insert(
+            "jp-fb-a".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(1.0),
+                down_ok: true,
+                down_mbps: Some(1.0),
+                latency_ms: Some(70.0),
+                confirmed_slow: true,
+                confirmed_slow_down: true,
+            },
+        );
+        fresh_samples.insert(
+            "tw-pool".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(18.0),
+                down_ok: true,
+                down_mbps: Some(20.0),
+                latency_ms: Some(85.0),
+                confirmed_slow: false,
+                confirmed_slow_down: false,
+            },
+        );
+        fresh_samples.insert(
+            "tw-cap".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(16.0),
+                down_ok: true,
+                down_mbps: Some(18.0),
+                latency_ms: Some(80.0),
+                confirmed_slow: false,
+                confirmed_slow_down: false,
+            },
+        );
+
+        // 1. User-selected fallback (`active_is_auto_failover == false`) is NEVER displaced by
+        //    fallback-return, slow-active, or cheap-first maintenance switches.
+        assert!(
+            decide_fallback_member_return_smooth_switch_with_subs(
+                &main_group,
+                &jp_fb_a,
+                &group_nodes,
+                &all_nodes,
+                &all_groups,
+                &snaps,
+                &fresh_samples,
+                None,
+                false,
+                &req_services,
+                30,
+                &empty_cd,
+                &empty_dep,
+                None,
+                now_inst,
+                now_utc,
+                None,
+            )
+            .is_none(),
+            "manual fallback selection must not auto-return to primary"
+        );
+        assert!(
+            decide_slow_active_smooth_switch_with_subs_and_groups_and_origin(
+                &main_group,
+                &jp_fb_a,
+                &group_nodes,
+                &snaps,
+                &fresh_samples,
+                None,
+                &req_services,
+                30,
+                &empty_cd,
+                now_inst,
+                now_utc,
+                None,
+                Some(&all_nodes),
+                Some(&all_groups),
+                false,
+                None,
+            )
+            .is_none(),
+            "manual fallback selection must not be indirectly displaced by slow-active switch"
+        );
+
+        // 2. Auto-failed-over fallback returns smoothly to recovered multi-front pooled primary,
+        //    and blocks primaries that are still inside 10m recent_failover_departures or whose
+        //    L2 sample was dirty-write aborted this round.
+        let ret_dec = decide_fallback_member_return_smooth_switch_with_subs(
+            &main_group,
+            &jp_fb_a,
+            &group_nodes,
+            &all_nodes,
+            &all_groups,
+            &snaps,
+            &fresh_samples,
+            None,
+            true,
+            &req_services,
+            30,
+            &empty_cd,
+            &empty_dep,
+            None,
+            now_inst,
+            now_utc,
+            None,
+        )
+        .expect("auto fallback must return to recovered zero-captcha pooled primary");
+        assert_eq!(ret_dec.to_node_id, "tw-pool");
+        assert!(!ret_dec.target_web_captcha_only);
+
+        let blocked_pool: HashSet<String> = ["tw-pool".to_string()].into_iter().collect();
+        let ret_captcha = decide_fallback_member_return_smooth_switch_with_subs(
+            &main_group,
+            &jp_fb_a,
+            &group_nodes,
+            &all_nodes,
+            &all_groups,
+            &snaps,
+            &fresh_samples,
+            None,
+            true,
+            &req_services,
+            30,
+            &empty_cd,
+            &empty_dep,
+            Some(&blocked_pool),
+            now_inst,
+            now_utc,
+            None,
+        )
+        .expect("clean /sorry/index residential primary must still pull traffic off fallback");
+        assert_eq!(ret_captcha.to_node_id, "tw-cap");
+        assert!(ret_captcha.target_web_captcha_only);
+
+        let departed_all_primaries: HashSet<String> =
+            ["tw-pool".to_string(), "tw-cap".to_string()]
+                .into_iter()
+                .collect();
+        assert!(
+            decide_fallback_member_return_smooth_switch_with_subs(
+                &main_group,
+                &jp_fb_a,
+                &group_nodes,
+                &all_nodes,
+                &all_groups,
+                &snaps,
+                &fresh_samples,
+                None,
+                true,
+                &req_services,
+                30,
+                &empty_cd,
+                &departed_all_primaries,
+                None,
+                now_inst,
+                now_utc,
+                None,
+            )
+            .is_none(),
+            "primaries inside 10m recent_failover_departures must not immediately bounce back"
+        );
+
+        // 3. When active is a primary node, slow-active & cheap-first switches MUST NEVER demote
+        //    it onto a faster/cheaper in-group fallback seat.
+        main_group.active_node_id = Some("tw-pool".into());
+        fresh_samples.insert(
+            "tw-pool".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(1.2),
+                down_ok: true,
+                down_mbps: Some(1.2),
+                latency_ms: Some(90.0),
+                confirmed_slow: true,
+                confirmed_slow_down: true,
+            },
+        );
+        fresh_samples.remove("tw-cap");
+        snaps.remove("tw-cap");
+        let slow_primary_to_fb = decide_slow_active_smooth_switch_with_subs_and_groups_and_origin(
+            &main_group,
+            &tw_pooled,
+            &group_nodes,
+            &snaps,
+            &fresh_samples,
+            None,
+            &req_services,
+            30,
+            &empty_cd,
+            now_inst,
+            now_utc,
+            None,
+            Some(&all_nodes),
+            Some(&all_groups),
+            true,
+            None,
+        );
+        assert!(
+            slow_primary_to_fb.is_none(),
+            "slow-active switch must never demote a primary node into an in-group fallback seat"
+        );
+        let cheap_main = MultiGroup {
+            formula_expr: catcloud_core::models::DEFAULT_CHEAP_FIRST_FORMULA.to_string(),
+            ..main_group
+        };
+        let cheap_primary_to_fb =
+            decide_cheaper_multiplier_smooth_switch_with_subs_and_groups_and_origin(
+                &cheap_main,
+                &tw_pooled,
+                &group_nodes,
+                &snaps,
+                &fresh_samples,
+                None,
+                &req_services,
+                30,
+                &empty_cd,
+                now_inst,
+                now_utc,
+                None,
+                Some(&all_nodes),
+                Some(&all_groups),
+                true,
+                None,
+            );
+        assert!(
+            cheap_primary_to_fb.is_none(),
+            "cheap-first switch must never demote a primary node into a cheaper fallback seat"
+        );
     }
 }

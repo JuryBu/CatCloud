@@ -627,6 +627,7 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::upsert_multi_group,
             commands::delete_multi_group,
             commands::update_multi_group_members,
+            commands::update_group_fallback_members,
             commands::list_nodes,
             commands::set_nodes_preaccel_override,
             commands::set_nodes_chain_proxy,

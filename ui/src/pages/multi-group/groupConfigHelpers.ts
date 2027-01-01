@@ -396,8 +396,26 @@ export function normalizeGroupForBackend(group: MultiGroup, meta: TriggerMeta): 
     };
   }
 
+  const memberSet = new Set(
+    (Array.isArray(group.member_node_ids) ? group.member_node_ids : [])
+      .map((id) => (typeof id === "string" ? id.trim() : ""))
+      .filter((id) => id.length > 0)
+  );
+  const normalizedFallbackIds: string[] = [];
+  const seenFallback = new Set<string>();
+  for (const raw of Array.isArray(group.fallback_member_node_ids)
+    ? group.fallback_member_node_ids
+    : []) {
+    if (typeof raw !== "string") continue;
+    const id = raw.trim();
+    if (!id || !memberSet.has(id) || seenFallback.has(id)) continue;
+    seenFallback.add(id);
+    normalizedFallbackIds.push(id);
+  }
+
   return {
     ...group,
+    fallback_member_node_ids: normalizedFallbackIds,
     independent_routing: Boolean(group.independent_routing),
     dynamic_filter: dynamicFilter,
     trigger_rules: triggerRules,

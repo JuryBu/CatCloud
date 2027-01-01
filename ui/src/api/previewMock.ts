@@ -1819,6 +1819,45 @@ export const previewApi = {
     const found = mockGroups.find((g) => g.id === groupId);
     if (!found) throw new Error(`Group ${groupId} not found`);
     found.member_node_ids = [...memberNodeIds];
+    const memberSet = new Set(found.member_node_ids);
+    found.fallback_member_node_ids = (found.fallback_member_node_ids ?? []).filter((id) =>
+      memberSet.has(id)
+    );
+    emitMockGroupsUpdated();
+    return structuredClone(found);
+  },
+
+  async updateGroupFallbackMembers(
+    groupId: string,
+    fallbackNodeIds: string[]
+  ): Promise<MultiGroup> {
+    const found = mockGroups.find((g) => g.id === groupId);
+    if (!found) throw new Error(`Group ${groupId} not found`);
+    const memberSet = new Set(found.member_node_ids);
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const raw of fallbackNodeIds) {
+      const id = raw.trim();
+      if (!id || !memberSet.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      normalized.push(id);
+    }
+    const wasFallback =
+      Boolean(found.active_node_id) &&
+      (found.fallback_member_node_ids ?? []).includes(found.active_node_id!);
+    found.fallback_member_node_ids = normalized;
+    if (
+      !wasFallback &&
+      found.active_node_id &&
+      normalized.includes(found.active_node_id) &&
+      (found.mode === "sticky_best" || found.mode === "conditional_pool")
+    ) {
+      const fbSet = new Set(normalized);
+      const nextPrimary = found.member_node_ids.find((id) => !fbSet.has(id));
+      if (nextPrimary) {
+        found.active_node_id = nextPrimary;
+      }
+    }
     emitMockGroupsUpdated();
     return structuredClone(found);
   },

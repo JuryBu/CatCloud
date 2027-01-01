@@ -27,6 +27,7 @@ import {
 import { PaginationBar } from "../components/ContinentRegionFilter";
 import {
   cancelPendingGroupMemberUpdates,
+  clipFallbackIdsToMembers,
   flushPendingGroupMemberUpdates,
   getPendingGroupMemberIds,
   scheduleGroupMembersUpdate,
@@ -174,6 +175,10 @@ export function MultiGroupPage() {
         return {
           ...multiGroupDraftCache.draftGroupsById[sg.id],
           member_node_ids: sg.member_node_ids,
+          fallback_member_node_ids: clipFallbackIdsToMembers(
+            sg.member_node_ids,
+            sg.fallback_member_node_ids
+          ),
           active_node_id: sg.active_node_id,
         };
       }
@@ -279,6 +284,11 @@ export function MultiGroupPage() {
   const [togglingPreAccelNodeId, setTogglingPreAccelNodeId] = useState<string | null>(null);
   const togglingPreAccelRef = useRef<string | null>(null);
   togglingPreAccelRef.current = togglingPreAccelNodeId;
+  const [togglingFallbackNodeId, setTogglingFallbackNodeId] = useState<string | null>(null);
+  const togglingFallbackRef = useRef<string | null>(null);
+  togglingFallbackRef.current = togglingFallbackNodeId;
+  const fallbackTogglePromiseRef = useRef<Promise<void> | null>(null);
+  const [fallbackSectionOpen, setFallbackSectionOpen] = useState(true);
   const [groupProbeMenuOpen, setGroupProbeMenuOpen] = useState(false);
   const [groupProbeTier, setGroupProbeTier] = usePersistedState<"latency" | "unlock" | "full">(
     "multigroup.probeTier",
@@ -333,6 +343,8 @@ export function MultiGroupPage() {
     isBoolPref
   );
   const [savingGroup, setSavingGroup] = useState(false);
+  const savingGroupRef = useRef(false);
+  savingGroupRef.current = savingGroup;
   const [newRuleInput, setNewRuleInput] = useState("");
   const [customGateInput, setCustomGateInput] = useState("");
   const [backendFormulaValidation, setBackendFormulaValidation] = useState<{
@@ -473,10 +485,23 @@ export function MultiGroupPage() {
             ...local,
             name: sg.name,
             member_node_ids: effectiveMembers,
+            fallback_member_node_ids: clipFallbackIdsToMembers(
+              effectiveMembers,
+              sg.fallback_member_node_ids
+            ),
             active_node_id: sg.active_node_id,
           };
         }
-        return pendingIds ? { ...sg, member_node_ids: effectiveMembers } : sg;
+        return pendingIds
+          ? {
+              ...sg,
+              member_node_ids: effectiveMembers,
+              fallback_member_node_ids: clipFallbackIdsToMembers(
+                effectiveMembers,
+                sg.fallback_member_node_ids
+              ),
+            }
+          : sg;
       });
     });
     setSelectedId((prev) => {
@@ -722,6 +747,20 @@ export function MultiGroupPage() {
   const memberIdSet = useMemo(
     () => new Set(effectiveSelectedMemberIds),
     [effectiveSelectedMemberIds]
+  );
+
+  const effectiveSelectedFallbackIds = useMemo(
+    () =>
+      clipFallbackIdsToMembers(
+        effectiveSelectedMemberIds,
+        selectedGroup?.fallback_member_node_ids
+      ),
+    [effectiveSelectedMemberIds, selectedGroup?.fallback_member_node_ids]
+  );
+
+  const fallbackIdSet = useMemo(
+    () => new Set(effectiveSelectedFallbackIds),
+    [effectiveSelectedFallbackIds]
   );
 
   const enabledGroupMemberIds = useMemo(() => {
@@ -1064,16 +1103,61 @@ export function MultiGroupPage() {
     runtimeNodeHealthHints,
   ]);
 
-  const totalNodePages = Math.max(1, Math.ceil(filteredNodes.length / nodePageSize));
+  const selectedPersistedGroup = selectedGroup
+    ? (storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup)
+    : null;
+  const isSelectedGroupChainOnly = Boolean(
+    selectedGroup &&
+      selectedPersistedGroup &&
+      isPureChainRelayGroup(
+        selectedPersistedGroup,
+        storeGroups,
+        nodes,
+        isGroupMode ? runtimeActiveGroupId : null,
+        frontRefIndex.configuredIds
+      )
+  );
+  const canToggleFallbackOnSelectedGroup = Boolean(
+    selectedGroup &&
+      !isSelectedGroupChainOnly &&
+      (selectedGroup.mode === "sticky_best" || selectedGroup.mode === "conditional_pool")
+  );
+  const fallbackSemanticsActive = canToggleFallbackOnSelectedGroup;
+  const shouldSplitFallbackSection =
+    viewMode === "members" && fallbackSemanticsActive && fallbackIdSet.size > 0;
+
+  const primaryFilteredNodes = useMemo(
+    () =>
+      shouldSplitFallbackSection
+        ? filteredNodes.filter((n) => !fallbackIdSet.has(n.id))
+        : filteredNodes,
+    [filteredNodes, shouldSplitFallbackSection, fallbackIdSet]
+  );
+
+  const fallbackFilteredNodes = useMemo(
+    () =>
+      shouldSplitFallbackSection
+        ? filteredNodes.filter((n) => fallbackIdSet.has(n.id))
+        : [],
+    [filteredNodes, shouldSplitFallbackSection, fallbackIdSet]
+  );
+
+  const totalNodePages = Math.max(1, Math.ceil(primaryFilteredNodes.length / nodePageSize));
   const safeNodePage = Math.min(Math.max(1, nodePage), totalNodePages);
+
+  useEffect(() => {
+    if (nodePage > totalNodePages) {
+      setNodePage(totalNodePages);
+    }
+  }, [nodePage, totalNodePages]);
 
   const pagedFilteredNodes = useMemo(
     () =>
-      filteredNodes.slice(
+      primaryFilteredNodes.slice(
         (safeNodePage - 1) * nodePageSize,
         safeNodePage * nodePageSize
       ),
-    [filteredNodes, safeNodePage, nodePageSize]
+    [primaryFilteredNodes, safeNodePage, nodePageSize]
   );
 
   const unjoinedInFilterIds = useMemo(() => {
@@ -1259,10 +1343,21 @@ export function MultiGroupPage() {
 
       return scheduleGroupMembersUpdate(groupId, uniqueNext, {
         immediate: options?.immediate,
-        onOptimisticSync: (gid, optimisticIds) => {
+        onOptimisticSync: (gid, optimisticIds, optimisticFallbackIds) => {
           latestMembersRef.current[gid] = optimisticIds;
           setGroups((prev) =>
-            prev.map((g) => (g.id === gid ? { ...g, member_node_ids: optimisticIds } : g))
+            prev.map((g) =>
+              g.id === gid
+                ? {
+                    ...g,
+                    member_node_ids: optimisticIds,
+                    fallback_member_node_ids:
+                      optimisticFallbackIds !== undefined
+                        ? optimisticFallbackIds
+                        : clipFallbackIdsToMembers(optimisticIds, g.fallback_member_node_ids),
+                  }
+                : g
+            )
           );
         },
         onAuthoritativeSync: (saved, preserveOptimisticMembers) => {
@@ -1270,23 +1365,38 @@ export function MultiGroupPage() {
             latestMembersRef.current[saved.id] = saved.member_node_ids;
           }
           setGroups((prev) =>
+            prev.map((g) => {
+              if (g.id !== saved.id) return g;
+              const nextMembers = preserveOptimisticMembers
+                ? (latestMembersRef.current[saved.id] ?? g.member_node_ids)
+                : saved.member_node_ids;
+              return {
+                ...g,
+                member_node_ids: nextMembers,
+                fallback_member_node_ids: clipFallbackIdsToMembers(
+                  nextMembers,
+                  saved.fallback_member_node_ids
+                ),
+                active_node_id: saved.active_node_id,
+              };
+            })
+          );
+        },
+        onRollbackSync: (gid, rollbackIds, rollbackFallbackIds) => {
+          latestMembersRef.current[gid] = rollbackIds;
+          setGroups((prev) =>
             prev.map((g) =>
-              g.id === saved.id
+              g.id === gid
                 ? {
                     ...g,
-                    member_node_ids: preserveOptimisticMembers
-                      ? (latestMembersRef.current[saved.id] ?? g.member_node_ids)
-                      : saved.member_node_ids,
-                    active_node_id: saved.active_node_id,
+                    member_node_ids: rollbackIds,
+                    fallback_member_node_ids:
+                      rollbackFallbackIds !== undefined
+                        ? clipFallbackIdsToMembers(rollbackIds, rollbackFallbackIds)
+                        : clipFallbackIdsToMembers(rollbackIds, g.fallback_member_node_ids),
                   }
                 : g
             )
-          );
-        },
-        onRollbackSync: (gid, rollbackIds) => {
-          latestMembersRef.current[gid] = rollbackIds;
-          setGroups((prev) =>
-            prev.map((g) => (g.id === gid ? { ...g, member_node_ids: rollbackIds } : g))
           );
         },
         onSuccess: () => {
@@ -1377,6 +1487,96 @@ export function MultiGroupPage() {
       }
     },
     [persistGroupMembers]
+  );
+
+  const handleToggleNodeFallback = useCallback(
+    async (node: ProxyNode) => {
+      const grp = selectedGroupRef.current;
+      if (!grp || togglingFallbackRef.current || savingGroupRef.current) return;
+      const targetGroupId = grp.id;
+      togglingFallbackRef.current = node.id;
+      setTogglingFallbackNodeId(node.id);
+      const run = (async () => {
+        try {
+          // Flush any pending debounced membership edits first so newly added nodes are already
+          // persisted before designating them as in-group fallback seats.
+          await flushPendingGroupMemberUpdates(targetGroupId);
+          const authoritative =
+            appStore.getState().groups.find((g) => g.id === targetGroupId) ??
+            (selectedGroupRef.current?.id === targetGroupId ? selectedGroupRef.current : null);
+          if (!authoritative || !authoritative.member_node_ids.includes(node.id)) {
+            return;
+          }
+          const currentFallbacks = clipFallbackIdsToMembers(
+            authoritative.member_node_ids,
+            authoritative.fallback_member_node_ids
+          );
+          const wasFallback = currentFallbacks.includes(node.id);
+          const nextFallbackIds = wasFallback
+            ? currentFallbacks.filter((id) => id !== node.id)
+            : [...currentFallbacks, node.id];
+          const saved = await catcloudApi.updateGroupFallbackMembers(
+            targetGroupId,
+            nextFallbackIds
+          );
+          appActions.upsertAuthoritativeGroup(saved);
+          const pendingMembers = getPendingGroupMemberIds(saved.id);
+          setGroups((prev) =>
+            prev.map((g) => {
+              if (g.id !== saved.id) return g;
+              const effectiveMembers = pendingMembers ?? g.member_node_ids;
+              return {
+                ...g,
+                fallback_member_node_ids: clipFallbackIdsToMembers(
+                  effectiveMembers,
+                  saved.fallback_member_node_ids
+                ),
+                active_node_id: saved.active_node_id,
+              };
+            })
+          );
+          const displayName = formatNodeDisplayName(node.name);
+          const switchedAwayFromDemotedActive =
+            !wasFallback &&
+            authoritative.active_node_id === node.id &&
+            saved.active_node_id !== authoritative.active_node_id;
+          if (switchedAwayFromDemotedActive) {
+            void appActions.refreshRuntime();
+            appActions.showToast(
+              formatI18nTemplate(dict.groups.fallbackDemotedSwitchedToast, { name: displayName }),
+              "ok"
+            );
+          } else {
+            appActions.showToast(
+              formatI18nTemplate(
+                wasFallback ? dict.groups.fallbackPromotedToast : dict.groups.fallbackDemotedToast,
+                { name: displayName }
+              ),
+              "ok"
+            );
+          }
+        } catch (err) {
+          appActions.showToast(
+            formatI18nTemplate(dict.groups.fallbackUpdateFailedToast, {
+              error: formatErrorMessage(err),
+            }),
+            "warn"
+          );
+        } finally {
+          togglingFallbackRef.current = null;
+          setTogglingFallbackNodeId(null);
+        }
+      })();
+      fallbackTogglePromiseRef.current = run;
+      try {
+        await run;
+      } finally {
+        if (fallbackTogglePromiseRef.current === run) {
+          fallbackTogglePromiseRef.current = null;
+        }
+      }
+    },
+    [dict]
   );
 
   const handleProbeSingleNode = useCallback(async (node: ProxyNode) => {
@@ -1472,24 +1672,25 @@ export function MultiGroupPage() {
   const selectedGroupEnabledLandings = selectedGroup
     ? (enabledLandingsByGroupId.get(selectedGroup.id) ?? [])
     : [];
-  const selectedPersistedGroup = selectedGroup
-    ? (storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup)
-    : null;
-  const isSelectedGroupChainOnly = Boolean(
-    selectedGroup &&
-      selectedPersistedGroup &&
-      isPureChainRelayGroup(
-        selectedPersistedGroup,
-        storeGroups,
-        nodes,
-        isGroupMode ? runtimeActiveGroupId : null,
-        referencedFrontGroupIds
-      )
-  );
   const isSelectedGroupSecondaryIndependent = Boolean(
     selectedGroup &&
       selectedPersistedGroup?.independent_routing &&
       !isRuntimeActiveGroup
+  );
+  const enabledPrimaryMemberCount = useMemo(() => {
+    if (!selectedGroup) return 0;
+    let count = 0;
+    for (const id of enabledGroupMemberIds) {
+      if (!fallbackIdSet.has(id)) count += 1;
+    }
+    return count;
+  }, [selectedGroup, enabledGroupMemberIds, fallbackIdSet]);
+  const selectedGroupInFallbackMode = Boolean(
+    selectedGroup &&
+      canToggleFallbackOnSelectedGroup &&
+      enabledPrimaryMemberCount > 0 &&
+      selectedGroup.active_node_id &&
+      fallbackIdSet.has(selectedGroup.active_node_id)
   );
 
   const hasOwnActiveMember = Boolean(
@@ -1718,8 +1919,12 @@ export function MultiGroupPage() {
     }
 
     const targetId = selectedGroup.id;
+    if (fallbackTogglePromiseRef.current) {
+      await fallbackTogglePromiseRef.current;
+    }
     await flushPendingGroupMemberUpdates(targetId);
-    // Always derive rename payload from authoritative global baseline so unsaved strategy drafts are never persisted.
+    // Always derive rename payload from authoritative global baseline AFTER pending flushes so
+    // unsaved strategy drafts are never persisted and concurrent fallback toggles are preserved.
     const persistedBase = appStore.getState().groups.find((g) => g.id === targetId);
     if (!persistedBase) return;
     const latestMembers =
@@ -1729,6 +1934,10 @@ export function MultiGroupPage() {
     const renamePayload: MultiGroup = {
       ...persistedBase,
       member_node_ids: latestMembers,
+      fallback_member_node_ids: clipFallbackIdsToMembers(
+        latestMembers,
+        persistedBase.fallback_member_node_ids
+      ),
       name: trimmed,
     };
 
@@ -1771,26 +1980,37 @@ export function MultiGroupPage() {
         prev.map((g) =>
           g.id === saved.id
             ? pendingMemberIds
-              ? { ...saved, member_node_ids: pendingMemberIds }
+              ? {
+                  ...saved,
+                  member_node_ids: pendingMemberIds,
+                  fallback_member_node_ids: clipFallbackIdsToMembers(
+                    pendingMemberIds,
+                    saved.fallback_member_node_ids
+                  ),
+                }
               : saved
             : g
         )
       );
     } else {
       // Newer local edits arrived while save RPC was in flight: preserve draft fields & dirty flag,
-      // updating only authoritative baseline metadata (`name`, `member_node_ids`, `active_node_id`).
+      // updating only authoritative baseline metadata (`name`, `member_node_ids`, `fallback_member_node_ids`, `active_node_id`).
       setGroups((prev) =>
-        prev.map((g) =>
-          g.id === saved.id
-            ? {
-                ...g,
-                name: saved.name,
-                member_node_ids:
-                  pendingMemberIds ?? latestMembersRef.current[saved.id] ?? saved.member_node_ids,
-                active_node_id: saved.active_node_id,
-              }
-            : g
-        )
+        prev.map((g) => {
+          if (g.id !== saved.id) return g;
+          const nextMembers =
+            pendingMemberIds ?? latestMembersRef.current[saved.id] ?? saved.member_node_ids;
+          return {
+            ...g,
+            name: saved.name,
+            member_node_ids: nextMembers,
+            fallback_member_node_ids: clipFallbackIdsToMembers(
+              nextMembers,
+              saved.fallback_member_node_ids
+            ),
+            active_node_id: saved.active_node_id,
+          };
+        })
       );
     }
     appActions.upsertAuthoritativeGroup(saved);
@@ -1802,17 +2022,29 @@ export function MultiGroupPage() {
     const targetId = selectedGroup.id;
     setSavingGroup(true);
     try {
+      if (fallbackTogglePromiseRef.current) {
+        await fallbackTogglePromiseRef.current;
+      }
       await flushPendingGroupMemberUpdates(targetId);
       const draftToSave = groupsRef.current.find((g) => g.id === targetId) ?? selectedGroup;
       const submitGen = draftGenByIdRef.current[targetId] ?? 0;
       const metaToSave = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(draftToSave);
+      const authoritativeGroup = appStore.getState().groups.find((g) => g.id === targetId);
       const latestMemberIds =
         getPendingGroupMemberIds(targetId) ??
-        appStore.getState().groups.find((g) => g.id === targetId)?.member_node_ids ??
+        authoritativeGroup?.member_node_ids ??
         latestMembersRef.current[targetId] ??
         draftToSave.member_node_ids;
+      const latestFallbackIds = clipFallbackIdsToMembers(
+        latestMemberIds,
+        authoritativeGroup?.fallback_member_node_ids ?? draftToSave.fallback_member_node_ids
+      );
       const payload = normalizeGroupForBackend(
-        { ...draftToSave, member_node_ids: latestMemberIds },
+        {
+          ...draftToSave,
+          member_node_ids: latestMemberIds,
+          fallback_member_node_ids: latestFallbackIds,
+        },
         metaToSave
       );
       const saved = await catcloudApi.upsertMultiGroup(payload);
@@ -1941,6 +2173,9 @@ export function MultiGroupPage() {
   const handleEvaluateBackend = async () => {
     if (!selectedGroup || evaluating || anyEvaluating || savingGroup) return;
     const targetId = selectedGroup.id;
+    if (fallbackTogglePromiseRef.current) {
+      await fallbackTogglePromiseRef.current;
+    }
     await flushPendingGroupMemberUpdates(targetId);
     if (dirtyGroupIdsRef.current[targetId]) {
       setSavingGroup(true);
@@ -1948,13 +2183,22 @@ export function MultiGroupPage() {
         const draftToSave = groupsRef.current.find((g) => g.id === targetId) ?? selectedGroup;
         const submitGen = draftGenByIdRef.current[targetId] ?? 0;
         const metaToSave = triggerMetasRef.current[targetId] ?? getPrimaryTriggerMeta(draftToSave);
+        const authoritativeGroup = appStore.getState().groups.find((g) => g.id === targetId);
         const latestMemberIds =
           getPendingGroupMemberIds(targetId) ??
-          appStore.getState().groups.find((g) => g.id === targetId)?.member_node_ids ??
+          authoritativeGroup?.member_node_ids ??
           latestMembersRef.current[targetId] ??
           draftToSave.member_node_ids;
+        const latestFallbackIds = clipFallbackIdsToMembers(
+          latestMemberIds,
+          authoritativeGroup?.fallback_member_node_ids ?? draftToSave.fallback_member_node_ids
+        );
         const payload = normalizeGroupForBackend(
-          { ...draftToSave, member_node_ids: latestMemberIds },
+          {
+            ...draftToSave,
+            member_node_ids: latestMemberIds,
+            fallback_member_node_ids: latestFallbackIds,
+          },
           metaToSave
         );
         const saved = await catcloudApi.upsertMultiGroup(payload);
@@ -2235,6 +2479,17 @@ export function MultiGroupPage() {
                     </span>
                   )}
 
+                  {selectedGroupInFallbackMode && (
+                    <span
+                      data-testid="multigroup-header-fallback-active-badge"
+                      title={dict.groups.fallbackActiveTip}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--amber)]/55 bg-[var(--amber-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--amber)]"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--amber)]" />
+                      <span>{dict.groups.fallbackActiveBadge}</span>
+                    </span>
+                  )}
+
                   {selectedGroup.mode === "manual" && (
                     <button
                       type="button"
@@ -2311,11 +2566,22 @@ export function MultiGroupPage() {
                 <p className="mt-1 truncate text-xs text-[var(--muted)]">
                   {effectiveSelectedMemberIds.length > 0 ? (
                     <>
-                      已加入{" "}
-                      <span className="cc-mono font-semibold text-[var(--text)]">
-                        {effectiveSelectedMemberIds.length}
-                      </span>{" "}
-                      个节点
+                      {fallbackSemanticsActive && effectiveSelectedFallbackIds.length > 0 ? (
+                        <span>
+                          {formatI18nTemplate(dict.groups.headerMembersWithFallback, {
+                            total: effectiveSelectedMemberIds.length,
+                            fallback: effectiveSelectedFallbackIds.length,
+                          })}
+                        </span>
+                      ) : (
+                        <>
+                          已加入{" "}
+                          <span className="cc-mono font-semibold text-[var(--text)]">
+                            {effectiveSelectedMemberIds.length}
+                          </span>{" "}
+                          个节点
+                        </>
+                      )}
                       <span className="mx-1.5 opacity-50">·</span>
                       {isRuntimeActiveGroup ? "正在用：" : "组内选定："}
                       <span
@@ -2635,11 +2901,11 @@ export function MultiGroupPage() {
 
           {/* Responsive Node Card Grid Container */}
           <div className="cc-card cc-glass flex flex-1 flex-col rounded-2xl p-3">
-            {totalNodePages > 1 && (
+            {primaryFilteredNodes.length > 0 && totalNodePages > 1 && (
               <PaginationBar
                 currentPage={safeNodePage}
                 totalPages={totalNodePages}
-                totalItems={filteredNodes.length}
+                totalItems={primaryFilteredNodes.length}
                 pageSize={nodePageSize}
                 pageSizeOptions={NODE_PAGE_SIZE_OPTIONS}
                 onPageChange={setNodePage}
@@ -2652,166 +2918,224 @@ export function MultiGroupPage() {
               />
             )}
 
-            {pagedFilteredNodes.length > 0 ? (
-              <div
-                className={`grid grid-cols-1 gap-2.5 ${
-                  drawerOpen && isWideDesktop
-                    ? "2xl:grid-cols-2"
-                    : "sm:grid-cols-2 min-[1400px]:grid-cols-3 2xl:grid-cols-4"
-                }`}
-              >
-                {pagedFilteredNodes.map((node) => {
-                  const isActive = selectedGroup.active_node_id === node.id;
-                  const subAvailability =
-                    resolveEffectiveNodeSubAvailability(
-                      node,
-                      unavailableSubMap,
-                      nodeById,
-                      groupById
-                    ) ?? "healthy";
-                  const chainDialerBroken = isChainDialerBroken(node, nodeById, groupById);
-                  let chainTargetLabel: string | null = null;
-                  let chainTargetTooltip: string | null = null;
-                  let chainBrokenBadgeText: string | null = null;
-                  const nodeDisplayName = formatNodeDisplayName(node.name);
-                  if (node.chain_dialer) {
-                    if (chainDialerBroken) {
-                      chainTargetLabel = "未解析";
-                      chainTargetTooltip = dict.groups.cardChainBrokenTooltip;
-                    } else if (node.chain_dialer.kind === "node") {
-                      const frontNode = nodeById.get(node.chain_dialer.node_id);
-                      if (frontNode) {
-                        const frontDisplay = formatNodeDisplayName(frontNode.name);
-                        chainTargetLabel = frontDisplay;
-                        chainTargetTooltip = `链式路径：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
-                      }
-                    } else {
-                      const frontGroup = groupById.get(node.chain_dialer.group_id);
-                      if (frontGroup) {
-                        const grpDisplayName = formatGroupDisplayName(frontGroup.name);
-                        const activeFront = frontGroup.active_node_id
-                          ? nodeById.get(frontGroup.active_node_id)
-                          : null;
-                        chainTargetLabel = grpDisplayName;
-                        chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
-                      }
+            {(() => {
+              const gridColsClass =
+                drawerOpen && isWideDesktop
+                  ? "2xl:grid-cols-2"
+                  : "sm:grid-cols-2 min-[1400px]:grid-cols-3 2xl:grid-cols-4";
+
+              const renderGroupNodeCard = (node: ProxyNode) => {
+                const isActive = selectedGroup.active_node_id === node.id;
+                const subAvailability =
+                  resolveEffectiveNodeSubAvailability(
+                    node,
+                    unavailableSubMap,
+                    nodeById,
+                    groupById
+                  ) ?? "healthy";
+                const chainDialerBroken = isChainDialerBroken(node, nodeById, groupById);
+                let chainTargetLabel: string | null = null;
+                let chainTargetTooltip: string | null = null;
+                let chainBrokenBadgeText: string | null = null;
+                const nodeDisplayName = formatNodeDisplayName(node.name);
+                if (node.chain_dialer) {
+                  if (chainDialerBroken) {
+                    chainTargetLabel = "未解析";
+                    chainTargetTooltip = dict.groups.cardChainBrokenTooltip;
+                  } else if (node.chain_dialer.kind === "node") {
+                    const frontNode = nodeById.get(node.chain_dialer.node_id);
+                    if (frontNode) {
+                      const frontDisplay = formatNodeDisplayName(frontNode.name);
+                      chainTargetLabel = frontDisplay;
+                      chainTargetTooltip = `链式路径：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
                     }
                   } else {
-                    const legacyRes = resolveLegacyDialerTarget(node, nodes, groups);
-                    if (legacyRes) {
-                      const legacyInfo = describeLegacyDialerStatus(legacyRes, {
-                        isBrokenOverride: chainDialerBroken,
-                      });
-                      if (chainDialerBroken) {
-                        chainTargetLabel = "未解析";
-                        chainTargetTooltip = `${legacyInfo.detailText} 请前往「节点与测速」重选或清除前置。`;
-                        chainBrokenBadgeText = legacyInfo.cardBrokenBadge;
-                      } else if (legacyRes.status === "resolved_node") {
-                        const frontNode = nodeById.get(legacyRes.nodeId);
-                        const frontDisplay = formatNodeDisplayName(
-                          frontNode?.name ?? legacyRes.rawName
-                        );
-                        chainTargetLabel = frontDisplay;
-                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
-                      } else if (legacyRes.status === "resolved_group") {
-                        const frontGroup = groupById.get(legacyRes.groupId);
-                        const grpDisplayName = frontGroup
-                          ? formatGroupDisplayName(frontGroup.name)
-                          : formatGroupDisplayName(legacyRes.rawName);
-                        const activeFront = frontGroup?.active_node_id
-                          ? nodeById.get(frontGroup.active_node_id)
-                          : null;
-                        chainTargetLabel = grpDisplayName;
-                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
-                      }
+                    const frontGroup = groupById.get(node.chain_dialer.group_id);
+                    if (frontGroup) {
+                      const grpDisplayName = formatGroupDisplayName(frontGroup.name);
+                      const activeFront = frontGroup.active_node_id
+                        ? nodeById.get(frontGroup.active_node_id)
+                        : null;
+                      chainTargetLabel = grpDisplayName;
+                      chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
                     }
                   }
-                  return (
-                    <GroupNodeCard
-                      key={node.id}
-                      node={node}
-                      snap={probes[node.id]}
-                      healthHint={runtimeNodeHealthHints?.[node.id]}
-                      subName={subNameById.get(node.sub_id) ?? "订阅节点"}
-                      hardGates={selectedGroup.mode === "manual" ? [] : selectedGroup.hard_gates}
-                      isActive={isActive}
-                      isLiveActive={isActive && isRuntimeActiveGroup}
-                      isChainOnlyGroup={isSelectedGroupChainOnly}
-                      isIndependentGroup={isSelectedGroupSecondaryIndependent}
-                      preaccelEnabled={configPreaccelEnabled}
-                      skip443Native={configSkip443Native}
-                      hasEnabledRelay={hasEnabledPreaccelRelay}
-                      enabledRelays={enabledPreaccelRelays}
-                      isTogglingPreAccel={togglingPreAccelNodeId === node.id}
-                      chainTargetLabel={chainTargetLabel}
-                      chainTargetTooltip={chainTargetTooltip}
-                      chainBrokenBadgeText={chainBrokenBadgeText}
-                      subAvailability={subAvailability}
-                      chainDialerBroken={chainDialerBroken}
-                      isMember={memberIdSet.has(node.id)}
-                      isProbing={
-                        probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)
+                } else {
+                  const legacyRes = resolveLegacyDialerTarget(node, nodes, groups);
+                  if (legacyRes) {
+                    const legacyInfo = describeLegacyDialerStatus(legacyRes, {
+                      isBrokenOverride: chainDialerBroken,
+                    });
+                    if (chainDialerBroken) {
+                      chainTargetLabel = "未解析";
+                      chainTargetTooltip = `${legacyInfo.detailText} 请前往「节点与测速」重选或清除前置。`;
+                      chainBrokenBadgeText = legacyInfo.cardBrokenBadge;
+                    } else if (legacyRes.status === "resolved_node") {
+                      const frontNode = nodeById.get(legacyRes.nodeId);
+                      const frontDisplay = formatNodeDisplayName(
+                        frontNode?.name ?? legacyRes.rawName
+                      );
+                      chainTargetLabel = frontDisplay;
+                      chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置节点「${frontDisplay}」→ 落地「${nodeDisplayName}」`;
+                    } else if (legacyRes.status === "resolved_group") {
+                      const frontGroup = groupById.get(legacyRes.groupId);
+                      const grpDisplayName = frontGroup
+                        ? formatGroupDisplayName(frontGroup.name)
+                        : formatGroupDisplayName(legacyRes.rawName);
+                      const activeFront = frontGroup?.active_node_id
+                        ? nodeById.get(frontGroup.active_node_id)
+                        : null;
+                      chainTargetLabel = grpDisplayName;
+                      chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置池「${grpDisplayName}」${activeFront ? `（当前：${formatNodeDisplayName(activeFront.name)}）` : ""} → 落地「${nodeDisplayName}」`;
+                    }
+                  }
+                }
+                const isMember = memberIdSet.has(node.id);
+                return (
+                  <GroupNodeCard
+                    key={node.id}
+                    node={node}
+                    snap={probes[node.id]}
+                    healthHint={runtimeNodeHealthHints?.[node.id]}
+                    subName={subNameById.get(node.sub_id) ?? "订阅节点"}
+                    hardGates={selectedGroup.mode === "manual" ? [] : selectedGroup.hard_gates}
+                    isActive={isActive}
+                    isLiveActive={isActive && isRuntimeActiveGroup}
+                    isChainOnlyGroup={isSelectedGroupChainOnly}
+                    isIndependentGroup={isSelectedGroupSecondaryIndependent}
+                    preaccelEnabled={configPreaccelEnabled}
+                    skip443Native={configSkip443Native}
+                    hasEnabledRelay={hasEnabledPreaccelRelay}
+                    enabledRelays={enabledPreaccelRelays}
+                    isTogglingPreAccel={togglingPreAccelNodeId === node.id}
+                    chainTargetLabel={chainTargetLabel}
+                    chainTargetTooltip={chainTargetTooltip}
+                    chainBrokenBadgeText={chainBrokenBadgeText}
+                    subAvailability={subAvailability}
+                    chainDialerBroken={chainDialerBroken}
+                    isMember={isMember}
+                    isFallbackMember={
+                      isMember && fallbackSemanticsActive && fallbackIdSet.has(node.id)
+                    }
+                    canToggleFallback={canToggleFallbackOnSelectedGroup}
+                    isTogglingFallback={togglingFallbackNodeId === node.id || savingGroup}
+                    isProbing={
+                      probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)
+                    }
+                    isSelecting={selectingNodeId === node.id}
+                    isProbeEngineBusy={isProbeEngineBusy}
+                    benchmarkRunning={benchmarkRunning}
+                    nowMs={relativeNowMs}
+                    lang={uiLang}
+                    dict={dict}
+                    onToggleMembership={handleToggleNodeMembership}
+                    onToggleFallback={handleToggleNodeFallback}
+                    onProbeSingleNode={handleProbeSingleNode}
+                    onUseNode={handleUseNode}
+                    onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
+                  />
+                );
+              };
+
+              const hasAnyCards =
+                pagedFilteredNodes.length > 0 || fallbackFilteredNodes.length > 0;
+
+              return hasAnyCards ? (
+                <>
+                  {pagedFilteredNodes.length > 0 && (
+                    <div className={`grid grid-cols-1 gap-2.5 ${gridColsClass}`}>
+                      {pagedFilteredNodes.map(renderGroupNodeCard)}
+                    </div>
+                  )}
+
+                  {fallbackFilteredNodes.length > 0 && (
+                    <div
+                      data-testid="multigroup-fallback-section"
+                      className={
+                        pagedFilteredNodes.length > 0
+                          ? "mt-3.5 border-t border-dashed border-[var(--line-strong)]/70 pt-3"
+                          : ""
                       }
-                      isSelecting={selectingNodeId === node.id}
-                      isProbeEngineBusy={isProbeEngineBusy}
-                      benchmarkRunning={benchmarkRunning}
-                      nowMs={relativeNowMs}
-                      lang={uiLang}
-                      dict={dict}
-                      onToggleMembership={handleToggleNodeMembership}
-                      onProbeSingleNode={handleProbeSingleNode}
-                      onUseNode={handleUseNode}
-                      onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
-                    />
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
-                <p className="text-xs font-medium text-[var(--text-secondary)]">
-                  {enabledNodes.length === 0
-                    ? "节点库里还没有节点，请先去「节点与测速 → 订阅与导入」导入订阅"
-                    : viewMode === "members" && effectiveSelectedMemberIds.length === 0
-                      ? dict.groups.emptyMembersFilterGuide
-                      : "没有找到符合当前筛选条件的节点"}
-                </p>
-                {enabledNodes.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => appActions.openNodesWorkspace("subs")}
-                    className="mt-3 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
-                  >
-                    去导入订阅
-                  </button>
-                )}
-                {viewMode === "members" &&
-                  effectiveSelectedMemberIds.length === 0 &&
-                  enabledNodes.length > 0 && (
+                    >
+                      <button
+                        type="button"
+                        data-testid="multigroup-fallback-section-toggle"
+                        aria-expanded={fallbackSectionOpen}
+                        onClick={() => setFallbackSectionOpen((v) => !v)}
+                        className="mb-2 flex w-full items-center justify-between gap-2 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-[var(--bg-elevated)]/70"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-2 text-xs">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--amber)]" />
+                          <span className="font-semibold text-[var(--text-secondary)]">
+                            {formatI18nTemplate(dict.groups.fallbackSectionTitle, {
+                              count: fallbackFilteredNodes.length,
+                            })}
+                          </span>
+                          <span className="truncate text-[11px] text-[var(--muted)]">
+                            · {dict.groups.fallbackSectionHint}
+                          </span>
+                        </span>
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform ${
+                            fallbackSectionOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      </button>
+                      {fallbackSectionOpen && (
+                        <div className={`grid grid-cols-1 gap-2.5 ${gridColsClass}`}>
+                          {fallbackFilteredNodes.map(renderGroupNodeCard)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
+                  <p className="text-xs font-medium text-[var(--text-secondary)]">
+                    {enabledNodes.length === 0
+                      ? "节点库里还没有节点，请先去「节点与测速 → 订阅与导入」导入订阅"
+                      : viewMode === "members" && effectiveSelectedMemberIds.length === 0
+                        ? dict.groups.emptyMembersFilterGuide
+                        : "没有找到符合当前筛选条件的节点"}
+                  </p>
+                  {enabledNodes.length === 0 && (
                     <button
                       type="button"
-                      onClick={() => setViewMode("all")}
+                      onClick={() => appActions.openNodesWorkspace("subs")}
                       className="mt-3 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
                     >
-                      切到「全部节点」挑选加入
+                      去导入订阅
                     </button>
                   )}
-                {hasAnyActiveFilter && (
-                  <button
-                    type="button"
-                    onClick={handleResetFilters}
-                    className="mt-3 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                  >
-                    {dict.groups.resetFiltersBtn}
-                  </button>
-                )}
-              </div>
-            )}
+                  {viewMode === "members" &&
+                    effectiveSelectedMemberIds.length === 0 &&
+                    enabledNodes.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("all")}
+                        className="mt-3 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] hover:opacity-90"
+                      >
+                        切到「全部节点」挑选加入
+                      </button>
+                    )}
+                  {hasAnyActiveFilter && (
+                    <button
+                      type="button"
+                      onClick={handleResetFilters}
+                      className="mt-3 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      {dict.groups.resetFiltersBtn}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
-            {filteredNodes.length > 0 && (
+            {primaryFilteredNodes.length > 0 && (
               <PaginationBar
                 currentPage={safeNodePage}
                 totalPages={totalNodePages}
-                totalItems={filteredNodes.length}
+                totalItems={primaryFilteredNodes.length}
                 pageSize={nodePageSize}
                 pageSizeOptions={NODE_PAGE_SIZE_OPTIONS}
                 onPageChange={setNodePage}

@@ -323,9 +323,23 @@ pub struct EvaluatedCandidate {
     /// place chained landings behind healthy direct/single-hop peers as last-resort fallbacks.
     #[serde(default)]
     pub is_chained: bool,
+    /// True when this chained node rides on a healthy multi-front relay pool (`>= 2` provably
+    /// usable front members), allowing it to rank on par with single-hop primary nodes.
+    #[serde(default)]
+    pub is_pooled_chain: bool,
+    /// True when this node is designated in `group.fallback_member_node_ids`.
+    #[serde(default)]
+    pub is_fallback_member: bool,
     /// RFC 3339 timestamp of the latest probe snapshot backing this candidate evaluation, if any.
     #[serde(default)]
     pub tested_at: Option<String>,
+}
+
+impl EvaluatedCandidate {
+    /// Return `true` iff this candidate should remain subject to single-front chain demotion.
+    pub fn is_single_front_demoted(&self) -> bool {
+        self.is_chained && !self.is_pooled_chain
+    }
 }
 
 /// Evaluation record of a single [`TriggerRule`] against the currently active node.
@@ -447,6 +461,33 @@ pub fn evaluate_group_candidates_with_runtime_and_subs(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> CatResult<GroupEvaluationReport> {
+    evaluate_group_candidates_with_runtime_and_subs_and_groups(
+        group,
+        nodes,
+        snapshots,
+        health_pool,
+        now,
+        subs,
+        all_nodes,
+        None,
+        now_utc,
+    )
+}
+
+/// Evaluate a [`MultiGroup`] with full runtime health, subscription scarcity, multi-front
+/// chain-pool resilience (`all_groups`), and in-group fallback seat stratification.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_group_candidates_with_runtime_and_subs_and_groups(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> CatResult<GroupEvaluationReport> {
     let formula_str = if group.formula_expr.trim().is_empty() {
         DEFAULT_COST_EFFECTIVE_FORMULA
     } else {
@@ -496,7 +537,12 @@ pub fn evaluate_group_candidates_with_runtime_and_subs(
         .collect();
 
     let primary_probe = group.primary_probe_id.as_deref();
-    let quota_ctx = subs.map(|list| SubscriptionScarcityLookup::new(list, all_nodes.unwrap_or(nodes), now_utc));
+    let full_nodes_slice = all_nodes.unwrap_or(nodes);
+    let quota_ctx =
+        subs.map(|list| SubscriptionScarcityLookup::new(list, full_nodes_slice, now_utc));
+    let chain_resilience = all_groups.map(|groups| {
+        crate::models::ChainFrontResilienceIndex::build(full_nodes_slice, groups, subs, now_utc)
+    });
 
     let mut pool_node_ids = HashSet::new();
     let mut gate_passed = Vec::new();
@@ -579,6 +625,13 @@ pub fn evaluate_group_candidates_with_runtime_and_subs(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        let is_chained = node.has_effective_chain_dialer();
+        let is_pooled_chain = is_chained
+            && chain_resilience
+                .as_ref()
+                .is_some_and(|idx| idx.is_multi_front_pooled(node));
+        let is_fallback_member = group.is_fallback_member(&node.id);
+
         let candidate = EvaluatedCandidate {
             node_id: node.id.clone(),
             node_name: node.name.clone(),
@@ -590,7 +643,9 @@ pub fn evaluate_group_candidates_with_runtime_and_subs(
             meets_thresholds,
             triggered_rule_indices: triggered_indices,
             score,
-            is_chained: node.has_effective_chain_dialer(),
+            is_chained,
+            is_pooled_chain,
+            is_fallback_member,
             tested_at,
         };
 
@@ -604,17 +659,42 @@ pub fn evaluate_group_candidates_with_runtime_and_subs(
         }
     }
 
+    let effective_fallback_split = group.has_effective_fallback_split(&pool_node_ids);
+
     gate_passed.sort_by(|a, b| {
-        compare_candidates_with_runtime_desc(a, b, snapshots, health_pool, now)
+        compare_candidates_with_runtime_desc_with_fallback(
+            a,
+            b,
+            snapshots,
+            health_pool,
+            now,
+            effective_fallback_split,
+        )
     });
     healthy_candidates.sort_by(|a, b| {
-        compare_candidates_with_runtime_desc(a, b, snapshots, health_pool, now)
+        compare_candidates_with_runtime_desc_with_fallback(
+            a,
+            b,
+            snapshots,
+            health_pool,
+            now,
+            effective_fallback_split,
+        )
     });
     gate_rejected.sort_by(|a, b| {
         a.failed_hard_gates
             .len()
             .cmp(&b.failed_hard_gates.len())
-            .then_with(|| compare_candidates_with_runtime_desc(a, b, snapshots, health_pool, now))
+            .then_with(|| {
+                compare_candidates_with_runtime_desc_with_fallback(
+                    a,
+                    b,
+                    snapshots,
+                    health_pool,
+                    now,
+                    effective_fallback_split,
+                )
+            })
     });
 
     let active_assessment = match group.active_node_id.as_deref().map(str::trim) {
@@ -1024,6 +1104,7 @@ fn runtime_ranking_tier(rt: Option<&RuntimeNodeHealth>, now: Instant) -> u8 {
     }
 }
 
+#[allow(dead_code)]
 fn compare_candidates_with_runtime_desc(
     a: &EvaluatedCandidate,
     b: &EvaluatedCandidate,
@@ -1031,11 +1112,60 @@ fn compare_candidates_with_runtime_desc(
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
 ) -> Ordering {
+    compare_candidates_with_runtime_desc_with_fallback(a, b, snapshots, health_pool, now, false)
+}
+
+/// Return `true` when `snap` carries an explicit hard Google/AI/IP-risk denial
+/// (matching desktop `is_softly_google_or_gemini_restricted` / `google_purity_tier == 2`):
+/// unprobed (`None`) fields and soft intermittent history (`recent_google_dirty_count > 0`
+/// without current denial, or Gemini web `/sorry/index` CAPTCHA-only) return `false`.
+fn is_hard_google_or_ai_risk(snap: Option<&ProbeSnapshot>) -> bool {
+    snap.is_some_and(|s| {
+        s.google_clean == Some(false)
+            || s.is_gemini_hard_restricted()
+            || s.unlocked_sites.get("claude") == Some(&false)
+            || s.unlocked_sites.get("chatgpt") == Some(&false)
+            || s.ip_risk_level.as_deref() == Some("proxy_risk")
+    })
+}
+
+fn compare_candidates_with_runtime_desc_with_fallback(
+    a: &EvaluatedCandidate,
+    b: &EvaluatedCandidate,
+    snapshots: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    effective_fallback_split: bool,
+) -> Ordering {
     let a_rt = health_pool.and_then(|pool| pool.get(&a.node_id));
     let b_rt = health_pool.and_then(|pool| pool.get(&b.node_id));
 
     let a_tier = runtime_ranking_tier(a_rt, now);
     let b_tier = runtime_ranking_tier(b_rt, now);
+
+    if effective_fallback_split {
+        // Unified outer eligibility matching desktop `fallback_and_purity_passes`:
+        // 1. reachable & non-cooling (`tier < 2 && ok`) before unreachable/cooling;
+        // 2. non-hard-risk (`purity_tier < 2`) before explicit Google-dirty / AI-denied /
+        //    `proxy_risk` (`purity_tier == 2`), so a hard-dirty primary yields to a healthy
+        //    fallback seat while soft-tier-1 primaries (intermittent history or web CAPTCHA)
+        //    still stay ahead of fallback seats;
+        // 3. primary seats strictly before fallback seats.
+        let a_unusable = a_tier >= 2 || !a.ok;
+        let b_unusable = b_tier >= 2 || !b.ok;
+        if a_unusable != b_unusable {
+            return a_unusable.cmp(&b_unusable);
+        }
+        let a_hard_risk = is_hard_google_or_ai_risk(snapshots.get(&a.node_id));
+        let b_hard_risk = is_hard_google_or_ai_risk(snapshots.get(&b.node_id));
+        if a_hard_risk != b_hard_risk {
+            return a_hard_risk.cmp(&b_hard_risk);
+        }
+        if a.is_fallback_member != b.is_fallback_member {
+            return a.is_fallback_member.cmp(&b.is_fallback_member);
+        }
+    }
+
     if a_tier != b_tier {
         return a_tier.cmp(&b_tier);
     }
@@ -1085,14 +1215,14 @@ fn compare_candidates_with_runtime_desc(
 /// Descending candidate comparator:
 /// 1. `meets_thresholds == true` before `false`
 /// 2. healthy (`ok == true`) before failed/untested (`ok == false`)
-/// 3. direct/single-hop (`is_chained == false`) before explicitly chained (`is_chained == true`)
+/// 3. non-demoted (direct or proven multi-front pooled chain) before single-front demoted chains
 /// 4. finite higher scores before lower scores (non-finite/NaN last)
 /// 5. deterministic `node_id` ascending tie-break.
 pub(crate) fn compare_candidates_desc(a: &EvaluatedCandidate, b: &EvaluatedCandidate) -> Ordering {
     b.meets_thresholds
         .cmp(&a.meets_thresholds)
         .then_with(|| b.ok.cmp(&a.ok))
-        .then_with(|| a.is_chained.cmp(&b.is_chained))
+        .then_with(|| a.is_single_front_demoted().cmp(&b.is_single_front_demoted()))
         .then_with(|| match (a.score.is_finite(), b.score.is_finite()) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
@@ -2508,5 +2638,180 @@ mod tests {
         n_clone_own_2x.chain_dialer = None;
         let lookup = SubscriptionScarcityLookup::new(&subs, &all_nodes, now_utc);
         assert!(lookup.node_penalty(&n_clone_own_2x, 500.0, 2.0) > 100.0);
+    }
+
+    #[test]
+    fn fallback_seats_and_multi_front_pooled_chain_rank_deterministically() {
+        let now_utc = DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let front1 = test_node("hk-1", "HK-1", "HK");
+        let front2 = test_node("hk-2", "HK-2", "HK");
+
+        let mut tw_direct = test_node("tw-direct", "TW-Direct", "TW");
+        tw_direct.multiplier = 1.0;
+
+        let mut tw_pooled_chain = test_node("tw-pooled", "TW-Pooled-Home", "TW");
+        tw_pooled_chain.chain_dialer = Some(crate::models::ChainDialerTarget::Group {
+            group_id: "g-hk-pool".into(),
+        });
+
+        let mut tw_single_chain = test_node("tw-single-chain", "TW-Single-Chain", "TW");
+        tw_single_chain.chain_dialer = Some(crate::models::ChainDialerTarget::Node {
+            node_id: "hk-1".into(),
+        });
+
+        let jp_fallback = test_node("jp-fb", "JP-Fallback", "JP");
+
+        let hk_pool = MultiGroup {
+            id: "g-hk-pool".into(),
+            name: "HK-Pool".into(),
+            member_node_ids: vec!["hk-1".into(), "hk-2".into()],
+            ..Default::default()
+        };
+        let tw_group = MultiGroup {
+            id: "g-tw".into(),
+            name: "TW-Group".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "tw-direct".into(),
+                "tw-pooled".into(),
+                "tw-single-chain".into(),
+                "jp-fb".into(),
+            ],
+            fallback_member_node_ids: vec!["jp-fb".into()],
+            formula_expr: "up_mbps * 10".into(),
+            ..Default::default()
+        };
+
+        let all_nodes = vec![
+            front1,
+            front2,
+            tw_direct.clone(),
+            tw_pooled_chain.clone(),
+            tw_single_chain.clone(),
+            jp_fallback.clone(),
+        ];
+        let all_groups = vec![hk_pool, tw_group.clone()];
+
+        let mk_snap = |id: &str, ok: bool, up: f64| ProbeSnapshot {
+            node_id: id.into(),
+            tested_at: "2027-01-02T00:00:00Z".into(),
+            ok,
+            latency_ms: Some(60.0),
+            up_mbps: Some(up),
+            down_mbps: Some(up),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-direct".into(), mk_snap("tw-direct", true, 12.0));
+        snaps.insert("tw-pooled".into(), mk_snap("tw-pooled", true, 18.0));
+        snaps.insert("tw-single-chain".into(), mk_snap("tw-single-chain", true, 25.0));
+        snaps.insert("jp-fb".into(), mk_snap("jp-fb", true, 50.0));
+
+        // 1. Normal operation:
+        //    - `tw-pooled` (18 Mbps, multi-front pooled chain) beats `tw-direct` (12 Mbps) on score;
+        //    - `tw-single-chain` (25 Mbps, single-node chain) stays demoted behind both;
+        //    - `jp-fb` (50 Mbps, fallback seat) stays strictly behind ALL healthy primaries!
+        let rep = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+            &tw_group,
+            &[
+                tw_direct.clone(),
+                tw_pooled_chain.clone(),
+                tw_single_chain.clone(),
+                jp_fallback.clone(),
+            ],
+            &snaps,
+            None,
+            Instant::now(),
+            None,
+            Some(&all_nodes),
+            Some(&all_groups),
+            now_utc,
+        )
+        .unwrap();
+        let ids: Vec<&str> = rep.healthy_candidates.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["tw-pooled", "tw-direct", "tw-single-chain", "jp-fb"]);
+        assert!(rep.healthy_candidates[0].is_pooled_chain);
+        assert!(!rep.healthy_candidates[0].is_fallback_member);
+        assert!(rep.healthy_candidates[3].is_fallback_member);
+
+        // 2. When ALL primaries fail (`ok = false`), healthy fallback `jp-fb` immediately jumps to #1.
+        snaps.insert("tw-direct".into(), mk_snap("tw-direct", false, 0.0));
+        snaps.insert("tw-pooled".into(), mk_snap("tw-pooled", false, 0.0));
+        snaps.insert("tw-single-chain".into(), mk_snap("tw-single-chain", false, 0.0));
+        let rep_outage = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+            &tw_group,
+            &[tw_direct, tw_pooled_chain, tw_single_chain, jp_fallback],
+            &snaps,
+            None,
+            Instant::now(),
+            None,
+            Some(&all_nodes),
+            Some(&all_groups),
+            now_utc,
+        )
+        .unwrap();
+        assert_eq!(rep_outage.gate_passed[0].node_id, "jp-fb");
+
+        // 3. Hard-risk primary (`google_clean = Some(false)`, tier 2) MUST yield to clean fallback
+        //    `jp-fb`, whereas soft-intermittent primary (`recent_google_dirty_count = 1`, tier 1,
+        //    currently clean) MUST stay ahead of `jp-fb` regardless of input order.
+        let mut p_tier1_snap = mk_snap("tw-direct", true, 12.0);
+        p_tier1_snap.recent_google_dirty_count = 1;
+        let mut p_tier2_snap = mk_snap("tw-direct", true, 12.0);
+        p_tier2_snap.google_clean = Some(false);
+        let fb_clean_snap = mk_snap("jp-fb", true, 50.0);
+
+        let pair_group = MultiGroup {
+            id: "g-pair".into(),
+            name: "Pair".into(),
+            member_node_ids: vec!["tw-direct".into(), "jp-fb".into()],
+            fallback_member_node_ids: vec!["jp-fb".into()],
+            ..Default::default()
+        };
+        let p_node = test_node("tw-direct", "TW-Direct", "TW");
+        let f_node = test_node("jp-fb", "JP-Fallback", "JP");
+
+        for pair_nodes in [
+            vec![p_node.clone(), f_node.clone()],
+            vec![f_node.clone(), p_node.clone()],
+        ] {
+            let mut s_t1 = HashMap::new();
+            s_t1.insert("tw-direct".into(), p_tier1_snap.clone());
+            s_t1.insert("jp-fb".into(), fb_clean_snap.clone());
+            let r_t1 = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+                &pair_group,
+                &pair_nodes,
+                &s_t1,
+                None,
+                Instant::now(),
+                None,
+                Some(&pair_nodes),
+                Some(&[pair_group.clone()]),
+                now_utc,
+            )
+            .unwrap();
+            assert_eq!(r_t1.healthy_candidates[0].node_id, "tw-direct");
+
+            let mut s_t2 = HashMap::new();
+            s_t2.insert("tw-direct".into(), p_tier2_snap.clone());
+            s_t2.insert("jp-fb".into(), fb_clean_snap.clone());
+            let r_t2 = evaluate_group_candidates_with_runtime_and_subs_and_groups(
+                &pair_group,
+                &pair_nodes,
+                &s_t2,
+                None,
+                Instant::now(),
+                None,
+                Some(&pair_nodes),
+                Some(&[pair_group.clone()]),
+                now_utc,
+            )
+            .unwrap();
+            assert_eq!(r_t2.healthy_candidates[0].node_id, "jp-fb");
+        }
     }
 }

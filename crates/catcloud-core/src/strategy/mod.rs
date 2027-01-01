@@ -12,14 +12,15 @@ pub mod health_pool;
 pub use arbiter::{
     ArbiterAction, ArbiterDecision, ArbiterGroupMemory, BUILTIN_REJECT_TARGET,
     DEFAULT_RECOVERY_STREAK_REQUIRED, StrategyArbiter, apply_decision_to_group,
-    decide_group_action, decide_group_action_with_registry, exceeds_hysteresis, format_rfc3339_ts,
-    parse_rfc3339_ts,
+    decide_group_action, decide_group_action_with_context, decide_group_action_with_groups,
+    decide_group_action_with_registry, exceeds_hysteresis, format_rfc3339_ts, parse_rfc3339_ts,
 };
 pub use evaluator::{
     ActiveNodeAssessment, EvaluatedCandidate, GroupEvaluationReport, TriggerRuleHit,
     build_eval_context, build_eval_context_for_probe, evaluate_dynamic_filter,
     evaluate_group_candidates, evaluate_group_candidates_with_runtime,
     evaluate_group_candidates_with_runtime_and_subs,
+    evaluate_group_candidates_with_runtime_and_subs_and_groups,
 };
 pub use formula::{
     DEFAULT_CHEAP_FIRST_FORMULA, DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA,

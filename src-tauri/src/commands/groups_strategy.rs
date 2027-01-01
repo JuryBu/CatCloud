@@ -6,6 +6,7 @@ use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
 use catcloud_core::core_adapter::mihomo::ChainRelayTeardownScope;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::ChainDialerTarget;
+use catcloud_core::models::ChainFrontResilienceIndex;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::ProbeSnapshot;
@@ -17,7 +18,7 @@ use catcloud_core::models::SwitchMode;
 use catcloud_core::models::node_instability_tier;
 use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::storage::ChainDialerRollbackSnapshot;
-use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs;
+use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime_and_subs_and_groups;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 use chrono::{DateTime, Utc};
@@ -33,15 +34,17 @@ use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
 use crate::commands::state::resolve_node_latency_ms_with_pool;
 use crate::commands::TopologyVersion;
+use crate::commands::strategy_rank::fallback_and_purity_passes;
 use crate::commands::strategy_rank::google_purity_tier;
+use crate::commands::strategy_rank::group_has_effective_fallback_split_for_nodes;
 use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_empty;
 use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_softly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_valid_group_member;
-use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs;
+use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
 use crate::commands::strategy_rank::effective_nodes_for_single_selection;
-use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime_and_subs;
+use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime_and_subs_and_groups;
 use crate::commands::strategy_rank::validate_group_hard_gates;
 use crate::commands::tray_runtime::SwitchingActiveGuard;
 use crate::commands::tray_runtime::build_runtime_info_dto;
@@ -208,7 +211,7 @@ pub async fn switch_next_best_internal(
         });
     }
 
-    let (group, nodes, all_nodes, subs, snaps, chain_only, primary_group_id) = {
+    let (group, nodes, all_nodes, all_groups, subs, snaps, chain_only, primary_group_id) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
         if nodes.is_empty() {
@@ -266,6 +269,7 @@ pub async fn switch_next_best_internal(
             group.clone(),
             effective_nodes,
             all_nodes,
+            groups,
             subs,
             snaps,
             chain_only,
@@ -292,7 +296,7 @@ pub async fn switch_next_best_internal(
     // within each Google/AI purity tier, healthy gate-passing non-UDP-only nodes strictly precede
     // UDP-only (unaccelerated) nodes so "switch next best" never jumps blindly onto bare UDP.
     let health_pool = state.snapshot_node_health_pool();
-    let ordered_candidates = rank_switch_next_group_candidates_with_subs(
+    let ordered_candidates = rank_switch_next_group_candidates_with_subs_and_groups(
         &group,
         &nodes,
         &snaps,
@@ -300,6 +304,7 @@ pub async fn switch_next_best_internal(
         Instant::now(),
         Some(&subs),
         Some(&all_nodes),
+        Some(&all_groups),
         Utc::now(),
     );
 
@@ -481,6 +486,23 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
     all_nodes: Option<&[ProxyNode]>,
     now_utc: DateTime<Utc>,
 ) -> Vec<&'a ProxyNode> {
+    rank_switch_next_group_candidates_with_subs_and_groups(
+        group, nodes, snaps, health_pool, now, subs, all_nodes, None, now_utc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs_and_groups<'a>(
+    group: &MultiGroup,
+    nodes: &'a [ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    subs: Option<&[SubscriptionRecord]>,
+    all_nodes: Option<&[ProxyNode]>,
+    all_groups: Option<&[MultiGroup]>,
+    now_utc: DateTime<Utc>,
+) -> Vec<&'a ProxyNode> {
     let node_by_id: HashMap<&str, &ProxyNode> = nodes
         .iter()
         .filter(|n| n.enabled)
@@ -491,13 +513,23 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
             .get(id)
             .is_some_and(|n| n.is_udp_only_transport())
     };
-    let is_chained = |id: &str| {
-        node_by_id
-            .get(id)
-            .is_some_and(|n| n.has_effective_chain_dialer())
+    let chain_resilience = all_groups.map(|groups| {
+        ChainFrontResilienceIndex::build(all_nodes.unwrap_or(nodes), groups, subs, now_utc)
+    });
+    let is_single_front_demoted = |id: &str| {
+        node_by_id.get(id).is_some_and(|n| {
+            chain_resilience
+                .as_ref()
+                .map_or_else(
+                    || n.has_effective_chain_dialer(),
+                    |idx| idx.is_single_front_demoted(n),
+                )
+        })
     };
+    let effective_fallback_split = group_has_effective_fallback_split_for_nodes(group, nodes);
+    let role_purity_passes = fallback_and_purity_passes(effective_fallback_split);
 
-    let ranked_ids: Vec<String> = match evaluate_group_candidates_with_runtime_and_subs(
+    let ranked_ids: Vec<String> = match evaluate_group_candidates_with_runtime_and_subs_and_groups(
         group,
         nodes,
         snaps,
@@ -505,18 +537,19 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
         now,
         subs,
         all_nodes,
+        all_groups,
         now_utc,
     ) {
         Ok(report) => {
             let pick_ordered = |buckets: &[Vec<String>]| -> Vec<String> {
                 let mut out = Vec::new();
-                for target_tier in [0u8, 1u8, 2u8] {
+                for &(want_fallback, target_tier) in role_purity_passes {
                     let captcha_passes: &[bool] =
                         if target_tier == 0 { &[false, true] } else { &[false] };
                     for &want_web_captcha in captcha_passes {
                         for want_udp_only in [false, true] {
                             for target_instability in [0u8, 1u8] {
-                                for want_chained in [false, true] {
+                                for want_single_front_demoted in [false, true] {
                                     for ids in buckets {
                                         for id in ids {
                                             let snap = snaps.get(id);
@@ -524,7 +557,10 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
                                             {
                                                 continue;
                                             }
-                                            if google_purity_tier(snap) != target_tier
+                                            let cand_is_fallback = effective_fallback_split
+                                                && group.is_fallback_member(id);
+                                            if cand_is_fallback != want_fallback
+                                                || google_purity_tier(snap) != target_tier
                                                 || (target_tier == 0
                                                     && snap.is_some_and(
                                                         ProbeSnapshot::is_gemini_web_sorry_captcha_any,
@@ -536,7 +572,8 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
                                                     id,
                                                     now,
                                                 ) != target_instability
-                                                || is_chained(id) != want_chained
+                                                || is_single_front_demoted(id)
+                                                    != want_single_front_demoted
                                             {
                                                 continue;
                                             }
@@ -616,18 +653,21 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
             .collect()
     };
     let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
-    for target_tier in [0u8, 1u8, 2u8] {
+    for &(want_fallback, target_tier) in role_purity_passes {
         let captcha_passes: &[bool] = if target_tier == 0 { &[false, true] } else { &[false] };
         for &want_web_captcha in captcha_passes {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
-                    for want_chained in [false, true] {
+                    for want_single_front_demoted in [false, true] {
                         for n in &base_pool {
                             let snap = snaps.get(&n.id);
                             if is_explicitly_google_or_gemini_restricted(group, snap) {
                                 continue;
                             }
-                            if google_purity_tier(snap) != target_tier
+                            let cand_is_fallback =
+                                effective_fallback_split && group.is_fallback_member(&n.id);
+                            if cand_is_fallback != want_fallback
+                                || google_purity_tier(snap) != target_tier
                                 || (target_tier == 0
                                     && snap.is_some_and(
                                         ProbeSnapshot::is_gemini_web_sorry_captcha_any,
@@ -639,7 +679,7 @@ pub(in crate::commands) fn rank_switch_next_group_candidates_with_subs<'a>(
                                     &n.id,
                                     now,
                                 ) != target_instability
-                                || n.has_effective_chain_dialer() != want_chained
+                                || is_single_front_demoted(&n.id) != want_single_front_demoted
                             {
                                 continue;
                             }
@@ -969,6 +1009,18 @@ pub(crate) enum SwitchOriginIntent {
     AutoReturnManual,
 }
 
+/// Atomic pre-commit preconditions checked inside `config_transition_lock` against the freshest
+/// SQLite `MultiGroup` and persisted selection provenance, eliminating TOCTOU races when a user
+/// or external CLI mutates fallback roles, active provenance, or circuit state during async L2
+/// probing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GroupAutoSwitchGuard {
+    pub require_non_circuit_open: bool,
+    pub require_active_auto_failover: bool,
+    pub expected_active_is_fallback: Option<bool>,
+    pub expected_target_is_fallback: Option<bool>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn select_group_node_core(
     app: &AppHandle,
@@ -996,6 +1048,7 @@ async fn select_group_node_core(
         clear_runtime_cooldown,
         None,
         origin_intent,
+        None,
     )
     .await
 }
@@ -1041,6 +1094,7 @@ async fn select_group_node_locked(
     clear_runtime_cooldown: bool,
     expected_version: Option<TopologyVersion>,
     origin_intent: SwitchOriginIntent,
+    auto_switch_guard: Option<GroupAutoSwitchGuard>,
 ) -> Result<SwitchResultDto, String> {
     let prev_cfg = state.snapshot_config();
     let (version, topology) = state.routing_snapshot();
@@ -1081,6 +1135,36 @@ async fn select_group_node_locked(
             let expected_trimmed = expected_active.map(str::trim).filter(|s| !s.is_empty());
             if current_active != expected_trimmed {
                 return Err("ACTIVE_NODE_CHANGED: 分组当前节点已变更，已放弃自动切换".to_string());
+            }
+        }
+        if let Some(guard) = auto_switch_guard {
+            if guard.require_non_circuit_open
+                && group.state == catcloud_core::models::MultiGroupState::CircuitOpen
+            {
+                return Err("GROUP_CIRCUIT_OPEN: 分组已熔断，已放弃自动切换".to_string());
+            }
+            let current_active = group
+                .active_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(exp_active_fb) = guard.expected_active_is_fallback {
+                let actual_active_fb = current_active
+                    .is_some_and(|aid| group.is_fallback_member(aid));
+                if actual_active_fb != exp_active_fb {
+                    return Err(
+                        "FALLBACK_ROLE_CHANGED: 现役节点保底席角色已变更，已放弃自动切换"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(exp_target_fb) = guard.expected_target_is_fallback {
+                if group.is_fallback_member(&node_id) != exp_target_fb {
+                    return Err(
+                        "FALLBACK_ROLE_CHANGED: 目标节点保底席角色已变更，已放弃自动切换"
+                            .to_string(),
+                    );
+                }
             }
         }
         let prev_group = group.clone();
@@ -1194,6 +1278,15 @@ async fn select_group_node_locked(
             prev_route,
         )
     };
+
+    if auto_switch_guard.is_some_and(|g| g.require_active_auto_failover) {
+        let Some(cur_active) = prev_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("ACTIVE_ORIGIN_CHANGED: 当前节点缺失，已放弃自动回切".to_string());
+        };
+        if !state.is_group_active_auto_failover(&group.id, cur_active) {
+            return Err("ACTIVE_ORIGIN_CHANGED: 当前节点已改为手动选择，已放弃自动回切".to_string());
+        }
+    }
 
     let persist_only = chain_only && !chain_live;
     if persist_only && live && topology.group_names.contains_key(&group_id) {
@@ -1617,6 +1710,41 @@ pub(crate) async fn select_group_node_in_place_checked_with_origin_internal(
 }
 
 
+/// Guarded atomic compare-and-swap variant used by background pool maintenance: in addition to
+/// `expected_active_node_id` and `origin_intent`, verifies freshest fallback roles, non-circuit
+/// state, and persisted `AutoFailover` provenance inside `config_transition_lock` before commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn select_group_node_in_place_checked_with_origin_and_guard_internal(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: String,
+    node_id: String,
+    close_old: Option<bool>,
+    prev_node_name_hint: Option<String>,
+    expected_active_node_id: Option<&str>,
+    origin_intent: SwitchOriginIntent,
+    guard: GroupAutoSwitchGuard,
+) -> Result<SwitchResultDto, String> {
+    let _switching_guard = SwitchingActiveGuard::enter(app, state);
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    select_group_node_locked(
+        app,
+        state,
+        group_id,
+        node_id,
+        close_old,
+        prev_node_name_hint,
+        Some(false),
+        Some(expected_active_node_id),
+        false,
+        None,
+        origin_intent,
+        Some(guard),
+    )
+    .await
+}
+
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn switch_watchdog_route_checked(
     app: &AppHandle,
@@ -1642,6 +1770,7 @@ pub(crate) async fn switch_watchdog_route_checked(
         false,
         Some(version),
         SwitchOriginIntent::AutoFailover,
+        None,
     )
     .await
 }
@@ -2115,7 +2244,7 @@ pub async fn switch_to_clean_node(
         .and_then(|t| t.group_id.clone());
     if cfg.route_mode == RouteTargetMode::Group || risk_group_id.is_some() {
         let (_, topology) = state.routing_snapshot();
-        let (group, all_nodes, effective_nodes, snaps, primary_group_id) = {
+        let (group, all_nodes, all_groups, subs, effective_nodes, snaps, primary_group_id) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
             let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
             let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
@@ -2149,7 +2278,7 @@ pub async fn switch_to_clean_node(
             let snaps = db
                 .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
                 .map_err(|e| e.to_string())?;
-            (group, all_nodes, effective_nodes, snaps, primary_group_id)
+            (group, all_nodes, groups, subs, effective_nodes, snaps, primary_group_id)
         };
         if matches!(
             group.mode,
@@ -2168,7 +2297,7 @@ pub async fn switch_to_clean_node(
             .map(|n| n.name.clone());
         let health_pool = state.snapshot_node_health_pool();
         let empty_cooldowns = HashSet::new();
-        let next_id = crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime(
+        let next_id = crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime_and_subs_and_groups(
             &group,
             &effective_nodes,
             &snaps,
@@ -2177,6 +2306,10 @@ pub async fn switch_to_clean_node(
             Some(&health_pool),
             Instant::now(),
             1,
+            Some(&subs),
+            Some(&all_nodes),
+            Some(&all_groups),
+            Utc::now(),
         )
         .into_iter()
         .next()
@@ -2489,7 +2622,7 @@ async fn reconcile_group_best_node_locked(
             .map_err(|e| e.to_string())?;
 
         let prev_active = group.active_node_id.clone();
-        let decision = reconcile_group_best_node_in_memory_with_runtime_and_subs(
+        let decision = reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
             &mut group,
             &effective_nodes,
             &snaps,
@@ -2497,6 +2630,7 @@ async fn reconcile_group_best_node_locked(
             now,
             Some(&subs),
             Some(&all_nodes),
+            Some(&groups),
             now_utc,
         );
         if !live && group.active_node_id != prev_active {
@@ -2546,6 +2680,7 @@ async fn reconcile_group_best_node_locked(
             false,
             None,
             origin_intent,
+            None,
         )
         .await?
     } else {
@@ -2851,7 +2986,7 @@ pub fn list_multi_groups(state: State<'_, AppState>) -> Result<Vec<MultiGroup>, 
                 let snaps = db
                     .get_probe_snapshots_batch(&node_ids, g.primary_probe_id.as_deref())
                     .unwrap_or_default();
-                let _ = sanitize_group_active_node_with_runtime_and_subs(
+                let _ = sanitize_group_active_node_with_runtime_and_subs_and_groups(
                     g,
                     &effective_nodes,
                     &snaps,
@@ -2859,6 +2994,7 @@ pub fn list_multi_groups(state: State<'_, AppState>) -> Result<Vec<MultiGroup>, 
                     now,
                     Some(&subs),
                     Some(&nodes),
+                    Some(&all_groups_snap),
                     now_utc,
                 );
             }
@@ -2906,6 +3042,14 @@ pub async fn upsert_multi_group(
             .and_then(|id| nodes.iter().find(|n| n.id == id))
             .map(|n| n.name.clone());
 
+        group.normalize_fallback_members();
+        let mut eval_groups = all_groups.clone();
+        if let Some(slot) = eval_groups.iter_mut().find(|g| g.id == group.id) {
+            *slot = group.clone();
+        } else {
+            eval_groups.push(group.clone());
+        }
+
         // Sanitize ghost active_node_id and re-pick best healthy candidate if current violates
         // updated hard gates/membership while preserving healthy in-group selection.
         let subs = db.list_subscriptions().unwrap_or_default();
@@ -2914,12 +3058,12 @@ pub async fn upsert_multi_group(
             &group,
             &nodes,
             &subs,
-            &all_groups,
+            &eval_groups,
             now_utc,
         );
         let health_pool = state.snapshot_node_health_pool();
         let now = Instant::now();
-        let _ = sanitize_group_active_node_with_runtime_and_subs(
+        let _ = sanitize_group_active_node_with_runtime_and_subs_and_groups(
             &mut group,
             &effective_nodes,
             &snaps,
@@ -2927,9 +3071,10 @@ pub async fn upsert_multi_group(
             now,
             Some(&subs),
             Some(&nodes),
+            Some(&eval_groups),
             now_utc,
         );
-        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime_and_subs(
+        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
             &mut group,
             &effective_nodes,
             &snaps,
@@ -2937,6 +3082,7 @@ pub async fn upsert_multi_group(
             now,
             Some(&subs),
             Some(&nodes),
+            Some(&eval_groups),
             now_utc,
         );
 
@@ -3358,18 +3504,23 @@ pub async fn update_multi_group_members(
             .map(|n| n.name.clone());
 
         group.member_node_ids = member_node_ids;
+        group.normalize_fallback_members();
+        let mut eval_groups = all_groups.clone();
+        if let Some(slot) = eval_groups.iter_mut().find(|g| g.id == group.id) {
+            *slot = group.clone();
+        }
         let subs = db.list_subscriptions().unwrap_or_default();
         let now_utc = chrono::Utc::now();
         let (effective_nodes, _) = effective_nodes_for_group_selection(
             &group,
             &nodes,
             &subs,
-            &all_groups,
+            &eval_groups,
             now_utc,
         );
         let health_pool = state.snapshot_node_health_pool();
         let now = Instant::now();
-        let _ = sanitize_group_active_node_with_runtime_and_subs(
+        let _ = sanitize_group_active_node_with_runtime_and_subs_and_groups(
             &mut group,
             &effective_nodes,
             &snaps,
@@ -3377,9 +3528,10 @@ pub async fn update_multi_group_members(
             now,
             Some(&subs),
             Some(&nodes),
+            Some(&eval_groups),
             now_utc,
         );
-        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime_and_subs(
+        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
             &mut group,
             &effective_nodes,
             &snaps,
@@ -3387,6 +3539,7 @@ pub async fn update_multi_group_members(
             now,
             Some(&subs),
             Some(&nodes),
+            Some(&eval_groups),
             now_utc,
         );
 
@@ -3536,6 +3689,310 @@ pub async fn update_multi_group_members(
 
 
 #[tauri::command]
+pub async fn update_group_fallback_members(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    fallback_node_ids: Vec<String>,
+) -> Result<MultiGroup, String> {
+    let trimmed = group_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("路线分组标识不能为空".to_string());
+    }
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let (_, prev_topology) = state.routing_snapshot();
+    let (
+        mut updated,
+        prev_active_id,
+        prev_active_name,
+        candidate_primary_id,
+        candidate_primary_name,
+        declared_has_primaries_on_demote,
+    ) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let prev_group = db
+            .get_multi_group(&trimmed)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定路线分组（{trimmed}）"))?;
+        let prev_active = prev_group.active_node_id.clone();
+        let was_fallback_before = prev_active
+            .as_deref()
+            .is_some_and(|aid| prev_group.is_fallback_member(aid));
+
+        let group = db
+            .update_multi_group_fallback_members(&trimmed, &fallback_node_ids)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定路线分组（{trimmed}）"))?;
+        let is_fallback_now = group
+            .active_node_id
+            .as_deref()
+            .is_some_and(|aid| group.is_fallback_member(aid));
+        let active_newly_demoted = !was_fallback_before
+            && is_fallback_now
+            && matches!(
+                group.mode,
+                MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+            );
+        // Distinguish "group declares primary members (even if all are currently disabled or
+        // unhealthy)" from "all members were marked fallback".
+        let declared_has_primaries = active_newly_demoted && !group.primary_member_ids().is_empty();
+
+        let mut prev_name: Option<String> = None;
+        let mut next_primary_id: Option<String> = None;
+        let mut next_primary_name: Option<String> = None;
+
+        if declared_has_primaries {
+            let nodes = db.list_nodes().unwrap_or_default();
+            let subs = db.list_subscriptions().unwrap_or_default();
+            let all_groups = db.list_multi_groups().unwrap_or_default();
+            let now_utc = chrono::Utc::now();
+            prev_name = prev_active
+                .as_deref()
+                .and_then(|id| nodes.iter().find(|n| n.id == id))
+                .map(|n| n.name.clone());
+            if group_has_effective_fallback_split_for_nodes(&group, &nodes) {
+                let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+                let snaps = db
+                    .get_probe_snapshots_batch(&node_ids, group.primary_probe_id.as_deref())
+                    .unwrap_or_default();
+                let (effective_nodes, _) = effective_nodes_for_group_selection(
+                    &group,
+                    &nodes,
+                    &subs,
+                    &all_groups,
+                    now_utc,
+                );
+                let health_pool = state.snapshot_node_health_pool();
+                let now = Instant::now();
+                let mut candidate_group = group.clone();
+                let _ = reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
+                    &mut candidate_group,
+                    &effective_nodes,
+                    &snaps,
+                    Some(&health_pool),
+                    now,
+                    Some(&subs),
+                    Some(&nodes),
+                    Some(&all_groups),
+                    now_utc,
+                );
+                if let Some(new_primary_id) = candidate_group
+                    .active_node_id
+                    .as_deref()
+                    .filter(|nid| {
+                        Some(*nid) != prev_active.as_deref()
+                            && !candidate_group.is_fallback_member(nid)
+                    })
+                    .map(ToString::to_string)
+                {
+                    next_primary_name = nodes
+                        .iter()
+                        .find(|n| n.id == new_primary_id)
+                        .map(|n| n.name.clone());
+                    next_primary_id = Some(new_primary_id);
+                }
+            }
+        }
+        (
+            group,
+            prev_active,
+            prev_name,
+            next_primary_id,
+            next_primary_name,
+            declared_has_primaries,
+        )
+    };
+
+    if let Some(new_primary_id) = candidate_primary_id {
+        let compiled_group_name = prev_topology
+            .group_names
+            .get(updated.id.trim())
+            .cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&updated));
+        let fallback_label = candidate_primary_name
+            .as_deref()
+            .unwrap_or(new_primary_id.as_str());
+        let target_proxy = state.resolve_compiled_proxy_name(&new_primary_id, fallback_label);
+        let live_controller = state.adapter.has_live_controller().await;
+
+        let controller_ok_or_offline = if live_controller {
+            match state
+                .adapter
+                .select_group_proxy(&compiled_group_name, &target_proxy)
+                .await
+            {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %updated.id,
+                        target = %new_primary_id,
+                        error = %err,
+                        "现役降保底后控制器热切健康主力失败，保持原活跃节点并转入自动回切观察"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+
+        let mut runtime_persisted = false;
+        if controller_ok_or_offline {
+            // Persist ONLY runtime columns via `update_multi_group_runtime` after re-checking
+            // that active/fallback/membership preconditions still hold (never overwrite full row
+            // against concurrent CLI member edits).
+            let persist_res: Result<bool, String> = (|| {
+                let db = state.storage.lock().map_err(|e| e.to_string())?;
+                let Some(cur) = db.get_multi_group(&updated.id).map_err(|e| e.to_string())? else {
+                    return Ok(false);
+                };
+                let still_matches = cur.active_node_id == prev_active_id
+                    && prev_active_id
+                        .as_deref()
+                        .is_some_and(|aid| cur.is_fallback_member(aid))
+                    && cur.member_node_ids.iter().any(|m| m == &new_primary_id)
+                    && !cur.is_fallback_member(&new_primary_id);
+                if !still_matches {
+                    return Ok(false);
+                }
+                let ok = db
+                    .update_multi_group_runtime(
+                        &cur.id,
+                        Some(&new_primary_id),
+                        &cur.state,
+                        cur.escalated_since.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if ok {
+                    if let Ok(Some(fresh)) = db.get_multi_group(&cur.id) {
+                        updated = fresh;
+                    } else {
+                        updated.active_node_id = Some(new_primary_id.clone());
+                    }
+                }
+                Ok(ok)
+            })();
+            match persist_res {
+                Ok(true) => {
+                    runtime_persisted = true;
+                }
+                Ok(false) | Err(_) => {
+                    // Roll back controller selection if live switched yet DB CAS/commit did not apply.
+                    if live_controller {
+                        if let Some(ref prev_id) = prev_active_id {
+                            let prev_fb = prev_active_name.as_deref().unwrap_or(prev_id.as_str());
+                            let prev_proxy = state.resolve_compiled_proxy_name(prev_id, prev_fb);
+                            let _ = state
+                                .adapter
+                                .select_group_proxy(&compiled_group_name, &prev_proxy)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        if runtime_persisted {
+            if live_controller {
+                state.bump_route_selection();
+                if matches!(updated.switch_mode, SwitchMode::ForceCloseOld) {
+                    state.suppress_planned_closes();
+                    let prev_compiled = prev_active_id.as_deref().map(|pid| {
+                        let fb = prev_active_name.as_deref().unwrap_or("");
+                        state.resolve_compiled_proxy_name(pid, fb)
+                    });
+                    let prev_target = prev_compiled
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(prev_active_name.as_deref());
+                    let _ = state
+                        .adapter
+                        .close_connections_for_group_or_node(
+                            Some(&compiled_group_name),
+                            prev_target,
+                        )
+                        .await;
+                }
+            }
+            state.record_group_manual_selection(&updated.id, &new_primary_id);
+            state.clear_group_auto_switch_into(&updated.id);
+            let from_label = prev_active_name
+                .as_deref()
+                .or(prev_active_id.as_deref())
+                .unwrap_or("未选");
+            let to_label = candidate_primary_name
+                .as_deref()
+                .unwrap_or(new_primary_id.as_str());
+            let mode_note = if live_controller {
+                "实时已切换"
+            } else {
+                "核心未运行，已保存待启动后生效"
+            };
+            state.log_app_event(
+                "info",
+                "路线组",
+                &format!(
+                    "分组「{}」将当前现役节点降为保底席，已切换至健康主力：{} -> {}（{}，主力 {} 个 / 保底 {} 个）",
+                    updated.name,
+                    from_label,
+                    to_label,
+                    mode_note,
+                    updated.primary_member_ids().len(),
+                    updated.fallback_member_node_ids.len()
+                ),
+            );
+            let cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(&app, &state, &cfg);
+        } else {
+            if let Some(ref active_id) = updated.active_node_id {
+                state.record_group_auto_failover_node(&updated.id, active_id);
+            }
+            state.log_app_event(
+                "warn",
+                "路线组",
+                &format!(
+                    "分组「{}」保底席角色已保存，但实时切换健康主力未完成；暂保持原活跃节点并转入自动回切观察（主力 {} 个 / 保底 {} 个）",
+                    updated.name,
+                    updated.primary_member_ids().len(),
+                    updated.fallback_member_node_ids.len()
+                ),
+            );
+        }
+    } else if declared_has_primaries_on_demote {
+        if let Some(ref active_id) = updated.active_node_id {
+            // Mark as AutoFailover so background maintenance automatically returns to a primary
+            // seat once any declared primary becomes enabled and healthy instead of remaining
+            // pinned on fallback.
+            state.record_group_auto_failover_node(&updated.id, active_id);
+        }
+        state.log_app_event(
+            "info",
+            "路线组",
+            &format!(
+                "分组「{}」将当前现役节点降为保底席，当前暂无可用健康主力；已转入自动保底态（主力恢复或启用后将自动无感回切，主力 {} 个 / 保底 {} 个）",
+                updated.name,
+                updated.primary_member_ids().len(),
+                updated.fallback_member_node_ids.len()
+            ),
+        );
+    } else {
+        state.log_app_event(
+            "info",
+            "路线组",
+            &format!(
+                "分组「{}」更新组内保底席：主力 {} 个 / 保底 {} 个（无需重载核心，已即时生效）",
+                updated.name,
+                updated.primary_member_ids().len(),
+                updated.fallback_member_node_ids.len()
+            ),
+        );
+    }
+    emit_groups_updated(&app);
+    Ok(updated)
+}
+
+
+#[tauri::command]
 pub fn validate_formula_expr(expr: String) -> Result<bool, String> {
     catcloud_core::strategy::formula::validate_formula(&expr)
         .map(|_| true)
@@ -3569,7 +4026,7 @@ pub fn evaluate_multi_group(
         .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
         .map_err(|e| e.to_string())?;
     let health_pool = state.snapshot_node_health_pool();
-    evaluate_group_candidates_with_runtime_and_subs(
+    evaluate_group_candidates_with_runtime_and_subs_and_groups(
         &group,
         &effective_nodes,
         &snaps,
@@ -3577,6 +4034,7 @@ pub fn evaluate_multi_group(
         Instant::now(),
         Some(&subs),
         Some(&nodes),
+        Some(&all_groups),
         now_utc,
     )
     .map_err(|e| e.to_string())

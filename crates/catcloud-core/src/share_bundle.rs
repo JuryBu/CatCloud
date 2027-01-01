@@ -108,6 +108,12 @@ pub struct ShareGroupRecord {
     /// Optional disambiguated active node sync key paired with `active_node_fingerprint`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_node_sync_key: Option<String>,
+    /// Optional in-group fallback seat fingerprints (subset of `member_fingerprints`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_member_fingerprints: Vec<String>,
+    /// Optional disambiguated in-group fallback seat sync keys (subset of `member_sync_keys`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_member_sync_keys: Vec<String>,
 }
 
 impl Default for ShareGroupRecord {
@@ -132,6 +138,8 @@ impl Default for ShareGroupRecord {
             independent_routing: false,
             member_sync_keys: Vec::new(),
             active_node_sync_key: None,
+            fallback_member_fingerprints: Vec::new(),
+            fallback_member_sync_keys: Vec::new(),
         }
     }
 }
@@ -367,6 +375,37 @@ pub fn build_share_groups_bundle_with_sync_keys(
             } else {
                 Vec::new()
             };
+            let member_set: HashSet<&str> = g.member_node_ids.iter().map(String::as_str).collect();
+            let mut seen_fb_fps = HashSet::new();
+            let fallback_member_fingerprints: Vec<String> = g
+                .fallback_member_node_ids
+                .iter()
+                .filter(|nid| member_set.contains(nid.as_str()))
+                .filter_map(|nid| node_id_to_fp.get(nid.as_str()).cloned())
+                .filter(|fp| seen_fb_fps.insert(fp.clone()))
+                .collect();
+            let mut seen_fb_sks = HashSet::new();
+            let raw_fallback_sync_keys: Vec<String> = g
+                .fallback_member_node_ids
+                .iter()
+                .filter(|nid| member_set.contains(nid.as_str()))
+                .filter_map(|nid| {
+                    let fp = node_id_to_fp.get(nid.as_str())?;
+                    let sk = node_id_to_sync_key
+                        .get(nid.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| fp.clone());
+                    Some(sk)
+                })
+                .filter(|sk| seen_fb_sks.insert(sk.clone()))
+                .collect();
+            // Reuse `has_distinct_sync_key` already finalized over `member_node_ids` so
+            // `fallback_member_sync_keys` is emitted strictly in lockstep with `member_sync_keys`.
+            let fallback_member_sync_keys = if has_distinct_sync_key {
+                raw_fallback_sync_keys
+            } else {
+                Vec::new()
+            };
             let fallback_pool_name = g
                 .fallback_pool_id
                 .as_deref()
@@ -393,6 +432,8 @@ pub fn build_share_groups_bundle_with_sync_keys(
                 independent_routing: g.independent_routing,
                 member_sync_keys,
                 active_node_sync_key,
+                fallback_member_fingerprints,
+                fallback_member_sync_keys,
             }
         })
         .collect();
@@ -3170,6 +3211,7 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
         target_id: String,
         record: &'a ShareGroupRecord,
         mapped_member_ids: Vec<String>,
+        mapped_fallback_member_ids: Vec<String>,
         mapped_active_node_id: Option<String>,
     }
 
@@ -3284,11 +3326,41 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
             candidate
         };
 
+        let mapped_member_set: HashSet<&str> =
+            mapped_member_ids.iter().map(String::as_str).collect();
+        let mut seen_fallback_members = HashSet::new();
+        let mut mapped_fallback_member_ids: Vec<String> = Vec::new();
+        // Strict lockstep contract: when a modern bundle carries explicit `member_sync_keys` or
+        // `fallback_member_sync_keys`, NEVER fall back to bare `fallback_member_fingerprints` so
+        // same-fingerprint primary clones cannot be misclassified as fallback seats.
+        if !rec.member_sync_keys.is_empty() || !rec.fallback_member_sync_keys.is_empty() {
+            for sk in &rec.fallback_member_sync_keys {
+                if let SyncNodeLookup::Unique(nid) = lookup_explicit_sync_key(sk) {
+                    if mapped_member_set.contains(nid.as_str())
+                        && seen_fallback_members.insert(nid.clone())
+                    {
+                        mapped_fallback_member_ids.push(nid);
+                    }
+                }
+            }
+        } else {
+            for fp in &rec.fallback_member_fingerprints {
+                if let SyncNodeLookup::Unique(nid) = lookup_legacy_bare_fingerprint(fp) {
+                    if mapped_member_set.contains(nid.as_str())
+                        && seen_fallback_members.insert(nid.clone())
+                    {
+                        mapped_fallback_member_ids.push(nid);
+                    }
+                }
+            }
+        }
+
         prepared.push(PreparedGroup {
             name: trimmed_name.to_string(),
             target_id,
             record: rec,
             mapped_member_ids,
+            mapped_fallback_member_ids,
             mapped_active_node_id,
         });
     }
@@ -3320,6 +3392,7 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
             // acyclicity and preserving local mode, policy, and valid local active_node_id.
             let group_id = existing.id.clone();
             let mut member_set: HashSet<String> = existing.member_node_ids.iter().cloned().collect();
+            let mut newly_added_members: HashSet<String> = HashSet::new();
             let mut rejected_members: HashSet<String> = HashSet::new();
             for nid in item.mapped_member_ids {
                 if member_set.contains(&nid) {
@@ -3339,9 +3412,20 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
                 }
                 if member_set.insert(nid.clone()) {
                     existing.member_node_ids.push(nid.clone());
+                    newly_added_members.insert(nid.clone());
                     graph.add_group_member(&group_id, &nid);
                 }
             }
+            // Only mark newly merged incoming members as fallback seats, preserving any existing
+            // local primary seat identities on same-name group merges.
+            for fbid in item.mapped_fallback_member_ids {
+                if newly_added_members.contains(&fbid)
+                    && !existing.fallback_member_node_ids.contains(&fbid)
+                {
+                    existing.fallback_member_node_ids.push(fbid);
+                }
+            }
+            existing.normalize_fallback_members();
             let local_active_valid = existing.active_node_id.as_deref().is_some_and(|aid| {
                 existing_node_ids.contains(aid)
                     && (existing.dynamic_filter.is_some()
@@ -3493,12 +3577,20 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
                 item.record.recover_probe_interval_sec
             };
 
-            let new_group = MultiGroup {
+            let accepted_set: HashSet<&str> =
+                accepted_members.iter().map(String::as_str).collect();
+            let accepted_fallback_members: Vec<String> = item
+                .mapped_fallback_member_ids
+                .into_iter()
+                .filter(|nid| accepted_set.contains(nid.as_str()))
+                .collect();
+            let mut new_group = MultiGroup {
                 id: group_id,
                 name: item.name.clone(),
                 mode: item.record.mode.clone(),
                 match_rules: item.record.match_rules.clone(),
                 member_node_ids: accepted_members,
+                fallback_member_node_ids: accepted_fallback_members,
                 dynamic_filter: item.record.dynamic_filter.clone(),
                 primary_probe_id: item.record.primary_probe_id.clone(),
                 hard_gates: item.record.hard_gates.clone(),
@@ -3515,6 +3607,7 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
                 state: MultiGroupState::Idle,
                 independent_routing: item.record.independent_routing,
             };
+            new_group.normalize_fallback_members();
             working_by_name.insert(item.name.clone(), new_group);
         }
 
@@ -3599,6 +3692,9 @@ pub fn merge_imported_groups_into_storage_with_sync_keys_and_ambiguity(
                     grp.active_node_id = None;
                 }
                 changed = true;
+            }
+            if !removed_members.is_empty() {
+                grp.normalize_fallback_members();
             }
 
             if let Some(aid) = grp.active_node_id.clone() {
@@ -7759,7 +7855,10 @@ mod tests {
         let preview = preview_share_bundle_zip_bytes(&zip_bytes).unwrap();
 
         let db = Storage::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(
+            db.schema_version().unwrap(),
+            crate::storage::CURRENT_SCHEMA_VERSION
+        );
         db.upsert_subscription(&SubscriptionRecord {
             id: "sub-rx-clones".to_string(),
             name: "Synced".to_string(),
@@ -7814,8 +7913,11 @@ mod tests {
             }
         }
 
-        // Schema user_version must stay 12.
-        assert_eq!(db.schema_version().unwrap(), 12);
+        // Schema user_version must stay at CURRENT_SCHEMA_VERSION (zero ad-hoc DDL).
+        assert_eq!(
+            db.schema_version().unwrap(),
+            crate::storage::CURRENT_SCHEMA_VERSION
+        );
 
         let all_stored = db.list_nodes().unwrap();
         let stored_front_a = all_stored.iter().find(|n| n.name == "Front-A").unwrap();
@@ -9594,7 +9696,10 @@ mod tests {
         .unwrap();
         let b_sk_map = run_full_import(&db_b, &zip_a_to_b, "b-sub");
         assert_eq!(db_b.list_nodes().unwrap().len(), 6);
-        assert_eq!(db_b.schema_version().unwrap(), 12);
+        assert_eq!(
+            db_b.schema_version().unwrap(),
+            crate::storage::CURRENT_SCHEMA_VERSION
+        );
 
         let b_identities = load_share_clone_identity_records(&db_b).unwrap();
         assert_eq!(
@@ -13439,5 +13544,133 @@ mod tests {
         .unwrap();
         assert!(legacy_warns.iter().any(|w| w.contains("已撤销")));
         assert!(db.get_node("cyc-leg-b").unwrap().unwrap().chain_dialer.is_none());
+    }
+
+    #[test]
+    fn share_groups_roundtrip_preserves_fallback_members_and_protects_local_primary_on_merge() {
+        let n_tw = sample_node_with_dialer(
+            "n-tw",
+            "TW-Primary",
+            "198.51.100.11",
+            "00000000-0000-4000-8000-000000000011",
+        );
+        let n_jp = sample_node_with_dialer(
+            "n-jp",
+            "JP-Fallback",
+            "198.51.100.12",
+            "00000000-0000-4000-8000-000000000012",
+        );
+        let src_group = MultiGroup {
+            id: "g-src".to_string(),
+            name: "台湾主线".to_string(),
+            member_node_ids: vec!["n-tw".into(), "n-jp".into()],
+            fallback_member_node_ids: vec!["n-jp".into(), "dangling".into()],
+            active_node_id: Some("n-tw".into()),
+            ..Default::default()
+        };
+        let bundle = build_share_groups_bundle(
+            std::slice::from_ref(&src_group),
+            &[n_tw.clone(), n_jp.clone()],
+            Some("g-src"),
+            Some("group"),
+        );
+        assert_eq!(bundle.groups.len(), 1);
+        assert_eq!(
+            bundle.groups[0].fallback_member_fingerprints,
+            vec![node_dedup_fingerprint(&n_jp)],
+            "export must include only in-group fallback fingerprints"
+        );
+
+        // Fresh target DB: imports group with fallback_member_node_ids intact.
+        let dst_db = Storage::open_in_memory().unwrap();
+        dst_db
+            .upsert_subscription(&SubscriptionRecord {
+                id: n_tw.sub_id.clone(),
+                name: "TargetSub".into(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "sync://target".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut dst_tw = n_tw.clone();
+        dst_tw.id = "dst-tw".into();
+        let mut dst_jp = n_jp.clone();
+        dst_jp.id = "dst-jp".into();
+        dst_db.upsert_node(&dst_tw).unwrap();
+        dst_db.upsert_node(&dst_jp).unwrap();
+
+        let (created_count, warns) =
+            merge_imported_groups_into_storage_with_sync_keys(&dst_db, &bundle, &HashMap::new())
+                .unwrap();
+        assert_eq!(created_count, 1);
+        assert!(warns.is_empty(), "unexpected warns: {warns:?}");
+        let imported = dst_db
+            .list_multi_groups()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.name == "台湾主线")
+            .unwrap();
+        assert_eq!(imported.member_node_ids, vec!["dst-tw", "dst-jp"]);
+        assert_eq!(imported.fallback_member_node_ids, vec!["dst-jp"]);
+
+        // Existing same-name group where `dst-jp` is ALREADY a local primary: merging an incoming
+        // bundle that tags `n-jp` as fallback MUST NOT demote the existing local primary, while a
+        // newly merged third node tagged as fallback IS recorded as fallback.
+        let n_sg = sample_node_with_dialer(
+            "n-sg",
+            "SG-Fallback",
+            "198.51.100.13",
+            "00000000-0000-4000-8000-000000000013",
+        );
+        let mut dst_sg = n_sg.clone();
+        dst_sg.id = "dst-sg".into();
+        let merge_db = Storage::open_in_memory().unwrap();
+        merge_db
+            .upsert_subscription(&SubscriptionRecord {
+                id: dst_tw.sub_id.clone(),
+                name: "MergeSub".into(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "sync://merge".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        merge_db.upsert_node(&dst_tw).unwrap();
+        merge_db.upsert_node(&dst_jp).unwrap();
+        merge_db.upsert_node(&dst_sg).unwrap();
+        merge_db
+            .upsert_multi_group(&MultiGroup {
+                id: "local-g".into(),
+                name: "台湾主线".into(),
+                member_node_ids: vec!["dst-tw".into(), "dst-jp".into()],
+                fallback_member_node_ids: Vec::new(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let incoming_bundle = build_share_groups_bundle(
+            &[MultiGroup {
+                id: "src-2".into(),
+                name: "台湾主线".into(),
+                member_node_ids: vec!["n-tw".into(), "n-jp".into(), "n-sg".into()],
+                fallback_member_node_ids: vec!["n-jp".into(), "n-sg".into()],
+                ..Default::default()
+            }],
+            &[n_tw, n_jp, n_sg],
+            None,
+            None,
+        );
+        let _ = merge_imported_groups_into_storage_with_sync_keys(
+            &merge_db,
+            &incoming_bundle,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let merged = merge_db.get_multi_group("local-g").unwrap().unwrap();
+        assert_eq!(merged.member_node_ids, vec!["dst-tw", "dst-jp", "dst-sg"]);
+        assert_eq!(
+            merged.fallback_member_node_ids,
+            vec!["dst-sg"],
+            "same-name merge must protect existing local primary `dst-jp` while keeping newly merged fallback `dst-sg`"
+        );
     }
 }

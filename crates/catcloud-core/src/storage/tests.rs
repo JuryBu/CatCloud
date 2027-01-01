@@ -196,6 +196,7 @@ fn full_crud_across_all_six_tables_and_snapshot_aggregation() {
         mode: MultiGroupMode::StickyBest,
         match_rules: vec!["DOMAIN-SUFFIX,openai.com".to_string()],
         member_node_ids: vec!["n1".to_string()],
+        fallback_member_node_ids: Vec::new(),
         dynamic_filter: Some(DynamicFilterSpec {
             expr: Some("multiplier <= 1 && google_clean == 1".to_string()),
             max_multiplier: Some(1.0),
@@ -4831,9 +4832,9 @@ fn schema_v11_to_v12_backfills_legacy_raw_dialer_proxy_and_skips_ambiguous_or_cy
         .expect("seed v11 db");
     }
 
-    let storage = Storage::open(&db_path).expect("migrate v11 -> v12");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 12);
-    assert_eq!(storage.schema_version().unwrap(), 12);
+    let storage = Storage::open(&db_path).expect("migrate v11 -> current");
+    assert_eq!(CURRENT_SCHEMA_VERSION, 13);
+    assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
 
     assert_eq!(
         storage.get_node("n-land-hyphen").unwrap().unwrap().chain_dialer,
@@ -5535,4 +5536,253 @@ fn unlock_host_affinity_and_clear_direct_verified_is_atomic_and_preserves_geoip_
             .unwrap(),
         (false, 0)
     );
+}
+
+#[test]
+fn v13_migration_from_v12_and_skip_from_v11_preserves_data_and_defaults_fallback_members() {
+    let dir = std::env::temp_dir().join(format!(
+        "catcloud-v13-mig-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. Historical v12 DDL (lacking `fallback_member_node_ids_json`) upgrades cleanly to v13
+    //    and stays idempotent on reopen.
+    let v12_path = dir.join("legacy_v12.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&v12_path).expect("raw v12 conn");
+        conn.execute_batch(
+            "
+            CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                url_or_cmd TEXT NOT NULL, refresh_interval_sec INTEGER NOT NULL DEFAULT 3600,
+                traffic_used INTEGER NOT NULL DEFAULT 0, traffic_total INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT, etag TEXT, last_ok_at TEXT, last_error TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, traffic_updated_at TEXT, traffic_error TEXT,
+                nodes_locked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY NOT NULL, sub_id TEXT NOT NULL, name TEXT NOT NULL,
+                protocol TEXT NOT NULL, server TEXT NOT NULL, port INTEGER NOT NULL,
+                raw_json TEXT NOT NULL, region_code TEXT NOT NULL DEFAULT 'UNK',
+                multiplier REAL NOT NULL DEFAULT 1.0, is_443_native INTEGER NOT NULL DEFAULT 0,
+                entry_is_cn INTEGER, preaccel_eligible INTEGER NOT NULL DEFAULT 1,
+                preaccel_override INTEGER, chain_dialer_target TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE probe_definitions (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                target_url TEXT NOT NULL, method TEXT NOT NULL DEFAULT 'GET',
+                expected_status INTEGER, body_regex TEXT, payload_bytes INTEGER,
+                timeout_ms INTEGER NOT NULL DEFAULT 8000, builtin INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE probe_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL, probe_id TEXT NOT NULL,
+                tested_at TEXT NOT NULL, ok INTEGER NOT NULL DEFAULT 0, latency_ms REAL,
+                jitter_ms REAL, loss_pct REAL, up_mbps REAL, down_mbps REAL, cf_loc TEXT, yt_gl TEXT,
+                google_clean INTEGER, keepalive_60s_ok INTEGER, unlocked_map_json TEXT NOT NULL DEFAULT '{}',
+                detail TEXT, ip_clean INTEGER, ip_risk_level TEXT, ip_asn TEXT, ip_risk_flags TEXT
+            );
+            CREATE TABLE multi_groups (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, mode TEXT NOT NULL,
+                match_rules_json TEXT NOT NULL DEFAULT '[]',
+                member_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                dynamic_filter_json TEXT, primary_probe_id TEXT,
+                hard_gates_json TEXT NOT NULL DEFAULT '[]',
+                trigger_rules_json TEXT NOT NULL DEFAULT '[]',
+                formula_expr TEXT NOT NULL DEFAULT 'up_mbps',
+                fallback_policy TEXT NOT NULL DEFAULT 'degrade_best_warn',
+                fallback_pool_id TEXT, escalated_since TEXT,
+                recover_probe_interval_sec INTEGER NOT NULL DEFAULT 120,
+                switch_mode TEXT NOT NULL DEFAULT 'force_close_old',
+                cooldown_sec INTEGER NOT NULL DEFAULT 60,
+                hysteresis_pct REAL NOT NULL DEFAULT 20.0,
+                active_node_id TEXT, state TEXT NOT NULL DEFAULT 'idle',
+                independent_routing INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE preaccel_relays (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '', server TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 443,
+                protocol TEXT NOT NULL, password TEXT NOT NULL DEFAULT '', sni TEXT,
+                skip_cert_verify INTEGER NOT NULL DEFAULT 1, priority INTEGER NOT NULL DEFAULT 100,
+                expires_at TEXT, enabled INTEGER NOT NULL DEFAULT 1, last_probe_ms REAL, last_mbps REAL,
+                last_up_mbps REAL, last_down_mbps REAL, supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+                last_speed_ref_node TEXT, last_direct_up_mbps REAL, last_direct_down_mbps REAL
+            );
+            CREATE TABLE host_relay_affinity (
+                host_key TEXT PRIMARY KEY NOT NULL, relay_ids_json TEXT NOT NULL DEFAULT '[]',
+                tested_relay_hosts_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE node_instability_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL, event_kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+            );
+            INSERT INTO multi_groups (id, name, mode, member_node_ids_json, active_node_id)
+            VALUES ('g-tw', 'Taiwan', 'sticky_best', '[\"n-tw\",\"n-jp\"]', 'n-tw');
+            PRAGMA user_version = 12;
+            ",
+        )
+        .expect("seed v12");
+    }
+    {
+        let storage = Storage::open(&v12_path).expect("migrate v12 -> v13");
+        assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let g = storage.get_multi_group("g-tw").unwrap().unwrap();
+        assert_eq!(g.member_node_ids, vec!["n-tw", "n-jp"]);
+        assert_eq!(g.active_node_id.as_deref(), Some("n-tw"));
+        assert!(g.fallback_member_node_ids.is_empty());
+    }
+    {
+        // Reopen is strictly idempotent.
+        let storage = Storage::open(&v12_path).expect("reopen v13");
+        assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let g = storage.get_multi_group("g-tw").unwrap().unwrap();
+        assert!(g.fallback_member_node_ids.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fallback_members_narrow_update_remap_conflict_rollback_and_backup_preserve_invariants() {
+    let mut storage = Storage::open_in_memory().expect("open in-memory");
+    let sub1 = SubscriptionRecord {
+        id: "sub-1".into(),
+        name: "Sub1".into(),
+        url_or_cmd: "https://example.invalid/s1".into(),
+        ..Default::default()
+    };
+    let sub2 = SubscriptionRecord {
+        id: "sub-2".into(),
+        name: "Sub2".into(),
+        url_or_cmd: "https://example.invalid/s2".into(),
+        ..Default::default()
+    };
+    storage.upsert_subscription(&sub1).unwrap();
+    storage.upsert_subscription(&sub2).unwrap();
+
+    let mk_node = |id: &str, sub: &str, name: &str, server: &str, port: u16| ProxyNode {
+        id: id.into(),
+        sub_id: sub.into(),
+        name: name.into(),
+        protocol: "trojan".into(),
+        server: server.into(),
+        port,
+        raw_config: serde_json::json!({"name": name, "type": "trojan", "server": server, "port": port, "password": "pw"}),
+        region_code: "TW".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let n_tw = mk_node("n-tw", "sub-1", "TW-1", "203.0.113.1", 443);
+    let n_jp = mk_node("n-jp", "sub-1", "JP-FB", "203.0.113.2", 443);
+    let n_sg = mk_node("n-sg", "sub-1", "SG-FB", "203.0.113.3", 443);
+    // Node in sub-2 with identical fingerprint to n-tw to test many-to-one remap conflict.
+    let n_tw_dup = mk_node("n-tw-dup", "sub-2", "TW-1-Dup", "203.0.113.1", 443);
+    storage.upsert_node(&n_tw).unwrap();
+    storage.upsert_node(&n_jp).unwrap();
+    storage.upsert_node(&n_sg).unwrap();
+    storage.upsert_node(&n_tw_dup).unwrap();
+
+    let mut grp = MultiGroup {
+        id: "g-main".into(),
+        name: "Main".into(),
+        member_node_ids: vec!["n-tw".into(), "n-jp".into(), "n-sg".into()],
+        fallback_member_node_ids: vec!["n-jp".into(), "n-orphan".into(), "n-jp".into()],
+        active_node_id: Some("n-tw".into()),
+        state: MultiGroupState::Healthy,
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&grp).unwrap();
+    let loaded = storage.get_multi_group("g-main").unwrap().unwrap();
+    assert_eq!(loaded.fallback_member_node_ids, vec!["n-jp"]);
+
+    // Narrow update changes ONLY fallback_member_node_ids without clobbering runtime active_node_id/state.
+    storage
+        .update_multi_group_runtime("g-main", Some("n-sg"), &MultiGroupState::DegradedWarn, None)
+        .unwrap();
+    let updated = storage
+        .update_multi_group_fallback_members(
+            "g-main",
+            &["n-sg".into(), "n-not-member".into(), "n-jp".into()],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.fallback_member_node_ids, vec!["n-sg", "n-jp"]);
+    assert_eq!(updated.active_node_id.as_deref(), Some("n-sg"));
+    assert_eq!(updated.state, MultiGroupState::DegradedWarn);
+
+    // Backup snapshot & atomic restore preserve fallback_member_node_ids.
+    let snap = storage.capture_backup_db_snapshot().unwrap();
+    storage
+        .update_multi_group_fallback_members("g-main", &[])
+        .unwrap();
+    assert!(
+        storage
+            .get_multi_group("g-main")
+            .unwrap()
+            .unwrap()
+            .fallback_member_node_ids
+            .is_empty()
+    );
+    storage
+        .apply_backup_entities_atomic(&snap.groups, &snap.relays, &snap.probes, true)
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_multi_group("g-main")
+            .unwrap()
+            .unwrap()
+            .fallback_member_node_ids,
+        vec!["n-sg", "n-jp"]
+    );
+
+    // Delete-rollback restores companion group's fallback_pool_id WITHOUT wiping its fallback_member_node_ids.
+    let pool = MultiGroup {
+        id: "g-pool".into(),
+        name: "Pool".into(),
+        member_node_ids: vec!["n-tw".into()],
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&pool).unwrap();
+    grp.fallback_pool_id = Some("g-pool".into());
+    grp.fallback_member_node_ids = vec!["n-jp".into()];
+    storage.upsert_multi_group(&grp).unwrap();
+    let (deleted, chain_snaps) = storage
+        .delete_multi_group_with_rollback_snapshots("g-pool")
+        .unwrap();
+    assert!(deleted);
+    storage
+        .rollback_delete_multi_group_checked(
+            "g-pool",
+            Some(&pool),
+            &chain_snaps,
+            &["g-main".to_string()],
+        )
+        .unwrap();
+    let restored_main = storage.get_multi_group("g-main").unwrap().unwrap();
+    assert_eq!(restored_main.fallback_pool_id.as_deref(), Some("g-pool"));
+    assert_eq!(restored_main.fallback_member_node_ids, vec!["n-jp"]);
+
+    // Many-to-one remap conflict: n-tw (primary) + n-tw-dup (fallback) collide into n-tw
+    // -> primary identity MUST win (n-tw must NOT be demoted into fallback).
+    grp.member_node_ids = vec!["n-tw".into(), "n-tw-dup".into(), "n-jp".into()];
+    grp.fallback_member_node_ids = vec!["n-tw-dup".into(), "n-jp".into()];
+    storage.upsert_multi_group(&grp).unwrap();
+    let merge_res = storage
+        .merge_subscriptions("sub-2", "sub-1", None, true, false)
+        .unwrap();
+    assert_eq!(merge_res.id_remap.get("n-tw-dup").map(String::as_str), Some("n-tw"));
+    let after_merge = storage.get_multi_group("g-main").unwrap().unwrap();
+    assert_eq!(after_merge.member_node_ids, vec!["n-tw", "n-jp"]);
+    assert_eq!(after_merge.fallback_member_node_ids, vec!["n-jp"]);
+
+    // Removing a fallback member cleans fallback_member_node_ids automatically.
+    storage.delete_node("n-jp").unwrap();
+    let after_del = storage.get_multi_group("g-main").unwrap().unwrap();
+    assert_eq!(after_del.member_node_ids, vec!["n-tw"]);
+    assert!(after_del.fallback_member_node_ids.is_empty());
 }

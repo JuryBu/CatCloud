@@ -733,6 +733,7 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         mode: MultiGroupMode::ConditionalPool,
         match_rules: vec!["DOMAIN-SUFFIX,openai.com".to_string()],
         member_node_ids: vec!["n1".to_string(), "n2".to_string()],
+        fallback_member_node_ids: Vec::new(),
         dynamic_filter: Some(DynamicFilterSpec {
             region_codes: vec!["JP".to_string(), "SG".to_string()],
             max_multiplier: Some(1.0),
@@ -773,6 +774,8 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
             fallback: None,
             switch_mode: None,
             nodes: Some("n1,n3".to_string()),
+            fallback_nodes: None,
+            clear_fallback_nodes: false,
             independent_routing: None,
             match_rules: None,
             add_match_rule: Vec::new(),
@@ -808,7 +811,9 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         GroupMembersArgs {
             id: "grp-issue3".to_string(),
             action: "add".to_string(),
-            nodes: "n3,n4".to_string(),
+            nodes: Some("n3,n4".to_string()),
+            clear: false,
+            fallback: false,
         },
     )
     .expect("members add");
@@ -822,7 +827,9 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         GroupMembersArgs {
             id: "grp-issue3".to_string(),
             action: "remove".to_string(),
-            nodes: "n1".to_string(),
+            nodes: Some("n1".to_string()),
+            clear: false,
+            fallback: false,
         },
     )
     .expect("members remove active node");
@@ -835,7 +842,9 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         GroupMembersArgs {
             id: "grp-issue3".to_string(),
             action: "set".to_string(),
-            nodes: "n4,n5".to_string(),
+            nodes: Some("n4,n5".to_string()),
+            clear: false,
+            fallback: false,
         },
     )
     .expect("members set");
@@ -2726,6 +2735,8 @@ fn sub_update_url_upgrades_migrated_to_url_and_group_preset_cheap_first_works() 
                 fallback: None,
                 switch_mode: None,
                 nodes: None,
+                fallback_nodes: None,
+                clear_fallback_nodes: false,
                 independent_routing: None,
                 match_rules: None,
                 add_match_rule: Vec::new(),
@@ -2746,6 +2757,8 @@ fn sub_update_url_upgrades_migrated_to_url_and_group_preset_cheap_first_works() 
             fallback: None,
             switch_mode: None,
             nodes: None,
+            fallback_nodes: None,
+            clear_fallback_nodes: false,
             independent_routing: None,
             match_rules: None,
             add_match_rule: Vec::new(),

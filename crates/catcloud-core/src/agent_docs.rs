@@ -552,10 +552,17 @@ catcloud group list --json
 catcloud group create --id grp-ai --name "AI 稳定组" --mode sticky_best --fallback cross_pool_escalate --switch-mode force_close_old --json
 catcloud group create --id grp-wsf --name "WSF 纯净专用" --mode sticky_best --independent-routing true --hard-gate 'site_unlocked("windsurf") == 1' --add-match-rule "DOMAIN-SUFFIX,codeium.com" --add-match-rule "DOMAIN-SUFFIX,windsurf.com" --json
 
-# 专用成员维护（安全增删/替换成员，零触碰策略与分流规则）
+# 专用成员维护（安全增删/替换成员，零触碰策略与分流规则；加 --fallback 管理「组内保底席」）
 catcloud group members --id grp-ai add --nodes node_1,node_2 --json
 catcloud group members --id grp-ai remove --nodes node_2 --json
 catcloud group members --id grp-ai set --nodes node_1,node_3 --json
+# 组内保底席（推荐 AI Agent 主动配置：平时严格只在主力席之间择优，主力全挂/全送中才自动顶上保连通，主力恢复后自动平滑回切）
+catcloud group members --id grp-ai add --nodes node_backup_jp,node_backup_sg --fallback --json
+catcloud group members --id grp-ai remove --nodes node_backup_jp --fallback --json
+catcloud group members --id grp-ai set --nodes node_backup_jp,node_backup_sg --fallback --json
+catcloud group members --id grp-ai set --clear --fallback --json
+catcloud group create --id grp-tw --name "台湾主线" --mode sticky_best --nodes node_tw_1,node_tw_2 --fallback-nodes node_jp_1,node_sg_1 --json
+catcloud group create --id grp-tw --name "台湾主线" --mode sticky_best --nodes node_tw_1,node_tw_2 --clear-fallback-nodes --json
 
 # 试算候选得分排行与仲裁决策（离线只读试算 + 附带守护快照）
 catcloud group eval grp-ai --json
@@ -973,6 +980,13 @@ catcloud group create --id grp-wsf --name "WSF Pure" --mode sticky_best --indepe
 catcloud group members --id grp-ai add --nodes node_1,node_2 --json
 catcloud group members --id grp-ai remove --nodes node_2 --json
 catcloud group members --id grp-ai set --nodes node_1,node_3 --json
+# In-group fallback seats (recommended for AI Agents: primaries stay strictly preferred; fallback seats activate only when all primaries fail/cool/dirty and auto-return smoothly once primaries recover)
+catcloud group members --id grp-ai add --nodes node_backup_jp,node_backup_sg --fallback --json
+catcloud group members --id grp-ai remove --nodes node_backup_jp --fallback --json
+catcloud group members --id grp-ai set --nodes node_backup_jp,node_backup_sg --fallback --json
+catcloud group members --id grp-ai set --clear --fallback --json
+catcloud group create --id grp-tw --name "TW Primary" --mode sticky_best --nodes node_tw_1,node_tw_2 --fallback-nodes node_jp_1,node_sg_1 --json
+catcloud group create --id grp-tw --name "TW Primary" --mode sticky_best --nodes node_tw_1,node_tw_2 --clear-fallback-nodes --json
 catcloud group eval grp-ai --json
 catcloud group switch grp-ai --json
 catcloud group switch grp-ai --node <node_id> --json
@@ -1172,7 +1186,7 @@ fn ja_chapter_intro(canonical_id: &str) -> &'static str {
         }
         MULTIGROUP_DOC_ID => {
             "# 03 · スマートグループ & 安全スコア式ガイド\n\n\
-             AI コーディング向け粘着ロック（IP 変動防止）、低倍率優先＋高倍率フェイルオーバー、動画向けプリセット式と、`catcloud group create / members --id <id> <add|remove|set> --nodes <csv> / eval / switch <group_id> / policy` の正確なコマンド契約を定義します。"
+             AI コーディング向け粘着ロック（IP 変動防止）、低倍率優先＋高倍率フェイルオーバー、グループ内予備席（`--fallback` / `--fallback-nodes` / `--clear-fallback-nodes` / `set --clear --fallback`：通常は主力のみ厳密選択し、全主力障害時のみ自動切替して回復後に無断線復帰）、マルチ前置プール対等昇格、動画向けプリセット式と、`catcloud group create / members --id <id> <add|remove|set> --nodes <csv> [--fallback] / eval / switch <group_id> / policy` の正確なコマンド契約を定義します。"
         }
         NODES_PROBES_DOC_ID => {
             "# 04 · ノードと速度・購読・1→2→3 捕捉 & 3 段階速度テスト\n\n\
@@ -1215,7 +1229,7 @@ fn ru_chapter_intro(canonical_id: &str) -> &'static str {
         }
         MULTIGROUP_DOC_ID => {
             "# 03 · «Умные группы» и безопасные формулы оценки\n\n\
-             Готовые формулы для AI-кодинга (липкий выбор без скачков IP), экономии трафика с резервным пулом и стриминга, а также точные команды `catcloud group create / members --id <id> <add|remove|set> --nodes <csv> / eval / switch <group_id> / policy`."
+             Готовые формулы для AI-кодинга (липкий выбор без скачков IP), экономии трафика с резервным пулом, внутригрупповых резервных мест (`--fallback` / `--fallback-nodes` / `--clear-fallback-nodes` / `set --clear --fallback`: в штатном режиме строго основные узлы, автопереключение при отказе всех основных и плавный возврат после восстановления) и точные команды `catcloud group create / members --id <id> <add|remove|set> --nodes <csv> [--fallback] / eval / switch <group_id> / policy`."
         }
         NODES_PROBES_DOC_ID => {
             "# 04 · «Узлы и тест», подписки, захват 1→2→3 и 3-уровневый тест скорости\n\n\
@@ -1443,7 +1457,7 @@ fn build_zh_docs() -> Vec<AgentModuleDoc> {
             ]),
             gui_and_cli_verification: svec(&[
                 "GUI：「智能多选组」配置成员、硬门禁（如 google_clean == 1、ip_clean == 1）、独立分流规则、安全评分公式与切换模式。",
-                "CLI：`catcloud group list --json`、`catcloud group create --id grp-ai --name AI --mode sticky_best --independent-routing true --hard-gate 'site_unlocked(\"windsurf\") == 1' --match-rules \"...\" --add-match-rule \"...\" --json`、`catcloud group members --id grp-ai add|remove|set --nodes <csv> --json`、`catcloud group eval <group_id> --json`、`catcloud group switch <group_id> --json`、`catcloud group policy <group_id> --formula \"...\" --independent-routing true --match-rules \"...\" --json`。",
+                "CLI：`catcloud group list --json`、`catcloud group create --id grp-ai --name AI --mode sticky_best --independent-routing true --hard-gate 'site_unlocked(\"windsurf\") == 1' --match-rules \"...\" --add-match-rule \"...\" --fallback-nodes <csv> [--clear-fallback-nodes] --json`、`catcloud group members --id grp-ai add|remove|set --nodes <csv> [--fallback] --json`、`catcloud group members --id grp-ai set --clear --fallback --json`、`catcloud group eval <group_id> --json`、`catcloud group switch <group_id> --json`、`catcloud group policy <group_id> --formula \"...\" --independent-routing true --match-rules \"...\" --json`。",
             ]),
             rollback_and_troubleshooting: svec(&[
                 "组触发熔断（REJECT）时，用 `catcloud group eval <group_id> --json` 排查硬门禁或将兜底改回 degrade_best_warn。",
@@ -1618,7 +1632,7 @@ fn build_en_docs() -> Vec<AgentModuleDoc> {
             ]),
             gui_and_cli_verification: svec(&[
                 "GUI: 'Smart Groups' -> mode, hard gates (e.g. google_clean == 1, ip_clean == 1), independent routing rules, formula, fallback, switch mode.",
-                "CLI: `catcloud group list --json`, `catcloud group create --id grp-ai --name AI --mode sticky_best --independent-routing true --hard-gate 'site_unlocked(\"windsurf\") == 1' --match-rules \"...\" --add-match-rule \"...\" --json`, `catcloud group members --id grp-ai add|remove|set --nodes <csv> --json`, `catcloud group eval <group_id> --json`, `catcloud group switch <group_id> --json`, `catcloud group policy <group_id> --formula \"...\" --independent-routing true --match-rules \"...\" --json`.",
+                "CLI: `catcloud group list --json`, `catcloud group create --id grp-ai --name AI --mode sticky_best --independent-routing true --hard-gate 'site_unlocked(\"windsurf\") == 1' --match-rules \"...\" --add-match-rule \"...\" --fallback-nodes <csv> [--clear-fallback-nodes] --json`, `catcloud group members --id grp-ai add|remove|set --nodes <csv> [--fallback] --json`, `catcloud group members --id grp-ai set --clear --fallback --json`, `catcloud group eval <group_id> --json`, `catcloud group switch <group_id> --json`, `catcloud group policy <group_id> --formula \"...\" --independent-routing true --match-rules \"...\" --json`.",
             ]),
             rollback_and_troubleshooting: svec(&[
                 "Inspect `circuit_open` via `catcloud group eval <group_id> --json` or set fallback to `degrade_best_warn`.",
@@ -2658,6 +2672,9 @@ mod tests {
             assert!(preaccel_md.contains("--dispatch-strategy"));
             let mg_md = export_agent_docs_with_lang(MULTIGROUP_DOC_ID, false, lang).unwrap();
             assert!(mg_md.contains("group members --id"));
+            assert!(mg_md.contains("--fallback"));
+            assert!(mg_md.contains("--fallback-nodes"));
+            assert!(mg_md.contains("--clear-fallback-nodes"));
             assert!(mg_md.contains("ip_clean"));
             assert!(mg_md.contains("--independent-routing"));
             let rc_md = export_agent_docs_with_lang(ROUTING_CONNS_DOC_ID, false, lang).unwrap();

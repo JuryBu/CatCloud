@@ -27,9 +27,11 @@ use catcloud_core::probe::{
 use catcloud_core::process_guard::{JobGuard, signal_config_reload_for_data_dir};
 use catcloud_core::sanitize::{redact_ip_or_host, sanitize_json_value};
 use catcloud_core::storage::{Storage, normalize_affinity_host_key};
-use catcloud_core::strategy::arbiter::{ArbiterGroupMemory, decide_group_action};
+use catcloud_core::strategy::arbiter::{
+    ArbiterGroupMemory, decide_group_action_with_context,
+};
 use catcloud_core::strategy::evaluator::{
-    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs,
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime_and_subs_and_groups,
 };
 use catcloud_core::strategy::formula::validate_formula;
 use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, read_watchdog_state_snapshot};
@@ -1484,25 +1486,50 @@ fn select_and_persist_group_switch(
                     "no enabled candidate nodes available".to_string(),
                 ));
             }
-            let cur = group
-                .active_node_id
-                .as_deref()
-                .and_then(|id| pool.iter().position(|n| n.id == id))
-                .unwrap_or(pool.len() - 1);
+            let enabled_pool_ids: HashSet<&str> = pool.iter().map(|n| n.id.as_str()).collect();
+            let effective_split = group.has_effective_fallback_split(&enabled_pool_ids);
+            let ordered_candidate_pools: Vec<Vec<&ProxyNode>> = if effective_split {
+                let primaries: Vec<&ProxyNode> = pool
+                    .iter()
+                    .copied()
+                    .filter(|n| !group.is_fallback_member(&n.id))
+                    .collect();
+                let fallbacks: Vec<&ProxyNode> = pool
+                    .iter()
+                    .copied()
+                    .filter(|n| group.is_fallback_member(&n.id))
+                    .collect();
+                vec![primaries, fallbacks]
+            } else {
+                vec![pool]
+            };
             let mut chosen: Option<String> = None;
             let mut last_chain_err: Option<String> = None;
-            for offset in 1..=pool.len() {
-                let cand = pool[(cur + offset) % pool.len()];
-                let mut candidate_group = group.clone();
-                candidate_group.active_node_id = Some(cand.id.clone());
-                match validate_group_chain_safety(&nodes, &all_groups, &candidate_group) {
-                    Ok(()) => {
-                        chosen = Some(cand.id.clone());
-                        break;
+            for sub_pool in ordered_candidate_pools {
+                if sub_pool.is_empty() {
+                    continue;
+                }
+                let cur = group
+                    .active_node_id
+                    .as_deref()
+                    .and_then(|id| sub_pool.iter().position(|n| n.id == id))
+                    .unwrap_or(sub_pool.len() - 1);
+                for offset in 1..=sub_pool.len() {
+                    let cand = sub_pool[(cur + offset) % sub_pool.len()];
+                    let mut candidate_group = group.clone();
+                    candidate_group.active_node_id = Some(cand.id.clone());
+                    match validate_group_chain_safety(&nodes, &all_groups, &candidate_group) {
+                        Ok(()) => {
+                            chosen = Some(cand.id.clone());
+                            break;
+                        }
+                        Err(err) => {
+                            last_chain_err = Some(err);
+                        }
                     }
-                    Err(err) => {
-                        last_chain_err = Some(err);
-                    }
+                }
+                if chosen.is_some() {
+                    break;
                 }
             }
             match chosen {
@@ -1542,7 +1569,30 @@ pub(super) async fn handle_group(
         GroupCommand::List => {
             let db = open_storage(paths)?;
             let groups = db.list_multi_groups()?;
-            let out = json!({ "ok": true, "count": groups.len(), "groups": groups });
+            let nodes = db.list_nodes()?;
+            let enabled_node_ids: HashSet<&str> = nodes
+                .iter()
+                .filter(|n| n.enabled)
+                .map(|n| n.id.as_str())
+                .collect();
+            let group_fallback_summary: Vec<Value> = groups
+                .iter()
+                .map(|g| {
+                    json!({
+                        "group_id": g.id,
+                        "group_name": g.name,
+                        "primary_count": g.primary_member_ids().len(),
+                        "fallback_count": g.fallback_member_node_ids.len(),
+                        "in_fallback_mode": g.is_active_in_fallback_mode_with_nodes(&enabled_node_ids),
+                    })
+                })
+                .collect();
+            let out = json!({
+                "ok": true,
+                "count": groups.len(),
+                "groups": groups,
+                "group_fallback_summary": group_fallback_summary,
+            });
             emit_output(as_json, &out, &format!("Listed {} multi-group(s).", groups.len()))
         }
 
@@ -1901,116 +1951,162 @@ fn resolve_group_formula_preset(
 }
 
 pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> Result<(Value, String)> {
+    if args.clear_fallback_nodes && args.fallback_nodes.is_some() {
+        anyhow::bail!("--clear-fallback-nodes 与 --fallback-nodes 不能同时指定");
+    }
     for gate in &args.hard_gate {
         validate_formula(gate)?;
     }
     let resolved_formula = resolve_group_formula_preset(args.preset.as_deref(), args.formula)?;
 
+    let parsed_mode = args
+        .mode
+        .as_deref()
+        .map(parse_group_mode)
+        .transpose()?;
+    let parsed_fallback = args
+        .fallback
+        .as_deref()
+        .map(parse_fallback_policy)
+        .transpose()?;
+    let parsed_switch_mode = args
+        .switch_mode
+        .as_deref()
+        .map(parse_switch_mode)
+        .transpose()?;
+    let default_formula = resolved_formula
+        .clone()
+        .unwrap_or_else(|| DEFAULT_COST_EFFECTIVE_FORMULA.to_string());
+    validate_formula(&default_formula)?;
+
     let db = open_storage(paths)?;
-    let existing = db.get_multi_group(&args.id)?;
-    let created = existing.is_none();
-    let old_name: Option<String> = existing.as_ref().map(|g| g.name.clone());
+    let (group, created, old_name) = db.with_savepoint("cli_group_create", |_| {
+        let existing = db.get_multi_group(&args.id)?;
+        let created = existing.is_none();
+        let old_name: Option<String> = existing.as_ref().map(|g| g.name.clone());
 
-    let group = if let Some(mut existing_group) = existing {
-        if let Some(name) = args.name {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                existing_group.name = trimmed.to_string();
-            }
-        }
-        if let Some(mode_raw) = args.mode {
-            existing_group.mode = parse_group_mode(&mode_raw)?;
-        }
-        if let Some(formula) = resolved_formula {
-            existing_group.formula_expr = formula;
-        }
-        if let Some(fb_raw) = args.fallback {
-            existing_group.fallback_policy = parse_fallback_policy(&fb_raw)?;
-        }
-        if let Some(sw_raw) = args.switch_mode {
-            existing_group.switch_mode = parse_switch_mode(&sw_raw)?;
-        }
-        if let Some(nodes_csv) = args.nodes {
-            existing_group.member_node_ids = parse_csv_ids(Some(&nodes_csv));
-            if let Some(ref active) = existing_group.active_node_id {
-                if !existing_group.member_node_ids.iter().any(|id| id == active) {
-                    existing_group.active_node_id = None;
+        let group = if let Some(mut existing_group) = existing {
+            if let Some(ref name) = args.name {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    existing_group.name = trimmed.to_string();
                 }
             }
-        }
-        if let Some(indep) = args.independent_routing {
-            existing_group.independent_routing = indep;
-        }
-        if !args.hard_gate.is_empty() {
-            existing_group.hard_gates = args.hard_gate;
-        }
-        if let Some(raw_rules) = args.match_rules {
-            existing_group.match_rules = parse_group_match_rules_arg(&raw_rules);
-        }
-        if !args.add_match_rule.is_empty() {
-            let mut seen: HashSet<String> = existing_group.match_rules.iter().cloned().collect();
-            for raw in args.add_match_rule {
-                for rule in parse_group_match_rules_arg(&raw) {
-                    if seen.insert(rule.clone()) {
-                        existing_group.match_rules.push(rule);
+            if let Some(ref mode) = parsed_mode {
+                existing_group.mode = mode.clone();
+            }
+            if let Some(ref formula) = resolved_formula {
+                existing_group.formula_expr = formula.clone();
+            }
+            if let Some(ref fb) = parsed_fallback {
+                existing_group.fallback_policy = fb.clone();
+            }
+            if let Some(ref sw) = parsed_switch_mode {
+                existing_group.switch_mode = sw.clone();
+            }
+            if let Some(ref nodes_csv) = args.nodes {
+                existing_group.member_node_ids = parse_csv_ids(Some(nodes_csv));
+                if let Some(ref active) = existing_group.active_node_id {
+                    if !existing_group.member_node_ids.iter().any(|id| id == active) {
+                        existing_group.active_node_id = None;
+                    }
+                }
+                existing_group.normalize_fallback_members();
+            }
+            if args.clear_fallback_nodes {
+                existing_group.fallback_member_node_ids.clear();
+            } else if let Some(ref fb_csv) = args.fallback_nodes {
+                let fb_ids = parse_csv_ids(Some(fb_csv));
+                for fid in &fb_ids {
+                    if !existing_group.member_node_ids.iter().any(|id| id == fid) {
+                        existing_group.member_node_ids.push(fid.clone());
+                    }
+                }
+                existing_group.fallback_member_node_ids = fb_ids;
+                existing_group.normalize_fallback_members();
+            }
+            if let Some(indep) = args.independent_routing {
+                existing_group.independent_routing = indep;
+            }
+            if !args.hard_gate.is_empty() {
+                existing_group.hard_gates = args.hard_gate.clone();
+            }
+            if let Some(ref raw_rules) = args.match_rules {
+                existing_group.match_rules = parse_group_match_rules_arg(raw_rules);
+            }
+            if !args.add_match_rule.is_empty() {
+                let mut seen: HashSet<String> = existing_group.match_rules.iter().cloned().collect();
+                for raw in &args.add_match_rule {
+                    for rule in parse_group_match_rules_arg(raw) {
+                        if seen.insert(rule.clone()) {
+                            existing_group.match_rules.push(rule);
+                        }
                     }
                 }
             }
-        }
-        existing_group
-    } else {
-        let name = args
-            .name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| args.id.clone());
-        let mode = match args.mode {
-            Some(ref m) => parse_group_mode(m)?,
-            None => MultiGroupMode::StickyBest,
-        };
-        let formula = resolved_formula
-            .unwrap_or_else(|| DEFAULT_COST_EFFECTIVE_FORMULA.to_string());
-        validate_formula(&formula)?;
-        let fallback_policy = match args.fallback {
-            Some(ref fb) => parse_fallback_policy(fb)?,
-            None => FallbackPolicy::DegradeBestWarn,
-        };
-        let switch_mode = match args.switch_mode {
-            Some(ref sw) => parse_switch_mode(sw)?,
-            None => SwitchMode::ForceCloseOld,
-        };
-        let member_node_ids = parse_csv_ids(args.nodes.as_deref());
-        let mut match_rules: Vec<String> = args
-            .match_rules
-            .as_deref()
-            .map(parse_group_match_rules_arg)
-            .unwrap_or_default();
-        if !args.add_match_rule.is_empty() {
-            let mut seen: HashSet<String> = match_rules.iter().cloned().collect();
-            for raw in args.add_match_rule {
-                for rule in parse_group_match_rules_arg(&raw) {
-                    if seen.insert(rule.clone()) {
-                        match_rules.push(rule);
+            existing_group
+        } else {
+            let name = args
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| args.id.clone());
+            let mode = parsed_mode.clone().unwrap_or(MultiGroupMode::StickyBest);
+            let fallback_policy = parsed_fallback
+                .clone()
+                .unwrap_or(FallbackPolicy::DegradeBestWarn);
+            let switch_mode = parsed_switch_mode
+                .clone()
+                .unwrap_or(SwitchMode::ForceCloseOld);
+            let mut member_node_ids = parse_csv_ids(args.nodes.as_deref());
+            let fallback_member_node_ids = if args.clear_fallback_nodes {
+                Vec::new()
+            } else {
+                parse_csv_ids(args.fallback_nodes.as_deref())
+            };
+            for fid in &fallback_member_node_ids {
+                if !member_node_ids.iter().any(|id| id == fid) {
+                    member_node_ids.push(fid.clone());
+                }
+            }
+            let mut match_rules: Vec<String> = args
+                .match_rules
+                .as_deref()
+                .map(parse_group_match_rules_arg)
+                .unwrap_or_default();
+            if !args.add_match_rule.is_empty() {
+                let mut seen: HashSet<String> = match_rules.iter().cloned().collect();
+                for raw in &args.add_match_rule {
+                    for rule in parse_group_match_rules_arg(raw) {
+                        if seen.insert(rule.clone()) {
+                            match_rules.push(rule);
+                        }
                     }
                 }
             }
-        }
-        MultiGroup {
-            id: args.id.clone(),
-            name,
-            mode,
-            match_rules,
-            member_node_ids,
-            hard_gates: args.hard_gate,
-            formula_expr: formula,
-            fallback_policy,
-            switch_mode,
-            independent_routing: args.independent_routing.unwrap_or(false),
-            ..MultiGroup::default()
-        }
-    };
+            let mut created_group = MultiGroup {
+                id: args.id.clone(),
+                name,
+                mode,
+                match_rules,
+                member_node_ids,
+                fallback_member_node_ids,
+                hard_gates: args.hard_gate.clone(),
+                formula_expr: default_formula.clone(),
+                fallback_policy,
+                switch_mode,
+                independent_routing: args.independent_routing.unwrap_or(false),
+                ..MultiGroup::default()
+            };
+            created_group.normalize_fallback_members();
+            created_group
+        };
 
-    db.upsert_multi_group_checked_with_backfill_scope(&group, None)?;
+        db.upsert_multi_group_checked_with_backfill_scope(&group, Some(&HashSet::new()))?;
+        Ok((group, created, old_name))
+    })?;
     drop(db);
 
     let mut cascaded_global_rules = 0usize;
@@ -2044,91 +2140,248 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
 }
 
 pub(super) fn execute_group_members(paths: &AppPaths, args: GroupMembersArgs) -> Result<(Value, String)> {
-    let db = open_storage(paths)?;
-    let mut group = db
-        .get_multi_group(&args.id)?
-        .with_context(|| format!("multi-group `{}` not found", args.id))?;
     let action_norm = args.action.trim().to_ascii_lowercase();
-    let target_ids = parse_csv_ids(Some(&args.nodes));
-
-    let mut added: Vec<String> = Vec::new();
-    let mut removed: Vec<String> = Vec::new();
-
-    match action_norm.as_str() {
-        "add" => {
-            if target_ids.is_empty() {
-                anyhow::bail!("--nodes must specify at least one node ID for `add`");
-            }
-            let mut existing_set: HashSet<String> =
-                group.member_node_ids.iter().cloned().collect();
-            for nid in target_ids {
-                if existing_set.insert(nid.clone()) {
-                    group.member_node_ids.push(nid.clone());
-                    added.push(nid);
-                }
-            }
+    let parsed_nodes = parse_csv_ids(args.nodes.as_deref());
+    if args.clear {
+        if action_norm != "set" {
+            anyhow::bail!("--clear is only supported with `group members set`");
         }
-        "remove" => {
-            if target_ids.is_empty() {
-                anyhow::bail!("--nodes must specify at least one node ID for `remove`");
-            }
-            let remove_set: HashSet<String> = target_ids.into_iter().collect();
-            let mut kept = Vec::with_capacity(group.member_node_ids.len());
-            for nid in group.member_node_ids.drain(..) {
-                if remove_set.contains(&nid) {
-                    removed.push(nid);
+        if !parsed_nodes.is_empty() {
+            anyhow::bail!("--clear cannot be combined with non-empty --nodes");
+        }
+    } else if args.nodes.is_none() {
+        anyhow::bail!("--nodes is required unless --clear is specified");
+    }
+    let target_ids = if args.clear { Vec::new() } else { parsed_nodes };
+
+    let db = open_storage(paths)?;
+    let (group, added, removed, members_mutated, in_fallback_mode) =
+        db.with_savepoint("cli_group_members", |_| {
+            let mut group = db.get_multi_group(&args.id)?.ok_or_else(|| {
+                CatError::NotFound(format!("multi-group `{}` not found", args.id))
+            })?;
+            let mut added: Vec<String> = Vec::new();
+            let mut removed: Vec<String> = Vec::new();
+            let members_mutated;
+
+            if args.fallback {
+                let prev_member_count = group.member_node_ids.len();
+                match action_norm.as_str() {
+                    "add" => {
+                        if target_ids.is_empty() {
+                            return Err(CatError::Validation(
+                                "--nodes must specify at least one node ID for `add --fallback`"
+                                    .to_string(),
+                            ));
+                        }
+                        let mut existing_members: HashSet<String> =
+                            group.member_node_ids.iter().cloned().collect();
+                        let mut existing_fb: HashSet<String> =
+                            group.fallback_member_node_ids.iter().cloned().collect();
+                        for nid in &target_ids {
+                            if existing_members.insert(nid.clone()) {
+                                group.member_node_ids.push(nid.clone());
+                            }
+                            if existing_fb.insert(nid.clone()) {
+                                group.fallback_member_node_ids.push(nid.clone());
+                                added.push(nid.clone());
+                            }
+                        }
+                    }
+                    "remove" => {
+                        if target_ids.is_empty() {
+                            return Err(CatError::Validation(
+                                "--nodes must specify at least one node ID for `remove --fallback`"
+                                    .to_string(),
+                            ));
+                        }
+                        // Only demote out of fallback seats (promote back to primary) without
+                        // removing the node from `member_node_ids`.
+                        let remove_set: HashSet<&str> =
+                            target_ids.iter().map(String::as_str).collect();
+                        let mut kept = Vec::with_capacity(group.fallback_member_node_ids.len());
+                        for nid in group.fallback_member_node_ids.drain(..) {
+                            if remove_set.contains(nid.as_str()) {
+                                removed.push(nid);
+                            } else {
+                                kept.push(nid);
+                            }
+                        }
+                        group.fallback_member_node_ids = kept;
+                    }
+                    "set" => {
+                        let mut existing_members: HashSet<String> =
+                            group.member_node_ids.iter().cloned().collect();
+                        for nid in &target_ids {
+                            if existing_members.insert(nid.clone()) {
+                                group.member_node_ids.push(nid.clone());
+                            }
+                        }
+                        let old_fb: HashSet<String> =
+                            group.fallback_member_node_ids.iter().cloned().collect();
+                        let new_fb: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+                        for nid in &target_ids {
+                            if !old_fb.contains(nid) {
+                                added.push(nid.clone());
+                            }
+                        }
+                        for nid in &group.fallback_member_node_ids {
+                            if !new_fb.contains(nid.as_str()) {
+                                removed.push(nid.clone());
+                            }
+                        }
+                        group.fallback_member_node_ids = target_ids.clone();
+                    }
+                    other => {
+                        return Err(CatError::Validation(format!(
+                            "unsupported members action `{other}` (use add|remove|set)"
+                        )));
+                    }
+                }
+                group.normalize_fallback_members();
+                members_mutated = group.member_node_ids.len() != prev_member_count;
+                if members_mutated {
+                    db.upsert_multi_group_checked_with_backfill_scope(
+                        &group,
+                        Some(&HashSet::new()),
+                    )?;
                 } else {
-                    kept.push(nid);
+                    group = db
+                        .update_multi_group_fallback_members(
+                            &group.id,
+                            &group.fallback_member_node_ids,
+                        )?
+                        .ok_or_else(|| {
+                            CatError::NotFound(format!("multi-group `{}` not found", group.id))
+                        })?;
                 }
-            }
-            group.member_node_ids = kept;
-        }
-        "set" => {
-            let old_set: HashSet<String> = group.member_node_ids.iter().cloned().collect();
-            let new_set: HashSet<String> = target_ids.iter().cloned().collect();
-            for nid in &target_ids {
-                if !old_set.contains(nid) {
-                    added.push(nid.clone());
+            } else {
+                members_mutated = true;
+                match action_norm.as_str() {
+                    "add" => {
+                        if target_ids.is_empty() {
+                            return Err(CatError::Validation(
+                                "--nodes must specify at least one node ID for `add`".to_string(),
+                            ));
+                        }
+                        let mut existing_set: HashSet<String> =
+                            group.member_node_ids.iter().cloned().collect();
+                        for nid in &target_ids {
+                            if existing_set.insert(nid.clone()) {
+                                group.member_node_ids.push(nid.clone());
+                                added.push(nid.clone());
+                            }
+                        }
+                    }
+                    "remove" => {
+                        if target_ids.is_empty() {
+                            return Err(CatError::Validation(
+                                "--nodes must specify at least one node ID for `remove`"
+                                    .to_string(),
+                            ));
+                        }
+                        let remove_set: HashSet<&str> =
+                            target_ids.iter().map(String::as_str).collect();
+                        let mut kept = Vec::with_capacity(group.member_node_ids.len());
+                        for nid in group.member_node_ids.drain(..) {
+                            if remove_set.contains(nid.as_str()) {
+                                removed.push(nid);
+                            } else {
+                                kept.push(nid);
+                            }
+                        }
+                        group.member_node_ids = kept;
+                    }
+                    "set" => {
+                        let old_set: HashSet<String> =
+                            group.member_node_ids.iter().cloned().collect();
+                        let new_set: HashSet<&str> =
+                            target_ids.iter().map(String::as_str).collect();
+                        for nid in &target_ids {
+                            if !old_set.contains(nid) {
+                                added.push(nid.clone());
+                            }
+                        }
+                        for nid in &group.member_node_ids {
+                            if !new_set.contains(nid.as_str()) {
+                                removed.push(nid.clone());
+                            }
+                        }
+                        group.member_node_ids = target_ids.clone();
+                    }
+                    other => {
+                        return Err(CatError::Validation(format!(
+                            "unsupported members action `{other}` (use add|remove|set)"
+                        )));
+                    }
                 }
-            }
-            for nid in &group.member_node_ids {
-                if !new_set.contains(nid) {
-                    removed.push(nid.clone());
-                }
-            }
-            group.member_node_ids = target_ids;
-        }
-        other => anyhow::bail!("unsupported members action `{other}` (use add|remove|set)"),
-    }
 
-    if let Some(ref active) = group.active_node_id {
-        if !group.member_node_ids.iter().any(|id| id == active) {
-            group.active_node_id = None;
-        }
-    }
+                if let Some(ref active) = group.active_node_id {
+                    if !group.member_node_ids.iter().any(|id| id == active) {
+                        group.active_node_id = None;
+                    }
+                }
+                group.normalize_fallback_members();
+                db.upsert_multi_group_checked_with_backfill_scope(&group, Some(&HashSet::new()))?;
+            }
 
-    db.upsert_multi_group_checked_with_backfill_scope(&group, None)?;
+            let nodes = db.list_nodes()?;
+            let enabled_node_ids: HashSet<&str> = nodes
+                .iter()
+                .filter(|n| n.enabled)
+                .map(|n| n.id.as_str())
+                .collect();
+            let in_fallback_mode = group.is_active_in_fallback_mode_with_nodes(&enabled_node_ids);
+            Ok((group, added, removed, members_mutated, in_fallback_mode))
+        })?;
+
     drop(db);
-    let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+    // Role-only fallback edits do not alter Mihomo proxy group membership; still signal reload
+    // when members were added/removed so desktop picks up new core topology immediately.
+    let live_reload_signaled = if members_mutated {
+        signal_config_reload_for_data_dir(&paths.root_data_dir)
+    } else {
+        false
+    };
+    let primary_member_ids = group.primary_member_ids();
     let out = json!({
         "ok": true,
         "group_id": &group.id,
         "action": action_norm,
+        "fallback_mode": args.fallback,
         "added": added,
         "removed": removed,
         "member_count": group.member_node_ids.len(),
+        "primary_count": primary_member_ids.len(),
+        "fallback_count": group.fallback_member_node_ids.len(),
+        "in_fallback_mode": in_fallback_mode,
         "active_node_id": &group.active_node_id,
         "member_node_ids": &group.member_node_ids,
+        "primary_member_ids": &primary_member_ids,
+        "fallback_member_node_ids": &group.fallback_member_node_ids,
         "live_reload_signaled": live_reload_signaled,
     });
-    let human = format!(
-        "Updated members of group `{}` (action={}, added={}, removed={}, member_count={}).",
-        group.id,
-        action_norm,
-        out["added"].as_array().map(|a| a.len()).unwrap_or(0),
-        out["removed"].as_array().map(|a| a.len()).unwrap_or(0),
-        group.member_node_ids.len()
-    );
+    let human = if args.fallback {
+        format!(
+            "Updated fallback seats of group `{}` (action={}, added={}, removed={}, primary_count={}, fallback_count={}).",
+            group.id,
+            action_norm,
+            out["added"].as_array().map(|a| a.len()).unwrap_or(0),
+            out["removed"].as_array().map(|a| a.len()).unwrap_or(0),
+            primary_member_ids.len(),
+            group.fallback_member_node_ids.len()
+        )
+    } else {
+        format!(
+            "Updated members of group `{}` (action={}, added={}, removed={}, member_count={}, fallback_count={}).",
+            group.id,
+            action_norm,
+            out["added"].as_array().map(|a| a.len()).unwrap_or(0),
+            out["removed"].as_array().map(|a| a.len()).unwrap_or(0),
+            group.member_node_ids.len(),
+            group.fallback_member_node_ids.len()
+        )
+    };
     Ok((out, human))
 }
 
@@ -2369,9 +2622,10 @@ fn build_group_eval_payload_at(
         .with_context(|| format!("multi-group `{group_id}` not found"))?;
     let nodes = db.list_nodes()?;
     let subs = db.list_subscriptions()?;
+    let all_groups = db.list_multi_groups()?;
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let snaps = db.get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())?;
-    let eval_report = evaluate_group_candidates_with_runtime_and_subs(
+    let eval_report = evaluate_group_candidates_with_runtime_and_subs_and_groups(
         &group,
         &nodes,
         &snaps,
@@ -2379,11 +2633,20 @@ fn build_group_eval_payload_at(
         Instant::now(),
         Some(&subs),
         Some(&nodes),
+        Some(&all_groups),
         now_utc,
     )?;
     let mut mem = ArbiterGroupMemory::default();
-    let decision =
-        decide_group_action(&group, &nodes, &snaps, None, &mut mem, now_utc.timestamp())?;
+    let decision = decide_group_action_with_context(
+        &group,
+        Some(&all_groups),
+        Some(&subs),
+        &nodes,
+        &snaps,
+        None,
+        &mut mem,
+        now_utc.timestamp(),
+    )?;
     let watchdog_snapshot = read_watchdog_state_snapshot(&paths.root_data_dir);
     let runtime_overlay = build_runtime_cooldown_overlay(watchdog_snapshot.as_ref(), now_utc);
     let mut eval_val = serde_json::to_value(&eval_report)?;
@@ -2421,10 +2684,20 @@ fn build_group_eval_payload_at(
             "active_nodes": active_nodes,
         })
     });
+    let enabled_node_ids: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| n.id.as_str())
+        .collect();
+    let primary_member_ids = group.primary_member_ids();
+    let in_fallback_mode = group.is_active_in_fallback_mode_with_nodes(&enabled_node_ids);
     let mut out = json!({
         "ok": true,
         "sanitized": true,
         "evaluation_mode": "offline_dry_run",
+        "primary_member_ids": &primary_member_ids,
+        "fallback_member_node_ids": &group.fallback_member_node_ids,
+        "in_fallback_mode": in_fallback_mode,
         "evaluation": eval_val,
         "decision": decision,
         "runtime_cooldown_overlay": runtime_overlay_json,
@@ -2780,7 +3053,9 @@ mod tests {
                 GroupMembersArgs {
                     id: "g-hk".to_string(),
                     action: "add".to_string(),
-                    nodes: "tw-1".to_string(),
+                    nodes: Some("tw-1".to_string()),
+                    clear: false,
+                    fallback: false,
                 },
             )
             .is_err()
@@ -2792,7 +3067,9 @@ mod tests {
                 GroupMembersArgs {
                     id: "g-hk".to_string(),
                     action: "remove".to_string(),
-                    nodes: "hk-1".to_string(),
+                    nodes: Some("hk-1".to_string()),
+                    clear: false,
+                    fallback: false,
                 },
             )
             .is_err()
@@ -2810,6 +3087,8 @@ mod tests {
                     fallback: None,
                     switch_mode: None,
                     nodes: Some("tw-1".to_string()),
+                    fallback_nodes: None,
+                    clear_fallback_nodes: false,
                     independent_routing: None,
                     match_rules: None,
                     add_match_rule: Vec::new(),
@@ -3275,6 +3554,200 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_group_fallback_members_and_eval_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-fallback-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-1".into(),
+            name: "Sub 1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut tw_node = make_node("n-tw", "198.51.100.1");
+        let mut jp_node = make_node("n-jp", "198.51.100.2");
+        let mut sg_node = make_node("n-sg", "198.51.100.3");
+        tw_node.name = "TW-Primary".into();
+        jp_node.name = "JP-Fallback".into();
+        sg_node.name = "SG-Fallback".into();
+        db.upsert_node(&tw_node).unwrap();
+        db.upsert_node(&jp_node).unwrap();
+        db.upsert_node(&sg_node).unwrap();
+        drop(db);
+
+        // 1. `group create --nodes n-tw --fallback-nodes n-jp` auto-merges n-jp into members and records fallback.
+        let (create_out, _) = execute_group_create(
+            &paths,
+            GroupCreateArgs {
+                id: "grp-tw".into(),
+                name: Some("台湾主线".into()),
+                mode: Some("sticky_best".into()),
+                preset: None,
+                formula: None,
+                fallback: None,
+                switch_mode: None,
+                nodes: Some("n-tw".into()),
+                fallback_nodes: Some("n-jp".into()),
+                clear_fallback_nodes: false,
+                independent_routing: None,
+                match_rules: None,
+                add_match_rule: Vec::new(),
+                hard_gate: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            create_out["group"]["member_node_ids"],
+            json!(["n-tw", "n-jp"])
+        );
+        assert_eq!(
+            create_out["group"]["fallback_member_node_ids"],
+            json!(["n-jp"])
+        );
+
+        // 2. `group members add --fallback --nodes n-sg` auto-adds n-sg into members AND fallback.
+        let (add_fb_out, _) = execute_group_members(
+            &paths,
+            GroupMembersArgs {
+                id: "grp-tw".into(),
+                action: "add".into(),
+                nodes: Some("n-sg".into()),
+                clear: false,
+                fallback: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(add_fb_out["fallback_mode"], json!(true));
+        assert_eq!(add_fb_out["member_node_ids"], json!(["n-tw", "n-jp", "n-sg"]));
+        assert_eq!(add_fb_out["primary_member_ids"], json!(["n-tw"]));
+        assert_eq!(add_fb_out["fallback_member_node_ids"], json!(["n-jp", "n-sg"]));
+
+        // 3. `group members remove --fallback --nodes n-jp` promotes n-jp back to primary WITHOUT kicking it out of group.
+        let (rm_fb_out, _) = execute_group_members(
+            &paths,
+            GroupMembersArgs {
+                id: "grp-tw".into(),
+                action: "remove".into(),
+                nodes: Some("n-jp".into()),
+                clear: false,
+                fallback: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rm_fb_out["member_node_ids"], json!(["n-tw", "n-jp", "n-sg"]));
+        assert_eq!(rm_fb_out["primary_member_ids"], json!(["n-tw", "n-jp"]));
+        assert_eq!(rm_fb_out["fallback_member_node_ids"], json!(["n-sg"]));
+
+        // 4. Non-fallback `remove --nodes n-sg` cascades removal from fallback_member_node_ids.
+        let (rm_member_out, _) = execute_group_members(
+            &paths,
+            GroupMembersArgs {
+                id: "grp-tw".into(),
+                action: "remove".into(),
+                nodes: Some("n-sg".into()),
+                clear: false,
+                fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rm_member_out["member_node_ids"], json!(["n-tw", "n-jp"]));
+        assert_eq!(rm_member_out["fallback_member_node_ids"], json!([]));
+
+        // 5. `set --fallback --nodes n-jp`, verify `group switch` without `--node` stays in primary
+        //    pool instead of rotating onto fallback `n-jp`, then verify cross-shell `set --clear --fallback`.
+        let (set_fb_out, _) = execute_group_members(
+            &paths,
+            GroupMembersArgs {
+                id: "grp-tw".into(),
+                action: "set".into(),
+                nodes: Some("n-jp".into()),
+                clear: false,
+                fallback: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(set_fb_out["fallback_member_node_ids"], json!(["n-jp"]));
+
+        let db_check = open_storage(&paths).unwrap();
+        let sw = select_and_persist_group_switch(&db_check, "grp-tw", None).unwrap();
+        assert_eq!(sw.active_node_id, "n-tw");
+        drop(db_check);
+
+        // Check `group eval` exposes primary/fallback/in_fallback_mode metadata.
+        let (eval_out, _) = build_group_eval_payload(&paths, "grp-tw").unwrap();
+        assert_eq!(eval_out["primary_member_ids"], json!(["n-tw"]));
+        assert_eq!(eval_out["fallback_member_node_ids"], json!(["n-jp"]));
+        assert_eq!(eval_out["in_fallback_mode"], json!(false));
+
+        let (clear_fb_out, _) = execute_group_members(
+            &paths,
+            GroupMembersArgs {
+                id: "grp-tw".into(),
+                action: "set".into(),
+                nodes: None,
+                clear: true,
+                fallback: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(clear_fb_out["fallback_member_node_ids"], json!([]));
+        assert_eq!(clear_fb_out["member_node_ids"], json!(["n-tw", "n-jp"]));
+
+        // 6. Re-add fallback via `group create --fallback-nodes n-jp` and clear via `--clear-fallback-nodes`.
+        let _ = execute_group_create(
+            &paths,
+            GroupCreateArgs {
+                id: "grp-tw".into(),
+                name: None,
+                mode: None,
+                preset: None,
+                formula: None,
+                fallback: None,
+                switch_mode: None,
+                nodes: None,
+                fallback_nodes: Some("n-jp".into()),
+                clear_fallback_nodes: false,
+                independent_routing: None,
+                match_rules: None,
+                add_match_rule: Vec::new(),
+                hard_gate: Vec::new(),
+            },
+        )
+        .unwrap();
+        let (cleared_via_create, _) = execute_group_create(
+            &paths,
+            GroupCreateArgs {
+                id: "grp-tw".into(),
+                name: None,
+                mode: None,
+                preset: None,
+                formula: None,
+                fallback: None,
+                switch_mode: None,
+                nodes: None,
+                fallback_nodes: None,
+                clear_fallback_nodes: true,
+                independent_routing: None,
+                match_rules: None,
+                add_match_rule: Vec::new(),
+                hard_gate: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cleared_via_create["group"]["fallback_member_node_ids"],
+            json!([])
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

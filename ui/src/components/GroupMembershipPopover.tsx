@@ -71,27 +71,58 @@ export function areMemberSetsEqual(a: readonly string[], b: readonly string[]): 
   return true;
 }
 
+export function clipFallbackIdsToMembers(
+  memberIds: readonly string[],
+  fallbackIds: readonly string[] | null | undefined
+): string[] {
+  if (!fallbackIds || fallbackIds.length === 0 || memberIds.length === 0) return [];
+  const memberSet = new Set(memberIds);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of fallbackIds) {
+    if (memberSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 export interface GroupMembersUpdateOptions {
   immediate?: boolean;
   confirmedBaselineIds?: string[];
   onSuccess?: (saved: MultiGroup, meta: { coalescedCount: number }) => void;
   onError?: (err: unknown, rollbackIds: string[]) => void;
   onSettled?: () => void;
-  onOptimisticSync?: (groupId: string, optimisticIds: string[]) => void;
+  onOptimisticSync?: (
+    groupId: string,
+    optimisticIds: string[],
+    optimisticFallbackIds?: string[]
+  ) => void;
   onAuthoritativeSync?: (saved: MultiGroup, preserveOptimisticMembers: boolean) => void;
-  onRollbackSync?: (groupId: string, rollbackIds: string[]) => void;
+  onRollbackSync?: (
+    groupId: string,
+    rollbackIds: string[],
+    rollbackFallbackIds?: string[]
+  ) => void;
 }
 
 export interface GroupMembersBatcherDeps {
   debounceMs?: number;
   getStoreGroupMembers: (groupId: string) => string[] | null;
-  applyOptimisticMembers: (groupId: string, nextIds: string[]) => void;
+  getStoreGroupFallbackMembers?: (groupId: string) => string[] | null;
+  applyOptimisticMembers: (
+    groupId: string,
+    nextIds: string[],
+    restoredFallbackIds?: string[]
+  ) => void;
   applyAuthoritativeGroup: (saved: MultiGroup, preserveOptimisticMembers: boolean) => void;
   updateMultiGroupMembers: (groupId: string, memberNodeIds: string[]) => Promise<MultiGroup>;
 }
 
 interface GroupMembersBatchEntry {
   confirmedIds: string[];
+  confirmedFallbackIds: string[];
   latestIds: string[];
   hasPending: boolean;
   timer: ReturnType<typeof setTimeout> | null;
@@ -105,7 +136,9 @@ interface GroupMembersBatchEntry {
   onSuccess?: (saved: MultiGroup, meta: { coalescedCount: number }) => void;
   onError?: (err: unknown, rollbackIds: string[]) => void;
   authoritativeSyncListeners: Set<(saved: MultiGroup, preserveOptimisticMembers: boolean) => void>;
-  rollbackSyncListeners: Set<(groupId: string, rollbackIds: string[]) => void>;
+  rollbackSyncListeners: Set<
+    (groupId: string, rollbackIds: string[], rollbackFallbackIds?: string[]) => void
+  >;
 }
 
 export interface GroupMembersBatcher {
@@ -155,6 +188,7 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
     // Skip RPC completely when coalesced edits return to the exact server-confirmed set
     if (areMemberSetsEqual(entry.latestIds, entry.confirmedIds)) {
       const alignedIds = [...entry.confirmedIds];
+      const alignedFallbackIds = [...entry.confirmedFallbackIds];
       const waiters = entry.waiters.splice(0);
       const settled = entry.onSettledCallbacks.splice(0);
       const rollbackListeners = Array.from(entry.rollbackSyncListeners);
@@ -166,8 +200,8 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
       entry.authoritativeSyncListeners.clear();
       entry.rollbackSyncListeners.clear();
 
-      deps.applyOptimisticMembers(groupId, alignedIds);
-      for (const cb of rollbackListeners) cb(groupId, alignedIds);
+      deps.applyOptimisticMembers(groupId, alignedIds, alignedFallbackIds);
+      for (const cb of rollbackListeners) cb(groupId, alignedIds, alignedFallbackIds);
       for (const fn of settled) fn();
       for (const resolveWaiter of waiters) resolveWaiter(true);
       finishEntryIfIdle(groupId, entry);
@@ -200,6 +234,10 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
       }
 
       entry.confirmedIds = dedupeMemberIds(saved.member_node_ids);
+      entry.confirmedFallbackIds = clipFallbackIdsToMembers(
+        entry.confirmedIds,
+        saved.fallback_member_node_ids
+      );
       const hasNewerIntent = entry.intentVersion !== dispatchedVersion || entry.hasPending;
       if (!hasNewerIntent) {
         entry.latestIds = [...entry.confirmedIds];
@@ -222,9 +260,10 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
       const hasNewerIntent = entry.intentVersion !== dispatchedVersion || entry.hasPending;
       if (!hasNewerIntent) {
         const rollbackIds = [...entry.confirmedIds];
+        const rollbackFallbackIds = [...entry.confirmedFallbackIds];
         entry.latestIds = rollbackIds;
-        deps.applyOptimisticMembers(groupId, rollbackIds);
-        for (const cb of batchRollbackListeners) cb(groupId, rollbackIds);
+        deps.applyOptimisticMembers(groupId, rollbackIds, rollbackFallbackIds);
+        for (const cb of batchRollbackListeners) cb(groupId, rollbackIds, rollbackFallbackIds);
         batchOnError?.(err, rollbackIds);
       }
       for (const resolveWaiter of batchWaiters) resolveWaiter(false);
@@ -250,9 +289,15 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
     if (!entry) {
       const baseline =
         options?.confirmedBaselineIds ?? deps.getStoreGroupMembers(groupId) ?? [];
+      const baselineIds = dedupeMemberIds(baseline);
+      const baselineFallbacks = clipFallbackIdsToMembers(
+        baselineIds,
+        deps.getStoreGroupFallbackMembers?.(groupId) ?? []
+      );
       entry = {
-        confirmedIds: dedupeMemberIds(baseline),
-        latestIds: dedupeMemberIds(baseline),
+        confirmedIds: baselineIds,
+        confirmedFallbackIds: baselineFallbacks,
+        latestIds: [...baselineIds],
         hasPending: false,
         timer: null,
         inFlight: false,
@@ -284,9 +329,17 @@ export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupM
       entry.rollbackSyncListeners.add(options.onRollbackSync);
     }
 
-    // Immediate 0ms optimistic UI update
-    deps.applyOptimisticMembers(groupId, [...uniqueNext]);
-    options?.onOptimisticSync?.(groupId, [...uniqueNext]);
+    // Immediate 0ms optimistic UI update: merge confirmed fallback baseline with current store
+    // fallbacks before clipping to `uniqueNext` so removing and re-adding a fallback member inside
+    // the 650ms debounce window restores its fallback role immediately without visual flicker or
+    // empty-fallback overwrite.
+    const currentStoreFallbacks = deps.getStoreGroupFallbackMembers?.(groupId) ?? [];
+    const optimisticFallbackIds = clipFallbackIdsToMembers(uniqueNext, [
+      ...entry.confirmedFallbackIds,
+      ...currentStoreFallbacks,
+    ]);
+    deps.applyOptimisticMembers(groupId, [...uniqueNext], optimisticFallbackIds);
+    options?.onOptimisticSync?.(groupId, [...uniqueNext], optimisticFallbackIds);
 
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
@@ -378,11 +431,24 @@ const defaultGroupMembersBatcher = createGroupMembersBatcher({
     const grp = appStore.getState().groups.find((g) => g.id === groupId);
     return grp ? grp.member_node_ids : null;
   },
-  applyOptimisticMembers: (groupId, nextIds) => {
+  getStoreGroupFallbackMembers: (groupId) => {
+    const grp = appStore.getState().groups.find((g) => g.id === groupId);
+    return grp ? (grp.fallback_member_node_ids ?? []) : null;
+  },
+  applyOptimisticMembers: (groupId, nextIds, restoredFallbackIds) => {
     appActions.syncGroups(
-      appStore
-        .getState()
-        .groups.map((g) => (g.id === groupId ? { ...g, member_node_ids: [...nextIds] } : g))
+      appStore.getState().groups.map((g) =>
+        g.id === groupId
+          ? {
+              ...g,
+              member_node_ids: [...nextIds],
+              fallback_member_node_ids:
+                restoredFallbackIds !== undefined
+                  ? clipFallbackIdsToMembers(nextIds, restoredFallbackIds)
+                  : clipFallbackIdsToMembers(nextIds, g.fallback_member_node_ids),
+            }
+          : g
+      )
     );
   },
   applyAuthoritativeGroup: (saved, preserveOptimisticMembers) => {
@@ -390,7 +456,14 @@ const defaultGroupMembersBatcher = createGroupMembersBatcher({
       appStore.getState().groups.map((g) =>
         g.id === saved.id
           ? preserveOptimisticMembers
-            ? { ...saved, member_node_ids: g.member_node_ids }
+            ? {
+                ...saved,
+                member_node_ids: g.member_node_ids,
+                fallback_member_node_ids: clipFallbackIdsToMembers(
+                  g.member_node_ids,
+                  saved.fallback_member_node_ids
+                ),
+              }
             : saved
           : g
       )

@@ -19,6 +19,7 @@ import {
   DEFAULT_APP_CONFIG,
   normalizeGlobalPreAccelStatus,
   normalizeLiveCaptureStatus,
+  normalizeMultiGroup,
   normalizeTrafficSample,
   type RawTrafficPayload,
 } from "./normalizers";
@@ -733,15 +734,22 @@ export const catcloudApi = {
   },
 
   async listGroups(): Promise<MultiGroup[]> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<MultiGroup[]>("list_multi_groups");
+    if (isTauriEnv()) {
+      const rows = await tauriInvokeOrThrow<MultiGroup[]>("list_multi_groups");
+      return rows.map(normalizeMultiGroup);
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.listGroups();
+    return (await previewApi.listGroups()).map(normalizeMultiGroup);
   },
 
   async upsertMultiGroup(group: MultiGroup): Promise<MultiGroup> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<MultiGroup>("upsert_multi_group", { group });
+    if (isTauriEnv()) {
+      return normalizeMultiGroup(
+        await tauriInvokeOrThrow<MultiGroup>("upsert_multi_group", { group })
+      );
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.upsertMultiGroup(group);
+    return normalizeMultiGroup(await previewApi.upsertMultiGroup(group));
   },
 
   async deleteMultiGroup(groupId: string): Promise<boolean> {
@@ -751,9 +759,36 @@ export const catcloudApi = {
   },
 
   async updateMultiGroupMembers(groupId: string, memberNodeIds: string[]): Promise<MultiGroup> {
-    if (isTauriEnv()) return tauriInvokeOrThrow<MultiGroup>("update_multi_group_members", { groupId, memberNodeIds });
+    if (isTauriEnv()) {
+      return normalizeMultiGroup(
+        await tauriInvokeOrThrow<MultiGroup>("update_multi_group_members", {
+          groupId,
+          memberNodeIds,
+        })
+      );
+    }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.updateMultiGroupMembers(groupId, memberNodeIds);
+    return normalizeMultiGroup(
+      await previewApi.updateMultiGroupMembers(groupId, memberNodeIds)
+    );
+  },
+
+  async updateGroupFallbackMembers(
+    groupId: string,
+    fallbackNodeIds: string[]
+  ): Promise<MultiGroup> {
+    if (isTauriEnv()) {
+      return normalizeMultiGroup(
+        await tauriInvokeOrThrow<MultiGroup>("update_group_fallback_members", {
+          groupId,
+          fallbackNodeIds,
+        })
+      );
+    }
+    const { previewApi } = await loadPreviewMock();
+    return normalizeMultiGroup(
+      await previewApi.updateGroupFallbackMembers(groupId, fallbackNodeIds)
+    );
   },
 
   async listNodes(): Promise<ProxyNode[]> {

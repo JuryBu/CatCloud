@@ -928,6 +928,19 @@ export const ja: DeepStringDict<TranslationDict> = {
     indepPopoverGroupModeTip:
       "独立分岐グループ（専用ルール一致時に自動でトラフィックを分岐）",
     indepBadge: "独立分岐",
+    fallbackActiveBadge: "予備回線稼働中",
+    fallbackActiveTip:
+      "現在はグループ内予備枠で通信中です。自動切替の場合、主力ノード復旧後に自動で復帰します",
+    headerMembersWithFallback: "{total} 件参加（うち予備 {fallback} 件）",
+    cardFallbackBtn: "予備",
+    cardSetFallbackTip: "グループ内予備枠に設定（主力全断時のみ自動使用）",
+    cardPromotePrimaryTip: "グループ内予備枠 · クリックして主力へ昇格",
+    fallbackSectionTitle: "予備枠 ({count})",
+    fallbackSectionHint: "主力全断時のみ使用",
+    fallbackPromotedToast: "主力枠へ戻しました：{name}",
+    fallbackDemotedToast: "予備枠に設定しました：{name}",
+    fallbackDemotedSwitchedToast: "{name} を予備枠にし、正常な主力ノードへ切り替えました",
+    fallbackUpdateFailedToast: "予備枠の更新に失敗しました：{error}",
   },
   rules: {
     geoMissingTitle:

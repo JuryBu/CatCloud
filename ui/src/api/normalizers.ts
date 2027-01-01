@@ -11,6 +11,7 @@ import type {
   GlobalPreAccelStatus,
   LiveCaptureEventItem,
   LiveCaptureStatusDto,
+  MultiGroup,
   MultiGroupMode,
   PreAccelInstallState,
   PreAccelVerifyState,
@@ -430,4 +431,49 @@ export function generateSeedTrafficSamples(count = 75, intervalMs = 2000): Traff
     });
   }
   return samples;
+}
+
+/**
+ * Normalize `fallback_member_node_ids`: trim, deduplicate preserving order, and strictly restrict
+ * to IDs present in `memberNodeIds`.
+ */
+export function normalizeGroupFallbackMemberIds(
+  memberNodeIds: readonly string[],
+  rawFallbackIds: readonly unknown[] | null | undefined
+): string[] {
+  const memberSet = new Set<string>();
+  for (const raw of memberNodeIds) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed) memberSet.add(trimmed);
+  }
+  if (!Array.isArray(rawFallbackIds) || rawFallbackIds.length === 0 || memberSet.size === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of rawFallbackIds) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || !memberSet.has(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+/**
+ * Normalize an inbound `MultiGroup` DTO so `fallback_member_node_ids` is always a clean
+ * deduplicated subset of `member_node_ids`.
+ */
+export function normalizeMultiGroup(group: MultiGroup): MultiGroup {
+  const members = Array.isArray(group.member_node_ids) ? group.member_node_ids : [];
+  return {
+    ...group,
+    member_node_ids: members,
+    fallback_member_node_ids: normalizeGroupFallbackMemberIds(
+      members,
+      group.fallback_member_node_ids
+    ),
+  };
 }

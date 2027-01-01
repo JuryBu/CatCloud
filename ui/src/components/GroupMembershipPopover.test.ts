@@ -541,6 +541,59 @@ describe("GroupMembershipPopover & MultiGroupPage shared 650ms coalesced debounc
     );
   });
 
+  it("clips optimistic fallback_member_node_ids immediately on member removal and restores confirmedFallbackIds on RPC rollback", async () => {
+    const grp = {
+      ...makeGroup("g-fb-rb", ["n-tw", "n-jp"], "n-tw"),
+      fallback_member_node_ids: ["n-jp"],
+    };
+    resetHarness([grp]);
+    mockHarness.rpcImpl = async () => {
+      throw new Error("simulated backend failure");
+    };
+
+    // Removing fallback node `n-jp` optimistically clips `fallback_member_node_ids` to `[]` at 0ms.
+    const pending = popoverMod.scheduleGroupMembersUpdate("g-fb-rb", ["n-tw"]);
+    assert.deepEqual(mockHarness.groups[0].member_node_ids, ["n-tw"]);
+    assert.deepEqual(mockHarness.groups[0].fallback_member_node_ids, []);
+
+    // Flushing triggers the failing RPC and MUST restore both member_node_ids and fallback_member_node_ids.
+    await popoverMod.flushPendingGroupMemberUpdates("g-fb-rb");
+    const ok = await pending;
+    assert.equal(ok, false);
+    assert.deepEqual(mockHarness.groups[0].member_node_ids, ["n-tw", "n-jp"]);
+    assert.deepEqual(mockHarness.groups[0].fallback_member_node_ids, ["n-jp"]);
+  });
+
+  it("restores fallback role at 0ms when a fallback member is removed and re-added within the 650ms debounce window", async () => {
+    const grp = {
+      ...makeGroup("g-fb-undo", ["n-tw", "n-jp"], "n-tw"),
+      fallback_member_node_ids: ["n-jp"],
+    };
+    resetHarness([grp]);
+
+    const observedOptimisticFallbacks: string[][] = [];
+    const p1 = popoverMod.scheduleGroupMembersUpdate("g-fb-undo", ["n-tw"], {
+      onOptimisticSync: (_gid: string, _ids: string[], fbIds?: string[]) => {
+        observedOptimisticFallbacks.push([...(fbIds ?? [])]);
+      },
+    });
+    assert.deepEqual(mockHarness.groups[0].fallback_member_node_ids, []);
+
+    // Re-add `n-jp` before 650ms elapses: fallback seat must be restored immediately at 0ms (no flicker) and skip RPC.
+    const p2 = popoverMod.scheduleGroupMembersUpdate("g-fb-undo", ["n-tw", "n-jp"], {
+      onOptimisticSync: (_gid: string, _ids: string[], fbIds?: string[]) => {
+        observedOptimisticFallbacks.push([...(fbIds ?? [])]);
+      },
+    });
+    assert.deepEqual(mockHarness.groups[0].fallback_member_node_ids, ["n-jp"]);
+    assert.deepEqual(observedOptimisticFallbacks, [[], ["n-jp"]]);
+
+    await popoverMod.flushPendingGroupMemberUpdates("g-fb-undo");
+    assert.deepEqual(await Promise.all([p1, p2]), [true, true]);
+    assert.equal(mockHarness.rpcCalls.length, 0);
+    assert.deepEqual(mockHarness.groups[0].fallback_member_node_ids, ["n-jp"]);
+  });
+
   it("wires MultiGroupPage.tsx to the shared debouncer instead of calling updateMultiGroupMembers directly", () => {
     const multiGroupSrc = fs.readFileSync(MULTIGROUP_PAGE_PATH, "utf8");
     assert.ok(
@@ -550,6 +603,10 @@ describe("GroupMembershipPopover & MultiGroupPage shared 650ms coalesced debounc
     assert.ok(
       multiGroupSrc.includes("flushPendingGroupMemberUpdates"),
       "MultiGroupPage.tsx must flush pending member updates before dependent group RPCs"
+    );
+    assert.ok(
+      multiGroupSrc.includes("updateGroupFallbackMembers"),
+      "MultiGroupPage.tsx must use updateGroupFallbackMembers for in-group fallback seat toggles"
     );
     assert.ok(
       !multiGroupSrc.includes("catcloudApi.updateMultiGroupMembers"),

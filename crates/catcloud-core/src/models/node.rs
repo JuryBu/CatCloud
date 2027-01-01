@@ -381,6 +381,250 @@ pub fn collect_chain_nodes_blocked_by_unavailable_subs(
     blocked
 }
 
+/// Point-in-time resilience classification of an explicit chain proxy's upstream front hop.
+///
+/// Distinct from [`ProxyNode::has_effective_chain_dialer`] (which remains the authoritative
+/// topological predicate for skipping direct domestic pre-acceleration, cycle prevention, and
+/// isolated probing): this classification governs whether a chained landing should retain
+/// single-front demotion (`SingleFrontDemoted`) or rank on par with single-hop primaries
+/// (`MultiFrontPooled`) because it rides on a healthy multi-member relay pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChainFrontResilience {
+    /// Non-chained direct/single-hop node.
+    Direct,
+    /// Chained landing backed by a non-CircuitOpen `ChainDialerTarget::Group` with `>= 2`
+    /// distinct, enabled, non-self, non-broken, subscription-available static front members
+    /// (intersected with live compiled group members when a routing topology is provided).
+    MultiFrontPooled,
+    /// Chained landing backed by a single node, unresolved legacy binding, or a front group with
+    /// only `1` provably usable front member (e.g. second member disabled/exhausted/broken or
+    /// omitted from compiled topology). Keeps single-front demotion protection.
+    SingleFrontDemoted,
+    /// Chained landing whose upstream target is broken, cyclic, CircuitOpen, or has `0` usable
+    /// front members at the evaluation timestamp.
+    Unavailable,
+}
+
+/// Precomputed per-node chain-front resilience index so ranking comparators perform `O(1)`
+/// read-only lookups without repeatedly traversing chain graphs inside sort loops.
+#[derive(Debug, Clone, Default)]
+pub struct ChainFrontResilienceIndex {
+    by_node_id: HashMap<String, ChainFrontResilience>,
+}
+
+impl ChainFrontResilienceIndex {
+    /// Build a point-in-time resilience index from stored nodes, groups, and optional subscription
+    /// availability metadata.
+    pub fn build(
+        all_nodes: &[ProxyNode],
+        all_groups: &[MultiGroup],
+        subs: Option<&[SubscriptionRecord]>,
+        now_utc: DateTime<Utc>,
+    ) -> Self {
+        Self::build_with_compiled_group_members(all_nodes, all_groups, subs, now_utc, None)
+    }
+
+    /// Build a point-in-time resilience index that additionally intersects front-group membership
+    /// against `compiled_group_members` (from `CompiledRoutingTopology::group_members`) when
+    /// supplied so online watchdog ranking never upgrades a chain whose compiled front group has
+    /// fewer than 2 live usable members.
+    pub fn build_with_compiled_group_members(
+        all_nodes: &[ProxyNode],
+        all_groups: &[MultiGroup],
+        subs: Option<&[SubscriptionRecord]>,
+        now_utc: DateTime<Utc>,
+        compiled_group_members: Option<&HashMap<String, Vec<String>>>,
+    ) -> Self {
+        let unavailable_subs = subs
+            .map(|list| collect_unavailable_subscription_ids(list, now_utc))
+            .unwrap_or_default();
+        let broken_chains = collect_broken_chain_node_ids(all_nodes, all_groups);
+        let blocked_chains =
+            collect_chain_nodes_blocked_by_unavailable_subs(all_nodes, all_groups, &unavailable_subs);
+        let enabled_nodes_by_id: HashMap<&str, &ProxyNode> = all_nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let groups_by_id: HashMap<&str, &MultiGroup> =
+            all_groups.iter().map(|g| (g.id.as_str(), g)).collect();
+        let chain_index = ChainResolutionIndex::new(all_nodes, all_groups);
+
+        let mut by_node_id = HashMap::with_capacity(all_nodes.len());
+        for node in all_nodes {
+            let status = if !node.has_effective_chain_dialer() {
+                ChainFrontResilience::Direct
+            } else if broken_chains.contains(&node.id) || blocked_chains.contains_key(&node.id) {
+                ChainFrontResilience::Unavailable
+            } else {
+                match chain_index.resolve_effective_target(node) {
+                    None => ChainFrontResilience::Unavailable,
+                    Some(ChainDialerTarget::Node { .. }) => {
+                        ChainFrontResilience::SingleFrontDemoted
+                    }
+                    Some(ChainDialerTarget::Group { group_id }) => {
+                        let gid = group_id.trim();
+                        let Some(group) = groups_by_id.get(gid).copied() else {
+                            by_node_id.insert(node.id.clone(), ChainFrontResilience::Unavailable);
+                            continue;
+                        };
+                        if group.state == crate::models::group::MultiGroupState::CircuitOpen
+                            || group.member_node_ids.is_empty()
+                        {
+                            ChainFrontResilience::Unavailable
+                        } else {
+                            let mut storage_usable: HashSet<&str> = HashSet::new();
+                            for raw_mid in &group.member_node_ids {
+                                let mid = raw_mid.trim();
+                                if mid.is_empty() || mid == node.id.trim() {
+                                    continue;
+                                }
+                                let Some(front) = enabled_nodes_by_id.get(mid).copied() else {
+                                    continue;
+                                };
+                                if unavailable_subs.contains_key(&front.sub_id)
+                                    || broken_chains.contains(mid)
+                                    || blocked_chains.contains_key(mid)
+                                {
+                                    continue;
+                                }
+                                // Exclude direct 2-hop cycle where front points back to landing or group.
+                                let loops_back = match chain_index.resolve_effective_target(front) {
+                                    Some(ChainDialerTarget::Node { node_id: back }) => {
+                                        back.trim() == node.id.trim()
+                                    }
+                                    Some(ChainDialerTarget::Group { group_id: back_gid }) => {
+                                        back_gid.trim() == gid
+                                    }
+                                    None => false,
+                                };
+                                if loops_back {
+                                    continue;
+                                }
+                                storage_usable.insert(front.id.as_str());
+                            }
+                            let effective_usable: HashSet<&str> = match compiled_group_members {
+                                Some(compiled_map) => match compiled_map.get(gid) {
+                                    Some(compiled_ids) => compiled_ids
+                                        .iter()
+                                        .map(String::as_str)
+                                        .map(str::trim)
+                                        .filter(|id| storage_usable.contains(id))
+                                        .collect(),
+                                    // Online topology provided but this group is absent from compiled
+                                    // group_members: fail closed (do not promote using wider static list).
+                                    None => HashSet::new(),
+                                },
+                                None => storage_usable.clone(),
+                            };
+                            let effective_usable_count = effective_usable.len();
+                            // If the front group itself uses an effective in-group fallback split,
+                            // only non-fallback primary fronts count toward steady-state multi-front
+                            // redundancy (1 primary + 1 fallback still runs single-front in normal
+                            // operation and must keep single-front demotion).
+                            let steady_front_count =
+                                if group.has_effective_fallback_split(&effective_usable) {
+                                    effective_usable
+                                        .iter()
+                                        .filter(|id| !group.is_fallback_member(id))
+                                        .count()
+                                } else {
+                                    effective_usable_count
+                                };
+                            let front_group_auto_switches = group.mode
+                                != crate::models::group::MultiGroupMode::Manual;
+                            if front_group_auto_switches && steady_front_count >= 2 {
+                                ChainFrontResilience::MultiFrontPooled
+                            } else if effective_usable_count >= 1 {
+                                ChainFrontResilience::SingleFrontDemoted
+                            } else if compiled_group_members.is_some()
+                                && !storage_usable.is_empty()
+                            {
+                                // Live topology omitted the group while storage has usable members:
+                                // keep conservative single-front demotion rather than promoting.
+                                ChainFrontResilience::SingleFrontDemoted
+                            } else {
+                                ChainFrontResilience::Unavailable
+                            }
+                        }
+                    }
+                }
+            };
+            by_node_id.insert(node.id.clone(), status);
+        }
+
+        Self { by_node_id }
+    }
+
+    /// Look up the resilience classification of `node` (falling back conservatively when `node`
+    /// was absent from the indexed slice).
+    pub fn classify(&self, node: &ProxyNode) -> ChainFrontResilience {
+        if let Some(&status) = self.by_node_id.get(&node.id) {
+            status
+        } else if node.has_effective_chain_dialer() {
+            ChainFrontResilience::SingleFrontDemoted
+        } else {
+            ChainFrontResilience::Direct
+        }
+    }
+
+    /// Return `true` iff `node` is a proven multi-front pooled chain landing.
+    pub fn is_multi_front_pooled(&self, node: &ProxyNode) -> bool {
+        self.classify(node) == ChainFrontResilience::MultiFrontPooled
+    }
+
+    /// Return `true` iff `node` should remain subject to single-front chain demotion (`false` for
+    /// direct single-hop nodes AND proven multi-front pooled chains; `true` for single-node
+    /// chains, single-usable-member front groups, unresolved legacy chains, and unavailable chains).
+    pub fn is_single_front_demoted(&self, node: &ProxyNode) -> bool {
+        matches!(
+            self.classify(node),
+            ChainFrontResilience::SingleFrontDemoted | ChainFrontResilience::Unavailable
+        )
+    }
+
+    /// ID-based lookup helper when caller already holds `node_id` and `has_effective_chain_dialer`.
+    pub fn is_single_front_demoted_by_id(&self, node_id: &str, has_effective_chain: bool) -> bool {
+        match self.by_node_id.get(node_id) {
+            Some(ChainFrontResilience::Direct | ChainFrontResilience::MultiFrontPooled) => false,
+            Some(ChainFrontResilience::SingleFrontDemoted | ChainFrontResilience::Unavailable) => {
+                true
+            }
+            None => has_effective_chain,
+        }
+    }
+
+    /// ID-based lookup helper returning `true` iff `node_id` is a proven multi-front pooled chain.
+    pub fn is_multi_front_pooled_by_id(&self, node_id: &str) -> bool {
+        self.by_node_id.get(node_id) == Some(&ChainFrontResilience::MultiFrontPooled)
+    }
+}
+
+/// Convenience helper: return `true` iff `node` is backed by a healthy multi-front relay group
+/// with `>= 2` provably usable front members at `now_utc`.
+pub fn is_multi_front_pooled_chain(
+    node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    subs: Option<&[SubscriptionRecord]>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    ChainFrontResilienceIndex::build(all_nodes, all_groups, subs, now_utc)
+        .is_multi_front_pooled(node)
+}
+
+/// Convenience helper: return `true` iff `node` should retain single-front chain demotion.
+pub fn is_single_front_chain_demoted(
+    node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    subs: Option<&[SubscriptionRecord]>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    ChainFrontResilienceIndex::build(all_nodes, all_groups, subs, now_utc)
+        .is_single_front_demoted(node)
+}
+
 /// Normalized proxy node record stored in SQLite and fed into compilers/probes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -3906,6 +4150,229 @@ mod tests {
         assert!(
             missing_yt_blocked_cf.is_gemini_hard_restricted(),
             "missing yt_gl + blocked cf_loc with google_clean=NONE must not be exempted even with historical google_clean=Some(true)"
+        );
+    }
+
+    #[test]
+    fn chain_front_resilience_distinguishes_multi_front_pool_single_front_and_exhausted_subs() {
+        let now_utc = DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sub_ok = SubscriptionRecord {
+            id: "sub-ok".into(),
+            name: "OK".into(),
+            traffic_used_bytes: 10,
+            traffic_total_bytes: 100,
+            ..Default::default()
+        };
+        let sub_exh = SubscriptionRecord {
+            id: "sub-exh".into(),
+            name: "EXH".into(),
+            traffic_used_bytes: 100,
+            traffic_total_bytes: 100,
+            ..Default::default()
+        };
+        let subs = vec![sub_ok, sub_exh];
+
+        let mk = |id: &str, sub: &str, enabled: bool, dialer: Option<ChainDialerTarget>| ProxyNode {
+            id: id.into(),
+            sub_id: sub.into(),
+            name: id.into(),
+            protocol: "ss".into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            enabled,
+            chain_dialer: dialer,
+            ..Default::default()
+        };
+
+        let f_ok1 = mk("f-ok1", "sub-ok", true, None);
+        let f_ok2 = mk("f-ok2", "sub-ok", true, None);
+        let f_exh = mk("f-exh", "sub-exh", true, None);
+        let f_dis = mk("f-dis", "sub-ok", false, None);
+
+        let direct = mk("direct", "sub-ok", true, None);
+        let single_node_chain = mk(
+            "chain-single-node",
+            "sub-ok",
+            true,
+            Some(ChainDialerTarget::Node {
+                node_id: "f-ok1".into(),
+            }),
+        );
+        let pooled_2_healthy = mk(
+            "chain-pool-2ok",
+            "sub-ok",
+            true,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-2ok".into(),
+            }),
+        );
+        let pooled_1ok_1exh = mk(
+            "chain-pool-1ok-1exh",
+            "sub-ok",
+            true,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-1ok-1exh".into(),
+            }),
+        );
+        let pooled_1ok_1dis = mk(
+            "chain-pool-1ok-1dis",
+            "sub-ok",
+            true,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-1ok-1dis".into(),
+            }),
+        );
+        let pooled_circuit_open = mk(
+            "chain-pool-open",
+            "sub-ok",
+            true,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-open".into(),
+            }),
+        );
+
+        let groups = vec![
+            MultiGroup {
+                id: "g-2ok".into(),
+                name: "HK2OK".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-ok2".into(), "f-ok1".into()],
+                ..Default::default()
+            },
+            MultiGroup {
+                id: "g-1ok-1exh".into(),
+                name: "HKMixed".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-exh".into()],
+                ..Default::default()
+            },
+            MultiGroup {
+                id: "g-1ok-1dis".into(),
+                name: "HKDis".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-dis".into()],
+                ..Default::default()
+            },
+            MultiGroup {
+                id: "g-open".into(),
+                name: "HKOpen".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-ok2".into()],
+                state: crate::models::group::MultiGroupState::CircuitOpen,
+                ..Default::default()
+            },
+        ];
+
+        let all_nodes = vec![
+            f_ok1,
+            f_ok2.clone(),
+            f_exh,
+            f_dis,
+            direct.clone(),
+            single_node_chain.clone(),
+            pooled_2_healthy.clone(),
+            pooled_1ok_1exh.clone(),
+            pooled_1ok_1dis.clone(),
+            pooled_circuit_open.clone(),
+        ];
+
+        let idx = ChainFrontResilienceIndex::build(&all_nodes, &groups, Some(&subs), now_utc);
+        assert_eq!(idx.classify(&direct), ChainFrontResilience::Direct);
+        assert!(!idx.is_single_front_demoted(&direct));
+
+        assert_eq!(
+            idx.classify(&single_node_chain),
+            ChainFrontResilience::SingleFrontDemoted
+        );
+        assert!(idx.is_single_front_demoted(&single_node_chain));
+
+        assert_eq!(
+            idx.classify(&pooled_2_healthy),
+            ChainFrontResilience::MultiFrontPooled
+        );
+        assert!(idx.is_multi_front_pooled(&pooled_2_healthy));
+        assert!(!idx.is_single_front_demoted(&pooled_2_healthy));
+        // Topological predicate MUST remain unchanged!
+        assert!(pooled_2_healthy.has_effective_chain_dialer());
+
+        // 1 healthy + 1 exhausted front MUST downgrade to SingleFrontDemoted (never promoted).
+        assert_eq!(
+            idx.classify(&pooled_1ok_1exh),
+            ChainFrontResilience::SingleFrontDemoted
+        );
+        assert!(idx.is_single_front_demoted(&pooled_1ok_1exh));
+
+        // 1 enabled + 1 disabled front MUST remain SingleFrontDemoted.
+        assert_eq!(
+            idx.classify(&pooled_1ok_1dis),
+            ChainFrontResilience::SingleFrontDemoted
+        );
+
+        // CircuitOpen front group MUST be Unavailable and demoted.
+        assert_eq!(
+            idx.classify(&pooled_circuit_open),
+            ChainFrontResilience::Unavailable
+        );
+        assert!(idx.is_single_front_demoted(&pooled_circuit_open));
+
+        // Online compiled topology with only 1 live member MUST intersect and demote even when
+        // storage has 2 healthy members.
+        let mut compiled = HashMap::new();
+        compiled.insert("g-2ok".to_string(), vec!["f-ok1".to_string()]);
+        let online_idx = ChainFrontResilienceIndex::build_with_compiled_group_members(
+            &all_nodes,
+            &groups,
+            Some(&subs),
+            now_utc,
+            Some(&compiled),
+        );
+        assert_eq!(
+            online_idx.classify(&pooled_2_healthy),
+            ChainFrontResilience::SingleFrontDemoted
+        );
+        assert!(online_idx.is_single_front_demoted(&pooled_2_healthy));
+
+        // Front group with an effective in-group fallback split (1 primary + 1 fallback) only
+        // runs 1 steady-state front and MUST remain SingleFrontDemoted; 2 primaries + 1 fallback
+        // qualifies as MultiFrontPooled.
+        let mut f_ok3 = f_ok2.clone();
+        f_ok3.id = "f-ok3".into();
+        f_ok3.name = "HK-OK-3".into();
+        let mut pooled_1p_1fb = pooled_2_healthy.clone();
+        pooled_1p_1fb.id = "land-1p-1fb".into();
+        pooled_1p_1fb.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-1p-1fb".into(),
+        });
+        let mut pooled_2p_1fb = pooled_2_healthy.clone();
+        pooled_2p_1fb.id = "land-2p-1fb".into();
+        pooled_2p_1fb.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-2p-1fb".into(),
+        });
+        let split_groups = vec![
+            MultiGroup {
+                id: "g-1p-1fb".into(),
+                name: "HK-1P-1FB".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-ok2".into()],
+                fallback_member_node_ids: vec!["f-ok2".into()],
+                ..Default::default()
+            },
+            MultiGroup {
+                id: "g-2p-1fb".into(),
+                name: "HK-2P-1FB".into(),
+                member_node_ids: vec!["f-ok1".into(), "f-ok2".into(), "f-ok3".into()],
+                fallback_member_node_ids: vec!["f-ok3".into()],
+                ..Default::default()
+            },
+        ];
+        let mut split_nodes = all_nodes.clone();
+        split_nodes.extend([f_ok3, pooled_1p_1fb.clone(), pooled_2p_1fb.clone()]);
+        let split_idx =
+            ChainFrontResilienceIndex::build(&split_nodes, &split_groups, Some(&subs), now_utc);
+        assert_eq!(
+            split_idx.classify(&pooled_1p_1fb),
+            ChainFrontResilience::SingleFrontDemoted
+        );
+        assert_eq!(
+            split_idx.classify(&pooled_2p_1fb),
+            ChainFrontResilience::MultiFrontPooled
         );
     }
 }

@@ -62,7 +62,7 @@ use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::strategy_rank::active_node_unavailable_reason_zh;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
 use crate::commands::strategy_rank::is_valid_group_member;
-use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs;
+use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups;
 use crate::commands::state::AppState;
 use crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED;
 use crate::commands::state::SubRefreshGuard;
@@ -3519,7 +3519,8 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
                 .unwrap_or_default();
             let prev_active = group.active_node_id.clone();
             let prev_state = group.state.clone();
-            if let Some(dec) = reconcile_group_best_node_in_memory_with_runtime_and_subs(
+            let all_groups_snapshot = all_groups_live.clone();
+            if let Some(dec) = reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
                 group,
                 &effective_nodes,
                 &snaps,
@@ -3527,6 +3528,7 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
                 now_inst,
                 Some(&subs),
                 Some(&nodes),
+                Some(&all_groups_snapshot),
                 now_utc,
             ) {
                 if group.active_node_id != prev_active {

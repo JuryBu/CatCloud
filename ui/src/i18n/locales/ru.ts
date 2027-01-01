@@ -928,6 +928,19 @@ export const ru: DeepStringDict<TranslationDict> = {
     indepPopoverGroupModeTip:
       "Группа независимой маршрутизации (перехватывает трафик по своим правилам)",
     indepBadge: "Независ.",
+    fallbackActiveBadge: "Резерв активен",
+    fallbackActiveTip:
+      "Сейчас используется резервный узел группы; при автопереключении вернётся на основной после восстановления",
+    headerMembersWithFallback: "В группе: {total} (резерв: {fallback})",
+    cardFallbackBtn: "Резерв",
+    cardSetFallbackTip: "Назначить резервным (включается только при отказе всех основных)",
+    cardPromotePrimaryTip: "Резервный узел · нажмите, чтобы вернуть в основные",
+    fallbackSectionTitle: "Резервные ({count})",
+    fallbackSectionHint: "Только при отказе основных",
+    fallbackPromotedToast: "Возвращён в основные: {name}",
+    fallbackDemotedToast: "Назначен резервным: {name}",
+    fallbackDemotedSwitchedToast: "{name} переведён в резерв, активен исправный основной узел",
+    fallbackUpdateFailedToast: "Не удалось обновить резерв: {error}",
   },
   rules: {
     geoMissingTitle:

@@ -147,12 +147,23 @@ pub(super) fn upsert_probe_definition_with_conn(conn: &Connection, def: &ProbeDe
     Ok(())
 }
 
+pub(super) const MULTI_GROUPS_SELECT_COLUMNS: &str = "id, name, mode, match_rules_json, member_node_ids_json,
+               dynamic_filter_json, primary_probe_id, hard_gates_json,
+               trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
+               escalated_since, recover_probe_interval_sec, switch_mode,
+               cooldown_sec, hysteresis_pct, active_node_id, state,
+               independent_routing, fallback_member_node_ids_json";
+
 pub(super) fn upsert_multi_group_with_conn(conn: &Connection, group: &MultiGroup) -> CatResult<()> {
     if group.id.trim().is_empty() {
         return Err(CatError::Validation("multi_group id cannot be empty".into()));
     }
+    let mut normalized_fallback_group = group.clone();
+    normalized_fallback_group.normalize_fallback_members();
     let match_rules_json = serde_json::to_string(&group.match_rules)?;
     let member_node_ids_json = serde_json::to_string(&group.member_node_ids)?;
+    let fallback_member_node_ids_json =
+        serde_json::to_string(&normalized_fallback_group.fallback_member_node_ids)?;
     let dynamic_filter_json = group
         .dynamic_filter
         .as_ref()
@@ -169,10 +180,10 @@ pub(super) fn upsert_multi_group_with_conn(conn: &Connection, group: &MultiGroup
             trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
             escalated_since, recover_probe_interval_sec, switch_mode,
             cooldown_sec, hysteresis_pct, active_node_id, state,
-            independent_routing
+            independent_routing, fallback_member_node_ids_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
         )
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
@@ -193,7 +204,8 @@ pub(super) fn upsert_multi_group_with_conn(conn: &Connection, group: &MultiGroup
             hysteresis_pct = excluded.hysteresis_pct,
             active_node_id = excluded.active_node_id,
             state = excluded.state,
-            independent_routing = excluded.independent_routing
+            independent_routing = excluded.independent_routing,
+            fallback_member_node_ids_json = excluded.fallback_member_node_ids_json
         ",
         params![
             group.id,
@@ -216,6 +228,7 @@ pub(super) fn upsert_multi_group_with_conn(conn: &Connection, group: &MultiGroup
             group.active_node_id,
             group.state.as_str(),
             bool_to_int(group.independent_routing),
+            fallback_member_node_ids_json,
         ],
     )?;
     Ok(())
@@ -736,6 +749,7 @@ pub(super) fn row_to_multi_group(row: &Row<'_>) -> rusqlite::Result<MultiGroup> 
     let cooldown_sec: i64 = row.get(15)?;
     let state_str: String = row.get(18)?;
     let independent_routing: i64 = row.get(19)?;
+    let fallback_member_ids_str: String = row.get(20)?;
 
     let dynamic_filter: Option<DynamicFilterSpec> = dynamic_filter_str
         .as_deref()
@@ -743,12 +757,30 @@ pub(super) fn row_to_multi_group(row: &Row<'_>) -> rusqlite::Result<MultiGroup> 
     let trigger_rules: Vec<TriggerRule> =
         serde_json::from_str(&trigger_rules_str).unwrap_or_default();
 
-    Ok(MultiGroup {
-        id: row.get(0)?,
+    let group_id: String = row.get(0)?;
+    let fallback_member_node_ids: Vec<String> = if fallback_member_ids_str.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str::<Vec<String>>(&fallback_member_ids_str) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    group_id = %group_id,
+                    error = %err,
+                    "corrupted fallback_member_node_ids_json in multi_groups; degrading to empty list"
+                );
+                Vec::new()
+            }
+        }
+    };
+
+    let mut group = MultiGroup {
+        id: group_id,
         name: row.get(1)?,
         mode: MultiGroupMode::from_db_str(&mode_str),
         match_rules: serde_json::from_str(&match_rules_str).unwrap_or_default(),
         member_node_ids: serde_json::from_str(&member_ids_str).unwrap_or_default(),
+        fallback_member_node_ids,
         dynamic_filter,
         primary_probe_id: row.get(6)?,
         hard_gates: serde_json::from_str(&hard_gates_str).unwrap_or_default(),
@@ -764,7 +796,9 @@ pub(super) fn row_to_multi_group(row: &Row<'_>) -> rusqlite::Result<MultiGroup> 
         active_node_id: row.get(17)?,
         state: MultiGroupState::from_db_str(&state_str),
         independent_routing: independent_routing != 0,
-    })
+    };
+    group.normalize_fallback_members();
+    Ok(group)
 }
 
 pub(super) fn ensure_column_exists(
@@ -1023,18 +1057,10 @@ pub(super) fn load_all_nodes_in_tx(tx: &Connection) -> CatResult<Vec<ProxyNode>>
 }
 
 pub(super) fn load_all_multi_groups_in_tx(tx: &Connection) -> CatResult<Vec<MultiGroup>> {
-    let mut stmt = tx.prepare(
-        "
-        SELECT id, name, mode, match_rules_json, member_node_ids_json,
-               dynamic_filter_json, primary_probe_id, hard_gates_json,
-               trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-               escalated_since, recover_probe_interval_sec, switch_mode,
-               cooldown_sec, hysteresis_pct, active_node_id, state,
-               independent_routing
-        FROM multi_groups
-        ORDER BY id ASC
-        ",
-    )?;
+    let sql = format!(
+        "SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups ORDER BY id ASC"
+    );
+    let mut stmt = tx.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_multi_group)?;
     let mut groups = Vec::new();
     for row in rows {
@@ -1053,17 +1079,8 @@ pub(super) fn remap_multi_groups_in_tx(
 ) -> CatResult<()> {
     let mut groups: Vec<MultiGroup> = Vec::new();
     {
-        let mut stmt = tx.prepare(
-            "
-            SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                   dynamic_filter_json, primary_probe_id, hard_gates_json,
-                   trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                   escalated_since, recover_probe_interval_sec, switch_mode,
-                   cooldown_sec, hysteresis_pct, active_node_id, state,
-                   independent_routing
-            FROM multi_groups
-            ",
-        )?;
+        let sql = format!("SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups");
+        let mut stmt = tx.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_multi_group)?;
         for r in rows {
             groups.push(r?);
@@ -1076,7 +1093,11 @@ pub(super) fn remap_multi_groups_in_tx(
         let mut hit_id_remap = false;
         let mut new_members = Vec::with_capacity(group.member_node_ids.len());
         let mut seen_members: HashSet<String> = HashSet::with_capacity(group.member_node_ids.len());
+        // Track resolved IDs that inherited a primary (non-fallback) seat so many-to-one
+        // remaps colliding an old primary and an old fallback strictly preserve primary status.
+        let mut primary_resolved_ids: HashSet<String> = HashSet::new();
         for mid in &group.member_node_ids {
+            let was_fallback = group.is_fallback_member(mid);
             let resolved = if let Some(mapped) = id_remap.get(mid) {
                 hit_id_remap = true;
                 mapped.as_str()
@@ -1090,8 +1111,44 @@ pub(super) fn remap_multi_groups_in_tx(
                     continue;
                 }
             }
-            if seen_members.insert(resolved.to_string()) {
-                new_members.push(resolved.to_string());
+            let resolved_trimmed = resolved.trim();
+            if resolved_trimmed.is_empty() {
+                continue;
+            }
+            if !was_fallback {
+                primary_resolved_ids.insert(resolved_trimmed.to_string());
+            }
+            if seen_members.insert(resolved_trimmed.to_string()) {
+                new_members.push(resolved_trimmed.to_string());
+            }
+        }
+
+        let mut new_fallback_members = Vec::with_capacity(group.fallback_member_node_ids.len());
+        let mut seen_fallback: HashSet<String> =
+            HashSet::with_capacity(group.fallback_member_node_ids.len());
+        for fid in &group.fallback_member_node_ids {
+            let resolved = if let Some(mapped) = id_remap.get(fid) {
+                hit_id_remap = true;
+                mapped.as_str()
+            } else if removed_unmapped_ids.contains(fid) {
+                continue;
+            } else {
+                fid.as_str()
+            };
+            if let Some(live) = live_node_ids {
+                if !live.contains(resolved) {
+                    continue;
+                }
+            }
+            let resolved_trimmed = resolved.trim();
+            if resolved_trimmed.is_empty()
+                || !seen_members.contains(resolved_trimmed)
+                || primary_resolved_ids.contains(resolved_trimmed)
+            {
+                continue;
+            }
+            if seen_fallback.insert(resolved_trimmed.to_string()) {
+                new_fallback_members.push(resolved_trimmed.to_string());
             }
         }
 
@@ -1132,8 +1189,13 @@ pub(super) fn remap_multi_groups_in_tx(
 
         let members_or_active_changed =
             new_members != group.member_node_ids || new_active != group.active_node_id;
-        if members_or_active_changed || new_dynamic_filter != group.dynamic_filter {
+        let fallback_changed = new_fallback_members != group.fallback_member_node_ids;
+        if members_or_active_changed
+            || fallback_changed
+            || new_dynamic_filter != group.dynamic_filter
+        {
             let member_json = serde_json::to_string(&new_members)?;
+            let fallback_json = serde_json::to_string(&new_fallback_members)?;
             let df_json = new_dynamic_filter
                 .as_ref()
                 .map(serde_json::to_string)
@@ -1143,10 +1205,11 @@ pub(super) fn remap_multi_groups_in_tx(
                 UPDATE multi_groups
                 SET member_node_ids_json = ?2,
                     active_node_id = ?3,
-                    dynamic_filter_json = ?4
+                    dynamic_filter_json = ?4,
+                    fallback_member_node_ids_json = ?5
                 WHERE id = ?1
                 ",
-                params![group.id, member_json, new_active, df_json],
+                params![group.id, member_json, new_active, df_json, fallback_json],
             )?;
             if hit_id_remap && members_or_active_changed {
                 remapped_group_ids.insert(group.id.clone());

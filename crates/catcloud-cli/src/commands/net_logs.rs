@@ -1274,19 +1274,38 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
     } else {
         "pass"
     };
+    let enabled_node_ids: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| n.id.as_str())
+        .collect();
+    let groups_in_fallback_mode: Vec<Value> = groups
+        .iter()
+        .filter(|g| g.is_active_in_fallback_mode_with_nodes(&enabled_node_ids))
+        .map(|g| {
+            json!({
+                "group_id": g.id,
+                "group_name": g.name,
+                "active_node_id": g.active_node_id,
+                "primary_count": g.primary_member_ids().len(),
+                "fallback_count": g.fallback_member_node_ids.len(),
+            })
+        })
+        .collect();
     checks.push(json!({
         "id": "storage_and_paths",
         "layer": 1,
         "name": "Paths & Local Storage",
         "status": storage_status,
         "detail": format!(
-            "portable={}, writable={}, subs={}, nodes={}, groups={}, relays={}",
+            "portable={}, writable={}, subs={}, nodes={}, groups={}, relays={}, groups_in_fallback={}",
             paths.is_portable,
             data_dir_writable,
             subs.len(),
             nodes.len(),
             groups.len(),
-            relays.len()
+            relays.len(),
+            groups_in_fallback_mode.len()
         ),
         "data": {
             "is_portable": paths.is_portable,
@@ -1298,7 +1317,9 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
                 "nodes": nodes.len(),
                 "multi_groups": groups.len(),
                 "preaccel_relays": relays.len(),
-            }
+                "groups_in_fallback_mode": groups_in_fallback_mode.len(),
+            },
+            "groups_in_fallback_mode": &groups_in_fallback_mode,
         }
     }));
 
@@ -1921,6 +1942,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         "preaccel_transport_diagnostics": &transport_snap.diagnostics,
         "active_relay_selected": &transport_snap.active_relay_selected,
         "active_exit_selected": &transport_snap.active_exit_selected,
+        "groups_in_fallback_mode": &groups_in_fallback_mode,
         "runtime_config_sha256": &transport_snap.runtime_config_sha256,
         "checks": &checks,
         "recommendations": &recommendations,

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Default cost-effective weighting formula favoring upload throughput and low billing multiplier.
 pub const DEFAULT_COST_EFFECTIVE_FORMULA: &str =
@@ -210,6 +211,12 @@ pub struct MultiGroup {
     pub mode: MultiGroupMode,
     pub match_rules: Vec<String>,
     pub member_node_ids: Vec<String>,
+    /// Optional subset of `member_node_ids` designated as in-group fallback seats.
+    /// During normal operation primary members (`member_node_ids \ fallback_member_node_ids`)
+    /// are strictly preferred; fallback seats take over automatically when all eligible primaries
+    /// are unavailable, and background maintenance smoothly returns to primaries once recovered.
+    #[serde(default)]
+    pub fallback_member_node_ids: Vec<String>,
     pub dynamic_filter: Option<DynamicFilterSpec>,
     pub primary_probe_id: Option<String>,
     pub hard_gates: Vec<String>,
@@ -241,6 +248,7 @@ impl Default for MultiGroup {
             mode: MultiGroupMode::StickyBest,
             match_rules: Vec::new(),
             member_node_ids: Vec::new(),
+            fallback_member_node_ids: Vec::new(),
             dynamic_filter: None,
             primary_probe_id: None,
             hard_gates: Vec::new(),
@@ -257,6 +265,152 @@ impl Default for MultiGroup {
             state: MultiGroupState::Idle,
             independent_routing: false,
         }
+    }
+}
+
+impl MultiGroup {
+    /// Normalize `fallback_member_node_ids` in place: trim whitespace, drop empty entries,
+    /// deduplicate preserving first-seen order, and strictly restrict to trimmed IDs present in
+    /// `self.member_node_ids`.
+    pub fn normalize_fallback_members(&mut self) {
+        let member_set: HashSet<&str> = self
+            .member_node_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut seen: HashSet<String> = HashSet::with_capacity(self.fallback_member_node_ids.len());
+        let mut normalized: Vec<String> = Vec::with_capacity(self.fallback_member_node_ids.len());
+        for raw in &self.fallback_member_node_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !member_set.contains(trimmed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                normalized.push(trimmed.to_string());
+            }
+        }
+        self.fallback_member_node_ids = normalized;
+    }
+
+    /// Return `true` iff `node_id` is both a member of `member_node_ids` and designated in
+    /// `fallback_member_node_ids`.
+    pub fn is_fallback_member(&self, node_id: &str) -> bool {
+        let id = node_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.member_node_ids.iter().any(|m| m.trim() == id)
+            && self.fallback_member_node_ids.iter().any(|f| f.trim() == id)
+    }
+
+    /// Return ordered, deduplicated primary (non-fallback) member IDs from `member_node_ids`.
+    pub fn primary_member_ids(&self) -> Vec<String> {
+        let fallback_set: HashSet<&str> = self
+            .fallback_member_node_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.member_node_ids.len());
+        let mut out = Vec::with_capacity(self.member_node_ids.len());
+        for raw in &self.member_node_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || fallback_set.contains(trimmed) {
+                continue;
+            }
+            if seen.insert(trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Return `true` iff this group's routing mode actually supports in-group primary/fallback
+    /// stratification (`StickyBest` or `ConditionalPool`). `Manual` and load-balance modes flatten
+    /// all members in Mihomo, so fallback stratification is inactive for them.
+    pub fn supports_in_group_fallback_seats(&self) -> bool {
+        matches!(
+            self.mode,
+            MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+        )
+    }
+
+    /// Return `true` iff the provided enabled candidate pool contains at least one primary
+    /// (non-fallback) member AND at least one fallback member, AND the group mode supports
+    /// in-group fallback stratification (`StickyBest` | `ConditionalPool`). When all enabled
+    /// candidates are marked fallback (or none are), stratification degrades cleanly to a single
+    /// tier without ever deadlocking selection.
+    pub fn has_effective_fallback_split(&self, enabled_pool_ids: &HashSet<&str>) -> bool {
+        if !self.supports_in_group_fallback_seats() {
+            return false;
+        }
+        let mut has_primary = false;
+        let mut has_fallback = false;
+        for &raw in enabled_pool_ids {
+            let id = raw.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if self.is_fallback_member(id) {
+                has_fallback = true;
+            } else {
+                has_primary = true;
+            }
+            if has_primary && has_fallback {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Declarative fallback-seat display state: `true` when `active_node_id` is a fallback member
+    /// and the group declares at least one static primary member. Separate from runtime
+    /// `AutoFailover` return eligibility (which also checks user provenance and enabled primaries).
+    pub fn is_active_in_fallback_mode(&self) -> bool {
+        let Some(active) = self
+            .active_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        self.is_fallback_member(active) && !self.primary_member_ids().is_empty()
+    }
+
+    /// Effective fallback-seat runtime state against a concrete enabled candidate pool: `true`
+    /// only when `active_node_id` is an enabled fallback member AND the group has an effective
+    /// split (at least one enabled primary member exists in `enabled_pool_ids`).
+    pub fn is_active_in_effective_fallback_mode(&self, enabled_pool_ids: &HashSet<&str>) -> bool {
+        let Some(active) = self
+            .active_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        enabled_pool_ids.contains(active)
+            && self.is_fallback_member(active)
+            && self.has_effective_fallback_split(enabled_pool_ids)
+    }
+
+    /// Context-aware fallback-seat runtime state against the full set of enabled node IDs:
+    /// returns `false` for `Manual` groups (which never auto-failover/auto-return), and
+    /// intersects `self.member_node_ids` with `enabled_node_ids` so unrelated enabled nodes outside
+    /// this group never masquerade as enabled primaries.
+    pub fn is_active_in_fallback_mode_with_nodes(&self, enabled_node_ids: &HashSet<&str>) -> bool {
+        if self.mode == MultiGroupMode::Manual {
+            return false;
+        }
+        let member_enabled_pool: HashSet<&str> = self
+            .member_node_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && enabled_node_ids.contains(id))
+            .collect();
+        self.is_active_in_effective_fallback_mode(&member_enabled_pool)
     }
 }
 
@@ -411,5 +565,77 @@ mod tests {
             serde_json::from_str(r#"{"id":"grp-manual","name":"Manual Pin","mode":"manual"}"#)
                 .unwrap();
         assert_eq!(group.mode, MultiGroupMode::Manual);
+    }
+
+    #[test]
+    fn multi_group_fallback_members_normalize_and_split_semantics() {
+        let legacy: MultiGroup =
+            serde_json::from_str(r#"{"id":"grp-old","name":"Old"}"#).unwrap();
+        assert!(legacy.fallback_member_node_ids.is_empty());
+        assert!(!legacy.is_active_in_fallback_mode());
+
+        let mut grp = MultiGroup {
+            id: "grp-tw".into(),
+            name: "TW".into(),
+            member_node_ids: vec!["tw-1".into(), "tw-2".into(), "jp-fb".into()],
+            fallback_member_node_ids: vec![
+                " ".into(),
+                "jp-fb".into(),
+                "orphan-node".into(),
+                " jp-fb ".into(),
+            ],
+            active_node_id: Some("jp-fb".into()),
+            ..Default::default()
+        };
+        grp.normalize_fallback_members();
+        assert_eq!(grp.fallback_member_node_ids, vec!["jp-fb"]);
+        assert_eq!(grp.primary_member_ids(), vec!["tw-1", "tw-2"]);
+        assert!(grp.is_fallback_member("jp-fb"));
+        assert!(!grp.is_fallback_member("tw-1"));
+        assert!(!grp.is_fallback_member("orphan-node"));
+        assert!(grp.is_active_in_fallback_mode());
+
+        // Effective split requires at least one enabled primary + one enabled fallback.
+        let both: HashSet<&str> = ["tw-1", "jp-fb"].into_iter().collect();
+        assert!(grp.has_effective_fallback_split(&both));
+        assert!(grp.is_active_in_effective_fallback_mode(&both));
+        assert!(grp.is_active_in_fallback_mode_with_nodes(&both));
+
+        let only_fb: HashSet<&str> = ["jp-fb"].into_iter().collect();
+        assert!(!grp.has_effective_fallback_split(&only_fb));
+        assert!(!grp.is_active_in_effective_fallback_mode(&only_fb));
+        assert!(!grp.is_active_in_fallback_mode_with_nodes(&only_fb));
+
+        // Unrelated enabled nodes outside `member_node_ids` must NOT count as enabled primaries.
+        let outside_only: HashSet<&str> = ["jp-fb", "outside-enabled"].into_iter().collect();
+        assert!(!grp.is_active_in_fallback_mode_with_nodes(&outside_only));
+
+        // Disabled active fallback node MUST NOT report active fallback mode even when another
+        // fallback member and primary member remain enabled.
+        let mut grp_two_fb = grp.clone();
+        grp_two_fb.member_node_ids.push("jp-fb2".into());
+        grp_two_fb.fallback_member_node_ids.push("jp-fb2".into());
+        let active_disabled_pool: HashSet<&str> = ["tw-1", "jp-fb2"].into_iter().collect();
+        assert!(grp_two_fb.has_effective_fallback_split(&active_disabled_pool));
+        assert!(!grp_two_fb.is_active_in_effective_fallback_mode(&active_disabled_pool));
+        assert!(!grp_two_fb.is_active_in_fallback_mode_with_nodes(&active_disabled_pool));
+
+        // Manual and load-balance modes never stratify or report active fallback failover mode.
+        let mut manual_grp = grp.clone();
+        manual_grp.mode = MultiGroupMode::Manual;
+        assert!(!manual_grp.has_effective_fallback_split(&both));
+        assert!(!manual_grp.is_active_in_fallback_mode_with_nodes(&both));
+
+        let mut lb_grp = grp.clone();
+        lb_grp.mode = MultiGroupMode::LoadBalanceRoundRobin;
+        assert!(!lb_grp.has_effective_fallback_split(&both));
+        assert!(!lb_grp.is_active_in_fallback_mode_with_nodes(&both));
+
+        // All members marked fallback -> declarative active fallback mode is false (no primaries).
+        let mut all_fb = grp.clone();
+        all_fb.fallback_member_node_ids = vec!["tw-1".into(), "tw-2".into(), "jp-fb".into()];
+        assert!(all_fb.primary_member_ids().is_empty());
+        assert!(!all_fb.is_active_in_fallback_mode());
+        assert!(!all_fb.has_effective_fallback_split(&both));
     }
 }

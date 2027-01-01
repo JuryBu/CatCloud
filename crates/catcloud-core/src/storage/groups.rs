@@ -1,7 +1,7 @@
 use super::helpers::{
-    backfill_legacy_chain_dialers_in_tx, load_all_multi_groups_in_tx, load_all_nodes_in_tx,
-    load_locked_ordinary_sub_ids_in_tx, row_to_multi_group, strip_raw_dialer_proxy_in_tx,
-    upsert_multi_group_with_conn,
+    MULTI_GROUPS_SELECT_COLUMNS, backfill_legacy_chain_dialers_in_tx, load_all_multi_groups_in_tx,
+    load_all_nodes_in_tx, load_locked_ordinary_sub_ids_in_tx, row_to_multi_group,
+    strip_raw_dialer_proxy_in_tx, upsert_multi_group_with_conn,
 };
 use super::nodes::restore_nodes_chain_dialer_snapshots_in_tx;
 use super::{ChainDialerRollbackSnapshot, Storage};
@@ -78,42 +78,52 @@ impl Storage {
     }
 
     pub fn get_multi_group(&self, id: &str) -> CatResult<Option<MultiGroup>> {
-        let mut stmt = self.conn.prepare_cached(
-            "
-            SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                   dynamic_filter_json, primary_probe_id, hard_gates_json,
-                   trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                   escalated_since, recover_probe_interval_sec, switch_mode,
-                   cooldown_sec, hysteresis_pct, active_node_id, state,
-                   independent_routing
-            FROM multi_groups
-            WHERE id = ?1
-            ",
-        )?;
+        let sql = format!("SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups WHERE id = ?1");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         stmt.query_row(params![id], row_to_multi_group)
             .optional()
             .map_err(Into::into)
     }
 
     pub fn list_multi_groups(&self) -> CatResult<Vec<MultiGroup>> {
-        let mut stmt = self.conn.prepare_cached(
-            "
-            SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                   dynamic_filter_json, primary_probe_id, hard_gates_json,
-                   trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                   escalated_since, recover_probe_interval_sec, switch_mode,
-                   cooldown_sec, hysteresis_pct, active_node_id, state,
-                   independent_routing
-            FROM multi_groups
-            ORDER BY name ASC, id ASC
-            ",
-        )?;
+        let sql = format!(
+            "SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups ORDER BY name ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], row_to_multi_group)?;
         let mut groups = Vec::new();
         for r in rows {
             groups.push(r?);
         }
         Ok(groups)
+    }
+
+    /// Atomically update ONLY `fallback_member_node_ids_json` for an existing multi-group inside
+    /// a savepoint against the latest committed `member_node_ids` without touching or overwriting
+    /// concurrent runtime columns (`active_node_id`, `state`, `escalated_since`).
+    pub fn update_multi_group_fallback_members(
+        &self,
+        id: &str,
+        fallback_node_ids: &[String],
+    ) -> CatResult<Option<MultiGroup>> {
+        self.with_savepoint("update_multi_group_fallback_members", |tx| {
+            let select_sql =
+                format!("SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups WHERE id = ?1");
+            let current: Option<MultiGroup> = tx
+                .query_row(&select_sql, params![id], row_to_multi_group)
+                .optional()?;
+            let Some(mut group) = current else {
+                return Ok(None);
+            };
+            group.fallback_member_node_ids = fallback_node_ids.to_vec();
+            group.normalize_fallback_members();
+            let fallback_json = serde_json::to_string(&group.fallback_member_node_ids)?;
+            tx.execute(
+                "UPDATE multi_groups SET fallback_member_node_ids_json = ?2 WHERE id = ?1",
+                params![&group.id, fallback_json],
+            )?;
+            Ok(Some(group))
+        })
     }
 
     pub fn delete_multi_group(&self, id: &str) -> CatResult<bool> {
@@ -227,18 +237,9 @@ impl Storage {
                 }
             }
             {
-                let mut get_group_stmt = tx.prepare(
-                    "
-                    SELECT id, name, mode, match_rules_json, member_node_ids_json,
-                           dynamic_filter_json, primary_probe_id, hard_gates_json,
-                           trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
-                           escalated_since, recover_probe_interval_sec, switch_mode,
-                           cooldown_sec, hysteresis_pct, active_node_id, state,
-                           independent_routing
-                    FROM multi_groups
-                    WHERE id = ?1
-                    ",
-                )?;
+                let select_sql =
+                    format!("SELECT {MULTI_GROUPS_SELECT_COLUMNS} FROM multi_groups WHERE id = ?1");
+                let mut get_group_stmt = tx.prepare(&select_sql)?;
                 for fid in affected_fallback_group_ids {
                     let current: Option<MultiGroup> = get_group_stmt
                         .query_row(params![fid], row_to_multi_group)

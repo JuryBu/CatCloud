@@ -75,8 +75,8 @@ use crate::commands::state::routing::{
 use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::effective_nodes_for_group_selection;
 use crate::commands::strategy_rank::is_valid_group_member;
-use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs;
-use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime_and_subs;
+use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups;
+use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime_and_subs_and_groups;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
 use crate::commands::system_proxy::can_auto_start_standalone_windivert_for_state;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
@@ -526,7 +526,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         .unwrap_or_else(|_| default_snaps.clone());
                     if is_target {
                         if let Some(decision) =
-                            reconcile_group_best_node_in_memory_with_runtime_and_subs(
+                            reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
                                 group,
                                 &effective_nodes,
                                 &group_snaps,
@@ -534,13 +534,14 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                                 now,
                                 Some(&subs),
                                 Some(&nodes),
+                                Some(&all_groups_live),
                                 now_utc,
                             )
                         {
                             switch_reason = Some(decision.reason);
                         }
                     } else {
-                        let _ = sanitize_group_active_node_with_runtime_and_subs(
+                        let _ = sanitize_group_active_node_with_runtime_and_subs_and_groups(
                             group,
                             &effective_nodes,
                             &group_snaps,
@@ -548,12 +549,13 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                             now,
                             Some(&subs),
                             Some(&nodes),
+                            Some(&all_groups_live),
                             now_utc,
                         );
                     }
                 } else if is_target {
                     if let Some(decision) =
-                        reconcile_group_best_node_in_memory_with_runtime_and_subs(
+                        reconcile_group_best_node_in_memory_with_runtime_and_subs_and_groups(
                             group,
                             &effective_nodes,
                             &default_snaps,
@@ -561,13 +563,14 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                             now,
                             Some(&subs),
                             Some(&nodes),
+                            Some(&all_groups_live),
                             now_utc,
                         )
                     {
                         switch_reason = Some(decision.reason);
                     }
                 } else {
-                    let _ = sanitize_group_active_node_with_runtime_and_subs(
+                    let _ = sanitize_group_active_node_with_runtime_and_subs_and_groups(
                         group,
                         &effective_nodes,
                         &default_snaps,
@@ -575,6 +578,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         now,
                         Some(&subs),
                         Some(&nodes),
+                        Some(&all_groups_live),
                         now_utc,
                     );
                 }
