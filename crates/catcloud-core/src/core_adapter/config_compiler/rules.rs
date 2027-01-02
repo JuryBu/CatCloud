@@ -2,14 +2,17 @@
 //! auditing/repair, bulk rule parsing, and mandatory safety-rule pinning.
 
 use super::types::{
-    BulkRulesParseResult, DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary,
-    DanglingRuleRepairAction, DanglingRuleRepairReport, DanglingRulesAudit, SINGLE_NODE_GROUP_NAME,
-    push_unique, str_val,
+    BulkRulesParseResult, DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary, DanglingRuleKind,
+    DanglingRuleRepairAction, DanglingRuleRepairReport, DanglingRulesAudit, DeclaredRuleProviders,
+    SINGLE_NODE_GROUP_NAME, push_unique, str_val,
 };
-use crate::models::{AppConfig, DEFAULT_AI_ROUTING_DOMAINS, MultiGroup, ProxyNode, RouteTargetMode};
+use crate::models::{
+    AppConfig, DEFAULT_AI_ROUTING_DOMAINS, MultiGroup, OverrideMode, ProxyNode, RouteTargetMode,
+};
 use serde_yaml_ng::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 /// Explicit Codex / OpenAI API / Statsig endpoints guaranteed to stay pinned to the same
 /// AI routing group as `chatgpt.com` / `openai.com` so long-lived streams never split routes.
@@ -239,7 +242,20 @@ fn is_valid_logical_condition_expr_inner(rule_type: &str, expr: &str, depth: usi
         if matches!(sub_type_upper.as_str(), "AND" | "OR" | "NOT") {
             is_valid_logical_condition_expr_inner(&sub_type_upper, sub_rest_trimmed, depth + 1)
         } else {
-            is_valid_mihomo_rule_type(&sub_type_upper)
+            if !is_valid_mihomo_rule_type(&sub_type_upper)
+                || matches!(sub_type_upper.as_str(), "MATCH" | "SUB-RULE")
+            {
+                return false;
+            }
+            // Regex leaf clauses may legitimately contain commas inside quantifiers (e.g. `{1,3}`);
+            // all other leaf clauses take `<payload>[,no-resolve|src]` ONLY (never a target group).
+            if sub_type_upper.ends_with("-REGEX") {
+                true
+            } else {
+                let rest_parts: Vec<&str> = sub_rest_trimmed.split(',').map(str::trim).collect();
+                !rest_parts[0].is_empty()
+                    && rest_parts[1..].iter().all(|tok| is_mihomo_rule_flag(tok))
+            }
         }
     })
 }
@@ -600,16 +616,141 @@ pub fn cascade_group_name_change_in_global_rules(
     touched
 }
 
-/// Inspect `cfg.rules_override.global_prepend_rules` and `global_append_rules` for rules
-/// referencing proxy/group names that do not exist in the current library.
+/// Prefix used in `DanglingRuleGroupSummary.target` for undeclared `rule-providers` entries.
+pub const MISSING_RULE_PROVIDER_TARGET_PREFIX: &str = "RULE-SET:";
+
+/// Collect top-level `rule-providers` names declared in `cfg.rules_override` (both
+/// `override_merge_path` when `override_mode` is `MergePatch | Both`, and `inline_override_yaml`,
+/// respecting RFC 7396 `null` deletions and non-mapping replacements) while explicitly surfacing
+/// uncertainty if an override source cannot be read or parsed so callers never delete legitimate
+/// `RULE-SET` rules on unknown state.
+pub fn collect_declared_rule_providers_checked(cfg: &AppConfig) -> DeclaredRuleProviders {
+    let mut out = DeclaredRuleProviders::default();
+
+    fn apply_yaml_patch_providers(
+        out: &mut DeclaredRuleProviders,
+        source_label: &str,
+        raw_yaml: &str,
+    ) {
+        let trimmed = raw_yaml.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.len() > super::types::MAX_YAML_BYTES {
+            out.uncertain = true;
+            out.uncertainty_reason
+                .get_or_insert_with(|| format!("{source_label} exceeds MAX_YAML_BYTES"));
+            return;
+        }
+        let Ok(mut val) = serde_yaml_ng::from_str::<Value>(trimmed) else {
+            out.uncertain = true;
+            out.uncertainty_reason
+                .get_or_insert_with(|| format!("{source_label} failed YAML parse"));
+            return;
+        };
+        if val.apply_merge().is_err() {
+            out.uncertain = true;
+            out.uncertainty_reason
+                .get_or_insert_with(|| format!("{source_label} failed YAML anchor merge"));
+            return;
+        }
+        let Some(root) = val.as_mapping() else {
+            return;
+        };
+        let Some(rp_val) = root.get("rule-providers") else {
+            return;
+        };
+        if rp_val.is_null() {
+            out.names.clear();
+            return;
+        }
+        if let Some(rp_map) = rp_val.as_mapping() {
+            for (k, v) in rp_map {
+                let Some(name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if v.is_mapping() {
+                    out.names.insert(name.to_string());
+                } else {
+                    // Both `null` deletions and invalid scalar/sequence replacements drop valid provider declarations.
+                    out.names.remove(name);
+                }
+            }
+        } else {
+            // Non-mapping replacement under RFC 7396 replaces any prior `rule-providers` map.
+            out.names.clear();
+        }
+    }
+
+    if matches!(
+        cfg.rules_override.override_mode,
+        OverrideMode::MergePatch | OverrideMode::Both
+    ) && let Some(path_str) = cfg
+        .rules_override
+        .override_merge_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(path_str);
+        match std::fs::metadata(p) {
+            Ok(meta) if meta.len() <= super::types::MAX_YAML_BYTES as u64 => {
+                match std::fs::read_to_string(p) {
+                    Ok(patch_yaml) => {
+                        apply_yaml_patch_providers(&mut out, "override_merge_path", &patch_yaml)
+                    }
+                    Err(_) => {
+                        out.uncertain = true;
+                        out.uncertainty_reason
+                            .get_or_insert_with(|| "override_merge_path unreadable".to_string());
+                    }
+                }
+            }
+            Ok(_) => {
+                out.uncertain = true;
+                out.uncertainty_reason
+                    .get_or_insert_with(|| "override_merge_path exceeds MAX_YAML_BYTES".to_string());
+            }
+            Err(_) => {
+                out.uncertain = true;
+                out.uncertainty_reason
+                    .get_or_insert_with(|| "override_merge_path missing or unreadable".to_string());
+            }
+        }
+    }
+
+    if let Some(inline_yaml) = cfg
+        .rules_override
+        .inline_override_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        apply_yaml_patch_providers(&mut out, "inline_override_yaml", inline_yaml);
+    }
+
+    out
+}
+
+/// Convenience wrapper returning only the declared `rule-providers` name set.
+pub fn collect_declared_rule_provider_names(cfg: &AppConfig) -> HashSet<String> {
+    collect_declared_rule_providers_checked(cfg).names
+}
+
+/// Inspect `cfg.rules_override.global_prepend_rules` and `global_append_rules` for:
+/// 1. `RULE-SET` rules (top-level or nested inside `AND`/`OR`/`NOT`) referencing undeclared
+///    `rule-providers` entries (skipped fail-closed when override sources are unreadable/malformed);
+/// 2. rules referencing proxy/group names that do not exist in the current library.
 pub fn audit_dangling_global_rules(
     cfg: &AppConfig,
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
 ) -> DanglingRulesAudit {
     let valid_targets = collect_valid_rule_target_names(groups, nodes);
-    let mut by_target: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let declared = collect_declared_rule_providers_checked(cfg);
+    let mut by_target: BTreeMap<(DanglingRuleKind, String), (usize, Vec<String>)> = BTreeMap::new();
     let mut total_dangling = 0usize;
+    let mut missing_rule_provider_count = 0usize;
 
     for raw in cfg
         .rules_override
@@ -618,14 +759,35 @@ pub fn audit_dangling_global_rules(
         .chain(cfg.rules_override.global_append_rules.iter())
     {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        if !declared.uncertain {
+            let missing_providers: Vec<String> = extract_rule_set_provider_names(trimmed)
+                .into_iter()
+                .filter(|p| !declared.names.contains(p))
+                .collect();
+            if !missing_providers.is_empty() {
+                total_dangling += 1;
+                missing_rule_provider_count += 1;
+                for provider in missing_providers {
+                    let key_target = format!("{MISSING_RULE_PROVIDER_TARGET_PREFIX}{provider}");
+                    let entry = by_target
+                        .entry((DanglingRuleKind::MissingRuleProvider, key_target))
+                        .or_insert_with(|| (0, Vec::new()));
+                    entry.0 += 1;
+                    if entry.1.len() < 3 {
+                        entry.1.push(trimmed.to_string());
+                    }
+                }
+                continue;
+            }
         }
         if let Some(target) = extract_mihomo_rule_target(trimmed) {
             if !valid_targets.contains(target) {
                 total_dangling += 1;
                 let entry = by_target
-                    .entry(target.to_string())
+                    .entry((DanglingRuleKind::MissingTarget, target.to_string()))
                     .or_insert_with(|| (0, Vec::new()));
                 entry.0 += 1;
                 if entry.1.len() < 3 {
@@ -637,10 +799,11 @@ pub fn audit_dangling_global_rules(
 
     let mut summary_groups: Vec<DanglingRuleGroupSummary> = by_target
         .into_iter()
-        .map(|(target, (count, sample_rules))| DanglingRuleGroupSummary {
+        .map(|((kind, target), (count, sample_rules))| DanglingRuleGroupSummary {
             target,
             count,
             sample_rules,
+            kind,
         })
         .collect();
     summary_groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.target.cmp(&b.target)));
@@ -649,11 +812,15 @@ pub fn audit_dangling_global_rules(
         total_dangling,
         groups: summary_groups,
         default_fallback_group: resolve_default_fallback_group_name(cfg, groups),
+        missing_rule_provider_count,
     }
 }
 
 /// Repair dangling global rules in `cfg.rules_override` either by removing them or by rewriting
 /// their target to a valid existing group, keeping `subscription_rule_bindings` consistent.
+///
+/// Rules referencing undeclared `rule-providers` (`RULE-SET`) cannot be fixed by rewriting their
+/// target policy group and are therefore always safely removed when matched.
 pub fn repair_dangling_global_rules(
     cfg: &mut AppConfig,
     groups: &[MultiGroup],
@@ -662,6 +829,7 @@ pub fn repair_dangling_global_rules(
     only_targets: Option<&[String]>,
 ) -> DanglingRuleRepairReport {
     let valid_targets = collect_valid_rule_target_names(groups, nodes);
+    let declared = collect_declared_rule_providers_checked(cfg);
     let filter_set: Option<HashSet<String>> = only_targets.map(|list| {
         list.iter()
             .map(|s| s.trim().to_string())
@@ -692,6 +860,28 @@ pub fn repair_dangling_global_rules(
             if trimmed.is_empty() {
                 continue;
             }
+            if !declared.uncertain {
+                let missing_providers: Vec<String> = extract_rule_set_provider_names(trimmed)
+                    .into_iter()
+                    .filter(|p| !declared.names.contains(p))
+                    .collect();
+                if !missing_providers.is_empty() {
+                    let matched_filter = filter_set.as_ref().is_none_or(|f| {
+                        missing_providers.iter().any(|p| {
+                            f.contains(&format!("{MISSING_RULE_PROVIDER_TARGET_PREFIX}{p}"))
+                        })
+                    });
+                    if matched_filter {
+                        for p in missing_providers {
+                            affected_set.insert(format!("{MISSING_RULE_PROVIDER_TARGET_PREFIX}{p}"));
+                        }
+                        removed_count += 1;
+                        rewrite_map.insert(trimmed.to_string(), None);
+                        continue;
+                    }
+                }
+            }
+
             let is_dangling_hit = extract_mihomo_rule_target(trimmed).and_then(|target| {
                 if !valid_targets.contains(target)
                     && filter_set
@@ -1081,33 +1271,123 @@ fn strip_yaml_list_rule_line(trimmed_line: &str) -> Option<String> {
     }
 }
 
-/// Extract all `RULE-SET,<provider>` provider names referenced by a top-level or logical rule line.
-pub(super) fn extract_rule_set_provider_names(rule: &str) -> Vec<String> {
+/// Recursively extract `RULE-SET,<provider>` names strictly from parsed Mihomo logical clauses
+/// (`AND`/`OR`/`NOT` double-parenthesized condition AST), avoiding false positives inside regex
+/// patterns, quoted literals, or group names.
+fn collect_rule_sets_from_logical_expr(expr: &str, depth: usize, out: &mut Vec<String>) {
+    const MAX_LOGICAL_DEPTH: usize = 16;
+    if depth >= MAX_LOGICAL_DEPTH || !has_balanced_parens(expr) {
+        return;
+    }
+    let trimmed = expr.trim();
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return;
+    }
+    let mut clauses: Vec<&str> = Vec::new();
+    let mut paren_depth: i32 = 0;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return;
+                }
+            }
+            ',' if paren_depth == 0 => {
+                clauses.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return;
+    }
+    clauses.push(inner[start..].trim());
+
+    for clause in clauses {
+        if !has_balanced_parens(clause) {
+            continue;
+        }
+        let body = clause[1..clause.len() - 1].trim();
+        let Some((sub_type, sub_rest)) = body.split_once(',') else {
+            continue;
+        };
+        let sub_type_upper = sub_type.trim().to_ascii_uppercase();
+        let sub_rest_trimmed = sub_rest.trim();
+        if sub_type_upper == "RULE-SET" {
+            let provider = sub_rest_trimmed
+                .split(',')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            if !provider.is_empty() {
+                push_unique(out, provider.to_string());
+            }
+        } else if matches!(sub_type_upper.as_str(), "AND" | "OR" | "NOT") {
+            collect_rule_sets_from_logical_expr(sub_rest_trimmed, depth + 1, out);
+        }
+    }
+}
+
+/// Extract all `RULE-SET,<provider>` provider names referenced by a top-level or nested
+/// logical (`AND`/`OR`/`NOT`/`SUB-RULE`) Mihomo rule line using strict recursive clause parsing.
+pub fn extract_rule_set_provider_names(rule: &str) -> Vec<String> {
     let mut providers: Vec<String> = Vec::new();
     let trimmed = rule.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return providers;
     }
 
-    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-    if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("RULE-SET") && !parts[1].is_empty() {
-        push_unique(&mut providers, parts[1].to_string());
+    let Some((raw_type, rest)) = trimmed.split_once(',') else {
+        return providers;
+    };
+    let rule_type = raw_type.trim();
+    if rule_type.eq_ignore_ascii_case("RULE-SET") {
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() >= 3 && !parts[1].is_empty() {
+            push_unique(&mut providers, parts[1].to_string());
+        }
         return providers;
     }
 
-    // Also inspect nested logical expressions such as `AND,((RULE-SET,foo),(DST-PORT,443)),DIRECT`.
-    let upper = trimmed.to_ascii_uppercase();
-    let needle = "(RULE-SET,";
-    let mut search_from = 0usize;
-    while let Some(rel) = upper[search_from..].find(needle) {
-        let name_start = search_from + rel + needle.len();
-        let tail = &trimmed[name_start..];
-        let name_end = tail.find([',', ')']).unwrap_or(tail.len());
-        let name = tail[..name_end].trim();
-        if !name.is_empty() {
-            push_unique(&mut providers, name.to_string());
+    if is_logical_rule_type(rule_type) {
+        if let Some((expr, _)) = parse_logical_rule_expr_and_target(rule_type, rest) {
+            collect_rule_sets_from_logical_expr(expr, 0, &mut providers);
         }
-        search_from = name_start + name_end;
+        return providers;
+    }
+
+    if rule_type.eq_ignore_ascii_case("SUB-RULE")
+        && let Some((expr, _)) = parse_sub_rule_expr_and_target(rest)
+    {
+        // `SUB-RULE` accepts either single-layer `(RULE-SET,foo)` or nested logical `((...))`.
+        let inner = expr[1..expr.len() - 1].trim();
+        if let Some((sub_type, sub_rest)) = inner.split_once(',') {
+            let st = sub_type.trim().to_ascii_uppercase();
+            if st == "RULE-SET" {
+                let provider = sub_rest.trim().split(',').next().map(str::trim).unwrap_or("");
+                if !provider.is_empty() {
+                    push_unique(&mut providers, provider.to_string());
+                }
+            } else if matches!(st.as_str(), "AND" | "OR" | "NOT") {
+                collect_rule_sets_from_logical_expr(sub_rest.trim(), 0, &mut providers);
+            }
+        } else {
+            collect_rule_sets_from_logical_expr(expr, 0, &mut providers);
+        }
     }
 
     providers

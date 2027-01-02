@@ -20,12 +20,14 @@ use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
 use catcloud_core::models::{AppConfig, PreAccelRelay};
 use catcloud_core::preaccel::expected_probe_status_for_url;
 use catcloud_core::preaccel::generator::{
-    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
-    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
-    format_preaccel_drain_target_label, is_affinity_group_degraded_direct_chain,
-    is_preaccel_degraded_direct_chain, is_preaccel_dialer_target, is_relay_throughput_collapsed,
-    is_relay_throughput_degraded, validate_domestic_probe_url,
+    DEFAULT_DOMESTIC_204_FALLBACK, DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX,
+    PREACCEL_DEGRADED_DIRECT_TOKEN, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
+    PREACCEL_SELECT_GROUP, cmp_healthy_relays, format_preaccel_drain_target_label,
+    is_affinity_group_degraded_direct_chain, is_preaccel_degraded_direct_chain,
+    is_preaccel_dialer_target, is_preaccel_lb_group_name, is_relay_throughput_collapsed,
+    is_relay_throughput_degraded, preaccel_lb_avoid_group_name, validate_domestic_probe_url,
 };
+use catcloud_core::preaccel::schema::normalize_relay_host_key;
 use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
 
 use crate::commands::{self, AppState};
@@ -95,6 +97,47 @@ pub(crate) const PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS: Duration = Durati
 /// Periodic lightweight end-to-end 204 verification interval (4 minutes) closing the blind window
 /// when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
 pub(crate) const PREACCEL_GUARD_E2E_VERIFY_INTERVAL: Duration = Duration::from_secs(240);
+
+/// Fast anti-storm floor (12s) dedicated to urgent correlated multi-exit timeout signals
+/// (`>= 2` independent overseas exits timing out simultaneously), bypassing the 90s single-source
+/// throttle so real domestic-cloud blackholes isolate within `< 10s` of detection.
+pub(crate) const PREACCEL_GUARD_URGENT_E2E_MIN_INTERVAL: Duration = Duration::from_secs(12);
+
+/// Base quarantine duration (10 minutes) enforced before automatically returning traffic back into
+/// a pool containing a recently faulted domestic relay, preventing 120s ping-pong rebounds.
+pub(crate) const PREACCEL_GUARD_FAULT_QUARANTINE_BASE: Duration = Duration::from_secs(600);
+
+/// Escalated quarantine duration (15 minutes) when the same domestic relay faults again within
+/// [`PREACCEL_GUARD_FAULT_REPEAT_WINDOW`] (60 minutes).
+pub(crate) const PREACCEL_GUARD_FAULT_QUARANTINE_REPEAT: Duration = Duration::from_secs(900);
+
+/// Recurrence lookback window (60 minutes) for escalating a flapping domestic relay's quarantine
+/// from 10 minutes to 15 minutes.
+pub(crate) const PREACCEL_GUARD_FAULT_REPEAT_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Hard upper cap (30 minutes) so an unprobed fault quarantine can never leak indefinitely
+/// when the outer selector is no longer guard-pinned or continuous throughput suppresses probes.
+pub(crate) const PREACCEL_GUARD_FAULT_QUARANTINE_MAX_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Grace after `min_duration` (3 minutes) after which one bounded E2E recovery confirmation
+/// probe may run even during sustained `high_throughput`, preventing permanent starvation.
+pub(crate) const PREACCEL_GUARD_FAULT_RECOVERY_STARVATION_BYPASS: Duration =
+    Duration::from_secs(180);
+
+/// Per-relay fault quarantine record requiring BOTH minimum dwell time (10m / 15m on repeat)
+/// AND positive end-to-end health verification before `RestoreAutoFallback` may re-admit the relay.
+#[derive(Debug, Clone)]
+pub(crate) struct RelayFaultQuarantine {
+    pub dial_key: Option<String>,
+    pub quarantined_at: Instant,
+    pub min_duration: Duration,
+    pub throughput_version: Option<u64>,
+    pub e2e_verified_recovered: bool,
+    pub last_recovery_probe_at: Option<Instant>,
+    /// Original pending-quarantine `recorded_at` token for idempotent settlement across
+    /// immediate confirmation and delayed `reconcile_selector` without double-escalating 10m->15m.
+    pub committed_recorded_at: Option<Instant>,
+}
 
 /// Returns `true` when a pending lightweight suspect-E2E check has already yielded to global
 /// `high_throughput` for at least `PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS` (45s), granting
@@ -208,8 +251,10 @@ pub(crate) struct PreAccelGuardState {
     /// timeouts never consume the 10s storm cadence slot.
     pub last_relay_dial_check_at: Option<Instant>,
     /// Independent timestamp for `account_guard`-triggered suspect domestic-relay E2E checks
-    /// (throttled to >= 180s).
+    /// (throttled to >= 90s).
     pub last_suspect_e2e_check_at: Option<Instant>,
+    /// Independent timestamp for urgent correlated multi-exit E2E checks (throttled to >= 12s).
+    pub last_urgent_e2e_check_at: Option<Instant>,
     pub last_switch_at: Option<Instant>,
     /// Concrete relay name most recently departed due to a fault/degradation failover, used so the
     /// 120s anti-ping-pong cooldown blocks bouncing back to the broken relay without blocking
@@ -293,6 +338,13 @@ pub(crate) struct PreAccelGuardState {
     /// (`🎯 预加速亲和 · <head>` -> concrete relay proxy name), used to detect `A -> B` failover
     /// transitions inside an affinity group and clear transient storm counters for `(G, A)`.
     pub last_observed_affinity_group_relays: HashMap<String, String>,
+    /// Runtime fault quarantine records preventing 120s ping-pong rebounds back to a recently
+    /// faulted domestic cloud until 10m (15m on repeat within 60m) elapses AND end-to-end health
+    /// is positively verified.
+    pub fault_quarantined_relays: HashMap<String, RelayFaultQuarantine>,
+    /// Recent fault departure timestamps (`proxy_name -> Instant`) used to detect recurrence
+    /// within [`PREACCEL_GUARD_FAULT_REPEAT_WINDOW`] and escalate quarantine from 10m to 15m.
+    pub recent_fault_departures: HashMap<String, Instant>,
 }
 
 impl PreAccelGuardState {
@@ -301,6 +353,7 @@ impl PreAccelGuardState {
         self.last_storm_check_at = None;
         self.last_relay_dial_check_at = None;
         self.last_suspect_e2e_check_at = None;
+        self.last_urgent_e2e_check_at = None;
         self.last_switch_at = None;
         self.last_departed_relay = None;
         self.last_switch_was_restore = false;
@@ -331,6 +384,200 @@ impl PreAccelGuardState {
         self.grace_high_latency_streaks.clear();
         self.relay_witness_cursor = 0;
         self.last_observed_affinity_group_relays.clear();
+        self.fault_quarantined_relays.clear();
+        self.recent_fault_departures.clear();
+    }
+
+    /// Record a 10m (or 15m on repeat within 60m) fault quarantine on a departed faulty domestic
+    /// relay so `RestoreAutoFallback` cannot rebound onto it after 120s without both dwell time
+    /// AND positive end-to-end health confirmation.
+    #[cfg(test)]
+    pub(crate) fn mark_relay_fault_quarantined(
+        &mut self,
+        proxy_name: String,
+        dial_key: Option<String>,
+        throughput_version: Option<u64>,
+        now: Instant,
+    ) {
+        self.mark_relay_fault_quarantined_with_token(
+            proxy_name,
+            dial_key,
+            throughput_version,
+            now,
+            None,
+        );
+    }
+
+    pub(crate) fn mark_relay_fault_quarantined_with_token(
+        &mut self,
+        proxy_name: String,
+        dial_key: Option<String>,
+        throughput_version: Option<u64>,
+        now: Instant,
+        committed_recorded_at: Option<Instant>,
+    ) {
+        if is_control_proxy_entry(&proxy_name) {
+            return;
+        }
+        if let Some(tok) = committed_recorded_at
+            && self
+                .fault_quarantined_relays
+                .get(&proxy_name)
+                .is_some_and(|existing| existing.committed_recorded_at == Some(tok))
+        {
+            return;
+        }
+        let is_repeat = self
+            .recent_fault_departures
+            .get(&proxy_name)
+            .is_some_and(|prev| {
+                now.saturating_duration_since(*prev) <= PREACCEL_GUARD_FAULT_REPEAT_WINDOW
+            });
+        let min_duration = if is_repeat {
+            PREACCEL_GUARD_FAULT_QUARANTINE_REPEAT
+        } else {
+            PREACCEL_GUARD_FAULT_QUARANTINE_BASE
+        };
+        self.recent_fault_departures.insert(proxy_name.clone(), now);
+        self.fault_quarantined_relays.insert(
+            proxy_name,
+            RelayFaultQuarantine {
+                dial_key,
+                quarantined_at: now,
+                min_duration,
+                throughput_version,
+                e2e_verified_recovered: false,
+                last_recovery_probe_at: None,
+                committed_recorded_at,
+            },
+        );
+    }
+
+    /// Idempotently commit deferred `PendingSelectorQuarantine` entries whose original
+    /// `expected_target` matches `observed_target`, whose age is within the 240s reconciliation
+    /// window, and whose `relay_name` is genuinely absent from `active_carrier_set`.
+    pub(crate) fn commit_pending_fault_quarantines(
+        &mut self,
+        pending: &[super::chain_runtime::PendingSelectorQuarantine],
+        observed_target: &str,
+        active_carrier_set: &HashSet<&str>,
+        observed_at: Instant,
+    ) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for pq in pending {
+            if pq.expected_target != observed_target {
+                continue;
+            }
+            if observed_at.saturating_duration_since(pq.recorded_at)
+                > PREACCEL_PENDING_INHIBIT_CONFIRM_WINDOW
+            {
+                continue;
+            }
+            let rname = pq.relay_name.trim();
+            if rname.is_empty()
+                || is_control_proxy_entry(rname)
+                || active_carrier_set.contains(rname)
+                || !seen.insert(rname)
+            {
+                continue;
+            }
+            self.mark_relay_fault_quarantined_with_token(
+                rname.to_string(),
+                pq.dial_key.clone(),
+                pq.throughput_version,
+                observed_at,
+                Some(pq.recorded_at),
+            );
+        }
+    }
+
+    /// Return `true` when `proxy_name` is still blocked from automatic pool re-admission (either
+    /// inside its 10m/15m quarantine window OR awaiting post-window E2E recovery confirmation).
+    pub(crate) fn is_relay_fault_quarantined(&self, proxy_name: &str, now: Instant) -> bool {
+        self.fault_quarantined_relays.get(proxy_name).is_some_and(|q| {
+            let elapsed = now.saturating_duration_since(q.quarantined_at);
+            elapsed < PREACCEL_GUARD_FAULT_QUARANTINE_MAX_TTL
+                && (elapsed < q.min_duration || !q.e2e_verified_recovered)
+        })
+    }
+
+    /// Return `true` when `proxy_name`'s 10m/15m dwell window has elapsed and it is due for one
+    /// bounded E2E recovery confirmation probe (rate-limited to at most once every 45s).
+    pub(crate) fn is_fault_quarantine_due_for_e2e_recovery_probe(
+        &self,
+        proxy_name: &str,
+        now: Instant,
+    ) -> bool {
+        self.fault_quarantined_relays.get(proxy_name).is_some_and(|q| {
+            !q.e2e_verified_recovered
+                && now.saturating_duration_since(q.quarantined_at) >= q.min_duration
+                && q.last_recovery_probe_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
+                })
+        })
+    }
+
+    /// Prune fault-quarantine records whose 7-column dial identity changed/removed, OR whose
+    /// 10m/15m dwell window has elapsed AND a newer bidirectional real speed probe committed
+    /// healthy (`>= 3.0 Mbps` both ways, non-degraded, non-debouncing) throughput.
+    pub(crate) fn prune_fault_quarantines_with_recovery(
+        &mut self,
+        now: Instant,
+        current_dial_keys: &HashMap<&str, String>,
+        relay_lookup: &HashMap<String, &PreAccelRelay>,
+        current_throughput_versions: &HashMap<String, u64>,
+        debouncing_relay_ids: &HashSet<String>,
+    ) {
+        self.recent_fault_departures.retain(|_, ts| {
+            now.saturating_duration_since(*ts) <= PREACCEL_GUARD_FAULT_REPEAT_WINDOW
+        });
+        self.fault_quarantined_relays.retain(|proxy_name, q| {
+            let identity_ok = match (q.dial_key.as_deref(), current_dial_keys.get(proxy_name.as_str())) {
+                (Some(saved), Some(cur)) => saved == cur.as_str(),
+                (Some(_), None) => false,
+                (None, Some(_)) => false,
+                (None, None) => true,
+            };
+            if !identity_ok {
+                return false;
+            }
+            let elapsed = now.saturating_duration_since(q.quarantined_at);
+            if q.e2e_verified_recovered || elapsed >= PREACCEL_GUARD_FAULT_QUARANTINE_MAX_TTL {
+                return false;
+            }
+            let dwell_elapsed = elapsed >= q.min_duration;
+            if !dwell_elapsed {
+                // While still inside the 10m/15m quarantine window, advance the baseline version
+                // to any speed probe observed BEFORE window expiry so a mid-window stale probe can
+                // never auto-release the relay the instant the timer hits 10m/15m; ONLY a fresh
+                // bidirectional speed test committed AFTER dwell expiry qualifies.
+                if let Some(&relay) = relay_lookup.get(proxy_name.as_str())
+                    && let Some(&cur_ver) = current_throughput_versions.get(&relay.id)
+                {
+                    q.throughput_version = Some(q.throughput_version.map_or(cur_ver, |v| v.max(cur_ver)));
+                }
+                return true;
+            }
+            if let Some(recorded_ver) = q.throughput_version
+                && let Some(&relay) = relay_lookup.get(proxy_name.as_str())
+                && let Some(&cur_ver) = current_throughput_versions.get(&relay.id)
+                && cur_ver > recorded_ver
+                && !debouncing_relay_ids.contains(&relay.id)
+                && !is_relay_throughput_degraded(relay)
+                && !is_relay_throughput_collapsed(relay)
+                && relay.last_up_mbps.is_some_and(|v| {
+                    v.is_finite()
+                        && v >= crate::pool_maintenance::RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                })
+                && relay.last_down_mbps.is_some_and(|v| {
+                    v.is_finite()
+                        && v >= crate::pool_maintenance::RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+                })
+            {
+                return false;
+            }
+            true
+        });
     }
 
     pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
@@ -1623,17 +1870,25 @@ pub(super) fn compare_backup_relay_samples(
                 relay_lookup.get(&right.proxy_name).copied(),
             ) {
                 (Some(lr), Some(rr)) => {
-                    // Preserve strict equivalence class for equal-priority untested relays so live
-                    // 204 RTT breaks ties ahead of arbitrary UUID ordering without breaking
-                    // transitivity (both sides must lack persisted metrics).
-                    if lr.priority == rr.priority
-                        && !relay_has_any_persisted_quality_metric(lr)
-                        && !relay_has_any_persisted_quality_metric(rr)
-                    {
-                        std::cmp::Ordering::Equal
-                    } else {
-                        cmp_healthy_relays(lr, rr)
-                    }
+                    // Strict total order across equal-priority measured vs unmeasured relays:
+                    // 1. `priority ASC`;
+                    // 2. Measured relays (with any persisted quality metric) strictly precede
+                    //    unmeasured relays (`false < true`);
+                    // 3. Within measured relays: delegate to `cmp_healthy_relays` (strict total order);
+                    // 4. Within unmeasured relays: tie (`Equal`) so live 204 RTT breaks ties ahead
+                    //    of proxy_name without ANY 3-element transitivity cycle!
+                    let l_unmeasured = !relay_has_any_persisted_quality_metric(lr);
+                    let r_unmeasured = !relay_has_any_persisted_quality_metric(rr);
+                    lr.priority
+                        .cmp(&rr.priority)
+                        .then_with(|| l_unmeasured.cmp(&r_unmeasured))
+                        .then_with(|| {
+                            if l_unmeasured && r_unmeasured {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                cmp_healthy_relays(lr, rr)
+                            }
+                        })
                 }
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -1657,6 +1912,7 @@ pub(super) fn compare_backup_relay_samples(
 /// of relays under active global (`"*"`) or per-exit return inhibition, while inhibited relays
 /// remain at the tail so 2-relay pools (or pools where every remaining backup is inhibited) still
 /// retain an escape path without deadlocking.
+#[cfg(test)]
 pub(super) fn compare_backup_relay_samples_with_inhibit(
     left: &RelayLiveSample,
     right: &RelayLiveSample,
@@ -1665,9 +1921,48 @@ pub(super) fn compare_backup_relay_samples_with_inhibit(
     samples: &[RelayLiveSample],
     inhibited_return_relay_names: &HashSet<String>,
 ) -> std::cmp::Ordering {
+    compare_backup_relay_samples_with_inhibit_and_host(
+        left,
+        right,
+        relay_lookup,
+        priority_order,
+        samples,
+        inhibited_return_relay_names,
+        None,
+    )
+}
+
+/// Backup relay comparator adding cross-physical-host preference on top of return-inhibition and
+/// health/latency tiers: when failing over away from `departed_host_key` (e.g. a degraded Hangzhou
+/// host), healthy uninhibited backups on a DIFFERENT physical host (e.g. Shanghai) strictly rank
+/// ahead of same-host secondary protocols so single-city/host outages cut across clouds first.
+pub(super) fn compare_backup_relay_samples_with_inhibit_and_host(
+    left: &RelayLiveSample,
+    right: &RelayLiveSample,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    priority_order: &[String],
+    samples: &[RelayLiveSample],
+    inhibited_return_relay_names: &HashSet<String>,
+    departed_host_key: Option<&str>,
+) -> std::cmp::Ordering {
+    let same_host = |proxy_name: &str| -> bool {
+        departed_host_key
+            .filter(|k| !k.is_empty())
+            .is_some_and(|k| {
+                relay_lookup
+                    .get(proxy_name)
+                    .is_some_and(|r| normalize_relay_host_key(&r.server) == k)
+            })
+    };
     inhibited_return_relay_names
         .contains(&left.proxy_name)
         .cmp(&inhibited_return_relay_names.contains(&right.proxy_name))
+        .then_with(|| sample_health_tier(left).cmp(&sample_health_tier(right)))
+        .then_with(|| {
+            relay_live_delay_tier(left.live_delay_ms)
+                .cmp(&relay_live_delay_tier(right.live_delay_ms))
+        })
+        .then_with(|| same_host(&left.proxy_name).cmp(&same_host(&right.proxy_name)))
         .then_with(|| {
             compare_backup_relay_samples(left, right, relay_lookup, priority_order, samples)
         })
@@ -4602,11 +4897,12 @@ async fn select_guard_target_confirmed(
     target: &str,
     origin_ownership_seq: u64,
 ) -> Result<(), CatError> {
-    let _ = select_guard_target_confirmed_with_inhibit(
+    let _ = select_guard_target_confirmed_with_inhibit_and_quarantines(
         st,
         controller,
         target,
         None,
+        Vec::new(),
         origin_ownership_seq,
     )
     .await?;
@@ -4630,6 +4926,7 @@ async fn select_guard_target_confirmed_for_restore(
             origin: super::chain_runtime::PendingSelectorOrigin::GuardRestore,
             origin_ownership_seq,
             inhibitions: Vec::new(),
+            pending_quarantines: Vec::new(),
             owned_graces: Vec::new(),
             hard_drain_entries: Vec::new(),
             restore_prior_direct: prior_direct,
@@ -4825,13 +5122,20 @@ pub(super) fn resolve_inhibited_return_relay_names(
     }
 }
 
-async fn select_guard_target_confirmed_with_inhibit(
+async fn select_guard_target_confirmed_with_inhibit_and_quarantines(
     st: &AppState,
     controller: cross_cloud::Controller<'_>,
     target: &str,
     pending_inhibit: Option<super::chain_runtime::PendingSelectorInhibit>,
+    pending_quarantines: Vec<super::chain_runtime::PendingSelectorQuarantine>,
     origin_ownership_seq: u64,
-) -> Result<Vec<super::chain_runtime::PendingSelectorInhibit>, CatError> {
+) -> Result<
+    (
+        Vec<super::chain_runtime::PendingSelectorInhibit>,
+        Vec<super::chain_runtime::PendingSelectorQuarantine>,
+    ),
+    CatError,
+> {
     let (plan, _) = select_guard_target_confirmed_with_plan(
         st,
         controller,
@@ -4841,6 +5145,7 @@ async fn select_guard_target_confirmed_with_inhibit(
             origin: super::chain_runtime::PendingSelectorOrigin::GuardSwitch,
             origin_ownership_seq,
             inhibitions: pending_inhibit.into_iter().collect(),
+            pending_quarantines,
             owned_graces: Vec::new(),
             hard_drain_entries: Vec::new(),
             restore_prior_direct: super::chain_runtime::RestorePriorDirectKind::None,
@@ -4852,10 +5157,16 @@ async fn select_guard_target_confirmed_with_inhibit(
     .await?;
     Ok(plan
         .map(|p| {
-            p.inhibitions
-                .into_iter()
-                .filter(|inh| inh.expected_target == target)
-                .collect()
+            (
+                p.inhibitions
+                    .into_iter()
+                    .filter(|inh| inh.expected_target == target)
+                    .collect(),
+                p.pending_quarantines
+                    .into_iter()
+                    .filter(|pq| pq.expected_target == target)
+                    .collect(),
+            )
         })
         .unwrap_or_default())
 }
@@ -5180,6 +5491,7 @@ async fn settle_restore_fallback_inner_state(
                         origin: super::chain_runtime::PendingSelectorOrigin::GuardRestore,
                         origin_ownership_seq,
                         inhibitions: Vec::new(),
+                        pending_quarantines: Vec::new(),
                         owned_graces: Vec::new(),
                         hard_drain_entries: Vec::new(),
                         restore_prior_direct: prior_direct,
@@ -5472,6 +5784,29 @@ async fn reconcile_selector(
     }
     let inner_state_if_fallback = if name == PREACCEL_FALLBACK_GROUP {
         Some(read_post_restore_inner_state(controller, Duration::from_millis(600)).await)
+    } else if is_preaccel_lb_group_name(&name) {
+        let lb_res = tokio::time::timeout(
+            Duration::from_millis(600),
+            controller.get(&name),
+        )
+        .await
+        .ok()
+        .flatten();
+        Some(match lb_res.filter(group_members_semantically_consistent) {
+            Some(info) => {
+                let members: Vec<String> = info
+                    .all
+                    .into_iter()
+                    .filter(|m| !is_control_proxy_entry(m))
+                    .collect();
+                if members.is_empty() {
+                    PostRestoreInnerState::Unreadable
+                } else {
+                    PostRestoreInnerState::LoadBalance(members)
+                }
+            }
+            None => PostRestoreInnerState::Unreadable,
+        })
     } else {
         None
     };
@@ -5521,6 +5856,8 @@ async fn reconcile_selector(
     };
     let outer_is_guard_direct = name.eq_ignore_ascii_case("DIRECT");
     let pinned_single = !is_control_proxy_entry(&name);
+    let pinned_guard_target =
+        pinned_single || (is_preaccel_lb_group_name(&name) && name != PREACCEL_LB_GROUP);
     let mut active_carriers: Vec<String> = Vec::new();
     if let Some(ref single) = actual {
         active_carriers.push(single.clone());
@@ -5676,6 +6013,12 @@ async fn reconcile_selector(
     // at frozen `reconcile_observed_at` (NEVER post-drain wall time) is within the 240s window,
     // AND whose `departed_relay_name` is genuinely absent from `active_carrier_set`!
     let committed_inhibits = if let Some(ref plan) = resolved_plan {
+        guard.commit_pending_fault_quarantines(
+            &plan.pending_quarantines,
+            &name,
+            &active_carrier_set,
+            reconcile_observed_at,
+        );
         commit_pending_selector_inhibitions(
             st,
             &plan.inhibitions,
@@ -5719,13 +6062,13 @@ async fn reconcile_selector(
             match plan_origin {
                 super::chain_runtime::PendingSelectorOrigin::GuardSwitch => {
                     guard.degraded_to_direct_by_guard = outer_is_guard_direct;
-                    guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
+                    guard.pinned_backup_by_guard = pinned_guard_target.then(|| name.clone());
                     guard.last_switch_at = Some(Instant::now());
                     guard.last_switch_was_restore = false;
                     guard.consecutive_recovery_rounds = 0;
                     guard.consecutive_high_latency_rounds = 0;
                     st.record_preaccel_auto_switch_at();
-                    if outer_is_guard_direct || pinned_single {
+                    if outer_is_guard_direct || pinned_guard_target {
                         guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
                         guard.ownership_session_id = version.core_session_id;
                     }
@@ -5733,13 +6076,14 @@ async fn reconcile_selector(
                 super::chain_runtime::PendingSelectorOrigin::CtrlReload => {
                     // Control plane NEVER actively degrades the outer selector to `DIRECT`; it may
                     // ONLY claim `pinned_backup_by_guard` when an emergency PUT genuinely landed
-                    // on its expected concrete backup relay (`pinned_single`)!
+                    // on its expected concrete backup relay or leave-one-out avoid LB subpool
+                    // (`pinned_guard_target`)!
                     guard.degraded_to_direct_by_guard = false;
-                    guard.pinned_backup_by_guard = pinned_single.then(|| name.clone());
+                    guard.pinned_backup_by_guard = pinned_guard_target.then(|| name.clone());
                     if confirmed_any_departure {
                         st.record_preaccel_auto_switch_at();
                     }
-                    if pinned_single {
+                    if pinned_guard_target {
                         guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
                         guard.ownership_session_id = version.core_session_id;
                     }
@@ -5877,6 +6221,64 @@ async fn probe_relay_domestic_outcome(
         }
         Ok(_) | Err(_) => DomesticProbeOutcome::Unknown,
     }
+}
+
+fn resolve_domestic_fallback_probe_url<'a>(
+    cfg: &'a AppConfig,
+    primary_url: &str,
+) -> Option<&'a str> {
+    let candidate = if validate_domestic_probe_url(&cfg.preaccel.fallback_probe_url).is_ok() {
+        cfg.preaccel.fallback_probe_url.trim()
+    } else {
+        DEFAULT_DOMESTIC_204_FALLBACK
+    };
+    if candidate.is_empty() || candidate.eq_ignore_ascii_case(primary_url.trim()) {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// Dual-origin domestic 204 health probe: hits `primary_url` first (zero extra latency when
+/// healthy); ONLY when `primary_url` reports `ConfirmedFailure` and a distinct `fallback_url`
+/// (e.g. `connect.rom.miui.com/generate_204`) is configured, runs one immediate cross-check so a
+/// single domestic 204 provider outage (e.g. Huawei hicloud 502) can NEVER cause false mass failover.
+async fn probe_relay_domestic_outcome_with_fallback(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    relay_proxy_name: &str,
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    timeout_ms: u64,
+) -> DomesticProbeOutcome {
+    let primary = probe_relay_domestic_outcome(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        relay_proxy_name,
+        primary_url,
+        timeout_ms,
+    )
+    .await;
+    if !matches!(primary, DomesticProbeOutcome::ConfirmedFailure) {
+        return primary;
+    }
+    let Some(fb) = fallback_url.filter(|u| !u.trim().is_empty()) else {
+        return primary;
+    };
+    probe_relay_domestic_outcome(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        relay_proxy_name,
+        fb,
+        timeout_ms,
+    )
+    .await
 }
 
 async fn probe_relay_domestic_delay_ms(
@@ -6115,9 +6517,15 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         apply_pending_clear_pin_to_guard(st, guard_state);
                         if st.last_manual_clear_pin_seq() <= em_origin_seq {
                             guard_state.pinned_backup_by_guard = Some(backup_proxy.clone());
-                            guard_state.last_observed_actual_relay = Some(backup_proxy.clone());
-                            guard_state.last_observed_active_carriers =
-                                [backup_proxy.clone()].into_iter().collect();
+                            if is_control_proxy_entry(&backup_proxy) {
+                                guard_state.last_observed_actual_relay = None;
+                                guard_state.last_observed_active_carriers.clear();
+                            } else {
+                                guard_state.last_observed_actual_relay =
+                                    Some(backup_proxy.clone());
+                                guard_state.last_observed_active_carriers =
+                                    [backup_proxy.clone()].into_iter().collect();
+                            }
                             guard_state.direct_recovery_domestic_cursor = 0;
                             guard_state.direct_recovery_e2e_cursor = 0;
                             guard_state.last_departed_relay =
@@ -6149,15 +6557,25 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let current_session_id = st.routing_snapshot().0.core_session_id;
     let has_due_wave_ticket = due_wave_ticket.is_some();
     let wave_ticket_due = has_due_wave_ticket && !high_throughput;
-    let suspect_e2e_starved = suspect_e2e_entry
+    let urgent_multi_exit_requested = suspect_e2e_entry
         .as_ref()
-        .is_some_and(|pending| suspect_e2e_may_bypass_high_throughput(pending.requested_at, now));
-    let suspect_e2e_due = has_suspect_e2e_request
-        && (!high_throughput || suspect_e2e_starved)
-        && guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
-            now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+        .is_some_and(|pending| pending.urgent_multi_exit);
+    let urgent_multi_exit_due = urgent_multi_exit_requested
+        && guard_state.last_urgent_e2e_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_URGENT_E2E_MIN_INTERVAL
         });
+    let suspect_e2e_starved = urgent_multi_exit_due
+        || suspect_e2e_entry
+            .as_ref()
+            .is_some_and(|pending| suspect_e2e_may_bypass_high_throughput(pending.requested_at, now));
+    let suspect_e2e_due = urgent_multi_exit_due
+        || (has_suspect_e2e_request
+            && (!high_throughput || suspect_e2e_starved)
+            && guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+            }));
     let ordinary_due = wave_ticket_due
+        || urgent_multi_exit_due
         || (suspect_e2e_due && suspect_e2e_starved)
         || should_run_preaccel_guard_check_with_signals(
             cfg.preaccel.enabled,
@@ -6244,6 +6662,26 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     }
                     PostRestoreInnerState::ConfirmedDirect => true,
                     PostRestoreInnerState::Unreadable => false,
+                }
+            } else if is_preaccel_lb_group_name(&outer_name) {
+                match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    controller.get(&outer_name),
+                )
+                .await
+                .ok()
+                .flatten()
+                .filter(group_members_semantically_consistent)
+                {
+                    Some(info) => {
+                        active_vec = info
+                            .all
+                            .into_iter()
+                            .filter(|m| !is_control_proxy_entry(m))
+                            .collect();
+                        !active_vec.is_empty()
+                    }
+                    None => false,
                 }
             } else {
                 if !is_control_proxy_entry(&outer_name) {
@@ -6439,7 +6877,10 @@ async fn maybe_run_preaccel_guard_tick_inner(
         .filter(|info| group_members_semantically_consistent(info))
         .is_some_and(|info| info.all.iter().any(|name| name == PREACCEL_LB_GROUP));
 
-    let active_is_lb = select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb;
+    let active_is_avoid_lb =
+        is_preaccel_lb_group_name(&select_target) && select_target != PREACCEL_LB_GROUP;
+    let active_is_lb = (select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb)
+        || active_is_avoid_lb;
     let lb_info = if fallback_is_lb || fallback_contains_lb {
         fetch_controller_proxy_group(
             http_client,
@@ -6447,6 +6888,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
             controller_port,
             secret,
             PREACCEL_LB_GROUP,
+        )
+        .await
+    } else {
+        None
+    };
+    let avoid_lb_info = if active_is_avoid_lb {
+        fetch_controller_proxy_group(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            &select_target,
         )
         .await
     } else {
@@ -6464,7 +6917,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
             // ACTIVELY carrying traffic (`select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb`);
             // when a pinned/single relay is active, keep emergency switch-to-backup unblocked while
             // marking `fallback_lb_unexpanded = true` to fail-closed on unpin!
-            if active_is_lb && !valid {
+            if select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb && !valid {
                 requeue_transient_signals();
                 return PreAccelGuardTickOutcome::Noop;
             }
@@ -6483,12 +6936,37 @@ async fn maybe_run_preaccel_guard_tick_inner(
         } else {
             (Vec::new(), true)
         };
+    let (active_lb_pool_members, active_lb_pool_valid): (Vec<String>, bool) =
+        if active_is_avoid_lb {
+            let valid = avoid_lb_info
+                .as_ref()
+                .is_some_and(group_members_semantically_consistent);
+            if !valid {
+                requeue_transient_signals();
+                return PreAccelGuardTickOutcome::Noop;
+            }
+            let members = avoid_lb_info
+                .as_ref()
+                .filter(|info| group_members_semantically_consistent(info))
+                .map(|info| {
+                    info.all
+                        .iter()
+                        .filter(|name| !is_control_proxy_entry(name))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            (members, valid)
+        } else {
+            (lb_members.clone(), lb_members_valid)
+        };
     // Destination auto-pool coverage is incomplete whenever `PREACCEL_FALLBACK_GROUP`'s member
     // list could not be validly read, omits its own advertised `now` head (e.g. `now=A, all=[]`),
     // OR references LB whose member list is unreadable, malformed, omits its own `now`, or empty.
     let fallback_lb_unexpanded =
         fallback_pool_coverage_incomplete(fallback_info.as_ref(), lb_info.as_ref());
 
+    let select_all_members: Vec<String> = select_info.all.clone();
     let all_concrete_relays: Vec<String> = select_info
         .all
         .into_iter()
@@ -6520,6 +6998,9 @@ async fn maybe_run_preaccel_guard_tick_inner(
     }
     for lb_member in &lb_members {
         append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, lb_member);
+    }
+    for active_lb_member in &active_lb_pool_members {
+        append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, active_lb_member);
     }
     if let Some(prev_actual) = guard_state.last_observed_actual_relay.as_deref() {
         append_guaranteed_probe_relay(&mut relay_names, &all_concrete_relays, prev_actual);
@@ -6574,6 +7055,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
     } else {
         DEFAULT_DOMESTIC_204_PRIMARY
     };
+    let fallback_probe_url = resolve_domestic_fallback_probe_url(cfg, probe_url);
 
     let domestic_probe_start_ms = chrono::Utc::now().timestamp_millis();
     let relay_lookup = build_compiled_relay_lookup(&enabled_relays);
@@ -6591,14 +7073,16 @@ async fn maybe_run_preaccel_guard_tick_inner(
             let host = ctrl_host.to_string();
             let sec = secret.to_string();
             let url = probe_url.to_string();
+            let fb_url = fallback_probe_url.map(str::to_string);
             batch.spawn(async move {
-                let outcome = probe_relay_domestic_outcome(
+                let outcome = probe_relay_domestic_outcome_with_fallback(
                     &client,
                     &host,
                     controller_port,
                     &sec,
                     &proxy_name,
                     &url,
+                    fb_url.as_deref(),
                     PREACCEL_GUARD_PROBE_TIMEOUT_MS,
                 )
                 .await;
@@ -6653,6 +7137,8 @@ async fn maybe_run_preaccel_guard_tick_inner(
         None
     } else if select_target == PREACCEL_FALLBACK_GROUP {
         provisional_fallback_now.clone()
+    } else if active_is_avoid_lb {
+        pick_worst_lb_member_name(&active_lb_pool_members, &samples)
     } else {
         Some(select_target.clone())
     };
@@ -6665,13 +7151,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
             requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
-        match probe_relay_domestic_outcome(
+        match probe_relay_domestic_outcome_with_fallback(
             http_client,
             ctrl_host,
             controller_port,
             secret,
             active_name,
             probe_url,
+            fallback_probe_url,
             PREACCEL_GUARD_PROBE_TIMEOUT_MS,
         )
         .await
@@ -6736,13 +7223,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 requeue_transient_signals();
                 return PreAccelGuardTickOutcome::Noop;
             }
-            match probe_relay_domestic_outcome(
+            match probe_relay_domestic_outcome_with_fallback(
                 http_client,
                 ctrl_host,
                 controller_port,
                 secret,
                 prev_name,
                 probe_url,
+                fallback_probe_url,
                 PREACCEL_GUARD_PROBE_TIMEOUT_MS,
             )
             .await
@@ -6792,6 +7280,13 @@ async fn maybe_run_preaccel_guard_tick_inner(
         &current_throughput_versions,
         &current_debouncing_ids,
     );
+    guard_state.prune_fault_quarantines_with_recovery(
+        pre_e2e_now,
+        &current_dial_keys,
+        &relay_lookup,
+        &current_throughput_versions,
+        &current_debouncing_ids,
+    );
     for s in &mut samples {
         if guard_state.is_relay_e2e_blackholed(&s.proxy_name, pre_e2e_now) {
             s.e2e_blackhole = true;
@@ -6800,10 +7295,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
 
     let mut e2e_ab_skipped_busy = false;
     let mut suspect_e2e_completed = false;
+    let mut urgent_e2e_completed = false;
     let mut pending_suspect_e2e_hold_log: Option<String> = None;
     let mut pending_ordinary_inhibit: Option<(String, Vec<String>, Instant)> = None;
     let mut pending_wave_relay_fault: Option<super::relay_wave_book::WaveReviewReceipt> = None;
     let mut e2e_verified_backup = None;
+    let mut lb_partial_failed_members: Vec<String> = Vec::new();
+    let mut lb_override_avoid_target: Option<String> = None;
+    let mut lb_e2e_handled_this_tick = false;
     let mut e2e_config_guard = None;
     let degraded_direct_effective = select_target.eq_ignore_ascii_case("DIRECT")
         || (select_target == PREACCEL_FALLBACK_GROUP
@@ -6821,7 +7320,278 @@ async fn maybe_run_preaccel_guard_tick_inner(
             },
         });
     }
-    if let Some(active_name) = provisional_active_name.as_deref()
+    // Event-driven full-member concurrent E2E verification for active multi-cloud LB pools
+    // (`⚖️ 预加速多云均衡` or a leave-one-out avoid subpool): NEVER runs periodic idle sweeps
+    // through overseas airport exits (protecting commercial AliveIP limits); ONLY triggers on real
+    // failure/timeout evidence (dial alert / session storm / 12s urgent multi-exit timeout /
+    // suspect escalation) and probes EVERY domestically reachable LB member in parallel so a
+    // lower-RTT E2E blackhole cloud can NEVER hide behind a higher-RTT healthy sibling.
+    if active_is_lb && active_lb_pool_members.len() >= 2 {
+        let lb_any_endpoint_hit = active_lb_pool_members.iter().any(|name| {
+            relay_lookup
+                .get(name.as_str())
+                .and_then(|r| relay_endpoints_by_id.get(&r.id))
+                .is_some_and(|eps| eps.iter().any(|ep| relay_dial_alerts.contains_key(ep)))
+        });
+        let lb_e2e_due = lb_any_endpoint_hit
+            || has_pending_storms
+            || urgent_multi_exit_due
+            || suspect_e2e_due;
+        let lb_candidates: Vec<cross_cloud::Candidate<'_>> = active_lb_pool_members
+            .iter()
+            .filter_map(|name| {
+                let sample = samples.iter().find(|s| s.proxy_name == *name)?;
+                if sample.live_delay_ms.is_none() || sample.e2e_blackhole {
+                    return None;
+                }
+                let relay = *relay_lookup.get(name.as_str())?;
+                Some(cross_cloud::Candidate {
+                    name: name.as_str(),
+                    relay,
+                })
+            })
+            .collect();
+        if lb_e2e_due && lb_candidates.len() >= 2 {
+            let urgent_or_storm = lb_any_endpoint_hit
+                || has_pending_storms
+                || urgent_multi_exit_due
+                || (suspect_e2e_due && suspect_e2e_starved);
+            if !urgent_or_storm && super::policy::is_watchdog_high_throughput(st) {
+                if suspect_e2e_due
+                    && let Some(ref pending) = suspect_e2e_entry
+                {
+                    st.requeue_preaccel_suspect_e2e_entry_with_backoff(
+                        pending.clone(),
+                        Duration::from_secs(15),
+                    );
+                }
+            } else {
+                lb_e2e_handled_this_tick = true;
+                let sampled_lb_identities: HashMap<
+                    String,
+                    (String, catcloud_core::storage::PreAccelRelayDialIdentity, bool),
+                > = lb_candidates
+                    .iter()
+                    .map(|cand| {
+                        (
+                            cand.name.to_string(),
+                            (
+                                cand.relay.id.clone(),
+                                catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(
+                                    cand.relay,
+                                ),
+                                is_relay_throughput_collapsed(cand.relay),
+                            ),
+                        )
+                    })
+                    .collect();
+                let lb_outcome = cross_cloud::verify_lb_members_e2e(
+                    st,
+                    cfg,
+                    controller,
+                    guard_state,
+                    &select_target,
+                    fallback_now_raw.as_deref(),
+                    &lb_candidates,
+                    active_lb_pool_members.len(),
+                    lb_any_endpoint_hit || has_pending_storms || urgent_multi_exit_due,
+                )
+                .await;
+                if st.is_routing_version(version) {
+                    match lb_outcome {
+                        cross_cloud::LbVerifyOutcome::AllHealthy => {
+                            let done_at = Instant::now();
+                            guard_state.last_e2e_verify_at = Some(done_at);
+                            suspect_e2e_completed = suspect_e2e_due;
+                            urgent_e2e_completed = urgent_multi_exit_due;
+                            if suspect_e2e_due {
+                                pending_suspect_e2e_hold_log = Some(format!(
+                                    "多云均衡全成员端到端复核完成：池内 {} 路国内中转均通畅，继续保持多云常态均衡",
+                                    lb_candidates.len()
+                                ));
+                            }
+                        }
+                        cross_cloud::LbVerifyOutcome::Inconclusive => {
+                            // Do NOT consume the 12s urgent channel on inconclusive probes; re-queue
+                            // pending suspect ticket with bounded backoff so genuine outages re-check.
+                            if suspect_e2e_due
+                                && let Some(ref pending) = suspect_e2e_entry
+                            {
+                                st.requeue_preaccel_suspect_e2e_entry_with_backoff(
+                                    pending.clone(),
+                                    Duration::from_secs(15),
+                                );
+                            }
+                        }
+                        cross_cloud::LbVerifyOutcome::Busy => {
+                            e2e_ab_skipped_busy = lb_any_endpoint_hit;
+                            if suspect_e2e_due
+                                && let Some(ref pending) = suspect_e2e_entry
+                            {
+                                st.requeue_preaccel_suspect_e2e_entry_with_backoff(
+                                    pending.clone(),
+                                    Duration::from_secs(15),
+                                );
+                            }
+                        }
+                        cross_cloud::LbVerifyOutcome::PartialBlackhole {
+                            failed_members,
+                            healthy_best_name,
+                            healthy_members,
+                            reference_node_name,
+                            reference_entry_key,
+                        } => {
+                            let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+                                requeue_transient_signals();
+                                return PreAccelGuardTickOutcome::Noop;
+                            };
+                            if !st.is_routing_version(version) {
+                                requeue_transient_signals();
+                                return PreAccelGuardTickOutcome::Noop;
+                            }
+                            let (healthy_ok, persisted_failed) = if let Ok(db) = st.storage.lock() {
+                                let best_ok = sampled_lb_identities
+                                    .get(&healthy_best_name)
+                                    .is_some_and(|(bid, expected, was_collapsed)| {
+                                        db.get_preaccel_relay(bid).ok().flatten().is_some_and(|cur| {
+                                            cur.enabled
+                                                && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                                                    == *expected
+                                                && (*was_collapsed
+                                                    || !is_relay_throughput_collapsed(&cur))
+                                        })
+                                    });
+                                if !best_ok {
+                                    (false, Vec::new())
+                                } else {
+                                    let mut ok_failed = Vec::new();
+                                    for fname in &failed_members {
+                                        if let Some((fid, expected, _)) =
+                                            sampled_lb_identities.get(fname)
+                                        {
+                                            let rtt = samples
+                                                .iter()
+                                                .find(|s| s.proxy_name == *fname)
+                                                .and_then(|s| s.live_delay_ms)
+                                                .map(|ms| ms as f64);
+                                            if matches!(
+                                                db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                                                    fid,
+                                                    expected,
+                                                    rtt,
+                                                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                                    Some(Some(reference_node_name.as_str())),
+                                                ),
+                                                Ok(true)
+                                            ) {
+                                                st.reset_relay_low_down_streak(fid);
+                                                st.bump_relay_health_row_version(
+                                                    fid,
+                                                    true,
+                                                    rtt.is_some(),
+                                                );
+                                                st.reset_preaccel_high_priority_healthy_streak(fid);
+                                                st.remove_relay_from_batch_soft_hold_if_endpoint_matches(
+                                                    fid,
+                                                    &expected.fingerprint(),
+                                                );
+                                                ok_failed.push(fname.clone());
+                                            }
+                                        }
+                                    }
+                                    (true, ok_failed)
+                                }
+                            } else {
+                                (false, Vec::new())
+                            };
+                            if !healthy_ok || persisted_failed.is_empty() {
+                                drop(config_guard);
+                            } else {
+                                e2e_config_guard = Some(config_guard);
+                                let verified_at = Instant::now();
+                                guard_state.last_e2e_verify_at = Some(verified_at);
+                                suspect_e2e_completed = suspect_e2e_due;
+                                urgent_e2e_completed = urgent_multi_exit_due;
+                                let mut inhibit_dks: Vec<String> = Vec::new();
+                                for fname in &persisted_failed {
+                                    if let Some(sample) =
+                                        samples.iter_mut().find(|s| s.proxy_name == *fname)
+                                    {
+                                        sample.e2e_blackhole = true;
+                                        sample.throughput_degraded = true;
+                                        sample.throughput_collapsed = true;
+                                    }
+                                    if let Some((fid, ident, _)) =
+                                        sampled_lb_identities.get(fname)
+                                    {
+                                        let dk = format!("{fid}@{}", ident.fingerprint());
+                                        let tv = st.snapshot_relay_health_row_version(fid).0;
+                                        guard_state
+                                            .mark_relay_e2e_blackhole_with_throughput_version(
+                                                fname.clone(),
+                                                Some(dk.clone()),
+                                                tv,
+                                                verified_at,
+                                            );
+                                        if !inhibit_dks.contains(&dk) {
+                                            inhibit_dks.push(dk);
+                                        }
+                                    }
+                                }
+                                commands::emit_relays_updated(app_h);
+                                if let Some(entry_key) = reference_entry_key
+                                    && !inhibit_dks.is_empty()
+                                {
+                                    pending_ordinary_inhibit =
+                                        Some((entry_key, inhibit_dks, verified_at));
+                                }
+                                // Upgrade to Leave-One-Out avoid subpool ONLY when transitioning
+                                // from the full main LB pool (`!active_is_avoid_lb`) and EVERY
+                                // remaining member of `lb_members` besides `bad` was positively
+                                // confirmed healthy in `healthy_members` and is NOT quarantined or
+                                // blackholed — NEVER jump from `avoid(A)` to `avoid(B)` (which
+                                // would resurrect quarantined cloud A)!
+                                if !active_is_avoid_lb
+                                    && persisted_failed.len() == 1
+                                    && lb_members.len() >= 3
+                                {
+                                    let bad = &persisted_failed[0];
+                                    let healthy_set: HashSet<&str> =
+                                        healthy_members.iter().map(String::as_str).collect();
+                                    let remaining: Vec<&String> =
+                                        lb_members.iter().filter(|m| *m != bad).collect();
+                                    let all_remaining_verified_clean = remaining.len() >= 2
+                                        && remaining.iter().all(|m| {
+                                            healthy_set.contains(m.as_str())
+                                                && !guard_state.is_relay_fault_quarantined(
+                                                    m.as_str(),
+                                                    verified_at,
+                                                )
+                                                && !guard_state.is_relay_e2e_blackholed(
+                                                    m.as_str(),
+                                                    verified_at,
+                                                )
+                                        });
+                                    let avoid_name = preaccel_lb_avoid_group_name(bad);
+                                    if all_remaining_verified_clean
+                                        && select_all_members.iter().any(|m| m == &avoid_name)
+                                    {
+                                        lb_override_avoid_target = Some(avoid_name);
+                                    }
+                                }
+                                lb_partial_failed_members = persisted_failed;
+                                e2e_verified_backup = Some(healthy_best_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !lb_e2e_handled_this_tick
+        && let Some(active_name) = provisional_active_name.as_deref()
         && let Some(&active_relay) = relay_lookup.get(active_name)
     {
         let active_endpoint_hit = relay_endpoints_by_id
@@ -6952,14 +7722,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     })
                     .collect::<Vec<_>>();
             }
+            let active_host_key_for_e2e = normalize_relay_host_key(&active_relay.server);
+            let active_host_opt =
+                (!active_host_key_for_e2e.is_empty()).then_some(active_host_key_for_e2e.as_str());
             ranked.sort_by(|left, right| {
-                compare_backup_relay_samples_with_inhibit(
+                compare_backup_relay_samples_with_inhibit_and_host(
                     left,
                     right,
                     &relay_lookup,
                     &fallback_order,
                     &samples,
                     &e2e_inhibited_relay_names,
+                    active_host_opt,
                 )
             });
             let backups: Vec<_> = ranked.iter().filter_map(|sample| {
@@ -7444,6 +8218,9 @@ async fn maybe_run_preaccel_guard_tick_inner(
     // already-overdue 45s `last_check_at` too so fall-through in `should_run_preaccel_guard_check_with_signals`
     // can NEVER bypass the 10s storm/relay-dial flood throttle).
     let probe_done_at = Instant::now();
+    if urgent_e2e_completed || (urgent_multi_exit_due && suspect_e2e_completed) {
+        guard_state.last_urgent_e2e_check_at = Some(probe_done_at);
+    }
     record_preaccel_guard_check_timestamps_with_wave(
         guard_state,
         has_pending_storms,
@@ -7466,6 +8243,8 @@ async fn maybe_run_preaccel_guard_tick_inner(
         None
     } else if select_target == PREACCEL_FALLBACK_GROUP {
         resolved_fallback_now.clone()
+    } else if active_is_avoid_lb {
+        pick_worst_lb_member_name(&active_lb_pool_members, &samples)
     } else {
         Some(select_target.clone())
     };
@@ -7512,9 +8291,24 @@ async fn maybe_run_preaccel_guard_tick_inner(
     let healthy_affinity_relays =
         collect_healthy_affinity_relay_names(&snapshot.samples, &affinity_relay_names);
 
+    let active_host_key_for_backup = snapshot
+        .effective_relay_name
+        .as_deref()
+        .and_then(|n| relay_lookup.get(n))
+        .map(|r| normalize_relay_host_key(&r.server))
+        .filter(|k| !k.is_empty());
+    let empty_inhibit_for_rank = HashSet::new();
     let mut backup_priority_samples: Vec<&RelayLiveSample> = snapshot.samples.iter().collect();
     backup_priority_samples.sort_by(|left, right| {
-        compare_backup_relay_samples(left, right, &relay_lookup, &fallback_order, &snapshot.samples)
+        compare_backup_relay_samples_with_inhibit_and_host(
+            left,
+            right,
+            &relay_lookup,
+            &fallback_order,
+            &snapshot.samples,
+            &empty_inhibit_for_rank,
+            active_host_key_for_backup.as_deref(),
+        )
     });
     let backup_priority_order: Vec<String> = backup_priority_samples
         .into_iter()
@@ -7535,6 +8329,119 @@ async fn maybe_run_preaccel_guard_tick_inner(
         eval_now,
     )
     .await;
+    let is_pinned_on_select = guard_state
+        .pinned_backup_by_guard
+        .as_deref()
+        == Some(snapshot.select_target.as_str());
+    // When any fault-quarantined domestic cloud has passed its 10m/15m dwell window, run one
+    // bounded isolated E2E recovery confirmation (paired with the currently active healthy cloud
+    // as a live control so transient overseas exit hiccups never falsely extend quarantine).
+    // Do NOT require `is_pinned_on_select` or `<60ms`, and allow a 180s starvation bypass under
+    // continuous `high_throughput` so cross-region healthy clouds (60..119ms) never lock forever.
+    if !guard_state.fault_quarantined_relays.is_empty() && e2e_config_guard.is_none() {
+        let due_quarantine_name: Option<String> = guard_state
+            .fault_quarantined_relays
+            .iter()
+            .filter(|(name, q)| {
+                let elapsed = eval_now.saturating_duration_since(q.quarantined_at);
+                let may_bypass_ht = elapsed
+                    >= q.min_duration
+                        .saturating_add(PREACCEL_GUARD_FAULT_RECOVERY_STARVATION_BYPASS);
+                (!high_throughput || may_bypass_ht)
+                    && guard_state.is_fault_quarantine_due_for_e2e_recovery_probe(name, eval_now)
+            })
+            .map(|(name, _)| name)
+            .find(|name| {
+                // Do NOT require `!s.throughput_degraded` here: an E2E blackhole writes the
+                // `0.0/0.0` DB sentinel which sets `throughput_degraded = true`, so requiring
+                // `!s.throughput_degraded` would permanently self-lock post-window E2E recovery!
+                snapshot.samples.iter().any(|s| {
+                    s.proxy_name == **name
+                        && !s.low_down_debouncing
+                        && s.live_delay_ms
+                            .is_some_and(|ms| ms < PREACCEL_GUARD_HIGH_LATENCY_MS)
+                })
+            })
+            .cloned();
+        if let Some(q_name) = due_quarantine_name
+            && let Some(&q_relay) = relay_lookup.get(q_name.as_str())
+        {
+            let expected_q_dk = PreAccelGuardState::relay_dial_key(q_relay);
+            if let Some(entry) = guard_state.fault_quarantined_relays.get_mut(&q_name) {
+                entry.last_recovery_probe_at = Some(eval_now);
+            }
+            let active_control = snapshot
+                .effective_relay_name
+                .as_deref()
+                .filter(|n| *n != q_name.as_str() && !is_control_proxy_entry(n))
+                .and_then(|n| {
+                    relay_lookup
+                        .get(n)
+                        .map(|r| cross_cloud::Candidate { name: n, relay: *r })
+                });
+            match cross_cloud::verify_quarantined_relay_e2e_recovery(
+                st,
+                cfg,
+                cross_cloud::Candidate {
+                    name: &q_name,
+                    relay: q_relay,
+                },
+                active_control,
+            )
+            .await
+            {
+                Some(true) => {
+                    let identity_still_matches = st.is_routing_version(version)
+                        && st.storage.try_lock().ok().is_some_and(|db| {
+                            db.get_preaccel_relay(&q_relay.id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|cur| {
+                                    cur.enabled
+                                        && PreAccelGuardState::relay_dial_key(&cur) == expected_q_dk
+                                })
+                        });
+                    if identity_still_matches {
+                        if let Some(entry) = guard_state.fault_quarantined_relays.get_mut(&q_name)
+                            && entry.dial_key.as_deref().is_none_or(|k| k == expected_q_dk)
+                        {
+                            entry.e2e_verified_recovered = true;
+                        }
+                        guard_state.clear_relay_e2e_blackhole_if_matches(
+                            &q_name,
+                            Some(&expected_q_dk),
+                        );
+                        // Trigger a targeted background throughput re-audit so any stale `0.0/0.0`
+                        // blackhole sentinel in SQLite is washed clean after E2E recovery.
+                        st.request_active_relay_throughput_audit(Some(q_name.clone()), false);
+                        st.log_app_event(
+                            "info",
+                            "国内提速",
+                            &format!(
+                                "隔离满窗的国内中转「{q_name}」已通过双源 E2E 复核恢复健康，解除隔离并触发定向测速刷新"
+                            ),
+                        );
+                    }
+                }
+                Some(false) => {
+                    let extend_at = Instant::now();
+                    if let Some(entry) = guard_state.fault_quarantined_relays.get_mut(&q_name) {
+                        entry.quarantined_at = extend_at;
+                        entry.e2e_verified_recovered = false;
+                        entry.last_recovery_probe_at = Some(extend_at);
+                    }
+                    st.log_app_event(
+                        "info",
+                        "国内提速",
+                        &format!(
+                            "隔离满窗的国内中转「{q_name}」双源 E2E 复核仍未通过，已顺延隔离窗继续保护现役健康中转"
+                        ),
+                    );
+                }
+                None => {}
+            }
+        }
+    }
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
     let suppress_subcase_3c_blind_switch = snapshot
@@ -7550,17 +8457,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 && !is_relay_throughput_collapsed(r)
                 && !sample.is_some_and(|s| s.throughput_collapsed || s.e2e_blackhole)
         });
-    let is_pinned_on_select = guard_state
-        .pinned_backup_by_guard
-        .as_deref()
-        == Some(snapshot.select_target.as_str());
-    let inhibited_return_relay_names = resolve_inhibited_return_relay_names(
+    let mut inhibited_return_relay_names = resolve_inhibited_return_relay_names(
         st,
         version,
         &relay_lookup,
         eval_now,
         is_pinned_on_select,
     );
+    for q_name in guard_state.fault_quarantined_relays.keys() {
+        if guard_state.is_relay_fault_quarantined(q_name, eval_now) {
+            inhibited_return_relay_names.insert(q_name.clone());
+        }
+    }
     let domestic_probe_uplink_bufferbloat = is_domestic_probe_batch_uplink_bufferbloat(
         &snapshot.samples,
         &confirmed_failed_domestic_relays,
@@ -7659,8 +8567,8 @@ async fn maybe_run_preaccel_guard_tick_inner(
             &unknown_domestic_relays,
         ) || should_block_degrade_to_direct_for_active_lb(
             active_is_lb,
-            lb_members_valid,
-            &lb_members,
+            active_lb_pool_valid,
+            &active_lb_pool_members,
             &snapshot.samples,
             &confirmed_failed_domestic_relays,
             &unknown_domestic_relays,
@@ -7668,6 +8576,34 @@ async fn maybe_run_preaccel_guard_tick_inner(
     {
         *guard_state = prev_state.clone();
         decision = PreAccelGuardDecision::Hold;
+    }
+    // Common-mode local-ISP/Wi-Fi jitter veto before `DegradeToDirect`: when `>= 2` domestic
+    // relays simultaneously look dead, probe `DIRECT` itself against domestic 204 (with fallback).
+    // If `DIRECT` cannot reach domestic 204 either, the local host/Wi-Fi dropped — hold steady
+    // with ZERO cloud switching and ZERO active-stream teardown!
+    if matches!(&decision, PreAccelGuardDecision::DegradeToDirect { .. })
+        && snapshot.samples.len() >= 2
+    {
+        let direct_outcome = probe_relay_domestic_outcome_with_fallback(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            "DIRECT",
+            probe_url,
+            fallback_probe_url,
+            1500,
+        )
+        .await;
+        if !matches!(direct_outcome, DomesticProbeOutcome::Healthy(_)) {
+            st.log_app_event(
+                "info",
+                "国内提速",
+                "多台国内中转同时超时且本机直连国内 204 同步不可达，判定为本机/宽带瞬时共模抖动，保持现役线路不切云不杀活跃连接",
+            );
+            *guard_state = prev_state.clone();
+            decision = PreAccelGuardDecision::Hold;
+        }
     }
     // Likewise, never force-switch (Subcase 3a) away from an active concrete relay whose ONLY
     // missing delay came from `DomesticProbeOutcome::Unknown` without independent fault evidence.
@@ -7683,10 +8619,12 @@ async fn maybe_run_preaccel_guard_tick_inner(
         *guard_state = prev_state.clone();
         decision = PreAccelGuardDecision::Hold;
     }
+    let mut switch_dest_rejected_sibling = false;
     if let PreAccelGuardDecision::SwitchToBackup { to_relay, to_relay_delay_ms, .. } = &mut decision
         && e2e_verified_backup.as_ref() != Some(to_relay)
         && snapshot.effective_relay_name.as_ref() != Some(to_relay)
     {
+        let initial_preferred = to_relay.clone();
         if e2e_config_guard.is_some() {
             *guard_state = prev_state;
             defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
@@ -7747,8 +8685,52 @@ async fn maybe_run_preaccel_guard_tick_inner(
             .and_then(|sample| sample.live_delay_ms) {
             *to_relay_delay_ms = delay;
         }
+        if verified != initial_preferred {
+            // `check_switch_destination` explicitly rejected `initial_preferred` (e.g. silent E2E
+            // blackhole on a sibling cloud); NEVER overwrite the verified single winner back into
+            // an avoid LB sub-pool that still contains that rejected sibling!
+            switch_dest_rejected_sibling = true;
+        }
         guard_state.pinned_backup_by_guard = Some(verified.clone());
         *to_relay = verified;
+    }
+    // Upgrade single-cloud failover target to a precompiled Leave-One-Out avoid LB subpool
+    // (`⚖️ 预加速避让 · <bad>`) when running on a 3+ cloud LB pool with >= 2 remaining healthy
+    // members so isolating 1 bad cloud keeps all remaining N-1 clouds balanced instead of collapsing
+    // down to a single cloud!
+    if let PreAccelGuardDecision::SwitchToBackup {
+        from_target,
+        to_relay,
+        ..
+    } = &mut decision
+    {
+        if let Some(avoid_target) = lb_override_avoid_target.as_ref() {
+            *to_relay = avoid_target.clone();
+            guard_state.pinned_backup_by_guard = Some(avoid_target.clone());
+        } else if active_is_lb
+            && !active_is_avoid_lb
+            && !switch_dest_rejected_sibling
+            && lb_members.len() >= 3
+            && lb_members.iter().any(|m| m == from_target)
+        {
+            let remaining: Vec<&String> = lb_members.iter().filter(|m| *m != from_target).collect();
+            let all_remaining_clean = remaining.len() >= 2
+                && remaining.iter().all(|m| {
+                    !inhibited_return_relay_names.contains(m.as_str())
+                        && !guard_state.is_relay_fault_quarantined(m.as_str(), eval_now)
+                        && !guard_state.is_relay_e2e_blackholed(m.as_str(), eval_now)
+                        && snapshot
+                            .samples
+                            .iter()
+                            .find(|s| s.proxy_name == **m)
+                            .is_some_and(|s| !is_live_sample_faulty(s) && !s.low_down_debouncing)
+                });
+            let avoid_name = preaccel_lb_avoid_group_name(from_target);
+            if all_remaining_clean && select_all_members.iter().any(|m| m == &avoid_name) {
+                *to_relay = avoid_name.clone();
+                guard_state.pinned_backup_by_guard = Some(avoid_name);
+            }
+        }
     }
     let _config_guard = if matches!(&decision, PreAccelGuardDecision::Hold) {
         // Never hold `config_transition_lock` across a Hold tick (including when A/B verified a
@@ -7855,30 +8837,37 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 // (`g.started_at < route_observed_at`) and our routing version is still current,
                 // retire ONLY those older confirmed graces — strictly preserving BOTH unconfirmed
                 // reservations AND any newer confirmed grace created by a concurrent failover!
-                if st.is_routing_version(version)
-                    && let Some(curr_active) = snapshot.effective_relay_name.as_deref()
-                    && smooth_graces.iter().any(|g| {
-                        g.departed_relay_name == curr_active
-                            && g.is_confirmed
+                if st.is_routing_version(version) {
+                    let live_carriers: Vec<String> =
+                        if active_is_lb && !active_lb_pool_members.is_empty() {
+                            active_lb_pool_members.clone()
+                        } else if let Some(curr_active) = snapshot.effective_relay_name.as_deref() {
+                            vec![curr_active.to_string()]
+                        } else {
+                            Vec::new()
+                        };
+                    if smooth_graces.iter().any(|g| {
+                        g.is_confirmed
                             && g.started_at < route_observed_at
-                    })
-                {
-                    let active_owned = vec![curr_active.to_string()];
-                    st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
-                        version.core_session_id,
-                        &active_owned,
-                        route_observed_at,
-                    );
-                    smooth_graces.retain(|g| {
-                        !(g.departed_relay_name == curr_active
-                            && g.is_confirmed
-                            && g.started_at < route_observed_at)
-                    });
+                            && live_carriers.iter().any(|c| c == &g.departed_relay_name)
+                    }) {
+                        st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
+                            version.core_session_id,
+                            &live_carriers,
+                            route_observed_at,
+                        );
+                        smooth_graces.retain(|g| {
+                            !(g.is_confirmed
+                                && g.started_at < route_observed_at
+                                && live_carriers.iter().any(|c| c == &g.departed_relay_name))
+                        });
+                    }
                 }
                 // Only exclude LB members from zombie drain when LB is ACTUALLY carrying traffic;
                 // when outer selector is pinned/single-relay, inactive configured LB members MUST
                 // NEVER shield a departed hard-faulted relay from hard override!
-                let active_lb_members: &[String] = if active_is_lb { &lb_members } else { &[] };
+                let active_lb_members: &[String] =
+                    if active_is_lb { &active_lb_pool_members } else { &[] };
                 let soft_grace_high_lat_override = if domestic_probe_uplink_bufferbloat {
                     HashSet::new()
                 } else {
@@ -7900,7 +8889,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         if smooth_graces.iter().any(|g| {
                             prev == g.departed_relay_name
                                 && (curr == g.new_relay_name
-                                    || g.new_relay_name == PREACCEL_LB_GROUP)
+                                    || is_preaccel_lb_group_name(&g.new_relay_name))
                         }) && !is_relay_definitively_broken_for_override(
                             prev,
                             &snapshot.samples,
@@ -7913,9 +8902,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     }
                     _ => prev_observed_actual_relay.as_deref(),
                 };
+                // When already running on a non-empty LB / avoid-LB carrier set, `None` in
+                // `prev_observed_actual_relay` means "multi-carrier LB", NOT degraded DIRECT!
+                let zombie_prev_observed = if effective_prev_observed.is_none()
+                    && !guard_state.last_observed_active_carriers.is_empty()
+                {
+                    snapshot.effective_relay_name.as_deref()
+                } else {
+                    effective_prev_observed
+                };
                 let (mut raw_faulty_relays, keep_relay) =
                     detect_zombie_relays_to_drain_after_tick_with_context(
-                        effective_prev_observed,
+                        zombie_prev_observed,
                         &mut guard_state.drained_degraded_relays,
                         &snapshot,
                         &decision,
@@ -8223,8 +9221,11 @@ async fn maybe_run_preaccel_guard_tick_inner(
             let from_degraded_direct = from_target.trim().eq_ignore_ascii_case("DIRECT")
                 || (from_target.trim() == PREACCEL_FALLBACK_GROUP
                     && snapshot.effective_relay_name.is_none());
+            let to_is_avoid_lb = is_preaccel_lb_group_name(to_relay);
             let ordinary_pending_inhibit =
-                if e2e_verified_backup.as_deref() == Some(to_relay.as_str()) {
+                if e2e_verified_backup.as_deref() == Some(to_relay.as_str())
+                    || (to_is_avoid_lb && lb_override_avoid_target.as_deref() == Some(to_relay.as_str()))
+                {
                     pending_ordinary_inhibit.take().map(|(entry_key, relay_dial_keys, recorded_at)| {
                         super::chain_runtime::PendingSelectorInhibit {
                             attempt_id: 0,
@@ -8255,7 +9256,8 @@ async fn maybe_run_preaccel_guard_tick_inner(
             // Pre-compute soft-failover grace candidates using the EXACT SAME `active_lb_for_switch`
             // slice as post-PUT settlement so inactive configured LB members are NEVER pre-reserved
             // or confirmed as soft graces.
-            let active_lb_for_switch: &[String] = if active_is_lb { &lb_members } else { &[] };
+            let active_lb_for_switch: &[String] =
+                if active_is_lb { &active_lb_pool_members } else { &[] };
             let mut preview_drained = guard_state.drained_degraded_relays.clone();
             let (preview_raw_faulty, _) = detect_zombie_relays_to_drain_after_tick_with_context(
                 prev_observed_actual_relay.as_deref(),
@@ -8348,11 +9350,49 @@ async fn maybe_run_preaccel_guard_tick_inner(
                 || switch_shared_owed_direct_seq.is_some()
                 || (from_degraded_direct
                     && (prev_state.degraded_to_direct_by_guard || fallback_inner_is_direct));
+            let switch_pending_quarantines: Vec<
+                super::chain_runtime::PendingSelectorQuarantine,
+            > = if from_faulty_relay
+                && !preview_soft_grace_relays.iter().any(|n| n == from_target)
+            {
+                let mut qnames: Vec<String> = vec![from_target.clone()];
+                for fname in &lb_partial_failed_members {
+                    if !qnames.contains(fname) {
+                        qnames.push(fname.clone());
+                    }
+                }
+                qnames
+                    .into_iter()
+                    .filter(|q| !is_control_proxy_entry(q))
+                    .map(|qname| {
+                        let (dk, tv) = relay_lookup
+                            .get(qname.as_str())
+                            .map(|r| {
+                                (
+                                    Some(PreAccelGuardState::relay_dial_key(r)),
+                                    Some(st.snapshot_relay_health_row_version(&r.id).0),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        super::chain_runtime::PendingSelectorQuarantine {
+                            attempt_id: 0,
+                            expected_target: to_relay.clone(),
+                            relay_name: qname,
+                            dial_key: dk,
+                            throughput_version: tv,
+                            recorded_at: switch_observed_at,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let pending_plan = super::chain_runtime::PendingSelectorPlan {
                 attempt_id: 0,
                 origin: super::chain_runtime::PendingSelectorOrigin::GuardSwitch,
                 origin_ownership_seq: prev_state.ownership_seq,
                 inhibitions: ordinary_pending_inhibit.into_iter().collect(),
+                pending_quarantines: switch_pending_quarantines,
                 owned_graces: pre_owned_graces,
                 hard_drain_entries: preview_hard_drain_relays
                     .iter()
@@ -8394,16 +9434,21 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         to_relay,
                         confirmed_target_dk.as_deref(),
                     );
-                    let (confirmed_inhibits, confirmed_graces) = match confirmed_plan {
-                        Some(p) => (
-                            p.inhibitions
-                                .into_iter()
-                                .filter(|inh| inh.expected_target == *to_relay)
-                                .collect::<Vec<_>>(),
-                            p.owned_graces,
-                        ),
-                        None => (Vec::new(), Vec::new()),
-                    };
+                    let (confirmed_inhibits, confirmed_quarantines, confirmed_graces) =
+                        match confirmed_plan {
+                            Some(p) => (
+                                p.inhibitions
+                                    .into_iter()
+                                    .filter(|inh| inh.expected_target == *to_relay)
+                                    .collect::<Vec<_>>(),
+                                p.pending_quarantines
+                                    .into_iter()
+                                    .filter(|pq| pq.expected_target == *to_relay)
+                                    .collect::<Vec<_>>(),
+                                p.owned_graces,
+                            ),
+                            None => (Vec::new(), Vec::new(), Vec::new()),
+                        };
                     let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
@@ -8440,9 +9485,43 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     }
                     let soft_grace_set: HashSet<&str> =
                         soft_grace_relays.iter().map(String::as_str).collect();
-                    guard_state.last_observed_actual_relay = Some(to_relay.clone());
-                    guard_state.last_observed_active_carriers =
-                        [to_relay.clone()].into_iter().collect();
+                    let avoid_lb_surviving_members: Vec<String> = if to_is_avoid_lb {
+                        let live_avoid_members = fetch_controller_proxy_group(
+                            http_client,
+                            ctrl_host,
+                            controller_port,
+                            secret,
+                            to_relay,
+                        )
+                        .await
+                        .filter(group_members_semantically_consistent)
+                        .map(|info| {
+                            info.all
+                                .into_iter()
+                                .filter(|n| !is_control_proxy_entry(n))
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|m| !m.is_empty());
+                        live_avoid_members.unwrap_or_else(|| {
+                            active_lb_pool_members
+                                .iter()
+                                .filter(|m| m.as_str() != from_target.as_str())
+                                .cloned()
+                                .collect()
+                        })
+                    } else {
+                        Vec::new()
+                    };
+                    if to_is_avoid_lb {
+                        guard_state.last_observed_actual_relay =
+                            avoid_lb_surviving_members.first().cloned();
+                        guard_state.last_observed_active_carriers =
+                            avoid_lb_surviving_members.iter().cloned().collect();
+                    } else {
+                        guard_state.last_observed_actual_relay = Some(to_relay.clone());
+                        guard_state.last_observed_active_carriers =
+                            [to_relay.clone()].into_iter().collect();
+                    }
                     guard_state.direct_recovery_domestic_cursor = 0;
                     guard_state.direct_recovery_e2e_cursor = 0;
                     guard_state.ownership_seq = st.next_preaccel_guard_ownership_seq();
@@ -8485,13 +9564,17 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             &departed_hints,
                         );
                     }
-                    st.chain_runtime.update_relay_selection(
-                        Some(to_relay.clone()),
-                        false,
-                        true,
-                        &[],
-                        Duration::from_secs(180),
-                    );
+                    if to_is_avoid_lb {
+                        st.chain_runtime.sync_non_relay_selection(false);
+                    } else {
+                        st.chain_runtime.update_relay_selection(
+                            Some(to_relay.clone()),
+                            false,
+                            true,
+                            &[],
+                            Duration::from_secs(180),
+                        );
+                    }
                     let mut confirmed_soft_names: HashSet<String> = HashSet::new();
                     for g in &confirmed_graces {
                         if soft_grace_set.contains(g.departed_relay_name.as_str()) {
@@ -8528,9 +9611,15 @@ async fn maybe_run_preaccel_guard_tick_inner(
                     // up front; departed hard relays retire ONLY after the version-fenced drain
                     // positively settles!
                     if st.is_routing_version(confirmed_version) {
+                        let landing_carriers: &[String] =
+                            if to_is_avoid_lb && !avoid_lb_surviving_members.is_empty() {
+                                &avoid_lb_surviving_members
+                            } else {
+                                std::slice::from_ref(to_relay)
+                            };
                         st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
                             confirmed_version.core_session_id,
-                            std::slice::from_ref(to_relay),
+                            landing_carriers,
                             switch_observed_at,
                         );
                     }
@@ -8643,7 +9732,14 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             }
                         }
                     }
-                    let active_carriers = HashSet::from([to_relay.as_str()]);
+                    let active_carriers: HashSet<&str> = if to_is_avoid_lb {
+                        avoid_lb_surviving_members
+                            .iter()
+                            .map(String::as_str)
+                            .collect()
+                    } else {
+                        HashSet::from([to_relay.as_str()])
+                    };
                     let committed_inhibits = commit_pending_selector_inhibitions(
                         st,
                         &confirmed_inhibits,
@@ -8655,6 +9751,18 @@ async fn maybe_run_preaccel_guard_tick_inner(
                         format_committed_inhibit_clauses(&committed_inhibits, "；");
                     let from_soft_grace_only =
                         from_faulty_relay && soft_grace_set.contains(from_target.as_str());
+                    // Enter 10m (or 15m on repeat within 60m) runtime fault quarantine via the
+                    // shared idempotent settlement helper (exact same semantics as delayed
+                    // `reconcile_selector`) so `RestoreAutoFallback` cannot rebound onto a
+                    // half-dead cloud right after 120s without both dwell time and E2E recovery.
+                    if from_faulty_relay && !from_soft_grace_only {
+                        guard_state.commit_pending_fault_quarantines(
+                            &confirmed_quarantines,
+                            to_relay,
+                            &active_carriers,
+                            confirm_observed_at,
+                        );
+                    }
                     if from_soft_grace_only {
                         st.log_app_event(
                             "info",
@@ -8664,12 +9772,21 @@ async fn maybe_run_preaccel_guard_tick_inner(
                                 PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
                             ),
                         );
+                    } else if to_is_avoid_lb {
+                        st.log_app_event(
+                            "warning",
+                            "国内提速",
+                            &format!(
+                                "运行时看门狗多云避让切备：{from_target} -> {to_relay}（原因：{reason}；已隔离故障云 10–15 分钟并保持其余 {} 路健康云常态均衡分流，零伤健康云长连接{inhibit_suffix}）",
+                                avoid_lb_surviving_members.len()
+                            ),
+                        );
                     } else {
                         st.log_app_event(
                             "warning",
                             "国内提速",
                             &format!(
-                                "运行时看门狗熔断切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；已启用 {} 秒防乒乓冷却{inhibit_suffix}）",
+                                "运行时看门狗熔断切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；已启用 {} 秒防乒乓冷却及 10–15 分钟故障隔离{inhibit_suffix}）",
                                 PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
                             ),
                         );
@@ -8680,7 +9797,7 @@ async fn maybe_run_preaccel_guard_tick_inner(
                             st.reset_preaccel_high_priority_healthy_streak(&relay.id);
                         }
                     }
-                    if from_faulty_relay && enabled_relays.len() >= 2 {
+                    if from_faulty_relay && enabled_relays.len() >= 2 && !to_is_avoid_lb {
                         st.request_active_relay_throughput_audit(Some(to_relay.clone()), true);
                     }
                     commands::emit_runtime_snapshot(app_h, st);
@@ -13618,6 +14735,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: plan_origin_seq,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-B".to_string(),
                     grace_id: gid,
@@ -13665,6 +14783,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
                 origin_ownership_seq: seq_before_mismatch,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -13701,6 +14820,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardSwitch,
                 origin_ownership_seq: seq_for_direct,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -13972,6 +15092,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
                 origin_ownership_seq: seq_a,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -14001,6 +15122,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
                 origin_ownership_seq: seq_a,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -14027,6 +15149,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: p0_seq,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-A".to_string(),
                     grace_id: gid_a,
@@ -14058,6 +15181,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: manual_wm,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-D".to_string(),
                     grace_id: gid_b,
@@ -14100,6 +15224,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: manual_wm,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-E".to_string(),
                     grace_id: gid_e,
@@ -14132,6 +15257,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardRestore,
                 origin_ownership_seq: pre_inner_seq,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: vec![crate::watchdog::chain_runtime::PendingHardDrainEntry {
                     relay_name: "Relay-StaleHard".to_string(),
@@ -14180,6 +15306,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::GuardRestore,
                 origin_ownership_seq: m2,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct:
@@ -14431,6 +15558,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: m_seq,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-A".to_string(),
                     grace_id: gid_new,
@@ -14473,6 +15601,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: stale_q,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                     departed_relay_name: "Relay-A".to_string(),
                     grace_id: gid_stale,
@@ -15373,6 +16502,7 @@ mod tests {
                         recorded_at: t_recorded,
                     },
                 ],
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -15407,6 +16537,7 @@ mod tests {
                         recorded_at: t_recorded,
                     },
                 ],
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -15580,6 +16711,7 @@ mod tests {
                     recorded_at: t_245s,
                 },
             ],
+            pending_quarantines: Vec::new(),
             owned_graces: Vec::new(),
             hard_drain_entries: Vec::new(),
             restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -15627,6 +16759,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: 5,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -15697,6 +16830,7 @@ mod tests {
                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: 6,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: crate::watchdog::chain_runtime::RestorePriorDirectKind::None,
@@ -17165,5 +18299,305 @@ mod tests {
         server.abort();
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_quarantine_blocks_120s_rebound_escalates_10m_to_15m_on_repeat_and_requires_e2e_recovery() {
+        let mut guard = PreAccelGuardState::default();
+        let t0 = Instant::now();
+        let relay = PreAccelRelay {
+            id: "r-hz".into(),
+            name: "杭州Hy2".into(),
+            server: "198.51.100.10".into(),
+            port: 443,
+            priority: 1,
+            enabled: true,
+            last_probe_ms: Some(32.0),
+            last_up_mbps: Some(20.0),
+            last_down_mbps: Some(25.0),
+            ..Default::default()
+        };
+        let dk = PreAccelGuardState::relay_dial_key(&relay);
+
+        // First fault: 10-minute (600s) base quarantine.
+        guard.mark_relay_fault_quarantined("杭州Hy2".into(), Some(dk.clone()), Some(1), t0);
+        assert!(guard.is_relay_fault_quarantined("杭州Hy2", t0 + Duration::from_secs(125)));
+        assert!(!guard.is_fault_quarantine_due_for_e2e_recovery_probe(
+            "杭州Hy2",
+            t0 + Duration::from_secs(599)
+        ));
+        assert!(guard.is_fault_quarantine_due_for_e2e_recovery_probe(
+            "杭州Hy2",
+            t0 + Duration::from_secs(600)
+        ));
+        // Even after 600s, quarantine holds until E2E recovery is positively confirmed.
+        assert!(guard.is_relay_fault_quarantined("杭州Hy2", t0 + Duration::from_secs(610)));
+
+        // Positive E2E recovery lifts quarantine once dwell elapsed.
+        guard
+            .fault_quarantined_relays
+            .get_mut("杭州Hy2")
+            .unwrap()
+            .e2e_verified_recovered = true;
+        assert!(!guard.is_relay_fault_quarantined("杭州Hy2", t0 + Duration::from_secs(610)));
+
+        // Repeat fault within 60 minutes escalates to 15-minute (900s) quarantine.
+        let t1 = t0 + Duration::from_secs(900);
+        guard.mark_relay_fault_quarantined("杭州Hy2".into(), Some(dk.clone()), Some(2), t1);
+        assert!(!guard.is_fault_quarantine_due_for_e2e_recovery_probe(
+            "杭州Hy2",
+            t1 + Duration::from_secs(600)
+        ));
+        assert!(guard.is_fault_quarantine_due_for_e2e_recovery_probe(
+            "杭州Hy2",
+            t1 + Duration::from_secs(900)
+        ));
+
+        // Fresh bidirectional speed recovery (version 3 > 2) clears quarantine after 900s dwell.
+        let lookup: HashMap<String, &PreAccelRelay> = HashMap::from([("杭州Hy2".into(), &relay)]);
+        let dks: HashMap<&str, String> = HashMap::from([("杭州Hy2", dk)]);
+        let versions: HashMap<String, u64> = HashMap::from([("r-hz".into(), 3)]);
+        let empty_debounce: HashSet<String> = HashSet::new();
+        guard.prune_fault_quarantines_with_recovery(
+            t1 + Duration::from_secs(905),
+            &dks,
+            &lookup,
+            &versions,
+            &empty_debounce,
+        );
+        assert!(!guard.is_relay_fault_quarantined("杭州Hy2", t1 + Duration::from_secs(905)));
+    }
+
+    #[test]
+    fn cross_physical_host_backup_comparator_prefers_other_city_over_same_host_protocol() {
+        let hz_anytls = PreAccelRelay {
+            id: "r-hz-any".into(),
+            name: "杭州AnyTLS".into(),
+            server: "198.51.100.10".into(),
+            port: 443,
+            priority: 2,
+            enabled: true,
+            ..Default::default()
+        };
+        let sh_hy2 = PreAccelRelay {
+            id: "r-sh-hy2".into(),
+            name: "上海Hy2".into(),
+            server: "203.0.113.20".into(),
+            port: 443,
+            priority: 3,
+            enabled: true,
+            ..Default::default()
+        };
+        let lookup: HashMap<String, &PreAccelRelay> = HashMap::from([
+            ("杭州AnyTLS".into(), &hz_anytls),
+            ("上海Hy2".into(), &sh_hy2),
+        ]);
+        let samples = vec![
+            sample("杭州AnyTLS", Some(38), false),
+            sample("上海Hy2", Some(42), false),
+        ];
+        let fallback_order = vec!["杭州AnyTLS".into(), "上海Hy2".into()];
+        let inhibited = HashSet::new();
+
+        // When departing Hangzhou (`198.51.100.10`), Shanghai (`203.0.113.20`) MUST outrank
+        // same-host `杭州AnyTLS` even though `杭州AnyTLS` has higher priority & lower 204 RTT.
+        let ord = compare_backup_relay_samples_with_inhibit_and_host(
+            &samples[1],
+            &samples[0],
+            &lookup,
+            &fallback_order,
+            &samples,
+            &inhibited,
+            Some("198.51.100.10"),
+        );
+        assert_eq!(ord, std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn select_guard_zombie_connection_ids_in_lb_avoid_switch_only_drains_bad_cloud_and_spares_healthy_clouds() {
+        let conns = vec![
+            ActiveConnection {
+                id: "conn-bad-hz".into(),
+                chains: vec![
+                    "🇹🇼 台湾多选组".into(),
+                    PREACCEL_SELECT_GROUP.into(),
+                    PREACCEL_LB_GROUP.into(),
+                    "杭州Hy2".into(),
+                ],
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "conn-good-sh".into(),
+                chains: vec![
+                    "🇹🇼 台湾多选组".into(),
+                    PREACCEL_SELECT_GROUP.into(),
+                    PREACCEL_LB_GROUP.into(),
+                    "上海Hy2".into(),
+                ],
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "conn-good-sz".into(),
+                chains: vec![
+                    "🇹🇼 台湾多选组".into(),
+                    PREACCEL_SELECT_GROUP.into(),
+                    PREACCEL_LB_GROUP.into(),
+                    "深圳Hy2".into(),
+                ],
+                ..Default::default()
+            },
+        ];
+        let ids = select_guard_zombie_connection_ids(
+            &conns,
+            &["杭州Hy2".to_string()],
+            None,
+            &HashSet::new(),
+        );
+        assert_eq!(ids, vec!["conn-bad-hz".to_string()]);
+    }
+
+    #[test]
+    fn avoid_lb_group_name_is_recognized_as_lb_and_control_entry() {
+        let avoid = preaccel_lb_avoid_group_name("杭州Hy2");
+        assert!(is_preaccel_lb_group_name(&avoid));
+        assert!(is_control_proxy_entry(&avoid));
+        assert!(is_preaccel_lb_group_name(PREACCEL_LB_GROUP));
+        assert!(!is_preaccel_lb_group_name("杭州Hy2"));
+        assert_eq!(PREACCEL_GUARD_URGENT_E2E_MIN_INTERVAL, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn compare_backup_relay_samples_satisfies_strict_three_way_transitivity() {
+        // Two equal-priority unmeasured relays (`A` slow 50ms, `B` fast 20ms) and one equal-priority
+        // measured relay (`C` 40ms with persisted RTT): `C < B < A` MUST hold transitively with no
+        // 3-cycle that could panic Rust 1.81+ driftsort.
+        let r_a = PreAccelRelay {
+            id: "id-a".into(),
+            name: "Relay-A".into(),
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let r_b = PreAccelRelay {
+            id: "id-b".into(),
+            name: "Relay-B".into(),
+            priority: 1,
+            enabled: true,
+            ..Default::default()
+        };
+        let r_c = PreAccelRelay {
+            id: "id-c".into(),
+            name: "Relay-C".into(),
+            priority: 1,
+            enabled: true,
+            last_probe_ms: Some(40.0),
+            ..Default::default()
+        };
+        let lookup: HashMap<String, &PreAccelRelay> = HashMap::from([
+            ("Relay-A".into(), &r_a),
+            ("Relay-B".into(), &r_b),
+            ("Relay-C".into(), &r_c),
+        ]);
+        let samples = vec![
+            sample("Relay-A", Some(50), false),
+            sample("Relay-B", Some(20), false),
+            sample("Relay-C", Some(40), false),
+        ];
+        let order = vec!["Relay-A".into(), "Relay-B".into(), "Relay-C".into()];
+        let c_vs_b = compare_backup_relay_samples(&samples[2], &samples[1], &lookup, &order, &samples);
+        let b_vs_a = compare_backup_relay_samples(&samples[1], &samples[0], &lookup, &order, &samples);
+        let c_vs_a = compare_backup_relay_samples(&samples[2], &samples[0], &lookup, &order, &samples);
+        assert_eq!(c_vs_b, std::cmp::Ordering::Less);
+        assert_eq!(b_vs_a, std::cmp::Ordering::Less);
+        assert_eq!(c_vs_a, std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn commit_pending_fault_quarantines_is_idempotent_and_mid_window_speed_does_not_unlock_early() {
+        let mut guard = PreAccelGuardState::default();
+        let t0 = Instant::now();
+        let relay = PreAccelRelay {
+            id: "r-hz".into(),
+            name: "杭州Hy2".into(),
+            server: "198.51.100.10".into(),
+            port: 443,
+            enabled: true,
+            last_up_mbps: Some(25.0),
+            last_down_mbps: Some(30.0),
+            ..Default::default()
+        };
+        let dk = PreAccelGuardState::relay_dial_key(&relay);
+        let pq = crate::watchdog::chain_runtime::PendingSelectorQuarantine {
+            attempt_id: 1,
+            expected_target: "上海Hy2".into(),
+            relay_name: "杭州Hy2".into(),
+            dial_key: Some(dk.clone()),
+            throughput_version: Some(1),
+            recorded_at: t0,
+        };
+        let active = HashSet::from(["上海Hy2"]);
+        guard.commit_pending_fault_quarantines(std::slice::from_ref(&pq), "上海Hy2", &active, t0);
+        // Re-committing the exact same token must NOT escalate 10m -> 15m.
+        guard.commit_pending_fault_quarantines(
+            std::slice::from_ref(&pq),
+            "上海Hy2",
+            &active,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            guard.fault_quarantined_relays.get("杭州Hy2").map(|q| q.min_duration),
+            Some(PREACCEL_GUARD_FAULT_QUARANTINE_BASE)
+        );
+        // A speed probe committed at t0 + 120s (inside 10m window, version 2) advances baseline,
+        // so at t0 + 605s version 2 MUST NOT unlock without a post-window probe (version 3).
+        let lookup: HashMap<String, &PreAccelRelay> = HashMap::from([("杭州Hy2".into(), &relay)]);
+        let dks: HashMap<&str, String> = HashMap::from([("杭州Hy2", dk)]);
+        let empty_debounce: HashSet<String> = HashSet::new();
+        let ver2: HashMap<String, u64> = HashMap::from([("r-hz".into(), 2)]);
+        guard.prune_fault_quarantines_with_recovery(
+            t0 + Duration::from_secs(120),
+            &dks,
+            &lookup,
+            &ver2,
+            &empty_debounce,
+        );
+        guard.prune_fault_quarantines_with_recovery(
+            t0 + Duration::from_secs(605),
+            &dks,
+            &lookup,
+            &ver2,
+            &empty_debounce,
+        );
+        assert!(guard.is_relay_fault_quarantined("杭州Hy2", t0 + Duration::from_secs(605)));
+        let ver3: HashMap<String, u64> = HashMap::from([("r-hz".into(), 3)]);
+        guard.prune_fault_quarantines_with_recovery(
+            t0 + Duration::from_secs(610),
+            &dks,
+            &lookup,
+            &ver3,
+            &empty_debounce,
+        );
+        assert!(!guard.is_relay_fault_quarantined("杭州Hy2", t0 + Duration::from_secs(610)));
+
+        // P0-3: fault quarantine MUST block `cross_cloud::backup_allowed` during dwell AND
+        // auto-expire at `PREACCEL_GUARD_FAULT_QUARANTINE_MAX_TTL` (30m) so it can never deadlock.
+        let pq2 = crate::watchdog::chain_runtime::PendingSelectorQuarantine {
+            attempt_id: 2,
+            expected_target: "上海Hy2".into(),
+            relay_name: "深圳Hy2".into(),
+            dial_key: None,
+            throughput_version: None,
+            recorded_at: t0,
+        };
+        guard.commit_pending_fault_quarantines(std::slice::from_ref(&pq2), "上海Hy2", &active, t0);
+        assert!(guard.is_relay_fault_quarantined("深圳Hy2", t0 + Duration::from_secs(300)));
+        assert!(!cross_cloud::backup_allowed(&guard, "深圳Hy2", t0 + Duration::from_secs(300)));
+        assert!(
+            !guard.is_relay_fault_quarantined(
+                "深圳Hy2",
+                t0 + PREACCEL_GUARD_FAULT_QUARANTINE_MAX_TTL
+            ),
+            "fault quarantine must expire at MAX_TTL to prevent permanent deadlock"
+        );
     }
 }

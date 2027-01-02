@@ -25,8 +25,22 @@ fn parse_unknown_rule_target_from_issue(msg: &str) -> Option<&str> {
     }
 }
 
+/// Extract the missing rule-provider name from a `missing_rule_provider` static validation message.
+fn parse_missing_rule_provider_from_issue(msg: &str) -> Option<&str> {
+    let marker = "引用了规则集 `";
+    let rest = msg.split_once(marker)?.1;
+    let name = rest.split('`').next()?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Aggregate static validation errors into concise, actionable Simplified Chinese prose
-/// (preventing hundreds of repetitive `unknown_rule_target` lines from flooding UI or logs).
+/// (preventing hundreds of repetitive `unknown_rule_target` or `missing_rule_provider` lines
+/// from flooding UI or logs).
 pub fn format_static_validation_summary_zh(
     report: &StaticValidationReport,
     fallback_group_hint: Option<&str>,
@@ -37,6 +51,7 @@ pub fn format_static_validation_summary_zh(
     }
 
     let mut unknown_targets: BTreeMap<String, usize> = BTreeMap::new();
+    let mut missing_providers: Vec<String> = Vec::new();
     let mut other_by_code: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for issue in errors {
@@ -45,6 +60,15 @@ pub fn format_static_validation_summary_zh(
                 .unwrap_or("未知分组")
                 .to_string();
             *unknown_targets.entry(target).or_insert(0) += 1;
+        } else if issue.code == "missing_rule_provider" {
+            if let Some(provider) = parse_missing_rule_provider_from_issue(&issue.message) {
+                push_unique(&mut missing_providers, provider.to_string());
+            } else {
+                other_by_code
+                    .entry(issue.code.clone())
+                    .or_default()
+                    .push(issue.message.clone());
+            }
         } else {
             other_by_code
                 .entry(issue.code.clone())
@@ -54,6 +78,24 @@ pub fn format_static_validation_summary_zh(
     }
 
     let mut segments: Vec<String> = Vec::new();
+    if !missing_providers.is_empty() {
+        let shown: Vec<String> = missing_providers
+            .iter()
+            .take(4)
+            .map(|p| format!("「{p}」"))
+            .collect();
+        let extra = if missing_providers.len() > 4 {
+            format!(" 等 {} 个规则集", missing_providers.len())
+        } else {
+            String::new()
+        };
+        segments.push(format!(
+            "共有 {} 个 RULE-SET 规则集未在 `rule-providers` 中定义：{}{}（可在首页/分流页或执行 `catcloud config repair-rules` 一键清理失效 RULE-SET，或在内联 YAML 覆写中补充定义）",
+            missing_providers.len(),
+            shown.join("、"),
+            extra
+        ));
+    }
     if !unknown_targets.is_empty() {
         let mut sorted: Vec<(String, usize)> = unknown_targets.into_iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -199,6 +241,7 @@ pub fn validate_compiled_yaml(
     // record `proxy -> dialer-proxy` edges for unified cycle detection,
     // and collect every valid proxy/proxy-group target name referenced by `rules`.
     let mut valid_rule_targets: HashSet<String> = HashSet::new();
+    let mut seen_entity_names: HashSet<String> = HashSet::new();
     let mut proxy_server_map: HashMap<String, String> = HashMap::new();
     let mut proxy_dialer_map: HashMap<String, String> = HashMap::new();
     let mut dialer_targets: HashSet<String> = HashSet::new();
@@ -211,6 +254,13 @@ pub fn validate_compiled_yaml(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let Some(trimmed_name) = proxy_name {
+                    if !seen_entity_names.insert(trimmed_name.to_string()) {
+                        issues.push(StaticCheckIssue {
+                            code: "duplicate_proxy_or_group_name".to_string(),
+                            severity: StaticCheckSeverity::Error,
+                            message: format!("duplicate proxy name `{trimmed_name}`"),
+                        });
+                    }
                     valid_rule_targets.insert(trimmed_name.to_string());
                     if let Some(server) = map.get("server").and_then(Value::as_str) {
                         proxy_server_map.insert(trimmed_name.to_string(), server.to_string());
@@ -248,6 +298,13 @@ pub fn validate_compiled_yaml(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(name) = raw_group_name {
+                if !seen_entity_names.insert(name.to_string()) {
+                    issues.push(StaticCheckIssue {
+                        code: "duplicate_proxy_or_group_name".to_string(),
+                        severity: StaticCheckSeverity::Error,
+                        message: format!("duplicate proxy/proxy-group name `{name}`"),
+                    });
+                }
                 valid_rule_targets.insert(name.to_string());
             }
             let group_name = raw_group_name.unwrap_or("<unnamed>").to_string();
@@ -389,23 +446,63 @@ pub fn validate_compiled_yaml(
         }
     }
 
-    // Collect top-level `rule-providers` names so `RULE-SET` rules referencing undefined
-    // providers emit a clear warning instead of crashing or silently failing at runtime.
+    // Collect top-level `rule-providers` names (strictly requiring YAML mapping values) so
+    // `RULE-SET` rules referencing undefined or malformed providers fail fast before `mihomo -t`.
     let declared_rule_providers: HashSet<String> = root
         .get("rule-providers")
         .and_then(Value::as_mapping)
         .map(|map| {
-            map.keys()
-                .filter_map(Value::as_str)
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
+            map.iter()
+                .filter_map(|(k, v)| {
+                    let name = k.as_str()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    if v.is_mapping() {
+                        Some(name.to_string())
+                    } else {
+                        issues.push(StaticCheckIssue {
+                            code: "invalid_rule_provider".to_string(),
+                            severity: StaticCheckSeverity::Error,
+                            message: format!("`rule-providers.{name}` must be a YAML mapping"),
+                        });
+                        None
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
     let mut warned_missing_providers: HashSet<String> = HashSet::new();
 
+    // Also inspect top-level `sub-rules:` blocks for undeclared `RULE-SET` references.
+    if let Some(sub_rules_map) = root.get("sub-rules").and_then(Value::as_mapping) {
+        for (sr_key, sr_val) in sub_rules_map {
+            let sr_name = sr_key.as_str().unwrap_or("<unnamed>");
+            if let Some(sr_seq) = sr_val.as_sequence() {
+                for item in sr_seq {
+                    if let Some(sr_rule) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        for provider_name in extract_rule_set_provider_names(sr_rule) {
+                            if !declared_rule_providers.contains(&provider_name)
+                                && warned_missing_providers.insert(provider_name.clone())
+                            {
+                                issues.push(StaticCheckIssue {
+                                    code: "missing_rule_provider".to_string(),
+                                    severity: StaticCheckSeverity::Error,
+                                    message: format!(
+                                        "sub-rules.{sr_name} 规则 `{sr_rule}` 引用了规则集 `{provider_name}`，但最终配置根节点 `rule-providers` 中未定义该名称"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Verify every rule target resolves to a built-in action or an existing proxy / proxy-group,
-    // and warn when `RULE-SET,<name>,...` references an undeclared `rule-providers` entry.
+    // and emit an Error whenever `RULE-SET,<name>,...` (top-level or nested inside AND/OR/NOT)
+    // references an undeclared `rule-providers` entry (Mihomo `mihomo -t` rejects it fatally).
     for rule in &rules {
         for provider_name in extract_rule_set_provider_names(rule) {
             if !declared_rule_providers.contains(&provider_name)
@@ -413,9 +510,9 @@ pub fn validate_compiled_yaml(
             {
                 issues.push(StaticCheckIssue {
                     code: "missing_rule_provider".to_string(),
-                    severity: StaticCheckSeverity::Warning,
+                    severity: StaticCheckSeverity::Error,
                     message: format!(
-                        "规则 `{rule}` 引用了规则集 `{provider_name}`，但最终配置根节点 `rule-providers` 中未定义该名称（请在内联 YAML 覆写或合并补丁中补充 `rule-providers.{provider_name}`）"
+                        "规则 `{rule}` 引用了规则集 `{provider_name}`，但最终配置根节点 `rule-providers` 中未定义该名称（请执行失效规则清理，或在内联 YAML 覆写/合并补丁中补充 `rule-providers.{provider_name}`）"
                     ),
                 });
             }

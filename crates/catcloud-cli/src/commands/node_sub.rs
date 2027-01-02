@@ -195,6 +195,7 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                 let mut reports = Vec::new();
                 let mut total_saved_rules = 0usize;
                 let mut total_dropped_dangling = 0usize;
+                let mut total_dropped_missing_providers = 0usize;
                 for p in &previews {
                     if !p.nodes.is_empty() {
                         let sub_id = generate_migration_subscription_id();
@@ -237,6 +238,8 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                             total_saved_rules +=
                                 rule_outcome.added_prepend + rule_outcome.added_append;
                             total_dropped_dangling += rule_outcome.dropped_dangling_count;
+                            total_dropped_missing_providers +=
+                                rule_outcome.dropped_missing_rule_provider_count;
                             if rule_outcome.added_prepend > 0 || rule_outcome.added_append > 0 {
                                 cfg_dirty = true;
                             }
@@ -279,9 +282,22 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                     "backfill_warnings": all_backfill_warnings,
                     "saved_rules_count": total_saved_rules,
                     "dropped_dangling_rules_count": total_dropped_dangling,
+                    "dropped_missing_rule_provider_count": total_dropped_missing_providers,
                     "live_reload_signaled": live_reload_signaled,
                 });
                 let mut human = format!("Applied {} migration(s).", reports.len());
+                if total_dropped_missing_providers > 0 {
+                    human.push_str(&format!(
+                        " Auto-dropped {} RULE-SET rule(s) referencing missing rule-providers.",
+                        total_dropped_missing_providers
+                    ));
+                }
+                if total_dropped_dangling > 0 {
+                    human.push_str(&format!(
+                        " Dropped {} dangling group rule(s).",
+                        total_dropped_dangling
+                    ));
+                }
                 if !all_backfill_warnings.is_empty() {
                     human.push_str(&format!(
                         " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
@@ -1024,7 +1040,14 @@ async fn refresh_single_subscription(
             })?;
             parse_subscription_payload(&sub.id, &bytes, None).map_err(anyhow::Error::from)
         }
-        SubscriptionKind::Migrated | SubscriptionKind::ProcessAdapter => {
+        SubscriptionKind::Migrated => {
+            anyhow::bail!(
+                "只读迁移快照 `{}` 不含远端订阅链接，请先绑定远端订阅地址后再刷新（例如执行 `catcloud sub update {} --url <订阅地址>`）",
+                sub.id,
+                sub.id
+            );
+        }
+        SubscriptionKind::ProcessAdapter => {
             anyhow::bail!(
                 "subscription `{}` (kind={}) does not support direct refresh",
                 sub.id,

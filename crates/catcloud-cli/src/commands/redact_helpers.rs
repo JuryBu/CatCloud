@@ -258,70 +258,7 @@ pub(crate) fn redact_subscription_for_readonly(sub: &SubscriptionRecord) -> Subs
 }
 
 fn redact_subscription_url(raw: &str) -> String {
-    let base = sanitize_log_line(raw.trim());
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return base;
-    };
-
-    let (without_frag, has_frag) = match rest.split_once('#') {
-        Some((before, frag)) => (before, !frag.is_empty()),
-        None => (rest, false),
-    };
-    let (before_query, query_opt) = match without_frag.split_once('?') {
-        Some((before, q)) => (before, Some(q)),
-        None => (without_frag, None),
-    };
-    let (authority, path_part) = match before_query.find('/') {
-        Some(idx) => (&before_query[..idx], &before_query[idx..]),
-        None => (before_query, ""),
-    };
-
-    let masked_authority = if let Some((_, host_port)) = authority.rsplit_once('@') {
-        format!("<REDACTED>@{}", redact_ip_or_host(host_port))
-    } else {
-        redact_ip_or_host(authority)
-    };
-
-    let masked_path = if path_part.is_empty() {
-        String::new()
-    } else {
-        path_part
-            .split('/')
-            .map(|seg| {
-                let looks_like_secret_token = seg.len() >= 16
-                    && seg
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    && seg.bytes().any(|b| b.is_ascii_digit())
-                    && seg.bytes().any(|b| b.is_ascii_alphabetic());
-                if looks_like_secret_token {
-                    "<REDACTED>"
-                } else {
-                    seg
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/")
-    };
-
-    let mut out = format!("{scheme}://{masked_authority}{masked_path}");
-    if let Some(q) = query_opt {
-        let masked_query = q
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| match pair.split_once('=') {
-                Some((k, _)) => format!("{k}=<REDACTED>"),
-                None => "<REDACTED>".to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        out.push('?');
-        out.push_str(&masked_query);
-    }
-    if has_frag {
-        out.push_str("#<REDACTED>");
-    }
-    out
+    catcloud_core::sanitize::redact_subscription_url(raw)
 }
 
 pub(super) fn redact_migration_preview(preview: &MigrationPreview) -> MigrationPreview {
@@ -332,6 +269,10 @@ pub(super) fn redact_migration_preview(preview: &MigrationPreview) -> MigrationP
             .as_ref()
             .map(|p| PathBuf::from(redact_path_for_display(&p.to_string_lossy()))),
         display_name: preview.display_name.clone(),
+        remote_url: preview
+            .remote_url
+            .as_deref()
+            .map(redact_subscription_url),
         nodes: preview.nodes.iter().map(redact_node_for_readonly).collect(),
         prepend_rules: preview
             .prepend_rules

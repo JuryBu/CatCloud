@@ -2165,7 +2165,20 @@ pub(in crate::commands) fn format_mihomo_error_for_user(raw: &str) -> String {
     }
 
     if is_service_or_start_err {
-        if let Some(msg) = extracted_msg {
+        let core_candidate = extracted_msg.or_else(|| {
+            let lt = trimmed.to_ascii_lowercase();
+            let looks_missing_rp = lt.contains("rules[")
+                && lt.contains("not found")
+                && (lt.contains("rule set [")
+                    || lt.contains("rule set \"")
+                    || lt.contains("rule set '")
+                    || lt.contains("rule-provider")
+                    || lt.contains("rule provider")
+                    || lt.contains("rule set not found")
+                    || lt.contains("rule-set not found"));
+            looks_missing_rp.then(|| trimmed.to_string())
+        });
+        if let Some(msg) = core_candidate {
             let cleaned_core = strip_config_file_test_failed_prefix(&msg);
             if !cleaned_core.is_empty() {
                 let prefix = trimmed
@@ -2180,8 +2193,29 @@ pub(in crate::commands) fn format_mihomo_error_for_user(raw: &str) -> String {
                             .find("在启动阶段提前退出：")
                             .map(|idx| trimmed[..idx + "在启动阶段提前退出".len()].trim())
                     })
+                    .or_else(|| {
+                        trimmed
+                            .split_once('：')
+                            .map(|(head, _)| head.trim())
+                            .or_else(|| trimmed.split_once(':').map(|(head, _)| head.trim()))
+                    })
                     .filter(|head| !head.is_empty());
                 if let Some(head) = prefix {
+                    let lc = cleaned_core.to_ascii_lowercase();
+                    let is_missing_rp = lc.contains("rules[")
+                        && lc.contains("not found")
+                        && (lc.contains("rule set [")
+                            || lc.contains("rule set \"")
+                            || lc.contains("rule set '")
+                            || lc.contains("rule-provider")
+                            || lc.contains("rule provider")
+                            || lc.contains("rule set not found")
+                            || lc.contains("rule-set not found"));
+                    if is_missing_rp {
+                        return format!(
+                            "{head}（分流规则引用了未定义的规则集 rule-providers：{cleaned_core}；请在分流页或执行 `catcloud config repair-rules` 一键清理失效 RULE-SET）"
+                        );
+                    }
                     return format!("{head}（核心报错：{cleaned_core}）");
                 }
             }
@@ -2216,6 +2250,20 @@ pub(in crate::commands) fn format_mihomo_error_for_user(raw: &str) -> String {
             return format!("分流规则格式无效（{rule_snippet}），请检查多选组或自定义规则后重试");
         }
         return "分流规则格式无效，请检查多选组或自定义规则后重试".to_string();
+    }
+    let is_missing_rule_provider_err = lower.contains("rules[")
+        && lower.contains("not found")
+        && (lower.contains("rule set [")
+            || lower.contains("rule set \"")
+            || lower.contains("rule set '")
+            || lower.contains("rule-provider")
+            || lower.contains("rule provider")
+            || lower.contains("rule set not found")
+            || lower.contains("rule-set not found"));
+    if is_missing_rule_provider_err {
+        return format!(
+            "分流规则引用了未定义的规则集（rule-providers）：{cleaned}（请在分流页或执行 `catcloud config repair-rules` 一键清理失效 RULE-SET，或补充 `rule-providers` 定义）"
+        );
     }
     if lower.contains("rules[") && lower.contains("not found") {
         return format!("分流规则引用了不存在的策略组：{cleaned}");

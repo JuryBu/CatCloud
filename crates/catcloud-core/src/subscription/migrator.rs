@@ -64,6 +64,10 @@ pub struct MigrationPreview {
     pub source_path: Option<PathBuf>,
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Optional validated remote `http(s)://` subscription URL discovered in client metadata
+    /// (such as Clash Verge `profiles.yaml`), enabling direct subscription refresh after import.
+    #[serde(default)]
+    pub remote_url: Option<String>,
     pub nodes: Vec<ProxyNode>,
     pub prepend_rules: Vec<String>,
     pub append_rules: Vec<String>,
@@ -326,7 +330,7 @@ pub fn scan_local_clients() -> Vec<MigrationPreview> {
 
 /// Read-only scan of a specific directory or config file attributed to `kind`.
 pub fn scan_path_readonly(kind: MigrationSourceKind, path: &Path) -> Vec<MigrationPreview> {
-    let mut profiles_cache: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut profiles_cache: HashMap<PathBuf, HashMap<String, ProfileYamlMeta>> = HashMap::new();
 
     if path.is_file() {
         return preview_from_file(path, Some(kind))
@@ -335,7 +339,10 @@ pub fn scan_path_readonly(kind: MigrationSourceKind, path: &Path) -> Vec<Migrati
                 !p.nodes.is_empty() || !p.prepend_rules.is_empty() || !p.append_rules.is_empty()
             })
             .map(|mut p| {
-                p.display_name = resolve_display_name_for_file(path, &mut profiles_cache);
+                if let Some(meta) = resolve_profile_meta_for_file(path, &mut profiles_cache) {
+                    p.display_name = meta.display_name;
+                    p.remote_url = meta.remote_url;
+                }
                 p
             })
             .into_iter()
@@ -382,7 +389,10 @@ pub fn scan_path_readonly(kind: MigrationSourceKind, path: &Path) -> Vec<Migrati
                 || !preview.prepend_rules.is_empty()
                 || !preview.append_rules.is_empty()
             {
-                preview.display_name = resolve_display_name_for_file(&file, &mut profiles_cache);
+                if let Some(meta) = resolve_profile_meta_for_file(&file, &mut profiles_cache) {
+                    preview.display_name = meta.display_name;
+                    preview.remote_url = meta.remote_url;
+                }
                 previews.push(preview);
             }
         }
@@ -397,9 +407,9 @@ pub fn scan_path_readonly(kind: MigrationSourceKind, path: &Path) -> Vec<Migrati
 /// `node_modules`, `.git`), filters out empty or oversized (`> MAX_SUBSCRIPTION_BYTES`) files,
 /// deduplicates canonicalized paths, ranks candidate YAML/JSON/TXT files by descending byte size
 /// (tie-breaking by filename) before applying `MAX_SCAN_FILES_PER_DIR`, and automatically resolves
-/// `profiles.yaml` / `profile.yaml` display names.
+/// `profiles.yaml` / `profile.yaml` display names and validated remote subscription URLs.
 pub fn scan_custom_path_readonly(path: &Path) -> Vec<MigrationPreview> {
-    let mut profiles_cache: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut profiles_cache: HashMap<PathBuf, HashMap<String, ProfileYamlMeta>> = HashMap::new();
 
     if path.is_file() {
         return preview_from_file(path, Some(MigrationSourceKind::LocalFile))
@@ -408,7 +418,10 @@ pub fn scan_custom_path_readonly(path: &Path) -> Vec<MigrationPreview> {
                 !p.nodes.is_empty() || !p.prepend_rules.is_empty() || !p.append_rules.is_empty()
             })
             .map(|mut p| {
-                p.display_name = resolve_display_name_for_file(path, &mut profiles_cache);
+                if let Some(meta) = resolve_profile_meta_for_file(path, &mut profiles_cache) {
+                    p.display_name = meta.display_name;
+                    p.remote_url = meta.remote_url;
+                }
                 p
             })
             .into_iter()
@@ -446,7 +459,10 @@ pub fn scan_custom_path_readonly(path: &Path) -> Vec<MigrationPreview> {
                 || !preview.prepend_rules.is_empty()
                 || !preview.append_rules.is_empty()
             {
-                preview.display_name = resolve_display_name_for_file(&file, &mut profiles_cache);
+                if let Some(meta) = resolve_profile_meta_for_file(&file, &mut profiles_cache) {
+                    preview.display_name = meta.display_name;
+                    preview.remote_url = meta.remote_url;
+                }
                 previews.push(preview);
             }
         }
@@ -530,17 +546,22 @@ pub fn import_migration_preview(
         options.subscription_name.trim().to_string()
     };
 
-    let source_label = preview
-        .source_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| preview.source_kind.as_str().to_string());
+    let validated_remote = preview
+        .remote_url
+        .as_deref()
+        .and_then(validate_migrated_remote_url);
+
+    let (kind, url_or_cmd) = if let Some(remote_url) = validated_remote {
+        (SubscriptionKind::Url, remote_url)
+    } else {
+        (SubscriptionKind::Migrated, "local://migrated".to_string())
+    };
 
     let sub_record = SubscriptionRecord {
         id: sub_id.to_string(),
         name: sub_name,
-        kind: SubscriptionKind::Migrated,
-        url_or_cmd: source_label,
+        kind,
+        url_or_cmd,
         refresh_interval_sec: 0,
         traffic_used_bytes: 0,
         traffic_total_bytes: 0,
@@ -614,11 +635,19 @@ pub struct MigrationRuleApplyOutcome {
     pub dropped_dangling_count: usize,
     pub rewritten_dangling_count: usize,
     pub dropped_targets: Vec<(String, usize)>,
+    #[serde(default)]
+    pub dropped_missing_rule_provider_count: usize,
+    #[serde(default)]
+    pub dropped_missing_rule_providers: Vec<(String, usize)>,
 }
 
 /// Sanitize and merge migrated prepend/append rules into `AppConfig.rules_override` while
 /// recording per-subscription ownership (`subscription_rule_bindings`) so deleting that
 /// subscription cleanly cascades and removes the rules it brought in.
+///
+/// Automatically strips `RULE-SET` rules (top-level or nested inside `AND`/`OR`/`NOT`) that
+/// reference `rule-providers` not declared in `cfg.rules_override` so imported rules never break
+/// `mihomo -t` startup pre-flight validation.
 pub fn apply_migration_rules_for_subscription(
     cfg: &mut AppConfig,
     sub_id: &str,
@@ -629,13 +658,16 @@ pub fn apply_migration_rules_for_subscription(
     policy: MigrationDanglingRulePolicy,
 ) -> MigrationRuleApplyOutcome {
     use crate::core_adapter::{
-        collect_valid_rule_target_names, extract_mihomo_rule_target, rewrite_mihomo_rule_target,
+        collect_declared_rule_providers_checked, collect_valid_rule_target_names,
+        extract_mihomo_rule_target, extract_rule_set_provider_names, rewrite_mihomo_rule_target,
     };
     use std::collections::BTreeMap;
 
     let valid_targets = collect_valid_rule_target_names(groups, nodes);
+    let declared_providers = collect_declared_rule_providers_checked(cfg);
     let mut outcome = MigrationRuleApplyOutcome::default();
     let mut dropped_by_target: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dropped_by_provider: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut existing_prepend: HashSet<String> = cfg
         .rules_override
@@ -661,6 +693,19 @@ pub fn apply_migration_rules_for_subscription(
         let upper = trimmed.to_ascii_uppercase();
         if upper == "MATCH" || upper.starts_with("MATCH,") {
             return None;
+        }
+        if !declared_providers.uncertain {
+            let missing_providers: Vec<String> = extract_rule_set_provider_names(trimmed)
+                .into_iter()
+                .filter(|p| !declared_providers.names.contains(p))
+                .collect();
+            if !missing_providers.is_empty() {
+                outcome.dropped_missing_rule_provider_count += 1;
+                for p in missing_providers {
+                    *dropped_by_provider.entry(p).or_insert(0) += 1;
+                }
+                return None;
+            }
         }
         if let Some(target) = extract_mihomo_rule_target(trimmed) {
             if !valid_targets.contains(target) {
@@ -753,6 +798,9 @@ pub fn apply_migration_rules_for_subscription(
     let mut dropped_targets: Vec<(String, usize)> = dropped_by_target.into_iter().collect();
     dropped_targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     outcome.dropped_targets = dropped_targets;
+    let mut dropped_providers: Vec<(String, usize)> = dropped_by_provider.into_iter().collect();
+    dropped_providers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    outcome.dropped_missing_rule_providers = dropped_providers;
     outcome
 }
 
@@ -902,6 +950,7 @@ fn parse_migration_text(
         source_kind,
         source_path: None,
         display_name: None,
+        remote_url: None,
         nodes: parsed.nodes,
         prepend_rules: Vec::new(),
         append_rules: Vec::new(),
@@ -972,6 +1021,7 @@ fn parse_clash_yaml_preview(
         source_kind,
         source_path: None,
         display_name: None,
+        remote_url: None,
         nodes,
         prepend_rules,
         append_rules,
@@ -1053,6 +1103,7 @@ fn parse_v2ray_json_preview(
         source_kind,
         source_path: None,
         display_name: None,
+        remote_url: None,
         nodes,
         prepend_rules,
         append_rules,
@@ -1609,7 +1660,131 @@ fn yaml_scalar_to_trimmed_string(v: &serde_yaml_ng::Value) -> Option<String> {
     }
 }
 
-fn load_profiles_yaml_name_map(profiles_yaml_path: &Path) -> HashMap<String, String> {
+#[derive(Debug, Clone, Default)]
+struct ProfileYamlMeta {
+    display_name: Option<String>,
+    remote_url: Option<String>,
+}
+
+fn is_public_routable_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b); // RFC 6598 CGNAT (/10)
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0; // RFC 6890 IETF protocol assignments (/24)
+    let is_benchmark = a == 198 && (b == 18 || b == 19); // RFC 2544 benchmarking (/15)
+    let is_doc = (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113);
+    let is_reserved = a >= 240 || a == 0;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmark
+        || is_doc
+        || is_reserved)
+}
+
+/// Validate a remote subscription URL extracted from third-party client metadata
+/// (`profiles.yaml`). Only accepts well-formed `http://` or `https://` URLs with a non-empty
+/// public host and zero embedded userinfo (rejecting `file://`, `user:pass@`, `localhost`,
+/// loopback, CGNAT, IPv4-mapped IPv6, and private/link-local/reserved IPs).
+pub fn validate_migrated_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host()?;
+    match host {
+        url::Host::Domain(domain) => {
+            let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if d.is_empty()
+                || !d.contains('.')
+                || d == "localhost"
+                || [
+                    ".localhost",
+                    ".local",
+                    ".localdomain",
+                    ".home.arpa",
+                    ".lan",
+                    ".internal",
+                    ".intranet",
+                    ".corp",
+                    ".home",
+                ]
+                .iter()
+                .any(|suffix| d.ends_with(suffix))
+            {
+                return None;
+            }
+        }
+        url::Host::Ipv4(ip) => {
+            if !is_public_routable_ipv4(ip) {
+                return None;
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+                if !is_public_routable_ipv4(mapped_v4) {
+                    return None;
+                }
+            } else {
+                if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                    return None;
+                }
+                let segs = ip.segments();
+                let seg0 = segs[0];
+                // Reject IPv4-compatible (::/96) and NAT64 (64:ff9b::/96, 64:ff9b:1::/48) wrapping non-public IPv4
+                if segs[..6] == [0, 0, 0, 0, 0, 0]
+                    || (seg0 == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0 || segs[2] == 1))
+                {
+                    let embedded = std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    );
+                    if !is_public_routable_ipv4(embedded) {
+                        return None;
+                    }
+                }
+                // Reject 6to4 (2002::/16) wrapping non-public IPv4
+                if seg0 == 0x2002 {
+                    let embedded = std::net::Ipv4Addr::new(
+                        (segs[1] >> 8) as u8,
+                        segs[1] as u8,
+                        (segs[2] >> 8) as u8,
+                        segs[2] as u8,
+                    );
+                    if !is_public_routable_ipv4(embedded) {
+                        return None;
+                    }
+                }
+                let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+                let is_site_local = (seg0 & 0xffc0) == 0xfec0; // fec0::/10
+                let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32
+                let is_global_unicast = (seg0 & 0xe000) == 0x2000; // 2000::/3
+                if is_ula || is_link_local || is_site_local || is_doc || !is_global_unicast {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn load_profiles_yaml_meta_map(profiles_yaml_path: &Path) -> HashMap<String, ProfileYamlMeta> {
     use std::io::Read as _;
 
     let mut map = HashMap::new();
@@ -1644,16 +1819,29 @@ fn load_profiles_yaml_name_map(profiles_yaml_path: &Path) -> HashMap<String, Str
         return map;
     };
 
+    let mut ambiguous_keys: HashSet<String> = HashSet::new();
     for item in items {
         let Some(item_map) = item.as_mapping() else {
             continue;
         };
-        let Some(name_str) = item_map
+        let display_name = item_map
             .get("name")
+            .and_then(yaml_scalar_to_trimmed_string);
+        let item_type = item_map
+            .get("type")
             .and_then(yaml_scalar_to_trimmed_string)
-        else {
-            continue;
+            .map(|t| t.to_ascii_lowercase());
+        let remote_url = if item_type.as_deref().is_none_or(|t| t == "remote") {
+            item_map
+                .get("url")
+                .and_then(yaml_scalar_to_trimmed_string)
+                .and_then(|u| validate_migrated_remote_url(&u))
+        } else {
+            None
         };
+        if display_name.is_none() && remote_url.is_none() {
+            continue;
+        }
         let file_ref = item_map
             .get("file")
             .and_then(yaml_scalar_to_trimmed_string)
@@ -1678,13 +1866,32 @@ fn load_profiles_yaml_name_map(profiles_yaml_path: &Path) -> HashMap<String, Str
             continue;
         };
         if let Some(norm_file) = normalize_filename_key(&file_str) {
-            map.insert(norm_file, name_str);
+            if ambiguous_keys.contains(&norm_file) {
+                continue;
+            }
+            if let Some(prev) = map.get(&norm_file) {
+                if prev.remote_url != remote_url || prev.display_name != display_name {
+                    map.remove(&norm_file);
+                    ambiguous_keys.insert(norm_file);
+                }
+                continue;
+            }
+            map.insert(
+                norm_file,
+                ProfileYamlMeta {
+                    display_name,
+                    remote_url,
+                },
+            );
         }
     }
     map
 }
 
-fn lookup_display_name(map: &HashMap<String, String>, file_path: &Path) -> Option<String> {
+fn lookup_profile_meta(
+    map: &HashMap<String, ProfileYamlMeta>,
+    file_path: &Path,
+) -> Option<ProfileYamlMeta> {
     let key = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1692,10 +1899,10 @@ fn lookup_display_name(map: &HashMap<String, String>, file_path: &Path) -> Optio
     map.get(&key).cloned()
 }
 
-fn resolve_display_name_for_file(
+fn resolve_profile_meta_for_file(
     file_path: &Path,
-    cache: &mut HashMap<PathBuf, HashMap<String, String>>,
-) -> Option<String> {
+    cache: &mut HashMap<PathBuf, HashMap<String, ProfileYamlMeta>>,
+) -> Option<ProfileYamlMeta> {
     const PROFILE_INDEX_FILENAMES: &[&str] = &["profiles.yaml", "profile.yaml"];
 
     let parent = file_path.parent()?;
@@ -1714,9 +1921,9 @@ fn resolve_display_name_for_file(
     for cand in candidates {
         let map = cache
             .entry(cand.clone())
-            .or_insert_with(|| load_profiles_yaml_name_map(&cand));
-        if let Some(name) = lookup_display_name(map, file_path) {
-            return Some(name);
+            .or_insert_with(|| load_profiles_yaml_meta_map(&cand));
+        if let Some(meta) = lookup_profile_meta(map, file_path) {
+            return Some(meta);
         }
     }
     None
@@ -2196,5 +2403,140 @@ items:
             audit_dangling_global_rules(&legacy_cfg, &groups, &nodes).total_dangling,
             0
         );
+    }
+
+    #[test]
+    fn migration_strips_undeclared_rule_sets_and_extracts_safe_remote_url_from_profiles_yaml() {
+        let root = std::env::temp_dir().join(format!(
+            "catcloud-migrator-v0332-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let profiles_dir = root.join("profiles");
+        std::fs::create_dir_all(&profiles_dir).expect("create profiles dir");
+
+        let sub_yaml = concat!(
+            "proxies:\n",
+            "  - name: \"TW-01\"\n",
+            "    type: trojan\n",
+            "    server: 198.51.100.11\n",
+            "    port: 443\n",
+            "    password: \"placeholder-pass\"\n",
+            "rules:\n",
+            "  - RULE-SET,private,DIRECT\n",
+            "  - RULE-SET,ads,REJECT\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,non-cn)),REJECT\n",
+            "  - DOMAIN-SUFFIX,safe-keep.example,DIRECT\n",
+        );
+        std::fs::write(profiles_dir.join("remote_ok.yaml"), sub_yaml).expect("write remote yaml");
+        std::fs::write(profiles_dir.join("local_ssrf.yaml"), sub_yaml).expect("write ssrf yaml");
+
+        let profiles_index = concat!(
+            "items:\n",
+            "  - uid: remote_ok\n",
+            "    type: remote\n",
+            "    name: MyRemoteSub\n",
+            "    file: remote_ok.yaml\n",
+            "    url: https://sub.example.invalid/sub/aBcDeF123456/clash_meta?flag=meta\n",
+            "  - uid: local_ssrf\n",
+            "    type: remote\n",
+            "    name: UnsafeLocal\n",
+            "    file: local_ssrf.yaml\n",
+            "    url: http://127.0.0.1:8080/internal.yaml\n",
+        );
+        std::fs::write(root.join("profiles.yaml"), profiles_index).expect("write profiles.yaml");
+
+        let previews = scan_path_readonly(MigrationSourceKind::ClashVerge, &profiles_dir);
+        let remote_preview = previews
+            .iter()
+            .find(|p| p.display_name.as_deref() == Some("MyRemoteSub"))
+            .expect("must find remote preview");
+        assert_eq!(
+            remote_preview.remote_url.as_deref(),
+            Some("https://sub.example.invalid/sub/aBcDeF123456/clash_meta?flag=meta")
+        );
+
+        let ssrf_preview = previews
+            .iter()
+            .find(|p| p.display_name.as_deref() == Some("UnsafeLocal"))
+            .expect("must find ssrf preview");
+        assert!(
+            ssrf_preview.remote_url.is_none(),
+            "loopback URL in profiles.yaml must be rejected, got: {:?}",
+            ssrf_preview.remote_url
+        );
+
+        // Verify rule sanitization strips all 3 undeclared RULE-SET rules (including nested AND)
+        // while keeping `DOMAIN-SUFFIX,safe-keep.example,DIRECT`.
+        let mut cfg = AppConfig::default();
+        let outcome = apply_migration_rules_for_subscription(
+            &mut cfg,
+            "sub-mig-1",
+            &remote_preview.prepend_rules,
+            &remote_preview.append_rules,
+            &[],
+            &remote_preview.nodes,
+            MigrationDanglingRulePolicy::Drop,
+        );
+        assert_eq!(outcome.dropped_missing_rule_provider_count, 3);
+        assert_eq!(outcome.added_prepend + outcome.added_append, 1);
+        assert_eq!(
+            cfg.rules_override
+                .global_prepend_rules
+                .iter()
+                .chain(cfg.rules_override.global_append_rules.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["DOMAIN-SUFFIX,safe-keep.example,DIRECT".to_string()]
+        );
+
+        // Verify `import_migration_preview` upgrades validated remote_url into `SubscriptionKind::Url`.
+        let mut storage = Storage::open_in_memory().expect("open memory storage");
+        import_migration_preview(
+            &mut storage,
+            remote_preview,
+            &MigrationImportOptions::new("sub-mig-url", "MyRemoteSub"),
+        )
+        .expect("import remote preview");
+        let subs = storage.list_subscriptions().expect("list subs");
+        let imported_url_sub = subs.iter().find(|s| s.id == "sub-mig-url").expect("sub exists");
+        assert_eq!(imported_url_sub.kind, SubscriptionKind::Url);
+        assert_eq!(
+            imported_url_sub.url_or_cmd,
+            "https://sub.example.invalid/sub/aBcDeF123456/clash_meta?flag=meta"
+        );
+
+        import_migration_preview(
+            &mut storage,
+            ssrf_preview,
+            &MigrationImportOptions::new("sub-mig-offline", "UnsafeLocal"),
+        )
+        .expect("import offline preview");
+        let subs2 = storage.list_subscriptions().expect("list subs 2");
+        let offline_sub = subs2
+            .iter()
+            .find(|s| s.id == "sub-mig-offline")
+            .expect("offline sub exists");
+        assert_eq!(offline_sub.kind, SubscriptionKind::Migrated);
+        assert_eq!(offline_sub.url_or_cmd, "local://migrated");
+
+        // P1-4 SSRF hardening vectors: single-label hosts, LAN suffixes, IPv4-compat/NAT64/6to4/site-local IPv6
+        for blocked in [
+            "http://metadata/computeMetadata/v1/",
+            "http://router/config.yaml",
+            "http://router.lan/admin/export.yaml",
+            "http://nas.home.arpa/sub.yaml",
+            "http://box.localdomain/sub.yaml",
+            "http://[::127.0.0.1]/sub",
+            "http://[64:ff9b::10.0.0.1]/sub",
+            "http://[2002:0a00:0001::1]/sub",
+            "http://[fec0::1]/sub",
+        ] {
+            assert!(
+                validate_migrated_remote_url(blocked).is_none(),
+                "expected SSRF URL to be rejected: {blocked}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

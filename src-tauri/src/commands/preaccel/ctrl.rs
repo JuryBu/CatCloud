@@ -3993,6 +3993,7 @@ fn finalize_ctrl_owned_soft_graces_for_final_selection(
                 origin: plan_origin,
                 origin_ownership_seq,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: owned_graces
                     .iter()
                     .map(|(departed_relay_name, grace_id)| {
@@ -4957,6 +4958,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                                 origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                                 origin_ownership_seq: lb_origin_ownership_seq,
                                 inhibitions: Vec::new(),
+                                pending_quarantines: Vec::new(),
                                 owned_graces: owned_lb_graces
                                     .into_iter()
                                     .map(|(departed_relay_name, grace_id)| {
@@ -5975,6 +5977,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                                     origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                                     origin_ownership_seq: em_origin_ownership_seq,
                                     inhibitions: Vec::new(),
+                                    pending_quarantines: Vec::new(),
                                     owned_graces: owned_soft_graces
                                         .into_iter()
                                         .map(|(departed_relay_name, grace_id)| {
@@ -6044,6 +6047,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                                         origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlUnownedSettlement,
                                         origin_ownership_seq: em_origin_ownership_seq,
                                         inhibitions: Vec::new(),
+                                        pending_quarantines: Vec::new(),
                                         owned_graces: owned_soft_graces
                                             .into_iter()
                                             .map(|(departed_relay_name, grace_id)| {
@@ -6208,6 +6212,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                         origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                         origin_ownership_seq: l2_origin_ownership_seq,
                         inhibitions: Vec::new(),
+                        pending_quarantines: Vec::new(),
                         owned_graces: owned_soft_graces
                             .into_iter()
                             .map(|(departed_relay_name, grace_id)| {
@@ -6961,6 +6966,7 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
                     origin: crate::watchdog::chain_runtime::PendingSelectorOrigin::CtrlReload,
                     origin_ownership_seq: smooth_origin_ownership_seq,
                     inhibitions: Vec::new(),
+                    pending_quarantines: Vec::new(),
                     owned_graces: vec![crate::watchdog::chain_runtime::OwnedPendingGrace {
                         departed_relay_name: current_proxy_name.clone(),
                         grace_id: owned_grace_id,

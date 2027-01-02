@@ -651,12 +651,15 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
             prependRules: includeRules ? preview.prepend_rules : [],
             appendRules: includeRules ? preview.append_rules : [],
             danglingRulePolicy: "drop",
+            sourceUrl: preview.remote_url ?? null,
           }
         );
         const count = outcome.imported_count;
         const importedSubId = outcome.sub_id || null;
         const savedRulesCount = outcome.saved_rules_count ?? 0;
         const droppedDangling = outcome.dropped_dangling_rules_count ?? 0;
+        const droppedMissingProviders = outcome.dropped_missing_rule_provider_count ?? 0;
+        const totalFiltered = droppedDangling + droppedMissingProviders;
         await syncListsFromBackend();
         void appActions.refreshDanglingRulesAudit();
         if (count > 0) {
@@ -669,13 +672,17 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
         const rulesSuffix =
           savedRulesCount > 0 ? `、${savedRulesCount} 条有效分流规则` : "";
         const droppedSuffix =
-          droppedDangling > 0
-            ? `（已自动过滤 ${droppedDangling} 条指向不存在分组的旧规则）`
+          totalFiltered > 0
+            ? droppedMissingProviders > 0 && droppedDangling > 0
+              ? `（已自动过滤 ${droppedDangling} 条缺失分组规则与 ${droppedMissingProviders} 条无定义 RULE-SET 规则）`
+              : droppedMissingProviders > 0
+                ? `（已自动过滤 ${droppedMissingProviders} 条引用未定义 rule-providers 的 RULE-SET 规则）`
+                : `（已自动过滤 ${droppedDangling} 条指向不存在分组的旧规则）`
             : "（原软件未改动）";
         appActions.showToast(
           `导入完成：已保存 ${count} 个节点${rulesSuffix}${droppedSuffix}`,
           "ok",
-          droppedDangling > 0 ? 5200 : undefined
+          totalFiltered > 0 ? 5200 : undefined
         );
         return true;
       } catch (err) {
@@ -690,11 +697,12 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
       id: `${subId}-${idx + 1}`,
       sub_id: subId,
     }));
-    const sourceVal = preview.source_path ?? "clipboard://readonly-import";
+    const remoteUrl = preview.remote_url?.trim() || null;
+    const sourceVal = remoteUrl ?? "local://migrated";
     const nextSub: SubscriptionRecord = {
       id: subId,
       name: customName,
-      kind: "migrated",
+      kind: remoteUrl ? "url" : "migrated",
       url_or_cmd: sourceVal,
       refresh_interval_sec: 0,
       traffic_used_bytes: 0,

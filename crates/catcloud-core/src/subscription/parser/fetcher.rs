@@ -1004,6 +1004,12 @@ pub async fn fetch_and_parse_subscription_with_options(
         ));
     }
 
+    if sub.kind == SubscriptionKind::Migrated || source.eq_ignore_ascii_case("local://migrated") {
+        return Err(CatError::Validation(
+            "只读迁移快照不含远端订阅链接，请先绑定订阅地址后再刷新".to_string(),
+        ));
+    }
+
     if sub.kind == SubscriptionKind::File {
         return read_local_subscription_file(&sub.id, source);
     }
@@ -1070,6 +1076,12 @@ pub async fn fetch_and_parse_subscription_with_fallback_meta(
     if source.is_empty() {
         return Err(CatError::Validation("订阅链接或路径不能为空".to_string()));
     }
+    if sub.kind == SubscriptionKind::Migrated || source.eq_ignore_ascii_case("local://migrated") {
+        return Err(CatError::Validation(
+            "只读迁移快照不含远端订阅链接，请先绑定订阅地址后再刷新".to_string(),
+        ));
+    }
+
     if sub.kind == SubscriptionKind::File {
         let parsed = read_local_subscription_file(&sub.id, source)?;
         return Ok((parsed, None, None));

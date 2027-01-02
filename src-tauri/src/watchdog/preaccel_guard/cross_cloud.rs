@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 use catcloud_core::models::{AppConfig, PreAccelRelay, ProxyNode, is_ipv6_only_node};
 use catcloud_core::preaccel::generator::{
     PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
-    PREACCEL_SELECT_GROUP, cmp_healthy_relays, is_relay_throughput_degraded,
+    PREACCEL_SELECT_GROUP, cmp_healthy_relays, is_preaccel_lb_group_name,
+    is_relay_throughput_degraded, preaccel_lb_avoid_group_name,
 };
+use catcloud_core::preaccel::schema::normalize_relay_host_key;
 use reqwest::Client;
 use tokio::time::{Instant as Deadline, timeout_at};
 
@@ -172,6 +174,9 @@ enum ForcedEvidence {
                 bool,
             ),
         >,
+        /// Optional Leave-One-Out avoid LB sub-pool `(group_name, surviving_members)` eligible
+        /// when `PREACCEL_LB_GROUP` has >= 3 clouds and all remaining N-1 clouds are clean.
+        avoid_upgrade_candidate: Option<(String, Vec<String>)>,
     },
 }
 
@@ -286,6 +291,7 @@ fn retry_due(last_start: Option<&(String, Instant)>, current: &str, now: Instant
 
 pub(super) fn backup_allowed(state: &PreAccelGuardState, candidate: &str, now: Instant) -> bool {
     !state.is_relay_e2e_blackholed(candidate, now)
+        && !state.is_relay_fault_quarantined(candidate, now)
         && (state.is_cooldown_elapsed(now)
             || state.last_switch_was_restore
             || state.last_departed_relay.as_deref() != Some(candidate))
@@ -867,6 +873,308 @@ pub(super) async fn verify_wave_ticket(
     })
 }
 
+/// Outcome of concurrent end-to-end verification across EVERY active member inside a
+/// multi-cloud `load-balance` pool (`⚖️ 预加速多云均衡` or a leave-one-out avoid subpool).
+///
+/// Prevents a silent E2E blackhole on a lower-RTT domestic cloud (e.g. HZ 39ms domestic 204
+/// green yet 100% overseas blackhole) from escaping detection when `pick_worst_lb_member_name`
+/// would otherwise only probe a higher-RTT healthy sibling (e.g. SH 42ms).
+pub(super) enum LbVerifyOutcome {
+    Busy,
+    Inconclusive,
+    AllHealthy,
+    PartialBlackhole {
+        /// LB members confirmed as E2E blackholes (`verified_route && both_ok == Some(false)`),
+        /// corroborated on a distinct physical-entry witness (or debounced 2nd pass).
+        failed_members: Vec<String>,
+        /// Best E2E-verified healthy member name (fallback target when N=2 or avoid subpool absent).
+        healthy_best_name: String,
+        /// All LB members positively confirmed healthy across BOTH primary and witness E2E passes
+        /// (sorted by lowest RTT first), used to ensure an avoid subpool never contains an unverified
+        /// or already-quarantined member.
+        healthy_members: Vec<String>,
+        reference_node_name: String,
+        reference_entry_key: Option<String>,
+    },
+}
+
+/// Concurrently verify EVERY active physical-host member in an LB pool through the same overseas
+/// reference exit (and corroborate any single/partial-cloud E2E blackhole via an independent
+/// physical-entry witness exit before returning `PartialBlackhole`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_lb_members_e2e(
+    st: &AppState,
+    cfg: &AppConfig,
+    controller: Controller<'_>,
+    guard: &mut PreAccelGuardState,
+    selected: &str,
+    fallback_active: Option<&str>,
+    lb_candidates: &[Candidate<'_>],
+    expected_pool_len: usize,
+    preempt_pool_maintenance: bool,
+) -> LbVerifyOutcome {
+    if lb_candidates.len() < 2 {
+        return LbVerifyOutcome::Inconclusive;
+    }
+    let deadline = Deadline::now() + CONFIRMED_BUDGET;
+    let all_support_ipv6 = lb_candidates.iter().all(|c| c.relay.supports_ipv6);
+    timeout_at(deadline, async {
+        let Some(reference) = reference::select(st, cfg, all_support_ipv6, false, None) else {
+            return LbVerifyOutcome::Inconclusive;
+        };
+        if !controller.confirms_reference(&reference).await {
+            return LbVerifyOutcome::Inconclusive;
+        }
+        let build_paths = |node: &ProxyNode| -> Vec<ProbePath> {
+            let mut seen_eps: HashSet<String> = HashSet::new();
+            lb_candidates
+                .iter()
+                .filter(|c| seen_eps.insert(relay_endpoint(c.relay)))
+                .filter(|c| !is_ipv6_only_node(node) || c.relay.supports_ipv6)
+                .map(|c| ProbePath {
+                    key: c.name.to_owned(),
+                    cloud: Some(c.relay.clone()),
+                    front: None,
+                    landing: node.clone(),
+                })
+                .collect()
+        };
+        let paths = build_paths(&reference.node);
+        if paths.len() < 2 {
+            return LbVerifyOutcome::Inconclusive;
+        }
+        let planned_len = paths.len();
+        let Some(sample_by) = comparison_deadline(deadline, Deadline::now()) else {
+            return LbVerifyOutcome::Inconclusive;
+        };
+        let (samples, lock_busy) =
+            compare_paths_detailed_with_preempt(st, paths, sample_by, preempt_pool_maintenance)
+                .await;
+        if lock_busy {
+            return LbVerifyOutcome::Busy;
+        }
+        let all_verified =
+            samples.len() == planned_len && samples.iter().all(|s| s.verified_route);
+        if !all_verified {
+            return LbVerifyOutcome::Inconclusive;
+        }
+        let primary_failed: Vec<String> = samples
+            .iter()
+            .filter(|s| s.both_ok == Some(false))
+            .map(|s| s.key.clone())
+            .collect();
+        let primary_healthy: Vec<(String, u64)> = samples
+            .iter()
+            .filter(|s| s.both_ok == Some(true))
+            .map(|s| (s.key.clone(), s.delay_ms.unwrap_or(1)))
+            .collect();
+        if primary_failed.is_empty() && primary_healthy.len() == planned_len {
+            if planned_len < expected_pool_len {
+                return LbVerifyOutcome::Inconclusive;
+            }
+            if !controller.confirms_selection(selected).await
+                || !controller.confirms_reference(&reference).await
+            {
+                return LbVerifyOutcome::Busy;
+            }
+            if selected == PREACCEL_FALLBACK_GROUP
+                && (fallback_active.is_none()
+                    || controller
+                        .get(PREACCEL_FALLBACK_GROUP)
+                        .await
+                        .and_then(|info| info.now)
+                        .as_deref()
+                        != fallback_active)
+            {
+                return LbVerifyOutcome::Busy;
+            }
+            return LbVerifyOutcome::AllHealthy;
+        }
+        if primary_failed.is_empty() || primary_healthy.is_empty() {
+            return LbVerifyOutcome::Inconclusive;
+        }
+
+        // Corroborate partial LB blackhole on a distinct physical-entry witness (or debounced 2nd pass)
+        // so single-exit jitter can NEVER eject a healthy domestic cloud from the multi-cloud LB pool.
+        let Some(witness_by) = comparison_deadline(deadline, Deadline::now()) else {
+            return LbVerifyOutcome::Inconclusive;
+        };
+        let witness_cursor = guard.relay_witness_cursor;
+        guard.relay_witness_cursor = guard.relay_witness_cursor.wrapping_add(1);
+        let second_samples = match reference::select_independent_witness_checked(
+            st,
+            &reference.node,
+            all_support_ipv6,
+            witness_cursor,
+        ) {
+            Err(reference::WaveReferenceError::SnapshotUnavailable) => {
+                return LbVerifyOutcome::Busy;
+            }
+            Ok(reference::IndependentWitnessChoice::PrimaryIneligible) => {
+                return LbVerifyOutcome::Inconclusive;
+            }
+            Ok(reference::IndependentWitnessChoice::Picked(witness_ref)) => {
+                let wpaths = build_paths(&witness_ref.node);
+                if wpaths.len() < planned_len {
+                    return LbVerifyOutcome::Inconclusive;
+                }
+                let (ws, wbusy) = compare_paths_detailed_with_preempt(
+                    st,
+                    wpaths,
+                    witness_by,
+                    preempt_pool_maintenance,
+                )
+                .await;
+                if wbusy {
+                    return LbVerifyOutcome::Busy;
+                }
+                ws
+            }
+            Ok(reference::IndependentWitnessChoice::NoIndependentEligible) => {
+                let remaining = deadline.saturating_duration_since(Deadline::now());
+                if remaining < CONFIRMED_RECHECK_MIN_REMAINING {
+                    return LbVerifyOutcome::Inconclusive;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(recheck_by) = comparison_deadline(deadline, Deadline::now()) else {
+                    return LbVerifyOutcome::Inconclusive;
+                };
+                let rpaths = build_paths(&reference.node);
+                let (rs, rbusy) = compare_paths_detailed_with_preempt(
+                    st,
+                    rpaths,
+                    recheck_by,
+                    preempt_pool_maintenance,
+                )
+                .await;
+                if rbusy {
+                    return LbVerifyOutcome::Busy;
+                }
+                rs
+            }
+        };
+
+        if second_samples.len() != planned_len || !second_samples.iter().all(|s| s.verified_route) {
+            return LbVerifyOutcome::Inconclusive;
+        }
+        let confirmed_failed: Vec<String> = primary_failed
+            .into_iter()
+            .filter(|name| {
+                second_samples
+                    .iter()
+                    .any(|s| s.key == *name && s.both_ok == Some(false))
+            })
+            .collect();
+        let mut confirmed_healthy: Vec<(String, u64)> = primary_healthy
+            .into_iter()
+            .filter_map(|(name, rtt1)| {
+                let rtt2 = second_samples
+                    .iter()
+                    .find(|s| s.key == name && s.both_ok == Some(true))
+                    .map(|s| s.delay_ms.unwrap_or(rtt1))?;
+                Some((name, rtt1.min(rtt2)))
+            })
+            .collect();
+        if confirmed_failed.is_empty() || confirmed_healthy.is_empty() {
+            return LbVerifyOutcome::Inconclusive;
+        }
+        if !controller.confirms_selection(selected).await
+            || !controller.confirms_reference(&reference).await
+        {
+            return LbVerifyOutcome::Busy;
+        }
+        if selected == PREACCEL_FALLBACK_GROUP
+            && (fallback_active.is_none()
+                || controller
+                    .get(PREACCEL_FALLBACK_GROUP)
+                    .await
+                    .and_then(|info| info.now)
+                    .as_deref()
+                    != fallback_active)
+        {
+            return LbVerifyOutcome::Busy;
+        }
+        confirmed_healthy.sort_by_key(|(_, rtt)| *rtt);
+        let healthy_members: Vec<String> = confirmed_healthy
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let healthy_best_name = healthy_members[0].clone();
+        LbVerifyOutcome::PartialBlackhole {
+            failed_members: confirmed_failed,
+            healthy_best_name,
+            healthy_members,
+            reference_entry_key: reference
+                .is_active_route_entry
+                .then(|| commands::preaccel_exit_entry_host_key(&reference.node))
+                .flatten(),
+            reference_node_name: reference.node.name,
+        }
+    })
+    .await
+    .unwrap_or(LbVerifyOutcome::Inconclusive)
+}
+
+/// Run one bounded, isolated dual-origin E2E probe on a previously quarantined domestic relay
+/// whose 10–15 minute quarantine window has elapsed, paired with the currently active healthy
+/// domestic cloud (`active_control`) on the SAME overseas exit so transient overseas exit hiccups
+/// never falsely extend quarantine on a healthy domestic cloud.
+pub(super) async fn verify_quarantined_relay_e2e_recovery(
+    st: &AppState,
+    cfg: &AppConfig,
+    candidate: Candidate<'_>,
+    active_control: Option<Candidate<'_>>,
+) -> Option<bool> {
+    let deadline = Deadline::now() + BUDGET;
+    timeout_at(deadline, async {
+        let both_ipv6 = candidate.relay.supports_ipv6
+            && active_control.is_none_or(|c| c.relay.supports_ipv6);
+        let reference = reference::select(st, cfg, both_ipv6, false, None)?;
+        if is_ipv6_only_node(&reference.node) && !candidate.relay.supports_ipv6 {
+            return None;
+        }
+        let mut paths = vec![ProbePath {
+            key: candidate.name.to_owned(),
+            cloud: Some(candidate.relay.clone()),
+            front: None,
+            landing: reference.node.clone(),
+        }];
+        if let Some(ctrl) = active_control
+            && normalize_relay_endpoint(&ctrl.relay.server, ctrl.relay.port)
+                != normalize_relay_endpoint(&candidate.relay.server, candidate.relay.port)
+        {
+            paths.push(ProbePath {
+                key: ctrl.name.to_owned(),
+                cloud: Some(ctrl.relay.clone()),
+                front: None,
+                landing: reference.node.clone(),
+            });
+        }
+        let sample_by = comparison_deadline(deadline, Deadline::now())?;
+        let (samples, lock_busy) =
+            compare_paths_detailed_with_preempt(st, paths, sample_by, false).await;
+        if lock_busy {
+            return None;
+        }
+        let obs = samples.first()?;
+        if !obs.verified_route {
+            return None;
+        }
+        if obs.both_ok == Some(false) {
+            // Only blame & extend quarantine when an independent active control relay concurrently
+            // succeeded on the SAME overseas exit (proving the exit itself is alive).
+            let control_alive = samples
+                .get(1)
+                .is_some_and(|c| c.verified_route && c.both_ok == Some(true));
+            return control_alive.then_some(false);
+        }
+        obs.both_ok
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_ordinary(
     st: &AppState,
@@ -1302,6 +1610,7 @@ fn forced_candidate_health_tier(
     }
 }
 
+#[cfg(test)]
 pub(super) fn compare_forced_alternatives_with_debounce(
     left: &Candidate<'_>,
     right: &Candidate<'_>,
@@ -1314,18 +1623,50 @@ pub(super) fn compare_forced_alternatives_with_debounce(
         .then_with(|| left.name.cmp(right.name))
 }
 
+#[cfg(test)]
 pub(super) fn compare_forced_alternatives_with_debounce_and_inhibit(
     left: &Candidate<'_>,
     right: &Candidate<'_>,
     debouncing_relay_ids: &HashSet<String>,
     inhibited_return_relay_names: &HashSet<String>,
 ) -> std::cmp::Ordering {
+    compare_forced_alternatives_with_host_diversity(
+        left,
+        right,
+        debouncing_relay_ids,
+        inhibited_return_relay_names,
+        None,
+    )
+}
+
+/// Rank forced failover backup candidates with cross-physical-host diversity:
+/// when `departed_host_key` is provided (e.g. departing a failing Hangzhou host), healthy
+/// non-inhibited relays on a DIFFERENT physical host (e.g. Shanghai) strictly precede same-host
+/// secondary protocols so single-city / single-host outages cut directly across clouds.
+pub(super) fn compare_forced_alternatives_with_host_diversity(
+    left: &Candidate<'_>,
+    right: &Candidate<'_>,
+    debouncing_relay_ids: &HashSet<String>,
+    inhibited_return_relay_names: &HashSet<String>,
+    departed_host_key: Option<&str>,
+) -> std::cmp::Ordering {
+    let left_same_host = departed_host_key
+        .filter(|k| !k.is_empty())
+        .is_some_and(|k| normalize_relay_host_key(&left.relay.server) == k);
+    let right_same_host = departed_host_key
+        .filter(|k| !k.is_empty())
+        .is_some_and(|k| normalize_relay_host_key(&right.relay.server) == k);
     inhibited_return_relay_names
         .contains(left.name)
         .cmp(&inhibited_return_relay_names.contains(right.name))
         .then_with(|| {
-            compare_forced_alternatives_with_debounce(left, right, debouncing_relay_ids)
+            forced_candidate_health_tier(left.relay, debouncing_relay_ids)
+                .cmp(&forced_candidate_health_tier(right.relay, debouncing_relay_ids))
         })
+        .then_with(|| forced_relay_delay_tier(left.relay).cmp(&forced_relay_delay_tier(right.relay)))
+        .then_with(|| left_same_host.cmp(&right_same_host))
+        .then_with(|| cmp_healthy_relays(left.relay, right.relay))
+        .then_with(|| left.name.cmp(right.name))
 }
 
 #[cfg(test)]
@@ -1408,8 +1749,16 @@ pub(super) async fn run_forced_tick(
                 )
             })
             .collect();
+        let prune_now = Instant::now();
         guard.prune_e2e_blackholes_with_recovery(
-            Instant::now(),
+            prune_now,
+            &current_dial_keys,
+            &lookup,
+            &current_throughput_versions,
+            &debouncing_relay_ids,
+        );
+        guard.prune_fault_quarantines_with_recovery(
+            prune_now,
             &current_dial_keys,
             &lookup,
             &current_throughput_versions,
@@ -1432,37 +1781,49 @@ pub(super) async fn run_forced_tick(
         } else {
             None
         };
-        let current = match fallback.as_deref() {
-            Some(PREACCEL_LB_GROUP) => {
-                let Some(lb_group) = controller.get(PREACCEL_LB_GROUP).await else {
-                    return ForcedEvidence::RetryPending;
-                };
-                if !super::group_members_semantically_consistent(&lb_group) {
-                    return ForcedEvidence::RetryPending;
-                }
-                let members = lb_group.all;
-                // Prefer matching an explicit `requested.cloud_id` first so an unrelated relay
-                // dial alert on another LB member never swallows the requested review.
-                let matched_requested = requested.and_then(|req| {
-                    members
-                        .iter()
-                        .find(|name| {
-                            lookup
-                                .get(name.as_str())
-                                .is_some_and(|relay| relay.id == req.cloud_id)
-                        })
-                        .cloned()
-                });
-                match matched_requested {
-                    Some(name) => name,
-                    None => match pick_alerted_member(&members, &lookup, &relays, alerts).await {
-                        Some(name) => name,
-                        None => return ForcedEvidence::NotCloudFault,
-                    },
-                }
+        let active_lb_group_name = fallback
+            .as_deref()
+            .filter(|name| is_preaccel_lb_group_name(name))
+            .or_else(|| is_preaccel_lb_group_name(&selected).then_some(selected.as_str()));
+        let active_is_lb_forced = active_lb_group_name.is_some();
+        let mut active_lb_pool_members_forced: Vec<String> = Vec::new();
+        let current = if let Some(lb_name) = active_lb_group_name {
+            let Some(lb_group) = controller.get(lb_name).await else {
+                return ForcedEvidence::RetryPending;
+            };
+            if !super::group_members_semantically_consistent(&lb_group) {
+                return ForcedEvidence::RetryPending;
             }
-            Some(current) => current.to_owned(),
-            None => selected.clone(),
+            let members = lb_group.all;
+            active_lb_pool_members_forced = members
+                .iter()
+                .filter(|m| !is_control_proxy_entry(m))
+                .cloned()
+                .collect();
+            // Prefer matching an explicit `requested.cloud_id` first so an unrelated relay
+            // dial alert on another LB member never swallows the requested review.
+            let matched_requested = requested.and_then(|req| {
+                members
+                    .iter()
+                    .find(|name| {
+                        lookup
+                            .get(name.as_str())
+                            .is_some_and(|relay| relay.id == req.cloud_id)
+                    })
+                    .cloned()
+            });
+            match matched_requested {
+                Some(name) => name,
+                None => match pick_alerted_member(&members, &lookup, &relays, alerts).await {
+                    Some(name) => name,
+                    None => return ForcedEvidence::NotCloudFault,
+                },
+            }
+        } else {
+            match fallback.as_deref() {
+                Some(current) => current.to_owned(),
+                None => selected.clone(),
+            }
         };
         let Some(&relay) = lookup.get(&current) else {
             return ForcedEvidence::NotCloudFault;
@@ -1488,13 +1849,18 @@ pub(super) async fn run_forced_tick(
             }
         }
         let forced_now = Instant::now();
-        let inhibited_return_relay_names = super::resolve_inhibited_return_relay_names(
+        let mut inhibited_return_relay_names = super::resolve_inhibited_return_relay_names(
             st,
             version,
             &lookup,
             forced_now,
             false,
         );
+        for q_name in guard.fault_quarantined_relays.keys() {
+            if guard.is_relay_fault_quarantined(q_name, forced_now) {
+                inhibited_return_relay_names.insert(q_name.clone());
+            }
+        }
         let mut alternatives: Vec<_> = selector
             .all
             .iter()
@@ -1528,12 +1894,14 @@ pub(super) async fn run_forced_tick(
                 })
                 .collect();
         }
+        let departed_host_key = normalize_relay_host_key(&control.relay.server);
         alternatives.sort_by(|left, right| {
-            compare_forced_alternatives_with_debounce_and_inhibit(
+            compare_forced_alternatives_with_host_diversity(
                 left,
                 right,
                 &debouncing_relay_ids,
                 &inhibited_return_relay_names,
+                (!departed_host_key.is_empty()).then_some(departed_host_key.as_str()),
             )
         });
         let reference = match reference::select_with_error(
@@ -1566,14 +1934,14 @@ pub(super) async fn run_forced_tick(
             .filter(|alert| {
                 alert.repeated_io
                     && alert.triggered_at.elapsed() <= super::super::WATCHDOG_RELAY_DIAL_ALERT_TTL
-                    && fallback.as_deref() != Some(PREACCEL_LB_GROUP)
+                    && !active_is_lb_forced
             })
             .map(|alert| alert.triggered_at);
         let hint_io_report = requested
             .and_then(|request| request.stale_suspected_at)
             .filter(|at| {
                 at.elapsed() <= super::super::WATCHDOG_RELAY_DIAL_ALERT_TTL
-                    && fallback.as_deref() != Some(PREACCEL_LB_GROUP)
+                    && !active_is_lb_forced
             });
         // When an explicit per-exit stale hint is present alongside an older repeated-I/O alert,
         // NEVER narrow the stale exclusion cutoff to the older alert timestamp: use `max(alert,
@@ -1686,6 +2054,31 @@ pub(super) async fn run_forced_tick(
                 }
             }
         }
+        let avoid_upgrade_candidate: Option<(String, Vec<String>)> =
+            if active_lb_group_name == Some(PREACCEL_LB_GROUP)
+                && active_lb_pool_members_forced.len() >= 3
+                && active_lb_pool_members_forced.iter().any(|m| m == &current)
+            {
+                let avoid_name = preaccel_lb_avoid_group_name(&current);
+                let remaining: Vec<String> = active_lb_pool_members_forced
+                    .iter()
+                    .filter(|m| m.as_str() != current.as_str())
+                    .cloned()
+                    .collect();
+                let all_clean = remaining.len() >= 2
+                    && selector.all.iter().any(|m| m == &avoid_name)
+                    && remaining.iter().all(|m| {
+                        backup_allowed(guard, m, forced_now)
+                            && !inhibited_return_relay_names.contains(m.as_str())
+                            && lookup.get(m.as_str()).is_some_and(|r| {
+                                !debouncing_relay_ids.contains(&r.id)
+                                    && !is_relay_throughput_degraded(r)
+                            })
+                    });
+                all_clean.then_some((avoid_name, remaining))
+            } else {
+                None
+            };
         match verify_outcome {
             VerifyOutcome::Busy => ForcedEvidence::RetryPending,
             VerifyOutcome::Untested(_) | VerifyOutcome::Incomplete(_) => {
@@ -1728,6 +2121,7 @@ pub(super) async fn run_forced_tick(
                 live_control_check,
                 from_stale_hint,
                 sampled_identities,
+                avoid_upgrade_candidate,
             },
         }
     })
@@ -1747,6 +2141,7 @@ pub(super) async fn run_forced_tick(
         live_control_check,
         from_stale_hint,
         sampled_identities,
+        avoid_upgrade_candidate,
     } = evidence
     else {
         match evidence {
@@ -2179,6 +2574,21 @@ pub(super) async fn run_forced_tick(
         }
         newly_blackholed.push(name.clone());
     }
+    // When running on 3+ cloud `PREACCEL_LB_GROUP` and NO sibling cloud also failed during this
+    // cross-cloud verification, upgrade the switch target from single-cloud `verified.name` to
+    // the precompiled Leave-One-Out avoid sub-pool (`⚖️ 预加速避让 · <current>`) so the fast
+    // real-time review path keeps all N-1 remaining clouds balanced instead of collapsing to 1 cloud.
+    let (effective_target, avoid_surviving_members): (String, Vec<String>) =
+        if confirmed_also_failed.is_empty()
+            && verified.also_failed.is_empty()
+            && let Some((avoid_name, surviving)) = avoid_upgrade_candidate
+            && surviving.iter().any(|m| m == &verified.name)
+        {
+            (avoid_name, surviving)
+        } else {
+            (verified.name.clone(), Vec::new())
+        };
+    let target_is_avoid_lb = is_preaccel_lb_group_name(&effective_target);
     let forced_pending_inhibit = if reference.is_active_route_entry
         && let Some(entry_key) = commands::preaccel_exit_entry_host_key(&reference.node)
     {
@@ -2193,7 +2603,7 @@ pub(super) async fn run_forced_tick(
         }
         (!dks.is_empty()).then_some(super::super::chain_runtime::PendingSelectorInhibit {
             attempt_id: 0,
-            expected_target: verified.name.clone(),
+            expected_target: effective_target.clone(),
             departed_relay_name: current.clone(),
             entry_key,
             relay_dial_keys: dks,
@@ -2206,20 +2616,48 @@ pub(super) async fn run_forced_tick(
         drop(config_guard);
         return ForcedTickReport::from_outcome(PreAccelGuardTickOutcome::Noop);
     }
-    let Ok(confirmed_inhibits) = super::select_guard_target_confirmed_with_inhibit(
-        st,
-        controller,
-        &verified.name,
-        forced_pending_inhibit,
-        guard.ownership_seq,
-    )
-    .await
+    let mut forced_pending_quarantines: Vec<super::super::chain_runtime::PendingSelectorQuarantine> =
+        Vec::with_capacity(1 + confirmed_also_failed.len());
+    let cur_tver = sampled_identities
+        .get(&current)
+        .map(|(cid, _, _)| st.snapshot_relay_health_row_version(cid).0);
+    forced_pending_quarantines.push(super::super::chain_runtime::PendingSelectorQuarantine {
+        attempt_id: 0,
+        expected_target: effective_target.clone(),
+        relay_name: current.clone(),
+        dial_key: current_dial_key.clone(),
+        throughput_version: cur_tver,
+        recorded_at: now,
+    });
+    for (fname, fdk) in &confirmed_also_failed {
+        let ftver = sampled_identities
+            .get(fname)
+            .map(|(fid, _, _)| st.snapshot_relay_health_row_version(fid).0);
+        forced_pending_quarantines.push(super::super::chain_runtime::PendingSelectorQuarantine {
+            attempt_id: 0,
+            expected_target: effective_target.clone(),
+            relay_name: fname.clone(),
+            dial_key: Some(fdk.clone()),
+            throughput_version: ftver,
+            recorded_at: now,
+        });
+    }
+    let Ok((confirmed_inhibits, confirmed_quarantines)) =
+        super::select_guard_target_confirmed_with_inhibit_and_quarantines(
+            st,
+            controller,
+            &effective_target,
+            forced_pending_inhibit,
+            forced_pending_quarantines,
+            guard.ownership_seq,
+        )
+        .await
     else {
         // Keep the actual current relay recorded instead of clearing `active_relay` to `None`
         // when the controller switch fails, while still persisting the newly blackholed relays.
         // Note: if the write succeeded on the core but readback timed out, `forced_pending_inhibit`
         // remains attached to `unconfirmed_selection` and will be recorded idempotently once
-        // `reconcile_selector` confirms `observed == verified.name`.
+        // `reconcile_selector` confirms `observed == effective_target`.
         st.chain_runtime.update_relay_selection(
             (selected != "DIRECT").then(|| current.clone()),
             selected == "DIRECT",
@@ -2237,13 +2675,29 @@ pub(super) async fn run_forced_tick(
         .get(&verified.name)
         .map(|(id, ident, _)| format!("{id}@{}", ident.fingerprint()));
     guard.clear_relay_e2e_blackhole_if_matches(&verified.name, verified_target_dk.as_deref());
-    guard.pinned_backup_by_guard = Some(verified.name.clone());
+    let forced_active_carriers: HashSet<&str> = if target_is_avoid_lb && !avoid_surviving_members.is_empty() {
+        avoid_surviving_members.iter().map(String::as_str).collect()
+    } else {
+        HashSet::from([verified.name.as_str()])
+    };
+    guard.commit_pending_fault_quarantines(
+        &confirmed_quarantines,
+        &effective_target,
+        &forced_active_carriers,
+        switch_observed_at,
+    );
+    guard.pinned_backup_by_guard = Some(effective_target.clone());
     guard.degraded_to_direct_by_guard = false;
     guard.last_switch_at = Some(switch_observed_at);
     guard.last_departed_relay = Some(current.clone());
     guard.last_switch_was_restore = false;
-    guard.last_observed_actual_relay = Some(verified.name.clone());
-    guard.last_observed_active_carriers = [verified.name.clone()].into_iter().collect();
+    if target_is_avoid_lb && !avoid_surviving_members.is_empty() {
+        guard.last_observed_actual_relay = avoid_surviving_members.first().cloned();
+        guard.last_observed_active_carriers = avoid_surviving_members.iter().cloned().collect();
+    } else {
+        guard.last_observed_actual_relay = Some(verified.name.clone());
+        guard.last_observed_active_carriers = [verified.name.clone()].into_iter().collect();
+    }
     guard.direct_recovery_domestic_cursor = 0;
     guard.direct_recovery_e2e_cursor = 0;
     guard.ownership_seq = st.next_preaccel_guard_ownership_seq();
@@ -2251,19 +2705,23 @@ pub(super) async fn run_forced_tick(
     guard.consecutive_recovery_rounds = 0;
     guard.consecutive_high_latency_rounds = 0;
     st.record_preaccel_auto_switch_at();
-    // Retire stale confirmed grace ONLY on the active landing carrier up front; departed `current`
+    // Retire stale confirmed grace ONLY on the active landing carrier(s) up front; departed `current`
     // retires AFTER `frozen.drain_after_switch` completes under the same routing version.
+    let landing_carriers: &[String] = if target_is_avoid_lb && !avoid_surviving_members.is_empty() {
+        &avoid_surviving_members
+    } else {
+        std::slice::from_ref(&verified.name)
+    };
     st.remove_confirmed_preaccel_graces_for_relays_in_session_before(
         version.core_session_id,
-        std::slice::from_ref(&verified.name),
+        landing_carriers,
         switch_observed_at,
     );
-    let active_carriers = HashSet::from([verified.name.as_str()]);
     let committed_inhibits = super::commit_pending_selector_inhibitions(
         st,
         &confirmed_inhibits,
-        &verified.name,
-        &active_carriers,
+        &effective_target,
+        &forced_active_carriers,
         switch_observed_at,
     );
     let inhibit_suffix = super::format_committed_inhibit_clauses(&committed_inhibits, "，");
@@ -2277,13 +2735,17 @@ pub(super) async fn run_forced_tick(
     }
     st.reset_relay_path_storms_with_departed_list(&affected, &departed);
     st.suppress_planned_closes();
-    st.chain_runtime.update_relay_selection(
-        Some(verified.name.clone()),
-        false,
-        true,
-        &newly_blackholed,
-        Duration::from_secs(180),
-    );
+    if target_is_avoid_lb {
+        st.chain_runtime.sync_non_relay_selection(false);
+    } else {
+        st.chain_runtime.update_relay_selection(
+            Some(verified.name.clone()),
+            false,
+            true,
+            &newly_blackholed,
+            Duration::from_secs(180),
+        );
+    }
     st.request_active_relay_throughput_audit(Some(verified.name.clone()), true);
     let switched_version = st.routing_snapshot().0;
     let switched_tseq = st.routing_transition_seq_if_current(switched_version);
@@ -2301,7 +2763,7 @@ pub(super) async fn run_forced_tick(
                 switched_version,
                 Some(tseq),
                 &current,
-                &verified.name,
+                &effective_target,
                 switch_confirmed_utc,
             )
             .await
@@ -2335,8 +2797,8 @@ pub(super) async fn run_forced_tick(
         "warning",
         "国内提速",
         &format!(
-            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms{drain_suffix}{inhibit_suffix}）",
-            verified.name, verified.overseas_rtt_ms,
+            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{effective_target}」（海外探测 {} ms{drain_suffix}{inhibit_suffix}）",
+            verified.overseas_rtt_ms,
         ),
     );
     commands::emit_runtime_snapshot(app, st);
@@ -2368,10 +2830,9 @@ async fn pick_alerted_member(
 
 pub(super) fn global_drain_chain(chains: &[String]) -> bool {
     chains.iter().any(|chain| {
-        matches!(
-            chain.trim(),
-            PREACCEL_SELECT_GROUP | PREACCEL_FALLBACK_GROUP | PREACCEL_LB_GROUP
-        )
+        let trimmed = chain.trim();
+        matches!(trimmed, PREACCEL_SELECT_GROUP | PREACCEL_FALLBACK_GROUP)
+            || is_preaccel_lb_group_name(trimmed)
     }) && !chains
         .iter()
         .any(|chain| chain.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX))

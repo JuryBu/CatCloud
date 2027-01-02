@@ -486,8 +486,15 @@ impl SilentDropDetector {
         }
         for conn in conns {
             let id = conn.id.trim();
+            // Include BOTH TCP (e.g. AnyTLS/Trojan/SS) and UDP (e.g. Hysteria2/TUIC) `Inner`
+            // outer carrier tunnels so multiplexed single-UDP-tunnel domestic relays are tracked
+            // accurately when dozens of inner app TCP streams collapse simultaneously.
+            let net = conn.network.trim();
+            let supported_inner_net = net.is_empty()
+                || net.eq_ignore_ascii_case("tcp")
+                || net.eq_ignore_ascii_case("udp");
             if id.is_empty()
-                || !Self::is_tracked_tcp_transport(conn)
+                || !supported_inner_net
                 || !conn.conn_type.eq_ignore_ascii_case("Inner")
                 || Self::is_reject_conn(conn)
             {
@@ -875,10 +882,21 @@ impl SilentDropDetector {
                                         &curr_preaccel_inners,
                                         &targeted_closes.connection_ids,
                                     );
+                                // Single-tunnel multiplexed carrier protection (RL-08): an AnyTLS /
+                                // Hysteria2 / TUIC domestic relay frequently carries dozens of app
+                                // TCP streams inside 1–2 multiplexed `Inner` tunnels. When ALL
+                                // established inner tunnels (1/1 or 2/2) collapse concurrently with
+                                // cross-app TCP mass drops, escalate to `SuspectDomesticRelay`
+                                // instead of misblaming the overseas exit node.
+                                let multiplexed_single_relay_collapsed = target.uses_domestic_preaccel
+                                    && prev_preaccel_est >= 1
+                                    && prev_preaccel_est < SILENT_DROP_RELAY_INNER_MIN_BASELINE
+                                    && dropped_preaccel_est == prev_preaccel_est;
                                 let relay_inner_mass_dropped = target.uses_domestic_preaccel
-                                    && prev_preaccel_est >= SILENT_DROP_RELAY_INNER_MIN_BASELINE
-                                    && dropped_preaccel_est * 100
-                                        >= prev_preaccel_est * SILENT_DROP_MIN_DROP_RATIO_PCT;
+                                    && ((prev_preaccel_est >= SILENT_DROP_RELAY_INNER_MIN_BASELINE
+                                        && dropped_preaccel_est * 100
+                                            >= prev_preaccel_est * SILENT_DROP_MIN_DROP_RATIO_PCT)
+                                        || multiplexed_single_relay_collapsed);
                                 // Under multi-member LB/affinity (where a single member failure may
                                 // drop even 1 multiplexed Inner tunnel without hitting 50% of the
                                 // union baseline) OR when the active domestic relay identity cannot

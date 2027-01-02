@@ -10,8 +10,9 @@ use super::types::{
     string_seq,
 };
 use super::rules::{
-    collect_valid_rule_target_names, enforce_mandatory_safety_rules_at_top,
-    expand_group_match_rule_with_known_targets, is_match_rule, is_plausible_global_rule,
+    collect_declared_rule_providers_checked, collect_valid_rule_target_names,
+    enforce_mandatory_safety_rules_at_top, expand_group_match_rule_with_known_targets,
+    extract_rule_set_provider_names, is_match_rule, is_plausible_global_rule,
     normalize_global_rule_for_emit,
 };
 use super::proxies_net::{
@@ -331,6 +332,25 @@ pub fn compile_mihomo_config_with_tun_excludes_and_affinities(
     .into_iter()
     .map(ToString::to_string)
     .collect();
+    if preaccel_active {
+        // Pre-reserve all Leave-One-Out avoid LB sub-pool names so user multi-groups or proxy
+        // nodes can never collide with generated `⚖️ 预加速避让 · <relay>` groups.
+        for relay in &enabled_relays {
+            let s_name =
+                crate::preaccel::generator::sanitize_compiled_relay_proxy_name(&relay.name);
+            let s_id = crate::preaccel::generator::sanitize_compiled_relay_proxy_name(&relay.id);
+            let base = if !s_name.is_empty() {
+                s_name
+            } else if !s_id.is_empty() {
+                format!("PreAccel-{s_id}")
+            } else {
+                format!("PreAccel-{}", relay.id)
+            };
+            used_proxy_names.insert(crate::preaccel::generator::preaccel_lb_avoid_group_name(
+                &base,
+            ));
+        }
+    }
 
     let compiled_groups: Vec<&MultiGroup> = input
         .groups
@@ -1155,6 +1175,7 @@ pub fn compile_mihomo_config_with_tun_excludes_and_affinities(
         );
     }
     if !custom_rules_only {
+        let declared_rp = collect_declared_rule_providers_checked(cfg);
         let mut known_targets = collect_valid_rule_target_names(input.groups, input.nodes);
         for gm in &group_mappings {
             if !gm.group_name.trim().is_empty() {
@@ -1203,6 +1224,23 @@ pub fn compile_mihomo_config_with_tun_excludes_and_affinities(
                 for expanded in
                     expand_group_match_rule_with_known_targets(raw_rule, target, Some(&known_targets))
                 {
+                    if !declared_rp.uncertain {
+                        let missing: Vec<String> = extract_rule_set_provider_names(&expanded)
+                            .into_iter()
+                            .filter(|p| !declared_rp.names.contains(p))
+                            .collect();
+                        if !missing.is_empty() {
+                            compile_warnings.push(StaticCheckIssue {
+                                code: "skipped_group_missing_rule_provider".to_string(),
+                                severity: StaticCheckSeverity::Warning,
+                                message: format!(
+                                    "多选组「{target}」规则 `{expanded}` 引用了未定义的 rule-providers（{}），已自动跳过以免阻断核心启动",
+                                    missing.join(", ")
+                                ),
+                            });
+                            continue;
+                        }
+                    }
                     push_unique(&mut rules, expanded);
                 }
             }

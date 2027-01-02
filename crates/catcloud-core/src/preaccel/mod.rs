@@ -24,15 +24,16 @@ pub use entry_geo::{
 pub use generator::{
     AffinityGroupPoolBuilder, BuiltPreAccelGroups, DEFAULT_DOMESTIC_204_FALLBACK,
     DEFAULT_DOMESTIC_204_PRIMARY, NodePreAccelTarget, PREACCEL_AFFINITY_GROUP_PREFIX,
-    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, PreAccelCompilePlan,
+    PREACCEL_FALLBACK_GROUP, PREACCEL_GROUP_PROBE_TIMEOUT_MS, PREACCEL_LB_AVOID_GROUP_PREFIX,
+    PREACCEL_LB_AVOID_MAX_HOSTS, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, PreAccelCompilePlan,
     RelayBatchReferenceVerdict, RelayBatchSpeedObservation, build_preaccel_compile_plan,
     build_preaccel_compile_plan_with_affinity, build_preaccel_proxy_groups,
     compile_relay_to_mihomo_yaml, evaluate_relay_batch_reference_health,
     expand_affinity_fallback_relays, expected_probe_status_for_url, host_to_direct_rule,
     host_to_fake_ip_filter, is_affinity_group_degraded_direct_chain,
     is_disallowed_domestic_probe_host, is_likely_upstream_http_status_error,
-    is_preaccel_dialer_target, is_relay_observation_individually_dead,
-    list_direct_hosts_eligible_for_relay_reprobe,
+    is_preaccel_dialer_target, is_preaccel_lb_group_name, is_relay_observation_individually_dead,
+    list_direct_hosts_eligible_for_relay_reprobe, preaccel_lb_avoid_group_name,
     resolve_effective_affinity_relays, resolve_effective_affinity_relays_for_fields,
     resolve_node_preaccel_target, validate_domestic_probe_url,
 };
@@ -1265,5 +1266,72 @@ mod tests {
                 .and_then(Value::as_str),
             Some("204")
         );
+        assert_eq!(
+            single_layer.proxy_groups[1]
+                .get("timeout")
+                .and_then(Value::as_u64),
+            Some(PREACCEL_GROUP_PROBE_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn three_cloud_load_balance_emits_leave_one_out_avoid_subpools_with_short_timeout() {
+        let sh = sample_aliyun_vless_relay(); // 198.51.100.20
+        let gz = sample_tencent_relay(); // 203.0.113.10
+        let mut hz = sample_tencent_relay();
+        hz.id = "relay-ali-hz".to_string();
+        hz.name = "Aliyun-HZ-443".to_string();
+        hz.server = "192.0.2.30".to_string();
+        hz.priority = 15;
+
+        let mut cfg = PreAccelConfig::default();
+        cfg.enabled = true;
+        cfg.dispatch_strategy = PreAccelDispatchStrategy::LoadBalance;
+        cfg.lb_strategy = PreAccelLbStrategy::RoundRobin;
+
+        let plan = build_preaccel_compile_plan(&cfg, &[gz, hz, sh], &[]).expect("compile 3-cloud plan");
+        assert_eq!(plan.distinct_host_count, 3);
+        assert_eq!(plan.lb_group_name.as_deref(), Some(PREACCEL_LB_GROUP_NAME));
+        // 3 base groups (select, fallback, lb) + 3 leave-one-out avoid subpools = 6
+        assert_eq!(plan.proxy_groups.len(), 6);
+        assert_eq!(plan.proxy_groups[2]["strategy"].as_str(), Some("round-robin"));
+        assert_eq!(
+            plan.proxy_groups[2]["timeout"].as_u64(),
+            Some(PREACCEL_GROUP_PROBE_TIMEOUT_MS)
+        );
+
+        let avoid_hz = preaccel_lb_avoid_group_name("Aliyun-HZ-443");
+        assert!(is_preaccel_dialer_target(&avoid_hz));
+        assert!(is_preaccel_lb_group_name(&avoid_hz));
+
+        let select_proxies: Vec<&str> = plan.proxy_groups[0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(select_proxies.contains(&avoid_hz.as_str()));
+        assert_eq!(select_proxies.last().copied(), Some("DIRECT"));
+
+        let avoid_group = plan
+            .proxy_groups
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some(avoid_hz.as_str()))
+            .expect("leave-one-out avoid subpool for Aliyun-HZ-443 must exist");
+        assert_eq!(avoid_group["type"].as_str(), Some("load-balance"));
+        assert_eq!(avoid_group["strategy"].as_str(), Some("round-robin"));
+        assert_eq!(
+            avoid_group["timeout"].as_u64(),
+            Some(PREACCEL_GROUP_PROBE_TIMEOUT_MS)
+        );
+        let avoid_members: Vec<&str> = avoid_group["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(avoid_members, vec!["Tencent-GZ-443", "Aliyun-SH-443"]);
+        assert!(!avoid_members.contains(&"Aliyun-HZ-443"));
+        assert!(!avoid_members.contains(&"DIRECT"));
     }
 }

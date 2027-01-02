@@ -3708,15 +3708,18 @@ export const previewApi = {
       prependRules?: string[];
       appendRules?: string[];
       danglingRulePolicy?: "drop" | "rewrite";
+      sourceUrl?: string | null;
     }): Promise<MigrationApplyOutcome> {
     const cleanName = sourceName.trim() || "迁移导入";
     const subId = `sub-migrated-${Date.now()}`;
     const nowIso = new Date().toISOString();
+    const remoteUrl = options?.sourceUrl?.trim() || "";
+    const isRemote = /^https?:\/\//i.test(remoteUrl);
     mockSubscriptions.push({
           id: subId,
           name: cleanName,
-          kind: "migrated",
-          url_or_cmd: `migrated://${subId}`,
+          kind: isRemote ? "url" : "migrated",
+          url_or_cmd: isRemote ? remoteUrl : `migrated://${subId}`,
           refresh_interval_sec: 0,
           traffic_used_bytes: 0,
           traffic_total_bytes: 0,
@@ -3741,6 +3744,8 @@ export const previewApi = {
           dropped_dangling_rules_count: 0,
           rewritten_dangling_rules_count: 0,
           dropped_dangling_targets: [],
+          dropped_missing_rule_provider_count: 0,
+          dropped_missing_rule_providers: [],
         };
   },
 

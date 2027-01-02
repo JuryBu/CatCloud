@@ -1784,6 +1784,22 @@ fn stage34_redact_subscription_includes_traffic_fields_and_redacts_traffic_error
     );
     assert_eq!(serialized["nodes_locked"], json!(true));
     assert!(serialized["traffic_error"].is_string());
+
+    // Middle-segment high-entropy token (Marzban / Sub-Store style) must also be masked.
+    let mid_sub = SubscriptionRecord {
+        id: "sub-mid-tok".to_string(),
+        name: "MidToken".to_string(),
+        kind: SubscriptionKind::Url,
+        url_or_cmd: "https://panel.example.invalid/sub/aBcDeFgHiJkLmN/clash_meta?name=mysub"
+            .to_string(),
+        ..SubscriptionRecord::default()
+    };
+    let mid_masked = redact_subscription_for_readonly(&mid_sub);
+    assert_eq!(
+        mid_masked.url_or_cmd,
+        "https://***.invalid/sub/<REDACTED>/clash_meta?name=<REDACTED>"
+    );
+    assert!(!mid_masked.url_or_cmd.contains("aBcDeFgHiJkLmN"));
 }
 
 #[tokio::test]

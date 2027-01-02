@@ -95,6 +95,17 @@ fn mihomo_error_formatter_extracts_clean_chinese_message() {
     let formatted2 = format_mihomo_error_for_user(missing_proxy);
     assert!(formatted2.contains("不存在的代理节点或分组"));
     assert!(!formatted2.contains("runtime-candidate.yaml"));
+
+    let missing_ruleset = "Mihomo `-t` pre-flight check failed: time=\"2027-01-02T12:00:00+08:00\" level=error msg=\"configuration file C:\\\\tmp\\\\runtime.yaml test failed: rules[1284] [RULE-SET,private,DIRECT] error: rule set [private] not found\"";
+    let formatted3 = format_mihomo_error_for_user(missing_ruleset);
+    assert!(
+        formatted3.contains("rule-providers") && formatted3.contains("RULE-SET"),
+        "missing rule-set error must mention rule-providers, got: {formatted3}"
+    );
+    assert!(
+        !formatted3.contains("不存在的策略组"),
+        "missing rule-set must NOT be misclassified as missing policy group: {formatted3}"
+    );
 }
 
 #[test]

@@ -710,8 +710,18 @@ export function MigrationDrawer({
             <div className="space-y-3 rounded-xl border border-[var(--line-strong)] bg-[var(--card)] p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[var(--text)]">
-                    预览结果 · {activePreview.client_label}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-semibold text-[var(--text)]">
+                      预览结果 · {activePreview.client_label}
+                    </span>
+                    {activePreview.remote_url && (
+                      <span
+                        title={activePreview.remote_url}
+                        className="rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--green)]"
+                      >
+                        已识别远端订阅地址（导入后可直接刷新）
+                      </span>
+                    )}
                   </div>
                   {activePreview.source_path && (
                     <div

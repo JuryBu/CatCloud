@@ -1159,6 +1159,7 @@ export interface MigrationPreviewDto {
   source_kind: string;
   source_path: string | null;
   display_name?: string | null;
+  remote_url?: string | null;
   nodes: ProxyNode[];
   prepend_rules: string[];
   append_rules: string[];
@@ -1358,18 +1359,22 @@ export interface MigrationApplyOutcome {
   dropped_dangling_rules_count?: number;
   rewritten_dangling_rules_count?: number;
   dropped_dangling_targets?: Array<[string, number]>;
+  dropped_missing_rule_provider_count?: number;
+  dropped_missing_rule_providers?: Array<[string, number]>;
 }
 
 export interface DanglingRuleGroupSummary {
   target: string;
   count: number;
   sample_rules: string[];
+  kind?: "missing_target" | "missing_rule_provider";
 }
 
 export interface DanglingRulesAudit {
   total_dangling: number;
   groups: DanglingRuleGroupSummary[];
   default_fallback_group: string;
+  missing_rule_provider_count?: number;
 }
 
 export interface DanglingRuleRepairReport {

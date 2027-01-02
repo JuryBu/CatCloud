@@ -990,6 +990,10 @@ pub struct PendingPreAccelSuspectE2e {
     pub group_id: Option<String>,
     pub entry_host_key: Option<String>,
     pub is_primary: bool,
+    /// True when triggered by correlated timeouts across >= 2 independent overseas exits
+    /// (e.g. account_guard widespread backup + primary timeouts), qualifying for the dedicated
+    /// 12s urgent multi-exit E2E fast-path instead of waiting on the 90s single-source throttle.
+    pub urgent_multi_exit: bool,
     pub routing_version: TopologyVersion,
 }
 
@@ -4116,6 +4120,21 @@ impl AppState {
         self.request_preaccel_suspect_e2e_check_for_route(None);
     }
 
+    /// Signal `preaccel_guard` on the urgent multi-exit E2E fast-path when >= 2 independent
+    /// overseas exits simultaneously suffer channel-level timeouts through domestic pre-accel,
+    /// bypassing the 90s single-source throttle (bounded by the 12s urgent anti-storm floor).
+    pub fn request_urgent_multi_exit_preaccel_e2e_check(&self, route_hint: Option<String>) {
+        let routing_version = self.routing_snapshot().0;
+        self.request_preaccel_suspect_e2e_check_with_urgency(
+            route_hint,
+            None,
+            None,
+            true,
+            true,
+            routing_version,
+        );
+    }
+
     /// Signal `preaccel_guard` with an optional affected route hint (stored with a 240s TTL so
     /// transient high-throughput or rate-limit deferrals do not silently drop the request).
     pub fn request_preaccel_suspect_e2e_check_for_route(&self, route_hint: Option<String>) {
@@ -4140,6 +4159,25 @@ impl AppState {
         is_primary: bool,
         routing_version: TopologyVersion,
     ) {
+        self.request_preaccel_suspect_e2e_check_with_urgency(
+            route_hint,
+            group_id,
+            entry_host_key,
+            is_primary,
+            false,
+            routing_version,
+        );
+    }
+
+    fn request_preaccel_suspect_e2e_check_with_urgency(
+        &self,
+        route_hint: Option<String>,
+        group_id: Option<String>,
+        entry_host_key: Option<String>,
+        is_primary: bool,
+        urgent_multi_exit: bool,
+        routing_version: TopologyVersion,
+    ) {
         let now = Instant::now();
         let should_notify = {
             let mut guard = self
@@ -4152,11 +4190,22 @@ impl AppState {
                 let same_gen = existing.routing_version.core_session_id
                     == routing_version.core_session_id
                     && existing.routing_version.topology_gen == routing_version.topology_gen;
-                unexpired && same_gen && existing.is_primary && !is_primary
+                unexpired
+                    && same_gen
+                    && ((existing.is_primary && !is_primary)
+                        || (existing.urgent_multi_exit && !urgent_multi_exit))
             });
             if preserve_existing_primary {
                 false
             } else {
+                let preserved_urgent = guard.as_ref().is_some_and(|existing| {
+                    now.saturating_duration_since(existing.requested_at)
+                        <= PREACCEL_SUSPECT_E2E_PENDING_TTL
+                        && existing.routing_version.core_session_id
+                            == routing_version.core_session_id
+                        && existing.routing_version.topology_gen == routing_version.topology_gen
+                        && existing.urgent_multi_exit
+                });
                 *guard = Some(PendingPreAccelSuspectE2e {
                     requested_at: now,
                     not_before: now,
@@ -4164,6 +4213,7 @@ impl AppState {
                     group_id,
                     entry_host_key,
                     is_primary,
+                    urgent_multi_exit: urgent_multi_exit || preserved_urgent,
                     routing_version,
                 });
                 true
@@ -4186,6 +4236,7 @@ impl AppState {
                 group_id: None,
                 entry_host_key: None,
                 is_primary: true,
+                urgent_multi_exit: false,
                 routing_version,
             },
             Duration::from_secs(10),
@@ -4212,8 +4263,28 @@ impl AppState {
             .preaccel_suspect_e2e_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(entry);
+        match guard.as_mut() {
+            None => {
+                *guard = Some(entry);
+            }
+            Some(existing) => {
+                // Never let a lower-priority ordinary suspect entry overwrite or drop a re-queued
+                // urgent multi-exit ticket: merge urgency, earliest requested_at, and earliest
+                // eligible not_before when matching the active session.
+                let same_session = existing.routing_version.core_session_id
+                    == entry.routing_version.core_session_id
+                    || existing.routing_version.core_session_id == 0
+                    || entry.routing_version.core_session_id == 0;
+                if same_session && entry.urgent_multi_exit {
+                    existing.urgent_multi_exit = true;
+                    if entry.requested_at < existing.requested_at {
+                        existing.requested_at = entry.requested_at;
+                    }
+                    if entry.not_before < existing.not_before {
+                        existing.not_before = entry.not_before;
+                    }
+                }
+            }
         }
     }
 
@@ -4241,10 +4312,9 @@ impl AppState {
         guard.take()
     }
 
-    /// Peek `(requested_at, not_before)` for a non-expired pending suspect-E2E request without
-    /// consuming it, enabling bounded anti-starvation bypass when sustained local direct downloads
-    /// suppress lightweight domestic relay checks past `PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS`.
-    pub fn peek_preaccel_suspect_e2e_timing(&self) -> Option<(Instant, Instant)> {
+    /// Peek `(requested_at, not_before, urgent_multi_exit)` for a non-expired pending suspect-E2E
+    /// request without consuming it.
+    pub fn peek_preaccel_suspect_e2e_timing_with_urgency(&self) -> Option<(Instant, Instant, bool)> {
         let guard = self
             .preaccel_suspect_e2e_pending
             .lock()
@@ -4252,7 +4322,15 @@ impl AppState {
         guard
             .as_ref()
             .filter(|e| e.requested_at.elapsed() <= PREACCEL_SUSPECT_E2E_PENDING_TTL)
-            .map(|e| (e.requested_at, e.not_before))
+            .map(|e| (e.requested_at, e.not_before, e.urgent_multi_exit))
+    }
+
+    /// Peek `(requested_at, not_before)` for a non-expired pending suspect-E2E request without
+    /// consuming it, enabling bounded anti-starvation bypass when sustained local direct downloads
+    /// suppress lightweight domestic relay checks past `PREACCEL_GUARD_SUSPECT_E2E_STARVATION_BYPASS`.
+    pub fn peek_preaccel_suspect_e2e_timing(&self) -> Option<(Instant, Instant)> {
+        self.peek_preaccel_suspect_e2e_timing_with_urgency()
+            .map(|(requested_at, not_before, _)| (requested_at, not_before))
     }
 
     /// Peek the earliest `not_before` instant of a non-expired pending suspect-E2E request without

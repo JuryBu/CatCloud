@@ -3,6 +3,7 @@ use super::types::{
     CompiledDialerBinding, CompiledRoutingTopology, PREACCEL_FALLBACK_GROUP_NAME,
     PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
 };
+use crate::preaccel::generator::PREACCEL_LB_AVOID_GROUP_PREFIX;
 use crate::models::{MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProxyNode};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
@@ -372,6 +373,11 @@ impl<'a> DomesticGroups<'a> {
             .collect();
         let relay = |name: &str| relays.contains(name);
         let load_balance = domestic_group(routes, PREACCEL_LB_GROUP_NAME, "load-balance", relay);
+        let avoid_load_balance = |name: &str| {
+            name.starts_with(PREACCEL_LB_AVOID_GROUP_PREFIX)
+                && name != PREACCEL_LB_AVOID_GROUP_PREFIX
+                && domestic_group(routes, name, "load-balance", relay)
+        };
         let relay_or_balance =
             |name: &str| relay(name) || (load_balance && name == PREACCEL_LB_GROUP_NAME);
         let fallback = domestic_group(
@@ -381,7 +387,9 @@ impl<'a> DomesticGroups<'a> {
             relay_or_balance,
         );
         let global = domestic_group(routes, PREACCEL_SELECT_GROUP_NAME, "select", |name| {
-            relay_or_balance(name) || (fallback && name == PREACCEL_FALLBACK_GROUP_NAME)
+            relay_or_balance(name)
+                || avoid_load_balance(name)
+                || (fallback && name == PREACCEL_FALLBACK_GROUP_NAME)
         });
         let affinity = affinity_groups
             .iter()

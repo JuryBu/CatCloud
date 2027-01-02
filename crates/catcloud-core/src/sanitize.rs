@@ -34,6 +34,209 @@ pub fn is_safe_dns_or_local_ipv4(octets: [u8; 4]) -> bool {
     matches!(octets, [127, 0, 0, 1] | [0, 0, 0, 0])
 }
 
+/// Pure client-format target segments allowed AFTER a subscription token (e.g. `/sub/<REDACTED>/clash_meta`).
+const SAFE_SUBSCRIPTION_FORMAT_SEGMENTS: &[&str] = &[
+    "clash",
+    "clash_meta",
+    "clash-meta",
+    "clashmeta",
+    "mihomo",
+    "meta",
+    "singbox",
+    "sing-box",
+    "sing_box",
+    "v2ray",
+    "v2rayn",
+    "shadowrocket",
+    "surge",
+    "quantumult",
+    "quantumultx",
+    "stash",
+    "loon",
+];
+
+/// Well-known non-secret subscription URL structural routing prefix segments kept readable during
+/// redaction (e.g. `/sub/<REDACTED>/clash_meta`, `/api/v1/client/subscribe`).
+/// High-collision generic words (`default`, `user`, `share`, `public`, `profile`, `raw`, etc.)
+/// are intentionally excluded so custom short-link identifiers are always redacted fail-closed.
+const SAFE_SUBSCRIPTION_PATH_SEGMENTS: &[&str] = &[
+    "s",
+    "sub",
+    "subs",
+    "subscribe",
+    "subscription",
+    "subscriptions",
+    "link",
+    "links",
+    "api",
+    "v1",
+    "v2",
+    "v3",
+    "v4",
+    "client",
+    "clients",
+];
+
+fn is_safe_subscription_path_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    SAFE_SUBSCRIPTION_PATH_SEGMENTS.contains(&lower.as_str())
+        || SAFE_SUBSCRIPTION_FORMAT_SEGMENTS.contains(&lower.as_str())
+}
+
+/// Return `true` if a URL path segment inside a subscription URL should be redacted.
+/// Fail-closed policy: only explicitly allowlisted fixed routing/format keywords are preserved,
+/// and a terminal segment directly after `/s/`, `/sub/`, `/link/` (e.g. `/s/default`, `/s/clash.yaml`)
+/// is ALWAYS treated as a secret identifier and redacted to `<REDACTED>`.
+fn is_sensitive_subscription_path_segment(
+    seg: &str,
+    prev_seg: Option<&str>,
+    is_last_seg: bool,
+) -> bool {
+    if seg.is_empty() || seg == "<REDACTED>" {
+        return false;
+    }
+    let prev_is_token_marker = prev_seg.is_some_and(|p| {
+        matches!(
+            p.to_ascii_lowercase().as_str(),
+            "s" | "sub" | "subs" | "link" | "links"
+        )
+    });
+    if prev_is_token_marker && is_last_seg {
+        return true;
+    }
+    if is_safe_subscription_path_segment(seg) {
+        return false;
+    }
+    // Strip well-known harmless config file extensions when checking exact format-word match
+    // (only when NOT in the token slot directly following `/s/`, `/sub/`, `/link/`).
+    let stem = seg
+        .rsplit_once('.')
+        .and_then(|(s, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "yaml" | "yml" | "json" | "txt" | "conf" | "list"
+            )
+            .then_some(s)
+        })
+        .unwrap_or(seg);
+    if !stem.is_empty()
+        && !prev_is_token_marker
+        && SAFE_SUBSCRIPTION_FORMAT_SEGMENTS.contains(&stem.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    true
+}
+
+fn is_safe_subscription_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "key"
+            | "auth"
+            | "secret"
+            | "flag"
+            | "target"
+            | "type"
+            | "list"
+            | "format"
+            | "emoji"
+            | "udp"
+            | "tfo"
+            | "scv"
+            | "ver"
+            | "version"
+            | "interval"
+            | "client"
+            | "os"
+            | "sub"
+            | "id"
+            | "uid"
+            | "mu"
+            | "name"
+    )
+}
+
+/// Redact a subscription URL for read-only CLI/JSON/UI diagnostic output:
+/// - Masks userinfo credentials (`user:pass@`) and hostname (`***.<tld>` or `A.B.C.*`)
+/// - Masks secret/high-entropy/credential path segments anywhere in the path (including middle
+///   segments like `/sub/<TOKEN>/clash_meta` as well as trailing segments like `/s/<TOKEN>`)
+/// - Masks all query parameter values (`k=<REDACTED>`) and URL fragments (`#<REDACTED>`)
+pub fn redact_subscription_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("local://migrated") {
+        return "local://migrated".to_string();
+    }
+    let base = sanitize_log_line(trimmed);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base;
+    };
+
+    let (without_frag, has_frag) = match rest.split_once('#') {
+        Some((before, frag)) => (before, !frag.is_empty()),
+        None => (rest, false),
+    };
+    let (before_query, query_opt) = match without_frag.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (without_frag, None),
+    };
+    let (authority, path_part) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+
+    let masked_authority = if let Some((_, host_port)) = authority.rsplit_once('@') {
+        format!("<REDACTED>@{}", redact_ip_or_host(host_port))
+    } else {
+        redact_ip_or_host(authority)
+    };
+
+    let masked_path = if path_part.is_empty() {
+        String::new()
+    } else {
+        let raw_segs: Vec<&str> = path_part.split('/').collect();
+        let last_non_empty_idx = raw_segs.iter().rposition(|s| !s.is_empty());
+        let mut out_segs: Vec<&str> = Vec::with_capacity(raw_segs.len());
+        let mut prev_non_empty: Option<&str> = None;
+        for (idx, seg) in raw_segs.into_iter().enumerate() {
+            if seg.is_empty() {
+                out_segs.push("");
+                continue;
+            }
+            let is_last = last_non_empty_idx == Some(idx);
+            if is_sensitive_subscription_path_segment(seg, prev_non_empty, is_last) {
+                out_segs.push("<REDACTED>");
+            } else {
+                out_segs.push(seg);
+            }
+            prev_non_empty = Some(seg);
+        }
+        out_segs.join("/")
+    };
+
+    let mut out = format!("{scheme}://{masked_authority}{masked_path}");
+    if let Some(q) = query_opt {
+        let masked_query = q
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| match pair.split_once('=') {
+                Some((k, _)) if is_safe_subscription_query_key(k) => {
+                    format!("{k}=<REDACTED>")
+                }
+                Some(_) | None => "<REDACTED>".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        out.push('?');
+        out.push_str(&masked_query);
+    }
+    if has_frag {
+        out.push_str("#<REDACTED>");
+    }
+    out
+}
+
 /// Strictly sanitize a log, diagnostic, or error line before persisting or exporting to AI/CLI:
 /// - Redacts URL userinfo credentials (`scheme://user:pass@host`) and opaque proxy payloads
 ///   (`vmess://<base64>`, `ss://<base64>`, `mmrelay://v1/<payload>`)
@@ -1077,6 +1280,7 @@ fn redact_yaml_extra_fields(line: &str) -> String {
                 ("obfs_host", true),
                 ("endpoint", true),
                 ("username", false),
+                ("url", false),
             ] {
                 let klen = key.len();
                 if i + klen < bytes.len()
@@ -1153,7 +1357,9 @@ fn redact_yaml_extra_fields(line: &str) -> String {
                                         .find(is_value_terminator)
                                         .unwrap_or(inner.len());
                                     let raw_val = &inner[..end_rel];
-                                    let rep = if is_host_or_server {
+                                    let rep = if key == "url" {
+                                        redact_yaml_provider_url(raw_val)
+                                    } else if is_host_or_server {
                                         redact_ip_or_host(raw_val)
                                     } else {
                                         "<REDACTED>".to_string()
@@ -1173,6 +1379,13 @@ fn redact_yaml_extra_fields(line: &str) -> String {
                                 let rep = if raw_val.eq_ignore_ascii_case("null") || raw_val == "~"
                                 {
                                     raw_val.to_string()
+                                } else if key == "url" {
+                                    let masked = redact_yaml_provider_url(raw_val);
+                                    if needs_yaml_quoting(&masked) {
+                                        format!("\"{masked}\"")
+                                    } else {
+                                        masked
+                                    }
                                 } else if is_host_or_server {
                                     let masked = redact_ip_or_host(raw_val);
                                     // Quote leading `*` or other YAML indicator chars so redacted values remain valid YAML scalars.
@@ -1208,6 +1421,45 @@ fn redact_yaml_extra_fields(line: &str) -> String {
     }
 
     out
+}
+
+fn redact_yaml_provider_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_safe_public_log_domain(&host)
+        || matches!(
+            host.as_str(),
+            "localhost"
+                | "127.0.0.1"
+                | "www.gstatic.com"
+                | "connectivitycheck.gstatic.com"
+                | "cp.cloudflare.com"
+                | "connect.rom.miui.com"
+                | "connectivitycheck.platform.hicloud.com"
+                | "detectportal.firefox.com"
+                | "captive.apple.com"
+                | "www.msftconnecttest.com"
+        )
+    {
+        trimmed.to_string()
+    } else {
+        redact_subscription_url(trimmed)
+    }
 }
 
 fn is_opaque_uri_payload_end(c: char) -> bool {
@@ -1287,6 +1539,14 @@ fn redact_url_userinfo(input: &str) -> String {
             })
             .unwrap_or(tail.len());
         let authority = &tail[..authority_end];
+        let host_for_path_check = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority)
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if let Some(at_idx) = authority.rfind('@') {
             if at_idx > 0 {
                 out.push_str("<REDACTED>");
@@ -1297,7 +1557,64 @@ fn redact_url_userinfo(input: &str) -> String {
         } else {
             out.push_str(authority);
         }
-        rest = &tail[authority_end..];
+        let after_authority = &tail[authority_end..];
+        // 4. For `http(s)://` URLs embedded in logs/errors, redact inline subscription path
+        //    tokens immediately following subscription path markers (e.g. `/sub/<TOKEN>/clash_meta`,
+        //    `/s/<TOKEN>`, `/link/<TOKEN>`) while preserving normal public repository/API paths.
+        if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && after_authority.starts_with('/')
+            && !is_safe_public_log_domain(&host_for_path_check)
+            && host_for_path_check != "127.0.0.1"
+        {
+            let path_end = after_authority
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '?' | '#' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+                })
+                .unwrap_or(after_authority.len());
+            let raw_path = &after_authority[..path_end];
+            let segs: Vec<&str> = raw_path.split('/').collect();
+            let last_non_empty_idx = segs.iter().rposition(|s| !s.is_empty());
+            let mut in_sub_tree = false;
+            let mut prev_non_empty: Option<&str> = None;
+            let mut redacted_any = false;
+            let mut rebuilt: Vec<&str> = Vec::with_capacity(segs.len());
+            for (idx, seg) in segs.into_iter().enumerate() {
+                if seg.is_empty() {
+                    rebuilt.push("");
+                    continue;
+                }
+                let is_last = last_non_empty_idx == Some(idx);
+                let is_marker = matches!(
+                    seg.to_ascii_lowercase().as_str(),
+                    "s" | "sub" | "subs" | "subscribe" | "subscription" | "subscriptions" | "link" | "links"
+                );
+                let looks_high_entropy_token = seg.len() >= 10
+                    && !is_safe_subscription_path_segment(seg)
+                    && (seg.bytes().any(|b| b.is_ascii_digit())
+                        || (seg.bytes().any(|b| b.is_ascii_uppercase())
+                            && seg.bytes().any(|b| b.is_ascii_lowercase())));
+                if is_marker {
+                    in_sub_tree = true;
+                    rebuilt.push(seg);
+                } else if (in_sub_tree
+                    && is_sensitive_subscription_path_segment(seg, prev_non_empty, is_last))
+                    || looks_high_entropy_token
+                {
+                    rebuilt.push("<REDACTED>");
+                    redacted_any = true;
+                } else {
+                    rebuilt.push(seg);
+                }
+                prev_non_empty = Some(seg);
+            }
+            if redacted_any {
+                out.push_str(&rebuilt.join("/"));
+                rest = &after_authority[path_end..];
+                continue;
+            }
+        }
+        rest = after_authority;
     }
     out.push_str(rest);
     out
@@ -3212,5 +3529,92 @@ rules:
             redacted_node.raw_config["peers"][0]["endpoint"].as_str(),
             Some("***.example:51820")
         );
+    }
+
+    #[test]
+    fn redact_subscription_url_masks_middle_and_trailing_tokens_of_all_shapes() {
+        // 1. Marzban / Sub-Store middle path segment high-entropy pure-alpha token
+        let u1 = "https://panel.example.invalid/sub/aBcDeFgHiJkLmN/clash_meta?name=mysub";
+        let r1 = redact_subscription_url(u1);
+        assert_eq!(
+            r1,
+            "https://***.invalid/sub/<REDACTED>/clash_meta?name=<REDACTED>"
+        );
+        assert!(!r1.contains("aBcDeFgHiJkLmN"));
+        assert!(!r1.contains("mysub"));
+        // Non-allowlisted query keys remain fail-closed redacted in full.
+        let r1_opaque = redact_subscription_url(
+            "https://panel.example.invalid/sub/aBcDeFgHiJkLmN/clash_meta?opaque_secret_key=mysub",
+        );
+        assert_eq!(
+            r1_opaque,
+            "https://***.invalid/sub/<REDACTED>/clash_meta?<REDACTED>"
+        );
+
+        // 2. Short 12-char hex token in middle path segment
+        let u2 = "https://sub.example.org/sub/9f8e7d6c5b4a/clash_meta";
+        assert_eq!(
+            redact_subscription_url(u2),
+            "https://***.org/sub/<REDACTED>/clash_meta"
+        );
+
+        // 3. Base64 token with `=`/`~`/`%` in middle path segment
+        let u3 = "https://sub.example.org/sub/dG9rZW49MQ==/mihomo?flag=clash";
+        assert_eq!(
+            redact_subscription_url(u3),
+            "https://***.org/sub/<REDACTED>/mihomo?flag=<REDACTED>"
+        );
+
+        // 4. Short lowercase token right after `/sub/` or `/s/`
+        let u4 = "https://sub.example.org/sub/mysecret/clash_meta";
+        assert_eq!(
+            redact_subscription_url(u4),
+            "https://***.org/sub/<REDACTED>/clash_meta"
+        );
+        let u5 = "https://sub.example.org/s/abc123?flag=clash#frag";
+        assert_eq!(
+            redact_subscription_url(u5),
+            "https://***.org/s/<REDACTED>?flag=<REDACTED>#<REDACTED>"
+        );
+
+        // 5. Public structural paths without embedded token remain readable
+        let u6 = "https://sub.example.org/api/v1/client/subscribe?token=secret123";
+        assert_eq!(
+            redact_subscription_url(u6),
+            "https://***.org/api/v1/client/subscribe?token=<REDACTED>"
+        );
+
+        // 6. sanitize_log_line also masks embedded subscription path tokens while keeping GitHub/204 intact
+        let log_line = "GET https://panel.example.invalid/sub/SecretTok987654/clash_meta failed";
+        let clean_log = sanitize_log_line(log_line);
+        assert!(!clean_log.contains("SecretTok987654"));
+        assert!(clean_log.contains("/sub/<REDACTED>/clash_meta"));
+        let gh_line = "release https://github.com/JuryBu/CatCloud/releases/tag/v0.3.32 ok";
+        assert_eq!(sanitize_log_line(gh_line), gh_line);
+        assert_eq!(redact_subscription_url("local://migrated"), "local://migrated");
+
+        // 7. P2-1/P2-2 regressions: terminal generic words after `/s/` or `/sub/` MUST be redacted,
+        //    multi-hop `/sub/v1/<TOKEN>/clash_meta` in logs MUST be redacted, and YAML `url:` on
+        //    private providers is redacted while public 204 probe URLs stay intact.
+        assert_eq!(
+            redact_subscription_url("https://substore.example.com/share/sub/default"),
+            "https://***.com/<REDACTED>/sub/<REDACTED>"
+        );
+        assert_eq!(
+            redact_subscription_url("https://panel.example.com/s/share.yaml"),
+            "https://***.com/s/<REDACTED>"
+        );
+        assert_eq!(
+            redact_subscription_url("https://panel.example.com/sub/user/clash_meta"),
+            "https://***.com/sub/<REDACTED>/clash_meta"
+        );
+        let multi_hop_log = "GET https://my-private-panel.example/sub/v1/9f8e7d6c5b4a/clash_meta HTTP 502";
+        let clean_mh = sanitize_log_line(multi_hop_log);
+        assert!(!clean_mh.contains("9f8e7d6c5b4a"), "multi-hop token leaked: {clean_mh}");
+        let rp_yaml = "proxy-providers:\n  p1:\n    type: http\n    url: https://my-private-panel.example/api/v1/9f8e7d6c5b4a.yaml\nproxy-groups:\n  - name: Probe\n    url: https://cp.cloudflare.com/generate_204\n";
+        let clean_yaml = redact_compiled_yaml(rp_yaml);
+        assert!(!clean_yaml.contains("9f8e7d6c5b4a"), "provider token leaked: {clean_yaml}");
+        assert!(!clean_yaml.contains("my-private-panel.example"), "provider host leaked: {clean_yaml}");
+        assert!(clean_yaml.contains("https://cp.cloudflare.com/generate_204"), "public 204 probe URL must stay readable: {clean_yaml}");
     }
 }

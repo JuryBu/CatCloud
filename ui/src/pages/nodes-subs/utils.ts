@@ -26,6 +26,7 @@ export interface MigrationPreviewItem {
   client_label: string;
   source_client_label?: string;
   display_name?: string | null;
+  remote_url?: string | null;
   source_path: string | null;
   nodes: ProxyNode[];
   prepend_rules: string[];
@@ -96,6 +97,24 @@ export function getSubSource(sub: SubscriptionRecord): string {
   return sub.url_or_cmd || "";
 }
 
+const SAFE_UI_FIRST_PATH_SEGMENTS = new Set([
+  "s",
+  "sub",
+  "subs",
+  "subscribe",
+  "subscription",
+  "subscriptions",
+  "link",
+  "links",
+  "api",
+  "v1",
+  "v2",
+  "v3",
+  "v4",
+  "client",
+  "clients",
+]);
+
 export function maskSubscriptionSource(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
@@ -126,8 +145,8 @@ export function maskSubscriptionSource(raw: string): string {
           : `${parsed.protocol}//${parsed.host}`;
       }
       const firstSeg = segs[0];
-      const firstLooksSecret = firstSeg.length >= 12 || /[0-9a-f]{10,}/i.test(firstSeg);
-      const maskedPath = firstLooksSecret ? "/••••••" : `/${firstSeg}/••••••`;
+      const firstIsSafePrefix = SAFE_UI_FIRST_PATH_SEGMENTS.has(firstSeg.toLowerCase());
+      const maskedPath = firstIsSafePrefix ? `/${firstSeg}/••••••` : "/••••••";
       return `${parsed.protocol}//${parsed.host}${maskedPath}`;
     } catch {
       return basePart.replace(/([?&][^=&\s]+=)[^&\s]+/g, "$1••••••");
@@ -374,6 +393,7 @@ export function mapMigrationDtoToPreview(
     client_label: displayName ?? sourceClientLabel,
     source_client_label: sourceClientLabel,
     display_name: displayName,
+    remote_url: dto.remote_url?.trim() || null,
     source_path: dto.source_path ?? null,
     nodes: Array.isArray(dto.nodes) ? dto.nodes : [],
     prepend_rules: Array.isArray(dto.prepend_rules) ? dto.prepend_rules : [],
@@ -399,6 +419,9 @@ export function mergeSingleMigrationItem(
       source_kind: existing.source_kind,
       source_client_label: existing.source_client_label ?? migrationClientLabel(existing.source_kind),
       display_name: resolvedDisplay,
+      // Always honor the latest scan's remote_url (including null when a profile turned offline
+      // or failed remote URL validation) so stale cached URLs never resurrect on rescan.
+      remote_url: incoming.remote_url ?? null,
       client_label:
         resolvedDisplay ?? existing.source_client_label ?? migrationClientLabel(existing.source_kind),
     };

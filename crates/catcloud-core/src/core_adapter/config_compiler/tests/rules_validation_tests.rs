@@ -568,21 +568,24 @@ rule-providers:
         group_filtered_members: &empty,
     })
     .expect("compile with inline rule-providers override");
-    assert!(compiled.validation.ok, "RULE-SET warnings must not fail validation");
+    assert!(
+        !compiled.validation.ok,
+        "undeclared RULE-SET provider must fail static validation (matching mihomo -t)"
+    );
     assert!(compiled.value["rule-providers"]["custom_direct"].is_mapping());
 
-    let warnings = compiled.validation.warnings();
+    let errors = compiled.validation.errors();
     assert!(
-        warnings
+        errors
             .iter()
-            .any(|w| w.code == "missing_rule_provider" && w.message.contains("missing_set")),
-        "expected missing_rule_provider warning for `missing_set`, got: {warnings:?}"
+            .any(|e| e.code == "missing_rule_provider" && e.message.contains("missing_set")),
+        "expected missing_rule_provider error for `missing_set`, got: {errors:?}"
     );
     assert!(
-        !warnings
+        !errors
             .iter()
-            .any(|w| w.code == "missing_rule_provider" && w.message.contains("custom_direct")),
-        "defined provider `custom_direct` must not trigger warning"
+            .any(|e| e.code == "missing_rule_provider" && e.message.contains("custom_direct")),
+        "defined provider `custom_direct` must not trigger error"
     );
 
     // Invalid YAML must be rejected cleanly with a Chinese diagnostic without panicking.
@@ -1295,4 +1298,276 @@ fn custom_rfc1918_fake_ip_netbios_reject_survives_inline_yaml_override_and_recom
         .position(|r| *r == "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve")
         .expect("172.16.0.0/12 LAN DIRECT must exist");
     assert!(pos_new_172 < pos_explicit_lan_172);
+}
+
+#[test]
+fn missing_rule_provider_nested_logical_rules_fail_validation_and_repair_cleanly() {
+    use crate::core_adapter::config_compiler::{
+        DanglingRuleKind, DanglingRuleRepairAction, audit_dangling_global_rules,
+        format_static_validation_summary_zh, repair_dangling_global_rules,
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.rules_override.global_prepend_rules = vec![
+        "RULE-SET,private,DIRECT".to_string(),
+        "RULE-SET,ads,REJECT".to_string(),
+        "AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,non-cn)),REJECT".to_string(),
+        "OR,(( RULE-SET , spaced_set ),(DOMAIN-SUFFIX,ok.example)),DIRECT".to_string(),
+        "RULE-SET,declared_ok,DIRECT".to_string(),
+        "DOMAIN-SUFFIX,keep-me.example,DIRECT".to_string(),
+    ];
+    cfg.rules_override.inline_override_yaml = Some(
+        "rule-providers:\n  declared_ok:\n    type: http\n    behavior: domain\n    url: https://example.invalid/ok.yaml\n    path: ./ruleset/ok.yaml\n"
+            .to_string(),
+    );
+
+    let nodes = vec![sample_node("n1", "Node-TW-01", 8443, false)];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    // 1. Static validation MUST fail (`ok == false`) with `missing_rule_provider` errors for
+    //    `private`, `ads`, `non-cn`, and `spaced_set`, while passing `declared_ok`.
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile config with undeclared rule-sets");
+    assert!(!compiled.validation.ok);
+    let errors = compiled.validation.errors();
+    for missing in ["private", "ads", "non-cn", "spaced_set"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == "missing_rule_provider" && e.message.contains(missing)),
+            "expected missing_rule_provider error for `{missing}`, got: {errors:?}"
+        );
+    }
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.code == "missing_rule_provider" && e.message.contains("declared_ok")),
+        "declared provider must not trigger missing_rule_provider error"
+    );
+    let summary = format_static_validation_summary_zh(&compiled.validation, None);
+    assert!(
+        summary.contains("RULE-SET") && summary.contains("rule-providers") && summary.contains("private"),
+        "expected Chinese summary mentioning RULE-SET and rule-providers, got: {summary}"
+    );
+
+    // 2. Audit MUST detect all 4 undeclared RULE-SET rules (top-level + nested) and skip `declared_ok`.
+    let audit = audit_dangling_global_rules(&cfg, &[], &nodes);
+    assert_eq!(audit.total_dangling, 4);
+    assert_eq!(audit.missing_rule_provider_count, 4);
+    assert!(
+        audit
+            .groups
+            .iter()
+            .all(|g| g.kind == DanglingRuleKind::MissingRuleProvider)
+    );
+    assert!(audit.groups.iter().any(|g| g.target == "RULE-SET:non-cn"));
+    assert!(audit.groups.iter().any(|g| g.target == "RULE-SET:spaced_set"));
+
+    // 3. Repair (even in RewriteToGroup mode!) MUST remove undeclared RULE-SET rules while
+    //    preserving `RULE-SET,declared_ok,DIRECT` and normal rules.
+    let mut cfg_rw = cfg.clone();
+    let rep = repair_dangling_global_rules(
+        &mut cfg_rw,
+        &[],
+        &nodes,
+        DanglingRuleRepairAction::RewriteToGroup {
+            target_group: "🐱 猫猫云梯".to_string(),
+        },
+        None,
+    );
+    assert_eq!(rep.removed_count, 4);
+    assert_eq!(rep.rewritten_count, 0);
+    assert_eq!(
+        cfg_rw.rules_override.global_prepend_rules,
+        vec![
+            "RULE-SET,declared_ok,DIRECT".to_string(),
+            "DOMAIN-SUFFIX,keep-me.example,DIRECT".to_string(),
+        ]
+    );
+    assert_eq!(audit_dangling_global_rules(&cfg_rw, &[], &nodes).total_dangling, 0);
+    let recompiled = compile_mihomo_config(&CompileInput {
+        config: &cfg_rw,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("recompile after repair");
+    assert!(recompiled.validation.ok, "repaired config must pass static validation");
+}
+
+#[test]
+fn three_to_six_cloud_lb_avoid_subpools_preserve_global_preaccel_topology_bindings() {
+    use crate::core_adapter::config_compiler::CompiledDialerBinding;
+    use crate::models::{PreAccelDispatchStrategy, PreAccelLbStrategy, PreAccelRelay};
+
+    for cloud_count in [3usize, 4, 6] {
+        let mut cfg = AppConfig::default();
+        cfg.preaccel.enabled = true;
+        cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::LoadBalance;
+        cfg.preaccel.lb_strategy = PreAccelLbStrategy::RoundRobin;
+        cfg.preaccel.active_relay_id = None;
+
+        let relays: Vec<PreAccelRelay> = (0..cloud_count)
+            .map(|idx| PreAccelRelay {
+                id: format!("r-cloud-{idx}"),
+                name: format!("国内云-{idx}"),
+                protocol: "anytls".to_string(),
+                server: format!("198.51.100.{}", 10 + idx),
+                port: 443,
+                password: format!("pass-{idx}"),
+                enabled: true,
+                priority: (idx + 1) as i32,
+                ..Default::default()
+            })
+            .collect();
+        let mut node = sample_node("n-tw-1", "TW-Node-01", 8443, false);
+        node.preaccel_eligible = true;
+        let nodes = vec![node];
+        // Also include a user group with the exact name of an avoid sub-pool to verify P1-1 collision protection!
+        let groups = vec![MultiGroup {
+            id: "g-collide".to_string(),
+            name: "⚖️ 预加速避让 · 国内云-0".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-tw-1".to_string()],
+            active_node_id: Some("n-tw-1".to_string()),
+            ..Default::default()
+        }];
+        let ports = sample_ports();
+        let empty = HashMap::new();
+
+        let compiled = compile_mihomo_config(&CompileInput {
+            config: &cfg,
+            nodes: &nodes,
+            groups: &groups,
+            relays: &relays,
+            controller_secret: "0123456789abcdef0123456789abcdef",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty,
+        })
+        .expect("compile 3..6 cloud LB with avoid sub-pools");
+
+        assert!(
+            compiled.validation.ok,
+            "cloud_count={cloud_count} validation must pass, issues={:?}",
+            compiled.validation.issues
+        );
+        assert_eq!(
+            compiled.topology.bindings.get("n-tw-1"),
+            Some(&CompiledDialerBinding::GlobalPreAccel),
+            "cloud_count={cloud_count} MUST preserve CompiledDialerBinding::GlobalPreAccel, got {:?}",
+            compiled.topology.bindings.get("n-tw-1")
+        );
+    }
+}
+
+#[test]
+fn group_match_rules_missing_rule_provider_skips_safely_and_invalid_provider_or_clause_rejected() {
+    // 1. MultiGroup.match_rules referencing an undeclared RULE-SET is skipped with a warning
+    //    instead of deadlocking startup (P1-2).
+    let mut cfg = AppConfig::default();
+    let nodes = vec![sample_node("n1", "Node-TW-01", 8443, false)];
+    let groups = vec![MultiGroup {
+        id: "g-ai".to_string(),
+        name: "AI-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec![
+            "RULE-SET,undeclared_set".to_string(),
+            "DOMAIN-SUFFIX,openai.com".to_string(),
+        ],
+        member_node_ids: vec!["n1".to_string()],
+        active_node_id: Some("n1".to_string()),
+        independent_routing: true,
+        ..Default::default()
+    }];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile group with undeclared RULE-SET");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+    assert!(
+        compiled
+            .validation
+            .issues
+            .iter()
+            .any(|i| i.code == "skipped_group_missing_rule_provider"),
+        "expected skipped_group_missing_rule_provider warning, got {:?}",
+        compiled.validation.issues
+    );
+
+    // 2. Non-mapping `rule-providers.ads: "https://..."` MUST fail validation with `invalid_rule_provider` (P1-3).
+    let bad_rp_yaml = r#"
+proxies:
+  - name: N1
+    type: trojan
+    server: n1.example.test
+    port: 443
+    password: pw
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [N1]
+rule-providers:
+  ads: "https://example.invalid/ads.yaml"
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,Main
+"#;
+    let r_bad_rp = validate_compiled_yaml(bad_rp_yaml, &[]).unwrap();
+    assert!(!r_bad_rp.ok);
+    assert!(r_bad_rp.errors().iter().any(|e| e.code == "invalid_rule_provider"));
+    assert!(r_bad_rp.errors().iter().any(|e| e.code == "missing_rule_provider"));
+
+    // 3. Leaf logical clause containing a target action (`AND,((RULE-SET,ads,REJECT)),DIRECT`) is rejected (P1-3).
+    assert!(!is_plausible_global_rule("AND,((RULE-SET,ads,REJECT),(DST-PORT,443)),DIRECT"));
+    assert!(!is_plausible_global_rule("AND,((MATCH,DIRECT)),DIRECT"));
+    assert!(is_plausible_global_rule("AND,((RULE-SET,ads),(DST-PORT,443)),DIRECT"));
+    assert!(is_plausible_global_rule(r"AND,((DOMAIN-REGEX,^a{1,3}\.com$),(DST-PORT,443)),DIRECT"));
+
+    // 4. Duplicate proxy/group names fail static validation (P1-1).
+    let dup_yaml = r#"
+proxies:
+  - name: DupName
+    type: trojan
+    server: n1.example.test
+    port: 443
+    password: pw
+proxy-groups:
+  - name: DupName
+    type: select
+    proxies: [DupName]
+rules:
+  - MATCH,DupName
+"#;
+    let r_dup = validate_compiled_yaml(dup_yaml, &[]).unwrap();
+    assert!(!r_dup.ok);
+    assert!(r_dup.errors().iter().any(|e| e.code == "duplicate_proxy_or_group_name"));
+    let _ = &mut cfg;
 }

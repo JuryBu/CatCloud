@@ -2084,24 +2084,27 @@ export function HomePage() {
                 <Trash2 className="h-3.5 w-3.5 shrink-0" />
                 <span>{dict.home.danglingRemoveBtn}</span>
               </button>
-              <button
-                type="button"
-                disabled={repairingDanglingRules}
-                onClick={() =>
-                  void appActions.repairDanglingRules(
-                    "rewrite",
-                    danglingRulesAudit.default_fallback_group
-                  )
-                }
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent)]/55 bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60"
-              >
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                <span>
-                  {formatI18nTemplate(dict.home.danglingRewriteBtn, {
-                    group: danglingRulesAudit.default_fallback_group,
-                  })}
-                </span>
-              </button>
+              {danglingRulesAudit.total_dangling >
+                (danglingRulesAudit.missing_rule_provider_count ?? 0) && (
+                <button
+                  type="button"
+                  disabled={repairingDanglingRules}
+                  onClick={() =>
+                    void appActions.repairDanglingRules(
+                      "rewrite",
+                      danglingRulesAudit.default_fallback_group
+                    )
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent)]/55 bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span>
+                    {formatI18nTemplate(dict.home.danglingRewriteBtn, {
+                      group: danglingRulesAudit.default_fallback_group,
+                    })}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() =>

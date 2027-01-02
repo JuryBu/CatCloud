@@ -417,7 +417,7 @@ fn maybe_notify_preaccel_on_widespread_l1_timeout(
         .chain_runtime
         .live_preaccel_relay_guidance(Duration::from_secs(180))
         .and_then(|g| g.active_relay_name);
-    st.request_preaccel_suspect_e2e_check();
+    st.request_urgent_multi_exit_preaccel_e2e_check(active_relay_hint.clone());
     st.request_active_relay_throughput_audit(active_relay_hint, false);
     *notified_this_cycle = true;
     true

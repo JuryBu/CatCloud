@@ -29,19 +29,22 @@ mod tests;
 pub use types::{
     BulkRulesParseResult, CompileInput, CompileStats, CompiledCoreConfig, CompiledDialerBinding,
     CompiledGroupMapping, CompiledRoutingTopology,
-    DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary, DanglingRuleRepairAction,
-    DanglingRuleRepairReport, DanglingRulesAudit, GatewayExportOptions, GatewayExportOutput,
-    GatewayExportProfile, MAX_YAML_BYTES, PREACCEL_AFFINITY_GROUP_PREFIX,
+    DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary, DanglingRuleKind,
+    DanglingRuleRepairAction, DanglingRuleRepairReport, DanglingRulesAudit, DeclaredRuleProviders,
+    GatewayExportOptions,
+    GatewayExportOutput, GatewayExportProfile, MAX_YAML_BYTES, PREACCEL_AFFINITY_GROUP_PREFIX,
     PREACCEL_FALLBACK_GROUP_NAME, PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
     PreAccelTransportDiagnostics, SINGLE_NODE_GROUP_NAME, StaticCheckIssue, StaticCheckSeverity,
     StaticValidationReport, build_preaccel_transport_diagnostics, is_preaccel_dialer_target,
 };
 pub use rules::{
-    audit_dangling_global_rules, build_default_ai_routing_rules,
-    cascade_group_name_change_in_global_rules, collect_valid_rule_target_names,
-    expand_group_match_rule, extract_mihomo_rule_target, is_builtin_mihomo_rule_target,
-    parse_bulk_rules_text, repair_dangling_global_rules, resolve_default_fallback_group_name,
-    rewrite_mihomo_rule_target,
+    MISSING_RULE_PROVIDER_TARGET_PREFIX, audit_dangling_global_rules,
+    build_default_ai_routing_rules, cascade_group_name_change_in_global_rules,
+    collect_declared_rule_provider_names, collect_declared_rule_providers_checked,
+    collect_valid_rule_target_names,
+    expand_group_match_rule, extract_mihomo_rule_target, extract_rule_set_provider_names,
+    is_builtin_mihomo_rule_target, parse_bulk_rules_text, repair_dangling_global_rules,
+    resolve_default_fallback_group_name, rewrite_mihomo_rule_target,
 };
 pub use proxies_net::{
     TUN_CLOUDFLARE_TUNNEL_ROUTE_EXCLUDE_CIDRS, build_node_proxy_mapping,

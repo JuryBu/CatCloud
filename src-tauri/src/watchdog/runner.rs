@@ -884,26 +884,41 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let mut probe_paused_now = false;
             if let Some(st_peek) = app_h.try_state::<AppState>() {
                 probe_paused_now = st_peek.probe_running.load(Ordering::SeqCst);
-                if !probe_paused_now
-                    && !is_watchdog_high_throughput(&st_peek)
-                {
-                    let peek_version = st_peek.routing_snapshot().0;
-                    if let Some(wave_due) =
-                        relay_wave_book.next_wake_deadline(now_loop, peek_version)
-                    {
-                        earliest_due =
-                            earliest_due.min(wave_due.saturating_duration_since(now_loop));
+                if !probe_paused_now {
+                    let is_high_tp = is_watchdog_high_throughput(&st_peek);
+                    if !is_high_tp {
+                        let peek_version = st_peek.routing_snapshot().0;
+                        if let Some(wave_due) =
+                            relay_wave_book.next_wake_deadline(now_loop, peek_version)
+                        {
+                            earliest_due =
+                                earliest_due.min(wave_due.saturating_duration_since(now_loop));
+                        }
                     }
-                    if let Some(not_before) = st_peek.peek_preaccel_suspect_e2e_not_before() {
-                        let suspect_eligible = preaccel_guard_state
-                            .last_suspect_e2e_check_at
-                            .map(|prev| {
-                                prev + super::preaccel_guard::PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
-                            })
-                            .unwrap_or(now_loop)
-                            .max(not_before);
-                        earliest_due =
-                            earliest_due.min(suspect_eligible.saturating_duration_since(now_loop));
+                    if let Some((_, not_before, urgent_multi_exit)) =
+                        st_peek.peek_preaccel_suspect_e2e_timing_with_urgency()
+                    {
+                        if urgent_multi_exit {
+                            let urgent_eligible = preaccel_guard_state
+                                .last_urgent_e2e_check_at
+                                .map(|prev| {
+                                    prev + super::preaccel_guard::PREACCEL_GUARD_URGENT_E2E_MIN_INTERVAL
+                                })
+                                .unwrap_or(now_loop)
+                                .max(not_before);
+                            earliest_due =
+                                earliest_due.min(urgent_eligible.saturating_duration_since(now_loop));
+                        } else if !is_high_tp {
+                            let suspect_eligible = preaccel_guard_state
+                                .last_suspect_e2e_check_at
+                                .map(|prev| {
+                                    prev + super::preaccel_guard::PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+                                })
+                                .unwrap_or(now_loop)
+                                .max(not_before);
+                            earliest_due = earliest_due
+                                .min(suspect_eligible.saturating_duration_since(now_loop));
+                        }
                     }
                 }
             }
@@ -1186,18 +1201,27 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let wave_ticket_ready_now = !high_throughput_after_sample
                 && relay_wave_book.has_due_ticket(now_after_sample, cur_version_after_sample);
             let suspect_e2e_ready_now = st
-                .peek_preaccel_suspect_e2e_timing()
-                .is_some_and(|(requested_at, nb)| {
-                    now_after_sample >= nb
-                        && (!high_throughput_after_sample
+                .peek_preaccel_suspect_e2e_timing_with_urgency()
+                .is_some_and(|(requested_at, nb, urgent_multi_exit)| {
+                    if now_after_sample < nb {
+                        return false;
+                    }
+                    if urgent_multi_exit {
+                        preaccel_guard_state.last_urgent_e2e_check_at.is_none_or(|prev| {
+                            now_after_sample.saturating_duration_since(prev)
+                                >= super::preaccel_guard::PREACCEL_GUARD_URGENT_E2E_MIN_INTERVAL
+                        })
+                    } else {
+                        (!high_throughput_after_sample
                             || super::preaccel_guard::suspect_e2e_may_bypass_high_throughput(
                                 requested_at,
                                 now_after_sample,
                             ))
-                })
-                && preaccel_guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
-                    now_after_sample.saturating_duration_since(prev)
-                        >= super::preaccel_guard::PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+                            && preaccel_guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
+                                now_after_sample.saturating_duration_since(prev)
+                                    >= super::preaccel_guard::PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+                            })
+                    }
                 });
             if midpoint_silent_drop_tick
                 && pending_silent_drops.is_empty()
@@ -6427,7 +6451,7 @@ async fn resolve_live_preaccel_ctrl_state_for_fingerprint(
         if outer_trim.eq_ignore_ascii_case("REJECT") {
             return Some(LivePreAccelCtrlState::NonSingle("REJECT".to_string()));
         }
-        if outer_trim == catcloud_core::preaccel::PREACCEL_LB_GROUP_NAME {
+        if catcloud_core::preaccel::is_preaccel_lb_group_name(&outer_trim) {
             return Some(LivePreAccelCtrlState::NonSingle(outer_trim));
         }
         if outer_trim == catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME {
@@ -6448,7 +6472,7 @@ async fn resolve_live_preaccel_ctrl_state_for_fingerprint(
             if inner_trim.eq_ignore_ascii_case("REJECT") {
                 return Some(LivePreAccelCtrlState::NonSingle("REJECT".to_string()));
             }
-            if inner_trim == catcloud_core::preaccel::PREACCEL_LB_GROUP_NAME {
+            if catcloud_core::preaccel::is_preaccel_lb_group_name(&inner_trim) {
                 return Some(LivePreAccelCtrlState::NonSingle(inner_trim));
             }
             Some(LivePreAccelCtrlState::Concrete(inner_trim))

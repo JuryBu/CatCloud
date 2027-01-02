@@ -26,6 +26,32 @@ pub const PREACCEL_LB_GROUP: &str = PREACCEL_LB_GROUP_NAME;
 /// Intentionally contains `"预加速"` so existing prefix/substring classifiers recognize it.
 pub const PREACCEL_AFFINITY_GROUP_PREFIX: &str = "🎯 预加速亲和 · ";
 
+/// Shared prefix for pre-compiled leave-one-out multi-cloud `load-balance` subpools emitted when
+/// `N >= 3` physical hosts are active, allowing the runtime watchdog to quarantine one faulty
+/// cloud via a zero-reload Controller `PUT` while the remaining `N - 1` healthy clouds continue
+/// load-balancing without dropping healthy streams.
+pub const PREACCEL_LB_AVOID_GROUP_PREFIX: &str = "⚖️ 预加速避让 · ";
+
+/// Maximum physical cloud count for emitting pre-compiled leave-one-out LB avoidance subpools
+/// (keeps YAML size bounded while covering typical 3–6 cloud deployments).
+pub const PREACCEL_LB_AVOID_MAX_HOSTS: usize = 6;
+
+/// Explicit Mihomo proxy-group health-check timeout (ms) preventing slow 5s default hangs when
+/// a domestic cloud drops packets on port 443.
+pub const PREACCEL_GROUP_PROBE_TIMEOUT_MS: u64 = 2500;
+
+/// Build the canonical leave-one-out LB avoidance group name for `excluded_member`.
+pub fn preaccel_lb_avoid_group_name(excluded_member: &str) -> String {
+    format!("{PREACCEL_LB_AVOID_GROUP_PREFIX}{}", excluded_member.trim())
+}
+
+/// Return `true` when `name` is the primary multi-cloud LB group or a leave-one-out LB avoidance
+/// subpool.
+pub fn is_preaccel_lb_group_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == PREACCEL_LB_GROUP || trimmed.starts_with(PREACCEL_LB_AVOID_GROUP_PREFIX)
+}
+
 /// Internal sentinel token representing overseas tunnels trapped on temporary degraded `DIRECT`
 /// fallback inside `PREACCEL_SELECT_GROUP` / `PREACCEL_FALLBACK_GROUP`.
 ///
@@ -36,12 +62,13 @@ pub const PREACCEL_AFFINITY_GROUP_PREFIX: &str = "🎯 预加速亲和 · ";
 pub const PREACCEL_DEGRADED_DIRECT_TOKEN: &str = "__catcloud_preaccel_degraded_direct__";
 
 /// Return `true` when `name` refers to any CatCloud-managed pre-acceleration `dialer-proxy`
-/// target group (global entry, fallback, load-balance, or per-host affinity group).
+/// target group (global entry, fallback, load-balance, leave-one-out LB subpool, or per-host
+/// affinity group).
 pub fn is_preaccel_dialer_target(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed == PREACCEL_SELECT_GROUP
         || trimmed == PREACCEL_FALLBACK_GROUP
-        || trimmed == PREACCEL_LB_GROUP
+        || is_preaccel_lb_group_name(trimmed)
         || trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX)
 }
 
@@ -1309,6 +1336,39 @@ pub fn build_preaccel_proxy_groups(
         }
 
         let outer_fallback_interval = clamped_interval.max(30);
+        // When N >= 3 distinct physical clouds participate in the LB pool (bounded to <= 6 to keep
+        // compiled YAML compact), emit leave-one-out LB subpools and expose them in
+        // `PREACCEL_SELECT_GROUP` (right before `"DIRECT"`) so runtime single-cloud quarantine can
+        // keep the remaining `N - 1` healthy clouds load-balancing with a zero-reload Controller PUT.
+        let mut avoid_subpools: Vec<(String, Vec<String>)> = Vec::new();
+        if lb_members.len() >= 3 && lb_members.len() <= PREACCEL_LB_AVOID_MAX_HOSTS {
+            for excluded in &lb_members {
+                let remaining: Vec<String> = lb_members
+                    .iter()
+                    .filter(|m| *m != excluded)
+                    .cloned()
+                    .collect();
+                if remaining.len() >= 2 {
+                    avoid_subpools.push((preaccel_lb_avoid_group_name(excluded), remaining));
+                }
+            }
+        }
+        if !avoid_subpools.is_empty() {
+            // Re-insert avoid subpools into `PREACCEL_SELECT_GROUP` right before trailing `"DIRECT"`.
+            let direct_pos = select_members
+                .iter()
+                .position(|m| m.eq_ignore_ascii_case("DIRECT"))
+                .unwrap_or(select_members.len());
+            let mut insert_at = direct_pos;
+            for (avoid_name, _) in &avoid_subpools {
+                if select_seen.insert(avoid_name.clone()) {
+                    select_members.insert(insert_at, avoid_name.clone());
+                    insert_at += 1;
+                }
+            }
+            proxy_groups[0] = build_select_group_yaml(&select_members);
+        }
+
         proxy_groups.push(build_fallback_group_yaml(
             &fallback_members,
             trimmed_probe_url,
@@ -1320,7 +1380,20 @@ pub fn build_preaccel_proxy_groups(
             &lb_members,
             trimmed_probe_url,
             clamped_interval,
+            false,
         ));
+        for (avoid_name, remaining) in avoid_subpools {
+            // Keep leave-one-out avoid subpools `lazy: true` so idle standby subpools never
+            // multiply background HTTPS 204 health-check timers or keep AnyTLS idle pools pinned.
+            proxy_groups.push(build_load_balance_group_yaml(
+                &avoid_name,
+                cfg.lb_strategy.as_str(),
+                &remaining,
+                trimmed_probe_url,
+                clamped_interval,
+                true,
+            ));
+        }
     } else {
         // Single physical host or Fallback mode (or pinned active relay in Auto mode):
         // single-layer `fallback` strictly aligned with user-configured `priority ASC` among
@@ -2056,6 +2129,10 @@ fn build_named_fallback_group_yaml(
         Value::String("interval".to_string()),
         Value::Number(Number::from(interval_sec)),
     );
+    map.insert(
+        Value::String("timeout".to_string()),
+        Value::Number(Number::from(PREACCEL_GROUP_PROBE_TIMEOUT_MS)),
+    );
     map.insert(Value::String("lazy".to_string()), Value::Bool(false));
     Value::Mapping(map)
 }
@@ -2066,6 +2143,7 @@ fn build_load_balance_group_yaml(
     relay_names: &[String],
     probe_url: &str,
     interval_sec: u64,
+    lazy: bool,
 ) -> Value {
     let mut map = Mapping::new();
     map.insert(
@@ -2096,13 +2174,18 @@ fn build_load_balance_group_yaml(
         Value::String("interval".to_string()),
         Value::Number(Number::from(interval_sec)),
     );
-    map.insert(Value::String("lazy".to_string()), Value::Bool(false));
+    map.insert(
+        Value::String("timeout".to_string()),
+        Value::Number(Number::from(PREACCEL_GROUP_PROBE_TIMEOUT_MS)),
+    );
+    map.insert(Value::String("lazy".to_string()), Value::Bool(lazy));
     Value::Mapping(map)
 }
 
 /// Sanitize a domestic relay display name into a Mihomo proxy name that is 100% safe inside
 /// single-segment HTTP controller URLs (`/proxies/<name>/delay`) even behind strict path-traversal
-/// filters that forbid `/` (`%2f`), `\` (`%5c`), `#`, and ASCII control characters.
+/// filters that forbid `/` (`%2f`), `\` (`%5c`), `#`, and ASCII control characters, and that can
+/// never collide with CatCloud's reserved internal preaccel control group prefixes.
 ///
 /// Replaces `/` with fullwidth `／` (U+FF0F) and `\` with fullwidth `＼` (U+FF3C) so human-facing
 /// names like `阿里云杭州443 AnyTLS（主力·¥68/年）` remain visually identical while never causing
@@ -2118,7 +2201,14 @@ pub fn sanitize_compiled_relay_proxy_name(raw: &str) -> String {
             c => out.push(c),
         }
     }
-    out.trim().to_string()
+    let trimmed = out.trim();
+    if trimmed.starts_with(PREACCEL_LB_AVOID_GROUP_PREFIX)
+        || trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX)
+    {
+        format!("中转·{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Authoritative 1-to-1 mapping from persisted `PreAccelRelay.id` to the exact compiled Mihomo

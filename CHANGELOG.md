@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.32] - 2027-01-03
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.32-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.32-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.32-windows-arm64-setup.exe` 或 `CatCloud-0.3.32-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.32-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.32-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### N 云常态近似均衡分流与秒级无感容灾升级 + 迁移 `RULE-SET`、离线刷新与订阅脱敏三项根修
+- **N 云国内预加速常态近似均衡分流 + 秒级容灾不断流（模块 A）**：
+  - **事件驱动多云全成员并发 E2E 核验（根除低延迟假绿黑洞逃逸 + 零常态穿透商业机场）**：在 `⚖️ 预加速多云均衡` 模式下，常态仅跑纯国内双源 204 探活（零额外穿透商业机场、严守 `AliveIP` 防封红线）；一旦抓到拨号警报、会话风暴、`12s` 多出口并发超时或保号升级信号，立即对池内全成员并发执行跨物理入口独立见证 E2E 核验，彻底堵死低延迟单跳假绿云逃逸单点探测、持续吞噬 50% 流量的隐患。
+  - **3+ 云 `lazy: true` Leave-One-Out 避让子池与双源共模抗抖动**：`>= 3` 台物理云开启多云均衡时自动预编 `lazy: true` 的 `⚖️ 预加速避让 · <云>` 子池（零闲置探测放大）并收紧单跳探活超时至 `2500ms`；单云故障时严检余下全员健康后直切避让子池，仅精准断开故障云死连、零伤健康云长连接，二次故障严禁跨避让子池复活坏云；补齐 `miui 204` 双源国内复核、`DegradeToDirect` 前本机 `DIRECT` 共模抖动陪测否决，以及 `silent_drop` UDP/单隧道复用底座归因保护。
+  - **跨物理主机异城优先 + 12 秒多出口紧急快道 + 10/15 分钟幂等隔离窗**：故障切备严格优先跨物理机异城云，避免同城残废协议内卷；切离故障云经幂等 `PendingSelectorQuarantine` 进入 `10` 分钟（60 分钟内复发 `15` 分钟）隔离窗（延迟对账不丢、不重复升格），彻底消灭 `120s` 乒乓回弹残废云，须满窗且通过隔离双源 E2E 复核（自动解锁历史 `0.0/0.0` 哨兵并触发定向测速刷新）或满窗后新双向测速恢复方平滑回切完整均衡池。
+- **社区反馈三项高优缺陷与安全加固全链路根修（模块 B）**：
+  - **只读迁移 `RULE-SET` 缺失 `rule-providers` 闭环根治**：导入自动剥离顶层及嵌套 `AND`/`OR`/`NOT` 中引用未声明 `rule-providers` 的 `RULE-SET` 并向桌面/CLI 上报清理数量；`config validate` 将 `missing_rule_provider` 升为阻断级 `Error`；`config repair-rules` 与规则审计全面覆盖缺失 `rule-provider` 清理与绑定解绑；`format_mihomo_error_for_user` 精准识别 `rule set [...] not found` 给出明确中文指引，不再误报为「不存在策略组」。
+  - **Clash Verge 远端订阅链接安全提取与纯离线快照清晰提示**：迁移解析 `profiles.yaml` 时经反 SSRF 校验（拦截环回、内网、链路本地与非 `http(s)` 协议）安全提取真实远端订阅链接并建为可刷新 `Url` 订阅；对无远端链接的 `local://migrated` 离线快照，刷新入口给出明确中文提示「只读迁移快照不含远端订阅链接，请先绑定订阅地址后再刷新」。
+  - **全仓订阅 URL 中间/末尾路径段 Token 统一脱敏**：将唯一脱敏真源沉淀至 `catcloud_core::sanitize::redact_subscription_url`，完整覆盖 `/sub/<TOKEN>/clash_meta` 等任意中间段与末尾段高熵/数字/Base64 凭据，CLI `--json`、迁移预览、日志与报错链路统一收口。
+
 ## [0.3.31] - 2027-01-02
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

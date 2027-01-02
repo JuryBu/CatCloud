@@ -733,6 +733,16 @@ pub(crate) enum RestorePriorDirectKind {
     ManualOuterDirect,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSelectorQuarantine {
+    pub attempt_id: u64,
+    pub expected_target: String,
+    pub relay_name: String,
+    pub dial_key: Option<String>,
+    pub throughput_version: Option<u64>,
+    pub recorded_at: Instant,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PendingSelectorPlan {
     pub attempt_id: u64,
@@ -744,6 +754,11 @@ pub(crate) struct PendingSelectorPlan {
     /// Per-attempt return inhibitions strictly bound to their original `(attempt_id,
     /// expected_target, departed_relay_name)` — NEVER rebound onto a newer overlapping target!
     pub inhibitions: Vec<PendingSelectorInhibit>,
+    /// Deferred 10m/15m runtime fault quarantines bound to `(attempt_id, expected_target,
+    /// relay_name)` so even if a failover PUT succeeds on Mihomo while readback times out and
+    /// settles later inside `reconcile_selector`, the departed bad cloud still enters quarantine
+    /// idempotently without losing protection or double-escalating 10m -> 15m.
+    pub pending_quarantines: Vec<PendingSelectorQuarantine>,
     pub owned_graces: Vec<OwnedPendingGrace>,
     /// Deferred hard-drain entries carrying explicit pre-switch active carrier provenance,
     /// freshness timestamp, and dial fingerprint; re-authorized against live DB/runtime/affinity
@@ -1438,6 +1453,7 @@ impl ChainRuntime {
                 origin: PendingSelectorOrigin::GuardSwitch,
                 origin_ownership_seq: 0,
                 inhibitions: pending_inhibit.into_iter().collect(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: RestorePriorDirectKind::None,
@@ -1503,6 +1519,14 @@ impl ChainRuntime {
                 inh.expected_target = target.to_owned();
             }
         }
+        for pq in &mut plan.pending_quarantines {
+            if pq.attempt_id == 0 {
+                pq.attempt_id = attempt_id;
+            }
+            if pq.expected_target.trim().is_empty() {
+                pq.expected_target = target.to_owned();
+            }
+        }
         let mut superseded_grace_ids: Vec<u64> = Vec::new();
         let mut slot = self
             .unconfirmed_selection
@@ -1564,6 +1588,17 @@ impl ChainRuntime {
                         })
                     {
                         plan.inhibitions.push(old_inh);
+                    }
+                }
+                for old_pq in prev_plan.pending_quarantines {
+                    if old_pq.recorded_at.elapsed() <= PENDING_SELECTOR_INHIBIT_WINDOW
+                        && !plan.pending_quarantines.iter().any(|cur| {
+                            cur.attempt_id == old_pq.attempt_id
+                                && cur.expected_target == old_pq.expected_target
+                                && cur.relay_name == old_pq.relay_name
+                        })
+                    {
+                        plan.pending_quarantines.push(old_pq);
                     }
                 }
                 for old_grace in prev_plan.owned_graces {
@@ -3327,6 +3362,7 @@ mod tests {
                     relay_dial_keys: vec!["rA@fp1".into()],
                     recorded_at: Instant::now(),
                 }],
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![
                     OwnedPendingGrace {
                         departed_relay_name: "Relay-A".into(),
@@ -3370,6 +3406,7 @@ mod tests {
                 origin: PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: 0,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![OwnedPendingGrace {
                     departed_relay_name: "Relay-NowSmooth".into(),
                     grace_id: 202,
@@ -3776,6 +3813,7 @@ mod tests {
                         recorded_at: t_245s,
                     },
                 ],
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: RestorePriorDirectKind::None,
@@ -3792,6 +3830,7 @@ mod tests {
                 origin: PendingSelectorOrigin::CtrlReload,
                 origin_ownership_seq: 4,
                 inhibitions: Vec::new(),
+                pending_quarantines: Vec::new(),
                 owned_graces: Vec::new(),
                 hard_drain_entries: Vec::new(),
                 restore_prior_direct: RestorePriorDirectKind::None,
@@ -3887,6 +3926,7 @@ mod tests {
                     relay_dial_keys: vec!["relay-old@fp-old".into()],
                     recorded_at: now,
                 }],
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![OwnedPendingGrace {
                     departed_relay_name: "Relay-Old".into(),
                     grace_id: 601,
@@ -3926,6 +3966,7 @@ mod tests {
                     relay_dial_keys: vec!["relay-pre@fp-pre".into()],
                     recorded_at: now,
                 }],
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![
                     OwnedPendingGrace {
                         departed_relay_name: "Relay-PreA".into(),
@@ -4024,6 +4065,7 @@ mod tests {
                     relay_dial_keys: vec!["relay-old@fp1".into()],
                     recorded_at: now,
                 }],
+                pending_quarantines: Vec::new(),
                 owned_graces: vec![
                     OwnedPendingGrace {
                         departed_relay_name: "Relay-OldA".into(),

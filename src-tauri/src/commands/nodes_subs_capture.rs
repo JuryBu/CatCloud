@@ -3054,7 +3054,7 @@ async fn refresh_single_subscription_inner(
             }
             parsed
         }
-        SubscriptionKind::File | SubscriptionKind::Migrated => {
+        SubscriptionKind::File => {
             let raw = std::fs::read(&sub.url_or_cmd).map_err(|e| {
                 tracing::warn!(
                     sub_id = %sub.id,
@@ -3071,6 +3071,36 @@ async fn refresh_single_subscription_inner(
                     }
                     _ => "无法读取本地订阅文件，请确认文件路径有效且未被其它程序占用".to_string(),
                 }
+            })?;
+            parse_subscription_payload(&sub.id, &raw, None)
+                .map_err(|e| format_subscription_error_zh(&e.to_string()))?
+        }
+        SubscriptionKind::Migrated => {
+            let src = sub.url_or_cmd.trim();
+            if src.is_empty()
+                || src.eq_ignore_ascii_case("local://migrated")
+                || src.starts_with("local://")
+                || src.starts_with("clipboard://")
+            {
+                return Err(
+                    "只读迁移快照不含远端订阅链接，请先绑定订阅地址后再刷新".to_string(),
+                );
+            }
+            let path = std::path::Path::new(src);
+            if !path.is_file() {
+                return Err(
+                    "只读迁移快照不含远端订阅链接，且原配置文件已不可用；请先绑定订阅地址后再刷新"
+                        .to_string(),
+                );
+            }
+            let raw = std::fs::read(path).map_err(|e| {
+                tracing::warn!(
+                    sub_id = %sub.id,
+                    path = %app_log::sanitize_log_line(src),
+                    error = %app_log::sanitize_log_line(&e.to_string()),
+                    "读取迁移快照原文件失败"
+                );
+                "只读迁移快照原文件暂不可读取，请先绑定远端订阅地址后再刷新".to_string()
             })?;
             parse_subscription_payload(&sub.id, &raw, None)
                 .map_err(|e| format_subscription_error_zh(&e.to_string()))?
@@ -3296,8 +3326,8 @@ pub async fn refresh_all_subscriptions(
     let mut broken_chain_node_names: Vec<String> = Vec::new();
     let mut errors = Vec::new();
     for sub in subs.into_iter().filter(|s| s.enabled) {
-        if is_local_chain_clones_sub(&sub.id) {
-            // 本地链式节点副本订阅始终锁定且无远端源，批量刷新时静默跳过，绝不计入失败。
+        if is_local_chain_clones_sub(&sub.id) || sub.kind == SubscriptionKind::Migrated {
+            // 本地链式节点副本订阅与纯离线迁移快照（无远端 URL）在批量刷新时静默跳过，绝不计入失败。
             continue;
         }
         let Some(_refresh_guard) =
@@ -3642,16 +3672,24 @@ pub fn preview_migration_from_text(
 }
 
 
-pub(in crate::commands) fn persist_migration_nodes(
+pub(in crate::commands) fn persist_migration_nodes_with_source(
     storage: &mut Storage,
     source_name: String,
     mut nodes: Vec<ProxyNode>,
+    source_url: Option<&str>,
 ) -> Result<(String, usize), String> {
     if nodes.is_empty() {
         return Err("未解析到可导入的节点，已取消导入".to_string());
     }
     let sub_id = format!("migrated-{}", uuid::Uuid::new_v4().simple());
     catcloud_core::subscription::migrator::rebind_migration_nodes(&sub_id, &mut nodes);
+    let validated_remote = source_url
+        .and_then(catcloud_core::subscription::migrator::validate_migrated_remote_url);
+    let (kind, url_or_cmd) = if let Some(remote) = validated_remote {
+        (SubscriptionKind::Url, remote)
+    } else {
+        (SubscriptionKind::Migrated, "local://migrated".to_string())
+    };
     let sub = SubscriptionRecord {
         id: sub_id.clone(),
         name: if source_name.trim().is_empty() {
@@ -3659,8 +3697,8 @@ pub(in crate::commands) fn persist_migration_nodes(
         } else {
             source_name
         },
-        kind: SubscriptionKind::Migrated,
-        url_or_cmd: "local://migrated".to_string(),
+        kind,
+        url_or_cmd,
         last_ok_at: Some(Utc::now().to_rfc3339()),
         enabled: true,
         ..SubscriptionRecord::default()
@@ -3668,6 +3706,15 @@ pub(in crate::commands) fn persist_migration_nodes(
     storage.upsert_subscription(&sub).map_err(|e| e.to_string())?;
     let count = storage.upsert_nodes_batch(&nodes).map_err(|e| e.to_string())?;
     Ok((sub_id, count))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::commands) fn persist_migration_nodes(
+    storage: &mut Storage,
+    source_name: String,
+    nodes: Vec<ProxyNode>,
+) -> Result<(String, usize), String> {
+    persist_migration_nodes_with_source(storage, source_name, nodes, None)
 }
 
 
@@ -3683,9 +3730,14 @@ pub struct MigrationApplyOutcome {
     pub rewritten_dangling_rules_count: usize,
     #[serde(default)]
     pub dropped_dangling_targets: Vec<(String, usize)>,
+    #[serde(default)]
+    pub dropped_missing_rule_provider_count: usize,
+    #[serde(default)]
+    pub dropped_missing_rule_providers: Vec<(String, usize)>,
 }
 
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_migration_nodes_with_meta_internal(
     app: &AppHandle,
     state: &AppState,
@@ -3695,12 +3747,14 @@ async fn apply_migration_nodes_with_meta_internal(
     prepend_rules: Vec<String>,
     append_rules: Vec<String>,
     dangling_rule_policy: Option<String>,
+    source_url: Option<String>,
 ) -> Result<MigrationApplyOutcome, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let has_legacy_dialer = nodes.iter().any(|n| n.legacy_raw_dialer_proxy().is_some());
     let (sub_id, count, backfill_warnings) = {
         let mut db = state.storage.lock().map_err(|e| e.to_string())?;
-        let (sub_id, count) = persist_migration_nodes(&mut db, source_name, nodes)?;
+        let (sub_id, count) =
+            persist_migration_nodes_with_source(&mut db, source_name, nodes, source_url.as_deref())?;
         let mut bf_warnings = Vec::new();
         if has_legacy_dialer {
             if let Ok(sub_nodes) = db.query_nodes(&catcloud_core::models::NodeFilter {
@@ -3775,6 +3829,23 @@ async fn apply_migration_nodes_with_meta_internal(
                 ),
             );
         }
+        if rule_outcome.dropped_missing_rule_provider_count > 0 {
+            let provider_list: Vec<String> = rule_outcome
+                .dropped_missing_rule_providers
+                .iter()
+                .take(3)
+                .map(|(p, c)| format!("「{p}」({c} 条)"))
+                .collect();
+            state.log_app_event(
+                "info",
+                "迁移导入",
+                &format!(
+                    "导入规则时已自动过滤 {} 条引用未定义 rule-providers 的 RULE-SET 规则（{}），避免阻断核心启动",
+                    rule_outcome.dropped_missing_rule_provider_count,
+                    provider_list.join("、")
+                ),
+            );
+        }
     }
 
     if let Some(outcome) = trigger_reload_if_running(app, state, false).await {
@@ -3806,11 +3877,14 @@ async fn apply_migration_nodes_with_meta_internal(
         dropped_dangling_rules_count: rule_outcome.dropped_dangling_count,
         rewritten_dangling_rules_count: rule_outcome.rewritten_dangling_count,
         dropped_dangling_targets: rule_outcome.dropped_targets,
+        dropped_missing_rule_provider_count: rule_outcome.dropped_missing_rule_provider_count,
+        dropped_missing_rule_providers: rule_outcome.dropped_missing_rule_providers,
     })
 }
 
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_migration_nodes_with_meta(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3820,6 +3894,7 @@ pub async fn apply_migration_nodes_with_meta(
     prepend_rules: Option<Vec<String>>,
     append_rules: Option<Vec<String>>,
     dangling_rule_policy: Option<String>,
+    source_url: Option<String>,
 ) -> Result<MigrationApplyOutcome, String> {
     apply_migration_nodes_with_meta_internal(
         &app,
@@ -3830,6 +3905,7 @@ pub async fn apply_migration_nodes_with_meta(
         prepend_rules.unwrap_or_default(),
         append_rules.unwrap_or_default(),
         dangling_rule_policy,
+        source_url,
     )
     .await
 }
@@ -3850,6 +3926,7 @@ pub async fn apply_migration_nodes(
         false,
         Vec::new(),
         Vec::new(),
+        None,
         None,
     )
     .await

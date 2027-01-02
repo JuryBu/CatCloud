@@ -33,12 +33,14 @@ use catcloud_core::models::{
     node_instability_tier_at,
 };
 use catcloud_core::preaccel::generator::{
-    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
+    PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP,
     RELAY_HIGH_LATENCY_DEGRADED_MS, RelayBatchSpeedObservation,
     build_compiled_relay_id_to_proxy_name, evaluate_relay_batch_reference_health,
     is_likely_upstream_http_status_error, is_relay_observation_individually_dead,
     is_relay_throughput_degraded,
 };
+#[cfg(test)]
+use catcloud_core::preaccel::generator::PREACCEL_LB_GROUP;
 use catcloud_core::probe::account_guard::AccountGuardService;
 use catcloud_core::probe::{
     DEFAULT_READY_TIMEOUT, IsolatedProbeCore, RelayDualSpeedPorts, ThroughputProbeConfig,
@@ -606,7 +608,7 @@ pub(crate) fn is_live_preaccel_selection_usable(
             if is_forbidden(sel) {
                 return false;
             }
-            if sel == PREACCEL_LB_GROUP {
+            if catcloud_core::preaccel::is_preaccel_lb_group_name(sel) {
                 return !usable_relay_names.is_empty();
             }
             if sel == PREACCEL_FALLBACK_GROUP {
@@ -616,7 +618,7 @@ pub(crate) fn is_live_preaccel_selection_usable(
                 if is_forbidden(inner) {
                     return false;
                 }
-                return if inner == PREACCEL_LB_GROUP {
+                return if catcloud_core::preaccel::is_preaccel_lb_group_name(inner) {
                     !usable_relay_names.is_empty()
                 } else {
                     usable_relay_names.contains(inner)

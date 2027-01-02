@@ -206,20 +206,47 @@ pub struct CompiledCoreConfig {
     pub sha256: String,
 }
 
-/// Summary of dangling global rules pointing to one non-existent proxy or proxy-group name.
+/// Category of a dangling global rule detected during audit.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum DanglingRuleKind {
+    /// Rule targets a non-existent proxy or proxy-group name.
+    #[default]
+    MissingTarget,
+    /// `RULE-SET` (top-level or nested inside `AND`/`OR`/`NOT`) references an undeclared `rule-providers` entry.
+    MissingRuleProvider,
+}
+
+/// Result of inspecting `cfg.rules_override` for declared `rule-providers` names, preserving
+/// uncertainty when an external merge-patch file is transiently unreadable or malformed so callers
+/// never delete legitimate `RULE-SET` rules on unknown state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredRuleProviders {
+    pub names: HashSet<String>,
+    pub uncertain: bool,
+    pub uncertainty_reason: Option<String>,
+}
+
+/// Summary of dangling global rules pointing to one non-existent proxy/proxy-group name
+/// or one undeclared `rule-providers` entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DanglingRuleGroupSummary {
     pub target: String,
     pub count: usize,
     pub sample_rules: Vec<String>,
+    #[serde(default)]
+    pub kind: DanglingRuleKind,
 }
 
-/// Read-only audit of global prepend/append rules referencing non-existent proxy/group targets.
+/// Read-only audit of global prepend/append rules referencing non-existent proxy/group targets
+/// or undeclared `rule-providers` entries.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DanglingRulesAudit {
     pub total_dangling: usize,
     pub groups: Vec<DanglingRuleGroupSummary>,
     pub default_fallback_group: String,
+    #[serde(default)]
+    pub missing_rule_provider_count: usize,
 }
 
 /// Self-healing repair strategy for dangling global rules.

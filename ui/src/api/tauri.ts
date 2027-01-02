@@ -1655,6 +1655,7 @@ export const catcloudApi = {
       prependRules?: string[];
       appendRules?: string[];
       danglingRulePolicy?: "drop" | "rewrite";
+      sourceUrl?: string | null;
     }): Promise<MigrationApplyOutcome> {
     if (isTauriEnv()) {
       return tauriInvokeOrThrow<MigrationApplyOutcome>("apply_migration_nodes_with_meta", {
@@ -1664,6 +1665,7 @@ export const catcloudApi = {
         prependRules: options?.prependRules ?? [],
         appendRules: options?.appendRules ?? [],
         danglingRulePolicy: options?.danglingRulePolicy ?? null,
+        sourceUrl: options?.sourceUrl ?? null,
       });
     }
     const { previewApi } = await loadPreviewMock();
